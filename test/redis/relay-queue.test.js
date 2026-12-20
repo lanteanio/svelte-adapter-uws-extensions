@@ -19,6 +19,12 @@ function queue(submit = vi.fn(() => Promise.resolve()), options = {}) {
 }
 const entry = (msg = 'x', count = 1) => ({ msg, count });
 
+it('flushes timer and immediate publishes promptly on an idle process and lets it exit', () => {
+	execFileSync(process.execPath, [fileURLToPath(new URL('../fixtures/relay-queue-idle.mjs', import.meta.url))], {
+		windowsHide: true, timeout: 15000
+	});
+});
+
 it('does not keep abandoned relay queues alive through the metrics registry', () => {
 	execFileSync(process.execPath, ['--expose-gc', fileURLToPath(new URL('../fixtures/relay-queue-gc.mjs', import.meta.url))], {
 		windowsHide: true, timeout: 15000

@@ -110,9 +110,9 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 		if (head === entries.length) return;
 		if (flight) { scheduleExpiry(); return; }
 		// uWS can run microtasks between socket handlers. Flush after poll
-		// to coalesce their publishes into one pipeline.
+		// to coalesce their publishes into one pipeline. The immediate stays
+		// referenced: an idle loop could otherwise sleep on after a timer publish.
 		timer = setImmediateTimer(drain);
-		timer?.unref?.();
 	}
 	function stopExpiry() {
 		if (expiryTimer !== null) clearTimer(expiryTimer);

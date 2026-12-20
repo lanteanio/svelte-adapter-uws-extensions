@@ -10,7 +10,7 @@ When a replay store is attached to `platform.replay`, `activate()` coordinates s
 
 Distributes `platform.publish()` calls across multiple server instances via Redis pub/sub. Each instance publishes locally AND to Redis. Incoming Redis messages are forwarded to the local platform with echo suppression (messages originating from the same instance are dropped on receive, keyed by an instance ID each bus picks when it is created, so every worker of a multi-worker adapter is an instance of its own).
 
-Multiple `publish()` calls within the same event-loop tick are coalesced into a single Redis pipeline. This means a form action that publishes to three topics results in one pipelined round trip, not three independent commands.
+The bus combines publishes from the same turn into bounded Redis pipelines. A referenced immediate flushes the queue after socket handlers run, so an event published by a timer can leave an idle server without waiting for more traffic. Within one activation, the queue waits for the current flush to finish before starting the next one.
 
 > **Authorization:** the bus delivers whatever publishes arrive to whoever is subscribed. It does not gate topic-subscribe or topic-publish. If a topic should be limited to a subset of users, enforce that in your subscribe / message handler. See [Authorize every extension call](../operations/authorization.md).
 

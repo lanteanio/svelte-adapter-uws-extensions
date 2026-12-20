@@ -6,6 +6,8 @@
 
 `createShardedBus` (`svelte-adapter-uws-extensions/redis/sharded-pubsub`) is the SPUBLISH/SSUBSCRIBE variant: per-topic channels, dynamic subscription via `follow(topic)` / `unfollow(topic)`, no wildcards. In Redis Cluster, messages stay on the shard that owns each channel rather than fanning out to every node. Pass the adapter's subscription context to the sharded bus hooks so they follow the original wire topic after a prefix gate rewrite.
 
+Like the [pub/sub bus](pubsub.md), the sharded bus keeps a flush scheduled even when a timer publishes on an otherwise idle server. Ready sockets can still share a pipeline.
+
 **Requires Redis 7+ or Valkey 7.2+.** `activate()` runs `INFO server` and
 throws on older servers. Use `createPubSubBus` on Redis 6.2.
 
