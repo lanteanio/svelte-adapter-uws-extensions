@@ -65,7 +65,7 @@ function projectRow(platform, topic, event, data) {
  * @property {(payload: string, channel: string) => { topic: string, event: string, data?: unknown, traceContext?: unknown, traceparent?: unknown, tracestate?: unknown } | null} [parse] -
  *   Parse the notification payload into a publish call. Return null to skip.
  *   Defaults to JSON.parse expecting { topic, event, data }.
- * @property {string[] | (() => string[] | Promise<string[]>)} [gapTopics] - Concrete application topics the channel can affect across all workers. Required when `multiListener: 'advisory'`. The provider runs after LISTEN resumes.
+ * @property {readonly string[] | ((topics: string[]) => readonly string[] | Promise<readonly string[]>) | (() => readonly string[] | Promise<readonly string[]>)} [gapTopics] - In 'all' mode a provider receives local subscription topics. In 'advisory' mode a complete catalog is required and the provider runs without arguments.
  * @property {boolean} [autoReconnect=true] - Reconnect on connection loss
  * @property {number} [reconnectInterval=3000] - Reconnect baseline in ms; retries are jittered from this value up to twice it
  * @property {'all' | 'advisory'} [multiListener='all'] -
@@ -253,10 +253,10 @@ export function createNotifyBridge(client, options) {
 	/** @type {ReturnType<typeof setInterval> | null} */
 	let pollTimer = null;
 	let isLeader = false;
-	let listened = false;
+	let listenAttempted = false;
 	/** @type {number | null} */
 	let connectionFailedAt = null;
-	const gaps = createNotifyGaps(options.gapTopics, advisory, () => conn?.listening && active ? activePlatform : null, channel);
+	const gaps = createNotifyGaps(options.gapTopics, advisory, () => conn?.listening && active ? activePlatform : null, channel, platformCaps);
 	let stopDashboard = null;
 	function startDashboard() {
 		if (stopDashboard) return;
@@ -500,6 +500,10 @@ export function createNotifyBridge(client, options) {
 	async function step(epoch) {
 		await Promise.all([...closing]);
 		if (!active || generation !== epoch) return;
+		// Pages can subscribe after activate() rejects and before the
+		// first successful LISTEN, even if connect or the probe failed.
+		const recovering = listenAttempted;
+		listenAttempted = true;
 		const cancelAdmission = guardBreaker(b);
 		let entry = conn;
 		try {
@@ -536,8 +540,7 @@ export function createNotifyBridge(client, options) {
 				await waitEntry(entry, entry.client.query(`LISTEN ${quotedChannel}`));
 				if (!current(entry)) { await closeEntry(entry); if (entry.failed) throw entry.failureError; return; }
 				entry.listening = true;
-				if (listened) gaps.recovered('reconnect');
-				listened = true;
+				if (recovering) gaps.recovered('reconnect');
 			}
 			if (current(entry)) {
 				admittedBreaker(b, cancelAdmission)?.success();

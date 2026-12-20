@@ -115,10 +115,58 @@ notification. Transport fields never become part of `data`.
 | `reconnectInterval` | `3000` | Reconnect baseline in ms; jittered retries wait from this value up to twice it. |
 | `multiListener` | `'all'` | `'all'`: every replica opens its own LISTEN (current default). `'advisory'`: leader-elected via `pg_try_advisory_lock`. See [Single-listener mode](#single-listener-mode). |
 | `lockId` | - | Advisory lock id. Required when `multiListener: 'advisory'`. |
-| `gapTopics` | - | Exact application topics this channel can affect (array or async/sync provider). Required when `multiListener: 'advisory'`. Optional in `'all'` mode (falls back to up to 8192 recently observed topics). |
+| `gapTopics` | - | In `'all'` mode, override [local recovery](#recovery-after-a-lost-connection) with an array or a function of the worker's subscription topics. In `'advisory'` mode, provide a complete list or a zero-argument provider. |
 | `pollInterval` | `5000` | ms between leader-election polls (advisory mode only). |
 | `maxEnvelopeBytes` | `1048576` (1 MB) | Reject inbound `NOTIFY` payloads larger than this before `JSON.parse` runs. Defends against a buggy or hostile trigger flooding the bridge with oversized payloads. Must be a positive integer; an invalid value throws at construction. |
 | `allowSystemTopics` | `false` | When `false` (default), parsed envelopes addressed to `__`-prefixed topics are dropped before the publish call. Closes the NOTIFY-injection class where a foreign publisher (or hostile DBA) could inject forged `__signal:*` / `__rpc` / plugin-internal frames via `pg_notify`. Apps that legitimately bridge user-defined `__`-prefixed topics (rare) can opt back in with `true`. |
+
+### Recovery after a lost connection
+
+PostgreSQL sends a notification only to sessions listening at commit. If a
+customer's first order arrives during a disconnect, the next order cannot
+tell the page what it missed. Load current state when a client subscribes
+or resumes. After LISTEN recovers, the bridge sends an unsequenced
+`__realtime.gap` with `{ source: 'postgres-notify', reason: 'reconnect' }`.
+svelte-realtime streams discard their resume offsets and load a fresh snapshot.
+A page that reads the topic with `on(topic)` receives the notice as an event
+with `sourceGap: true` and [skips it or loads its data again](../../MIGRATION.md#topics-can-carry-the-__realtimegap-notice).
+This also covers a page opened after
+`activate()` rejected and before the first successful LISTEN.
+
+In the default `'all'` mode, only the affected worker publishes notices
+(`relay: false`). Each tracked application topic held by its connections
+gets one notice, even if the bridge has never forwarded a change on it.
+The bridge also remembers up to 8192 recently forwarded topics. This covers
+direct `ws.subscribe()` subscriptions missing from the connection record
+if their topic was seen before. On a custom platform without `sendTo`, only
+this history is available. Topics starting with `__` never get notices.
+
+The first round starts as soon as LISTEN resumes. Further reconnects
+within ten seconds share a follow-up round once that interval has elapsed
+and LISTEN is active again. The bridge reads subscriptions in slices and
+spreads reloads over 1 ms per open connection on the worker, with a minimum
+window of one second and a maximum of two.
+
+The channel may feed only some of the worker's streams. To limit reloads,
+pass a function that selects from the distinct tracked application topics.
+Only the list it returns gets notices.
+
+<!-- doc-code: ambient names="pg" -->
+```js
+import { createNotifyBridge } from 'svelte-adapter-uws-extensions/postgres/notify';
+
+const bridge = createNotifyBridge(pg, {
+  channel: 'order_changes',
+  gapTopics: topics => topics.filter(topic => topic.startsWith('orders:'))
+});
+```
+
+A fixed array or a provider that ignores its argument can supply its own
+list of concrete topics. Providers can return a promise. Use `[]` to disable
+notices. In `'advisory'` mode a leader cannot see subscriptions on other
+workers. Supply the complete list, including peer-only topics, on every
+contender. Each leader acquisition, including the first, relays notices
+with reason `'leader-handover'`. A provider receives no arguments in this mode.
 
 ### Single-listener mode
 
@@ -162,8 +210,6 @@ export async function init({ platform }) {
 ### Limitations
 
 - **Payload is hard-limited to ~8000 bytes by Postgres.** Above it `pg_notify` raises `payload string too long`, which aborts the transaction that sent it: with the trigger above, the application's own INSERT or UPDATE fails. This is a Postgres constraint, not a library limitation. The bridge warns at 7500 bytes. For large rows, send the row ID in the notification and let the client fetch the full row via an API call.
-- **Recovery after a delivery gap.** PostgreSQL delivers notifications only to sessions listening at commit. When a listener reconnects and resumes LISTEN, the bridge publishes an unsequenced `__realtime.gap` notice with `{ source: 'postgres-notify', reason: 'reconnect' }` on each affected application topic. svelte-realtime streams discard their resume offsets and load a fresh snapshot. A page that reads the topic with `on(topic)` receives the notice as an event with `sourceGap: true` and [skips it or loads its data again](../../MIGRATION.md#topics-can-carry-the-__realtimegap-notice). Load authoritative state on initial subscribe and resume, too.
-- **Topic coverage.** Set `gapTopics` to the exact tenant-qualified topics this channel can affect, including peer-only topics, or a function returning that list or a promise for it. In advisory mode every leader acquisition, including the first, relays a notice for the required catalog. In `'all'` mode bridges publish locally. Without a catalog, only the 8192 most recently observed topics get notices.
 - **Retries.** A gap notice admitted to the Redis relay queue counts as a successful publish even without local subscribers. Each refused topic is offered up to five times with backoff. A failed provider reports `EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS` after five attempts and keeps retrying with backoff capped at 30 seconds while the bridge listens.
 - Only fires from triggers. Changes made outside your app (manual SQL, migrations) are invisible unless you add triggers for those tables too.
 - This is not logical replication. It is simpler, works on every Postgres provider, and needs no extensions or superuser access.

@@ -1,7 +1,7 @@
 import { monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 
-import { GAP_EVENT } from '../shared/source-gap.js';
-export { GAP_EVENT };
+import { GAP_EVENT, GAP_MIN_SPACING_MS, GAP_MAX_JITTER_MS } from '../shared/source-gap.js';
+export { GAP_EVENT, GAP_MIN_SPACING_MS, GAP_MAX_JITTER_MS };
 
 // A round of notices waits this long for further losses to merge into it, and
 // two rounds are at least GAP_MIN_SPACING_MS apart. Every notice makes its
@@ -10,10 +10,6 @@ export { GAP_EVENT };
 // topic in that time, and no client stays stale longer than that after
 // delivery came back.
 export const GAP_HOLD_MS = 1000;
-export const GAP_MIN_SPACING_MS = 10000;
-// A round can reach many small topics together. Allow 1 ms per open
-// connection on the worker or per topic subscriber, whichever is larger.
-export const GAP_MAX_JITTER_MS = 2000;
 // Most topics remembered between two relay attempts, and most topics peers
 // can name for one round. A relay queue holds as many envelopes, so one full
 // queue can name them all.

@@ -16,9 +16,33 @@ export interface NotifyEnvelope {
 	tracestate?: string;
 }
 
+type GapTopics = readonly string[];
+type GapTopicResult = GapTopics | Promise<GapTopics>;
+
 export type NotifyBridgeOptions = NotifyBridgeSettings & (
-	| { multiListener?: 'all' }
-	| { multiListener: 'advisory'; lockId: number; gapTopics: NonNullable<NotifyBridgeSettings['gapTopics']> }
+	| {
+		multiListener?: 'all';
+		/**
+		 * Select the topics to notify locally when LISTEN resumes, including
+		 * the first success after failed startup. By default this covers all
+		 * tracked application subscriptions and up to 8192 recently forwarded
+		 * topics. Without sendTo only the latter are available.
+		 *
+		 * An array replaces the default. A provider receives the distinct
+		 * application topics held by local connections and can filter them
+		 * or return its own list. Use [] to disable notices.
+		 */
+		gapTopics?: GapTopics | ((topics: string[]) => GapTopicResult);
+	}
+	| {
+		multiListener: 'advisory';
+		lockId: number;
+		/**
+		 * Complete list of application topics across all workers. The leader
+		 * calls the provider without arguments on every acquisition.
+		 */
+		gapTopics: GapTopics | (() => GapTopicResult);
+	}
 );
 
 interface NotifyBridgeSettings {
@@ -34,18 +58,6 @@ interface NotifyBridgeSettings {
 	 */
 	parse?: (payload: string, channel: string) => NotifyEnvelope | null;
 
-	/**
-	 * All concrete application topics this channel can affect, including topics
-	 * served only by other workers. Required when `multiListener` is `'advisory'`
-	 * because followers do not listen and have no observed topic history. A
-	 * provider can fetch the current list after LISTEN resumes. The gap
-	 * reason on reconnect is `'reconnect'`. In `'all'` mode
-	 * without `gapTopics`, the bridge remembers up to 8192 recently observed
-	 * topics in this process and misses a topic whose first notification falls
-	 * inside an outage.
-	 */
-	gapTopics?: readonly string[] | (() => readonly string[] | Promise<readonly string[]>);
-
 	/** Reconnect on connection loss. @default true */
 	autoReconnect?: boolean;
 
@@ -54,7 +66,9 @@ interface NotifyBridgeSettings {
 
 	/**
 	 * `'all'` (default) - every replica opens its own LISTEN connection
-	 * and forwards locally with `relay: false`.
+	 * and forwards locally with `relay: false`. Recovery notices use reason
+	 * `'reconnect'`, at least ten seconds between rounds and a reload window
+	 * of 1 ms per open connection, clamped to 1000-2000 ms.
 	 *
 	 * `'advisory'` - every replica polls `pg_try_advisory_lock(lockId)`
 	 * on a dedicated connection. The replica that wins the lock holds

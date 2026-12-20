@@ -102,6 +102,7 @@ import { createCursor } from 'svelte-adapter-uws-extensions/redis/cursor';
 import { createRateLimit, type ConsumeResult } from 'svelte-adapter-uws-extensions/redis/ratelimit';
 import { createPresence } from 'svelte-adapter-uws-extensions/redis/presence';
 import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';
+import { createNotifyBridge } from 'svelte-adapter-uws-extensions/postgres/notify';
 import { createTaskRunner, TaskEnqueueCapacityError, type TaskEnqueueCapacityLimit } from 'svelte-adapter-uws-extensions/postgres/tasks';
 import { createForgetJobStore, type RedisForgetJobStore } from 'svelte-adapter-uws-extensions/redis/forget-jobs';
 import { createForgetJobStore as createPgForgetJobStore } from 'svelte-adapter-uws-extensions/postgres/forget-jobs';
@@ -200,6 +201,14 @@ const acceptsShared: boolean = redisLetters(redis, letterOptions).sharedParticip
 pgLetters(jobPgClient, letterOptions);
 // @ts-expect-error Shared events carry only topic, event and data.
 pgLetters(jobPgClient, { forgetTenantId: record => record.webhookId });
+createNotifyBridge(jobPgClient, { channel: 'orders', gapTopics: topics => topics.filter(topic => topic.startsWith('orders:')) });
+createNotifyBridge(jobPgClient, { channel: 'orders', multiListener: 'all', gapTopics: async topics => topics });
+createNotifyBridge(jobPgClient, { channel: 'orders', gapTopics: () => ['orders'] as const });
+createNotifyBridge(jobPgClient, { channel: 'orders', multiListener: 'advisory', lockId: 7, gapTopics: async () => ['orders'] as const });
+// @ts-expect-error An advisory leader cannot supply every worker's subscriptions.
+createNotifyBridge(jobPgClient, { channel: 'orders', multiListener: 'advisory', lockId: 7, gapTopics: (topics: string[]) => topics });
+// @ts-expect-error An advisory leader needs a complete list.
+createNotifyBridge(jobPgClient, { channel: 'orders', multiListener: 'advisory', lockId: 7 });
 const cappedRunner = createTaskRunner(jobPgClient, { maxPending: 8, maxPendingPerTenant: 4, maxPendingPerUser: 2, maxPendingBytes: 1048576 });
 const pressure: Promise<{ pending: number; inputBytes: number; oldestAgeSeconds: number }> = cappedRunner.pendingStats();
 const capacityLimit: TaskEnqueueCapacityLimit = new TaskEnqueueCapacityError('maxPending').limit;

@@ -49,7 +49,8 @@ import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAway
 import { beforeQuit } from '../shared/redis-lifecycle.js';
 import { openSubscriber, closeConnection, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
-import { addWsSubscription, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
+import { addWsSubscription } from '../shared/ws-subscriptions.js';
+import { localGapTopics } from '../shared/gap-topics.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, carryEpoch, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
 import { passSlots } from '../shared/platform-slots.js';
 import { WRAPPED_PLATFORM, answerAcks, notePeerReplay, wrapTopicEpoch } from '../shared/topic-generation.js';
@@ -362,66 +363,12 @@ export function createPubSubBus(client, options = {}) {
 		overflow: attributes => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_RELAY_BURST, { attributes })
 	});
 
-	// The application topics this instance's connections hold, each with the
-	// number of connections holding it. The platform does not list its topics,
-	// so this collects every local connection's subscription-set reference via
-	// sendTo() (whose false-returning filter sends nothing) and iterates and
-	// deduplicates lazily across GAP_SLICE-bounded timer turns so a round over
-	// many connections yields to I/O.
-	function* localTopics(platform) {
-		if (!receiving.sendTo) return;
-		/** @type {Set<string>[]} */
-		const sets = [];
-		platform.sendTo((userData) => {
-			const topics = userData?.[WS_SUBSCRIPTIONS];
-			if (topics instanceof Set && topics.size > 0) sets.push(topics);
-			return false;
-		}, GAP_SOURCE, GAP_EVENT, null);
-		if (sets.length === 0) return;
-		if (receiving.subscribers) {
-			/** @type {Set<string>} */
-			const seen = new Set();
-			let skipped = 0;
-			for (let i = 0; i < sets.length; i++) {
-				for (const topic of sets[i]) {
-					if (seen.has(topic)) {
-						if (++skipped >= GAP_SLICE) { skipped = 0; yield null; }
-						continue;
-					}
-					seen.add(topic);
-					if (typeof topic === 'string' && !(topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) && validator.acceptEnvelope(topic, GAP_EVENT)) {
-						const count = platform.subscribers(topic) | 0;
-						if (count > 0) {
-							yield /** @type {[string, number]} */ ([topic, count]);
-							continue;
-						}
-					}
-					if (++skipped >= GAP_SLICE) { skipped = 0; yield null; }
-				}
-			}
-			return;
-		}
-		/** @type {Map<string, number>} */
-		const held = new Map();
-		let inspected = 0;
-		for (let i = 0; i < sets.length; i++) {
-			for (const topic of sets[i]) {
-				if (++inspected > GAP_SLICE) { inspected = 1; yield null; }
-				// Only a topic this bus delivers can have missed a frame.
-				if (typeof topic === 'string' && !(topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) && validator.acceptEnvelope(topic, GAP_EVENT)) {
-					held.set(topic, (held.get(topic) || 0) + 1);
-				}
-			}
-		}
-		yield* held;
-	}
-
 	// This bus started after connections had subscribed. They are listed now
 	// and their topics read a slice per turn, like a round reads them. More
 	// than a round can name are read when it is due.
 	function startedLate(starts) {
 		const sub = subscriber;
-		const topics = localTopics(activePlatform);
+		const topics = localGapTopics(activePlatform, GAP_SOURCE, receiving, GAP_SLICE);
 		let found = 0;
 		function read() {
 			// Lost again, or deactivated: the restore or nobody needs it.
@@ -459,7 +406,7 @@ export function createPubSubBus(client, options = {}) {
 	const gapNotices = createGapNotices({
 		source: GAP_SOURCE,
 		platform: () => activePlatform,
-		localTopics,
+		localTopics: platform => localGapTopics(platform, GAP_SOURCE, receiving, GAP_SLICE),
 		relay: (topic, data, jitterMs) => {
 			const msg = JSON.stringify({ instanceId, topic, event: GAP_EVENT, data, s: false, j: jitterMs });
 			// Every peer would drop a notice over the envelope bound unread.
