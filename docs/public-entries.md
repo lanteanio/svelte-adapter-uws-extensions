@@ -2,6 +2,9 @@
 
 [Package overview](../README.md) | [Installation](../README.md#quick-start) | [Release history](../CHANGELOG.md)
 
+[Replacing adapter-node](setup.md#replace-adapter-node) for HTTP alone
+requires no extension imports.
+
 Choose an import below, satisfy its prerequisites, then follow its reference.
 All entries follow the package version; testing utilities are for development.
 

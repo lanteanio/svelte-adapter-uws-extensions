@@ -2,6 +2,30 @@
 
 [Quick start](../README.md#quick-start) | [Package guides](README.md)
 
+## Replace adapter-node
+
+For [HTTP only](https://svelte-realtime.dev/docs/ecosystem/adapter#http),
+keep your SvelteKit routes and use the adapter on its own. In a SvelteKit 3
+app, install `svelte-adapter-uws@next` as a development dependency, run
+`npm exec -- svelte-adapter-uws-preflight` and wait for `preflight OK`.
+Change the adapter import in `vite.config.js` from `@sveltejs/adapter-node`
+to `svelte-adapter-uws`. Start with `sveltekit({ adapter: adapter() })`.
+Check your deployment settings, run `npm run build` and test the same routes
+with `node build`. For older apps see [SvelteKit versions](#sveltekit-versions).
+
+Add extensions only when your application needs shared services.
+
+- To send WebSocket messages between processes, use [Redis or Valkey
+  pub/sub](extensions/pubsub.md). The [two-server example](../README.md#quick-start)
+  enables WebSockets and adds the Vite plugin.
+- To forward database changes to subscribed clients, use the
+  [PostgreSQL notification bridge](extensions/notify.md).
+
+The published `svelte-adapter-uws-extensions@0.6.0-next.66` declares
+`svelte-adapter-uws` as a peer at `>=0.6.0-next.98`. This checkout uses
+`^0.6.0-next.98` and supports [other adapters](#choose-an-adapter).
+Check the peer range of the version you install.
+
 ## Choose an adapter
 
 Use the adapter and Vite plugin from the same package.

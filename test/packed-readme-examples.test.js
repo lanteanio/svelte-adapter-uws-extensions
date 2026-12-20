@@ -55,6 +55,22 @@ describe('packed README examples', () => {
 		if (temp) rmSync(temp, { recursive: true, force: true });
 	});
 
+	it('routes adapter migrations to HTTP first and optional shared services in the package', () => {
+		const installed = join(consumer, 'node_modules', packageName);
+		const page = path => readFileSync(join(installed, path), 'utf8');
+		for (const intro of ['README.md', 'docs/README.md', 'docs/public-entries.md']) {
+			const link = /\]\(([^()]*setup\.md)#replace-adapter-node\)/.exec(page(intro));
+			expect(link, intro).not.toBeNull();
+			expect(new URL(link[1], 'https://package.invalid/' + intro).pathname).toBe('/docs/setup.md');
+		}
+		const migration = page('docs/setup.md').split('## Replace adapter-node')[1]?.split('\n## ')[0];
+		expect(migration).toContain('https://svelte-realtime.dev/docs/ecosystem/adapter#http');
+		for (const file of ['pubsub', 'notify']) {
+			expect(migration).toContain('](extensions/' + file + '.md)');
+			expect(page('docs/extensions/' + file + '.md')).toContain(file === 'pubsub' ? 'createPubSubBus' : 'createNotifyBridge');
+		}
+	});
+
 	it('runs the documented Vitest examples against the packed package', () => {
 		const examples = Object.entries(pages).flatMap(([name, text]) => inventoryMarkdown(text, name)).filter(block =>
 			['js', 'ts'].includes(block.language) && analyzeModule(block).imports?.includes('vitest')

@@ -18,6 +18,10 @@ When clients connect to different servers, an in-memory publish on one cannot
 reach the other. This package relays messages and shared state through Redis
 and stores replay history, tasks and jobs in PostgreSQL.
 
+[Replacing adapter-node?](docs/setup.md#replace-adapter-node) HTTP alone
+needs no extensions. Start here when WebSocket clients on different servers
+need to share messages.
+
 ## Quick start
 
 ```sh

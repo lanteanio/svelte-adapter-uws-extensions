@@ -9,6 +9,9 @@ the [public import paths](public-entries.md). For deployment, start with
 
 ## Tutorial
 
+[Replace adapter-node](setup.md#replace-adapter-node) for HTTP and decide
+whether you need shared delivery.
+
 Start with [adapter setup and deployment](setup.md) for an existing app.
 
 [Run the first example](./getting-started.md) with a mock backend, then repeat
