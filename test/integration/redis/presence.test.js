@@ -31,6 +31,7 @@ import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTI
 import { evalCached, evalCachedName } from '../../../src/shared/eval-cached.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { mockWs } from '../../helpers/mock-ws.js';
+import { holdFrames, parkFrame } from '../../helpers/park-frame.js';
 import { captureRegistered } from '../../helpers/diagnostic-line.js';
 
 function wait(ms) {
@@ -909,21 +910,20 @@ ${LEAVE_SCRIPT}`;
 
 		it.each(['delayed', 'newer', 'legacy-newer', 'legacy-older'])('compensates a failed join with overlapping %s field relays', async order => {
 			const pa = mockPlatform(), pb = mockPlatform();
-			const a = makeTracker({ heartbeat: 100, transient: ['typing'] }), b = makeTracker();
+			const reader = { ...client };
+			const delayed = holdFrames(reader, frame =>
+				(frame.event === 'fields' && frame.payload.durable.badge === 'silver') ||
+				(frame.event === 'updated' && frame.payload.data.name === 'New') ||
+				(frame.event === 'fields' && frame.payload.transient.typing));
+			const a = makeTracker({ heartbeat: 100, transient: ['typing'] }, reader), b = makeTracker();
 			const peer = mockWs({ id: 'alice', name: 'Old' });
 			await b.join(peer, 'room', pb);
 			const local = mockWs({ id: 'alice', name: 'Old' });
 			await a.join(local, 'room', pa);
 
-			const redis = client.redis, publish = redis.publish.bind(redis), hgetall = redis.hgetall.bind(redis);
+			const redis = client.redis, hgetall = redis.hgetall.bind(redis);
 			const command = evalCachedName(redis, ROLLBACK_JOIN_SCRIPT), rollback = redis[command].bind(redis);
-			const delayed = [];
 			const writeLegacyBadge = badge => evalCached(redis, UPDATE_SCRIPT, 1, topicHashKey('room'), 'alice', JSON.stringify({ badge }), Date.now(), 180000, '0');
-			redis.publish = (channel, raw) => {
-				if (JSON.parse(raw).event === 'heartbeat') return publish(channel, raw);
-				delayed.push([channel, raw]);
-				return Promise.resolve(0);
-			};
 			// Commit the peer's identity between reservation and the failure to read a snapshot.
 			redis.hgetall = async key => {
 				redis.hgetall = hgetall;
@@ -934,13 +934,12 @@ ${LEAVE_SCRIPT}`;
 			let snapshot;
 			redis[command] = async (...args) => {
 				const result = await rollback(...args);
-				redis.publish = publish;
 				if (order !== 'delayed') {
 					if (order === 'newer') {
 						await b.update(peer, 'room', { badge: 'gold', size: 2 }, pb);
 					} else {
 						if (order === 'legacy-newer') expect(await writeLegacyBadge('gold')).toBe(1);
-						await publish(client.key('presence:events:room'), JSON.stringify({
+						await redis.publish(client.key('presence:events:room'), JSON.stringify({
 							instanceId: 'legacy', topic: 'room', event: 'fields', payload: { key: 'alice', durable: { badge: 'gold' }, transient: {} }
 						}));
 					}
@@ -957,23 +956,19 @@ ${LEAVE_SCRIPT}`;
 				await b.update(peer, 'room', { color: 'blue', badge: 'silver', ...(order === 'delayed' && { typing: true }) }, pb);
 				await expect(a.join(mockWs({ id: 'alice', name: 'Failed' }), 'room', pa)).rejects.toThrow('snapshot unavailable');
 				expect(snapshot).toMatchObject({ data: { id: 'alice', name: 'New' }, fields: { color: 'blue', badge: 'silver' } });
-				expect(delayed.map(([, raw]) => JSON.parse(raw).event)).toEqual(['fields', 'updated']);
-				for (const args of delayed) await publish(...args);
+				await expect.poll(() => delayed.frames.map(({ frame }) => frame.event)).toEqual(['fields', 'updated']);
+				delayed.releaseAll();
 				const expected = { id: 'alice', name: 'New', color: 'blue', badge: order === 'newer' || order === 'legacy-newer' ? 'gold' : 'silver', ...(order === 'newer' && { size: 2 }) };
 				expect(await a.list('room')).toEqual([expected]);
 				pa.reset();
 				await vi.waitFor(() => expect(pa.published.findLast(frame => frame.event === 'heartbeat')?.data.alice).toEqual(expected));
 				if (order === 'delayed') {
 					// The peer persisted typing, but it is transient on this worker.
-					const sent = vi.spyOn(redis, 'publish');
-					try {
-						await a.update(local, 'room', { typing: true }, pa);
-						const fields = sent.mock.calls.map(([, raw]) => JSON.parse(raw)).filter(msg => msg.event === 'fields');
-						expect(fields.map(msg => msg.payload.transient)).toEqual([{ typing: true }]);
-					} finally { sent.mockRestore(); }
+					await a.update(local, 'room', { typing: true }, pa);
+					await expect.poll(() => delayed.frames.map(({ frame }) => frame.payload.transient)).toEqual([{ typing: true }]);
+					delayed.releaseAll();
 				}
 			} finally {
-				redis.publish = publish;
 				redis.hgetall = hgetall;
 				redis[command] = rollback;
 			}
@@ -1300,29 +1295,19 @@ ${LEAVE_SCRIPT}`;
 			const a = makeTracker(), b = makeTracker(), pb = mockPlatform();
 			const old = mockWs({ id: 'alice', name: 'Old' }), recent = mockWs({ id: 'alice', name: 'Recent' });
 			await a.join(old, 'room', platform); await a.join(recent, 'room', platform);
-			const publish = client.redis.publish.bind(client.redis);
-			client.redis.publish = () => Promise.resolve(0);
-			try {
-				await b.join(mockWs({ id: 'alice', name: 'Recent' }), 'room', pb);
-				await a.leave(recent, platform, 'room');
-				expect(await a.list('room')).toEqual([{ id: 'alice', name: 'Recent' }]);
-			} finally { client.redis.publish = publish; }
+			await b.join(mockWs({ id: 'alice', name: 'Recent' }), 'room', pb);
+			// Equal public data needs no update frame. Verify the second
+			// generation actually committed before the local restore.
+			expect(await client.redis.hlen(userHashKey('room', 'alice'))).toBe(2);
+			await a.leave(recent, platform, 'room');
+			expect(await a.list('room')).toEqual([{ id: 'alice', name: 'Recent' }]);
 		});
 
 		it('relays the restored field at its Redis revision while an earlier field is still arriving locally', async () => {
-			const held = [], pb = mockPlatform(), pc = mockPlatform();
-			const delayedClient = { ...client, duplicate(options) {
-				const sub = client.duplicate(options), emit = sub.emit.bind(sub);
-				sub.emit = (event, ...args) => {
-					if (event === 'message' && args[0] === client.key('presence:events:room') && JSON.parse(args[1]).event === 'fields') {
-						held.push(() => emit(event, ...args));
-						return true;
-					}
-					return emit(event, ...args);
-				};
-				return sub;
-			} };
-			const a = makeTracker({ heartbeat: 100 }, delayedClient), b = makeTracker({ heartbeat: 100 }), c = makeTracker();
+			const delayedClient = { ...client }, observer = { ...client }, pb = mockPlatform(), pc = mockPlatform();
+			const held = holdFrames(delayedClient, frame => frame.event === 'fields');
+			const restored = holdFrames(observer, frame => frame.event === 'updated' && frame.payload.fields?.color === 'red');
+			const a = makeTracker({ heartbeat: 100 }, delayedClient), b = makeTracker({ heartbeat: 100 }), c = makeTracker({}, observer);
 			const peer = mockWs({ id: 'alice', name: 'Old' }), recent = mockWs({ id: 'alice', name: 'Recent' });
 			await c.sync(mockWs({ id: 'observer' }), 'room', pc);
 			await b.join(peer, 'room', pb);
@@ -1338,7 +1323,6 @@ ${LEAVE_SCRIPT}`;
 				expect(pb.published.findLast(frame => frame.event === 'heartbeat')?.data.alice?.name).toBe('Recent');
 			});
 			const redis = client.redis, command = evalCachedName(redis, RESTORE_IDENTITY_SCRIPT), restore = redis[command].bind(redis);
-			const publish = vi.spyOn(redis, 'publish');
 			let observed;
 			try {
 				for (const color of ['blue', 'red']) {
@@ -1348,19 +1332,21 @@ ${LEAVE_SCRIPT}`;
 						expect(pc.published.findLast(frame => frame.event === 'diff')?.data.updates?.alice?.color).toBe(color);
 					});
 				}
-				await vi.waitFor(() => expect(held).toHaveLength(2));
+				await vi.waitFor(() => expect(held.frames).toHaveLength(2));
 				redis[command] = async (...args) => {
 					const result = await restore(...args);
-					held[0]();
+					held.frames[0].deliver();
 					await vi.waitFor(() => expect(platform.published.findLast(frame => frame.event === 'heartbeat')?.data.alice?.color).toBe('blue'));
 					observed = { row: JSON.parse(result[0]), revision: result[3] };
 					return result;
 				};
 				await a.leave(recent, platform, 'room');
 				expect(observed.row).toMatchObject({ data: { name: 'Old' }, fields: { color: 'red' } });
-				held[1]();
+				held.frames[1].deliver();
 				const expected = { id: 'alice', name: 'Old', color: 'red' };
-				const outgoing = publish.mock.calls.map(([, raw]) => JSON.parse(raw)).findLast(frame => frame.event === 'updated');
+				await expect.poll(() => restored.frames.length).toBe(1);
+				const outgoing = restored.frames[0].frame;
+				restored.releaseAll();
 				expect(outgoing.payload).toMatchObject({ revision: observed.revision, fields: { color: 'red' }, data: expected });
 				expect(await a.list('room')).toEqual([expected]);
 				platform.reset();
@@ -1369,31 +1355,26 @@ ${LEAVE_SCRIPT}`;
 					expect(joinDiffsFor(pc, 'alice').at(-1)?.data.joins.alice).toEqual(expected);
 					expect(platform.published.findLast(frame => frame.event === 'heartbeat')?.data.alice).toEqual(expected);
 				});
-			} finally { publish.mockRestore(); redis[command] = restore; }
+			} finally { redis[command] = restore; }
 		});
 
 		it('keeps durable updates when a native identity relay arrives later', async () => {
-			const a = makeTracker({ binary: false, heartbeat: 100 }), b = makeTracker({ binary: false, heartbeat: 100 }), pb = mockPlatform();
+			const reader = { ...client };
+			const held = parkFrame(reader, frame => frame.event === 'updated' && frame.payload.data?.name === 'New');
+			const a = makeTracker({ binary: false, heartbeat: 100 }), b = makeTracker({ binary: false, heartbeat: 100 }, reader), pb = mockPlatform();
 			const ws = mockWs({ id: 'alice', name: 'Old' });
 			await a.join(mockWs({ id: 'alice', name: 'Old' }), 'room', platform); await b.join(ws, 'room', pb);
 			await b.update(ws, 'room', { color: 'blue' }, pb);
-			const publish = client.redis.publish.bind(client.redis);
-			let held;
-			client.redis.publish = (channel, raw) => {
-				if (JSON.parse(raw).event === 'updated') { held = [channel, raw]; return Promise.resolve(0); }
-				return publish(channel, raw);
-			};
-			try {
-				await a.join(mockWs({ id: 'alice', name: 'New' }), 'room', platform);
-				await b.update(ws, 'room', { color: 'red' }, pb);
-				await publish(...held);
-				const expected = { id: 'alice', name: 'New', color: 'red' };
-				await vi.waitFor(() => expect(pb.published.findLast(frame => frame.event === 'diff' && frame.data.joins.alice)?.data.joins.alice).toEqual(expected));
-				await vi.waitFor(() => {
-					for (const p of [platform, pb]) expect(p.published.findLast(frame => frame.event === 'heartbeat')?.data.alice).toEqual(expected);
-				});
-				expect(await a.list('room')).toEqual([expected]);
-			} finally { client.redis.publish = publish; }
+			await a.join(mockWs({ id: 'alice', name: 'New' }), 'room', platform);
+			const release = await held;
+			await b.update(ws, 'room', { color: 'red' }, pb);
+			release();
+			const expected = { id: 'alice', name: 'New', color: 'red' };
+			await vi.waitFor(() => expect(pb.published.findLast(frame => frame.event === 'diff' && frame.data.joins.alice)?.data.joins.alice).toEqual(expected));
+			await vi.waitFor(() => {
+				for (const p of [platform, pb]) expect(p.published.findLast(frame => frame.event === 'heartbeat')?.data.alice).toEqual(expected);
+			});
+			expect(await a.list('room')).toEqual([expected]);
 		});
 
 		it('JOIN_SCRIPT preserves durable fields across a newer-data overwrite (real Lua)', async () => {

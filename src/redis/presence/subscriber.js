@@ -143,7 +143,7 @@ function isValidPresencePayload(event, payload) {
  *   hasRecipients: (topic: string) => boolean,
  *   applyErasure: (topic: string, key: string, stamp: number) => void,
  *   observeErasure: (topic: string, key: string, stamp: number) => boolean,
- *   isStale: (topic: string, key: string, joined: number | undefined) => boolean,
+ *   isStale: (topic: string, key: string, joined: number | undefined, incarnation?: string) => boolean,
  *   localData: Map<string, Map<string, { data: Record<string, any>, fields: Record<string, any> | null }>>,
  *   emit: (fullTopic: string, event: string, data: any, platform: any, opts?: any) => void,
  *   topicHashKey?: (topic: string) => string,
@@ -152,7 +152,7 @@ function isValidPresencePayload(event, payload) {
  *   mKeyspaceCleanups: { inc: () => void } | null | undefined,
  *   transientFields?: Set<string>,
  *   acceptsField: (k: string) => boolean,
- *   onRemoteMember?: (topic: string, key: string) => void
+ *   onRemoteMember?: (topic: string, event: string, payload: any) => boolean
  * }} deps
  */
 export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, isStale, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
@@ -771,10 +771,10 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					// A join names the erasure it followed, whose own leave can
 					// arrive later from another node.
 					if (payload.erased !== undefined) observeErasure(topic, payload.key, payload.erased);
-					if (isStale(topic, payload.key, payload.joined)) return;
+					if (isStale(topic, payload.key, payload.joined, payload.incarnation)) return;
 					// Every event names one member another instance presents
 					// or retired, which ends a local hold's roster carry.
-					onRemoteMember?.(topic, payload.key);
+					if (onRemoteMember?.(topic, ev, payload) === false) return;
 					// Relayed entry data gets the reserved-name rule of the local
 					// join and the Redis read-back. A peer's join and leave data is
 					// its select output after that rule, and its update data

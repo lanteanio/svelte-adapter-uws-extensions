@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
@@ -6,7 +6,7 @@ import { createPresence } from '../../../src/redis/presence.js';
 import { JOIN_SCRIPT, UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
-import { parkFrame } from '../../helpers/park-frame.js';
+import { holdFrames, parkFrame } from '../../helpers/park-frame.js';
 
 describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () => {
 	const clients = [], trackers = [];
@@ -131,9 +131,12 @@ describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () 
 	});
 
 	it('recovers observer-only public diffs through an authorized snapshot without presenting an absent user', async () => {
-		const reader = connection(), held = parkFrame(reader, frame => frame.payload?.durable?.color === 'red');
+		const reader = connection(), observed = [];
+		const held = holdFrames(reader, frame => {
+			if (frame.event === 'join' || frame.event === 'heartbeat') observed.push(frame);
+			return frame.payload?.durable?.color === 'red';
+		});
 		const observer = worker(reader), owner = worker();
-		const outbound = vi.spyOn(reader.redis, 'publish');
 		const viewer = mockWs({ id: 'viewer' });
 		const sync = async () => {
 			await observer.tracker.sync(viewer, 'room', observer.platform);
@@ -143,10 +146,10 @@ describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () 
 		const ws = await join(owner, 'alice', 'Alice');
 		await expect.poll(() => observer.platform.published.some(frame => frame.data.joins?.alice)).toBe(true);
 		await owner.tracker.update(ws, 'room', { color: 'red', typing: true }, owner.platform);
-		const release = await held;
+		await expect.poll(() => held.frames.length).toBe(1);
 		await owner.tracker.update(ws, 'room', { color: 'blue' }, owner.platform);
 		await expect.poll(() => observer.platform.published.some(frame => frame.data.updates?.alice?.color === 'blue')).toBe(true);
-		release();
+		held.releaseAll();
 		await Promise.resolve();
 		const current = { id: 'alice', name: 'Alice', color: 'blue' };
 		expect(await sync()).toEqual({ alice: current });
@@ -163,7 +166,9 @@ describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () 
 		await expect.poll(() => owner.platform.published.filter(frame =>
 			frame.event === 'heartbeat' && frame.topic === '__presence:other' && frame.data.control).length).toBeGreaterThanOrEqual(3);
 		expect(frames.slice(left + 1).filter(frame => frame.event === 'heartbeat')).toHaveLength(0);
-		expect(outbound.mock.calls.filter(([, wire]) => JSON.parse(wire).event === 'heartbeat')).toHaveLength(0);
+		const sources = observed.filter(frame => frame.event === 'heartbeat').map(frame => frame.instanceId);
+		expect(sources.length).toBeGreaterThan(0);
+		expect(new Set(sources)).toEqual(new Set([observed.find(frame => frame.event === 'join').instanceId]));
 		expect(await observer.tracker.list('room')).toEqual([]);
 	});
 

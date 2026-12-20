@@ -362,7 +362,18 @@ export function createPresence(client, options = {}) {
 		erasureCounts.set(topic, (erasureCounts.get(topic) || 0) + 1);
 		return true;
 	}
-	function isStale(topic, key, joined) {
+	// A leave can cross the next join, even at the same timestamp. For one
+	// roster TTL remember active digest -> token and ended token -> digest.
+	// Tokens contain a colon, which cannot occur in a base64url digest.
+	const recentMemberships = new Map();
+	function rememberMembership(id, value, joined) {
+		recentMemberships.delete(id);
+		if (recentMemberships.size >= MAX_PRESENCE_RECENT_ERASURES) recentMemberships.delete(recentMemberships.keys().next().value);
+		recentMemberships.set(id, { value, joined, until: monotonicNow() + presenceTtlMs });
+	}
+	function isStale(topic, key, joined, incarnation) {
+		const ended = incarnation && recentMemberships.get(incarnation);
+		if (ended && ended.until > monotonicNow() && ended.value === fingerprint(topic, key)) return true;
 		if (!erasureCounts.has(topic)) return false;
 		const erasure = erasures.get(fingerprint(topic, key));
 		return erasure !== undefined && erasure.until > monotonicNow() && !(Number.isSafeInteger(joined) && joined > erasure.stamp);
@@ -496,7 +507,7 @@ export function createPresence(client, options = {}) {
 			// replacement or a hold owning the same field removes it itself.
 			const counts = localCounts.get(topic);
 			if ((counts?.has(key) && ownerFor(counts, key) === owner) || heldMembers.get(topic)?.get(key)?.owner === owner) return;
-			void evalCached(redis, ...leaveCommand(topic, key, entry.data, owner, entry.joined)).catch(() => {});
+			void evalCached(redis, ...leaveCommand(topic, key, entry.data, owner, entry.joined, entry.relayClock?.incarnation)).catch(() => {});
 			return;
 		}
 		const [, raw, incarnation, revision] = reply;
@@ -622,6 +633,10 @@ export function createPresence(client, options = {}) {
 		for (const [id, erasure] of erasures) {
 			if (erasure.until > tickStart) break;
 			dropErasure(id);
+		}
+		for (const [id, member] of recentMemberships) {
+			if (member.until > tickStart) break;
+			recentMemberships.delete(id);
 		}
 		mHeartbeats?.inc();
 		// Detect dead connections whose close handler never fired.
@@ -844,7 +859,7 @@ export function createPresence(client, options = {}) {
 		mKeyspaceCleanups,
 		acceptsField: fieldNames.fromServer,
 		transientFields,
-		onRemoteMember: stopCarryingHeld
+		onRemoteMember
 	});
 	const { subscribeToTopic, unsubscribeFromTopic } = subscriberCtx;
 
@@ -872,7 +887,7 @@ export function createPresence(client, options = {}) {
 	 * timer announces departure only if Redis still recognizes that lease.
 	 * `entry` is the roster entry the heartbeat keeps carrying, or null once
 	 * another instance announced the member.
-	 * @type {Map<string, Map<string, { topic: string, key: string, data: Record<string, any>, entry: any, joined: number, platform: any, owner: string, receipt: string | undefined, timer: any, holdDone: Promise<void> | null }>>}
+	 * @type {Map<string, Map<string, { topic: string, key: string, data: Record<string, any>, entry: any, joined: number, incarnation?: string, platform: any, owner: string, receipt: string | undefined, timer: any, holdDone: Promise<void> | null }>>}
 	 */
 	const heldMembers = new Map();
 	const heldOrder = new Set();
@@ -890,7 +905,7 @@ export function createPresence(client, options = {}) {
 		evictHeldForSlot();
 		let byKey = heldMembers.get(topic);
 		if (!byKey) heldMembers.set(topic, byKey = new Map());
-		const record = { topic, key, data, entry, joined: entry.joined, platform, owner, receipt: undefined, timer: null, holdDone: null };
+		const record = { topic, key, data, entry, joined: entry.joined, incarnation: entry.relayClock?.incarnation, platform, owner, receipt: undefined, timer: null, holdDone: null };
 		record.timer = setTimer(() => { expireHeld(record).catch(() => { /* reported through the breaker */ }); }, graceMs);
 		record.timer?.unref?.();
 		byKey.set(key, record);
@@ -1005,11 +1020,37 @@ export function createPresence(client, options = {}) {
 	 * stops carrying it in heartbeats, which would otherwise overwrite the
 	 * newer data or bring back a member that already left.
 	 * @param {string} topic
-	 * @param {string} key
+	 * @param {string} event
+	 * @param {{key: string, incarnation?: string, joined?: number}} payload
 	 */
-	function stopCarryingHeld(topic, key) {
+	function onRemoteMember(topic, event, { key, incarnation, joined }) {
+		const leaving = event === INTERNAL_EVENTS.LEAVE;
+		if ((leaving || event === INTERNAL_EVENTS.JOIN) && incarnation && /^[0-9a-f]{16}:[0-9]{1,16}$/.test(incarnation)) {
+			const id = fingerprint(topic, key);
+			const previous = recentMemberships.get(id);
+			// Only a real departure retires a token. A delayed join from
+			// the same worker must not retire a newer one received first.
+			if (leaving) rememberMembership(incarnation, id, joined);
+			if (previous && previous.value !== incarnation && previous.until > monotonicNow()) {
+				const sameWorker = previous.value.slice(0, 16) === incarnation.slice(0, 16);
+				const stale = sameWorker
+					? Number(previous.value.slice(17)) > Number(incarnation.slice(17))
+					: previous.joined > joined || (leaving && previous.joined === joined);
+				if (stale) return false;
+			}
+			if (leaving) recentMemberships.delete(id);
+			else rememberMembership(id, incarnation, joined);
+		}
 		const record = heldMembers.get(topic)?.get(key);
+		if (leaving) {
+			// A local join can finish while the subscriber still has the
+			// previous departure in its receive buffer.
+			const current = localData.get(topic)?.get(key) ?? record?.entry;
+			const token = current?.relayClock?.incarnation;
+			if (token && incarnation ? token !== incarnation : current?.joined > joined) return false;
+		}
 		if (record !== undefined) record.entry = null;
+		return true;
 	}
 
 	/**
@@ -1035,7 +1076,7 @@ export function createPresence(client, options = {}) {
 		try { release = guardBreaker(admitted ? null : b); } catch { /* breaker open */ }
 		if (release !== null) {
 			let envelope;
-			try { envelope = encodeEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data, joined: record.joined }); } catch { release(); }
+			try { envelope = encodeEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data, joined: record.joined, incarnation: record.incarnation }); } catch { release(); }
 			if (envelope !== undefined) {
 				try {
 					leaving = evalCached(redis, EXPIRE_MEMBERSHIP_SCRIPT, 4,
@@ -1101,6 +1142,10 @@ export function createPresence(client, options = {}) {
 	function encodeEvent(topic, event, payload) {
 		const msg = JSON.stringify({ instanceId, topic, event, payload });
 		if (msg.length > safeEnvelopeChars && Buffer.byteLength(msg) > maxEnvelopeBytes) {
+			// A leave that fit before optional membership tokens must still reach peers.
+			if (event === INTERNAL_EVENTS.LEAVE && payload.incarnation) {
+				return encodeEvent(topic, event, { key: payload.key, data: payload.data, joined: payload.joined });
+			}
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PRESENCE_ENVELOPE_OVERSIZED, {
 				attributes: { event, bytes: Buffer.byteLength(msg), maxEnvelopeBytes }
 			});
@@ -1109,9 +1154,20 @@ export function createPresence(client, options = {}) {
 		return msg;
 	}
 
+	// On Cluster, route presence events through the topic slot master so JOIN,
+	// UPDATED, FIELDS, and heartbeats stay FIFO-ordered with LEAVE_SCRIPT and
+	// ERASE_MEMBER_SCRIPT instead of overtaking each other across cluster nodes.
+	const PUBLISH_ON_SLOT_SCRIPT = "return redis.call('PUBLISH', ARGV[1], ARGV[2])";
+	function publishOnTopicSlot(topic, msg) {
+		const channel = eventChannel(topic);
+		return isCluster(redis)
+			? evalCached(redis, PUBLISH_ON_SLOT_SCRIPT, 1, topicHashKey(topic), channel, msg)
+			: redis.publish(channel, msg);
+	}
+
 	async function publishEvent(topic, event, payload) {
 		const msg = encodeEvent(topic, event, payload);
-		if (msg) await redis.publish(eventChannel(topic), msg).catch(() => {});
+		if (msg) await publishOnTopicSlot(topic, msg).catch(() => {});
 	}
 
 	// A stateful codec cannot be shared through the general publish bus.
@@ -1139,16 +1195,9 @@ export function createPresence(client, options = {}) {
 		}
 	}
 
-	// Submit each part before a later leave. On Cluster, route through the
-	// topic slot master so heartbeats stay FIFO-ordered with LEAVE_SCRIPT and
-	// ERASE_MEMBER_SCRIPT instead of overtaking them across nodes.
-	const PUBLISH_ON_SLOT_SCRIPT = "return redis.call('PUBLISH', ARGV[1], ARGV[2])";
 	function* heartbeatPublishes(topic, data, joined) {
 		const event = INTERNAL_EVENTS.HEARTBEAT;
-		const channel = eventChannel(topic);
-		const send = (msg) => isCluster(redis)
-			? evalCached(redis, PUBLISH_ON_SLOT_SCRIPT, 1, topicHashKey(topic), channel, msg)
-			: redis.publish(channel, msg);
+		const send = (msg) => publishOnTopicSlot(topic, msg);
 		const head = JSON.stringify({ instanceId, topic, event }).slice(0, -1) + ',"payload":{';
 		const overhead = Buffer.byteLength(head) + (joined ? 14 : 2);
 		let fields = [];
@@ -1184,11 +1233,11 @@ export function createPresence(client, options = {}) {
 	 * event itself when it removes the user's public row, so peers hear it
 	 * even if this instance stops before the reply arrives.
 	 */
-	function leaveCommand(topic, key, data, owner, joined, retire = false, heldOwner = '') {
+	function leaveCommand(topic, key, data, owner, joined, incarnation, retire = false, heldOwner = '') {
 		const keys = leaseEnabled
 			? leaseKeys(topic, key)
 			: [userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic)];
-		const envelope = encodeEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data, joined });
+		const envelope = encodeEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data, joined, incarnation });
 		const command = [LEAVE_SCRIPT, keys.length, ...keys, owner, key, eventChannel(topic), envelope];
 		if (leaseEnabled) command.push(retire ? '1' : '0', heldOwner);
 		return command;
@@ -1283,7 +1332,7 @@ export function createPresence(client, options = {}) {
 					mLeaves?.inc({ topic: mt(topic) });
 					const data = publicData(restored);
 					bufferDiff(topic, 'leave', key, data, platform);
-					await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data, joined: reservation.joined });
+					await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data, joined: reservation.joined, incarnation: write.epoch });
 				} else if (restored && result[1] === 1) {
 					snapshotClock(restored, result[3], result[4]);
 					restored.joined = reservation.joined;
@@ -1359,7 +1408,9 @@ export function createPresence(client, options = {}) {
 					if (held) releaseHeld(topic, key);
 
 					const topicData = localData.get(topic);
-					const joined = topicData?.get(key)?.joined ?? reservedStamp;
+					const prevEntry = topicData?.get(key);
+					const joined = prevEntry?.joined ?? reservedStamp;
+					const incarnation = prevEntry?.relayClock?.incarnation;
 					if (topicData) {
 						topicData.delete(key);
 						if (topicData.size === 0) localData.delete(topic);
@@ -1381,7 +1432,7 @@ export function createPresence(client, options = {}) {
 					try { release = guardBreaker(admitted ? null : b); } catch { /* breaker open */ }
 					if (release !== null) {
 						let command;
-						try { command = leaveCommand(topic, key, data, owner, joined, !admitted, held?.owner); } catch { release(); }
+						try { command = leaveCommand(topic, key, data, owner, joined, incarnation, !admitted, held?.owner); } catch { release(); }
 						if (command) {
 							try {
 								leaving = evalCached(redis, ...command);
@@ -1484,7 +1535,7 @@ export function createPresence(client, options = {}) {
 			}
 		}
 
-		/** @type {Array<{ topic: string, key: string, data: Record<string, any>, owner: string, joined?: number, heldOwner?: string, needsUnsub: boolean }>} */
+		/** @type {Array<{ topic: string, key: string, data: Record<string, any>, owner: string, joined?: number, incarnation?: string, heldOwner?: string, needsUnsub: boolean }>} */
 		const pendingLeaves = [];
 		const pendingHolds = [];
 		const pendingUpdatedRelays = [];
@@ -1527,7 +1578,7 @@ export function createPresence(client, options = {}) {
 					}
 
 					if (hold) continue;
-					pendingLeaves.push({ topic, key, data, owner, joined: entry?.joined ?? joined, heldOwner: previous?.owner, needsUnsub });
+					pendingLeaves.push({ topic, key, data, owner, joined: entry?.joined ?? joined, incarnation: entry?.relayClock?.incarnation, heldOwner: previous?.owner, needsUnsub });
 				} else {
 					counts.set(key, current - 1);
 					const topicData = localData.get(topic);
@@ -1578,8 +1629,8 @@ export function createPresence(client, options = {}) {
 		// written before the process exits. Each script publishes its own
 		// leave event, so peers hear it without this instance reading replies.
 		const commands = [];
-		for (const { topic, key, data, owner, joined, heldOwner } of pendingLeaves) {
-			const [script, ...args] = leaveCommand(topic, key, data, owner, joined, retireHolds, heldOwner);
+		for (const { topic, key, data, owner, joined, incarnation, heldOwner } of pendingLeaves) {
+			const [script, ...args] = leaveCommand(topic, key, data, owner, joined, incarnation, retireHolds, heldOwner);
 			commands.push([evalCachedName(redis, script), ...args]);
 		}
 		const activeHolds = pendingHolds.filter((record) => heldMembers.get(record.topic)?.get(record.key) === record);
@@ -2625,6 +2676,7 @@ export function createPresence(client, options = {}) {
 			hgetallInflight.clear();
 			erasures.clear();
 			erasureCounts.clear();
+			recentMemberships.clear();
 
 			for (const [ws, connTopics] of wsTopics) {
 				for (const topic of connTopics.keys()) {
@@ -2661,6 +2713,7 @@ export function createPresence(client, options = {}) {
 			hgetallInflight.clear();
 			erasures.clear();
 			erasureCounts.clear();
+			recentMemberships.clear();
 			heartbeatTick.stop();
 			if (heartbeatTimer !== null) {
 				clearIntervalTimer(heartbeatTimer);

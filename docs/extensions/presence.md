@@ -167,6 +167,15 @@ whatever the workers' clocks say:
 Each worker remembers recent erasures on its active channels for one roster
 TTL, as fingerprints and at most one million.
 
+**Rejoining and leaving.** On Redis and Valkey Cluster, the primary that owns
+the roster publishes joins, identity and field changes, heartbeats, leaves
+and erasures. This keeps a leave from overtaking a join on another node.
+Workers use private membership tokens to distinguish a quick rejoin from
+the previous membership, even within the same millisecond. Once a worker
+sees a leave with a token, it ignores late joins and updates for that token.
+It keeps up to one million recent token and member fingerprint pairs for
+one roster TTL. These tokens stay off the client connection.
+
 **Lost rows.** Missing rows without a receipt are not a departure. After a
 Redis restart without persistence, an outage longer than `ttlSeconds` or
 another instance's `clear()`, connected members keep their place and their

@@ -112,6 +112,7 @@ links to individual options and examples.
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.
 - Redis rate limit, presence and cursor clears treat application and driver prefixes literally. Presence, cursor and room erasure now find stored keys under those prefixes even when they contain glob characters.
 - Redis pub/sub and sharded buses expose `resolvePublishData(data)` so [local middleware](docs/extensions/pubsub.md#local-publish-middleware) can observe the original application value of a publish that carries an `onCommit` callback.
+- Redis and Valkey Cluster now publish presence changes through the roster's slot owner. A delayed join can no longer bring back a departed member, and an old leave no longer removes a fresh [rejoin after erasure](docs/extensions/presence.md).
 - Redis presence heartbeats now reach remote subscribers on the same topic. Quiet members stay visible on both binary and JSON connections without extending a departed worker's leases.
 - Return the sharded bus breaker probe when INFO replies but the local version check refuses activation.
 - Exclude final gap notices from local-only message counts and warn when queued relays expire without a metrics registry.

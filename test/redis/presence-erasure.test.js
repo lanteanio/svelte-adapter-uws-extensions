@@ -41,6 +41,107 @@ function delayed(matches, options) {
 	return { peer, parked, ready: () => { client.duplicate = duplicate; } };
 }
 
+it.each(['local', 'held', 'remote', 'third worker'])('ignores a delayed leave after a %s rejoin, then delivers the new departure', async mode => {
+	const { peer: viewer, parked, ready } = delayed(
+		f => f.event === 'leave' && f.payload.key === 'alice', { grace: 3000 }
+	);
+	await viewer.join('observer');
+	ready();
+	const host = worker();
+	const first = await host.join('alice', 'Old');
+	expect(viewer.roster().alice?.name).toBe('Old');
+	await host.tracker.leave(first, host.platform);
+	const release = await parked;
+	const owner = mode === 'third worker' ? worker() : mode === 'remote' ? host : viewer;
+	const fresh = await owner.join('alice', 'New');
+	expect(viewer.roster().alice?.name).toBe('New');
+	if (mode === 'held') await owner.tracker.hooks.close(fresh, { platform: owner.platform, code: 1006 });
+	release();
+	expect(viewer.roster().alice?.name).toBe('New');
+	if (mode === 'held') {
+		await vi.advanceTimersByTimeAsync(1100);
+		expect(viewer.platform.published.findLast(f => f.event === 'heartbeat').data.alice.name).toBe('New');
+		await vi.advanceTimersByTimeAsync(2000);
+	} else await owner.tracker.leave(fresh, owner.platform);
+	expect(viewer.roster()).not.toHaveProperty('alice');
+});
+
+it('drops delayed joins, identity changes and fields after the last leave but accepts a new membership at the same time', async () => {
+	const duplicate = client.duplicate;
+	let park = true;
+	const held = holdFrames(client, f => park && f.payload?.key === 'alice' && f.event !== 'leave');
+	const viewer = worker();
+	await viewer.join('bob');
+	client.duplicate = duplicate;
+	const host = worker();
+	const first = await host.join('alice', 'Old');
+	const other = await host.join('alice', 'Renamed');
+	await host.tracker.update(first, 'room', { color: 'red' }, host.platform);
+	await host.tracker.leave(first, host.platform);
+	await host.tracker.leave(other, host.platform);
+	expect(held.frames.map(item => item.frame.event)).toEqual(['join', 'updated', 'fields']);
+	expect(viewer.roster()).not.toHaveProperty('alice');
+	park = false;
+	held.frames.shift().deliver();
+	expect(viewer.roster()).not.toHaveProperty('alice');
+	await host.join('alice', 'New');
+	held.releaseAll();
+	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'New' });
+});
+
+it.each(['unseen', 'delayed'])('keeps the actual departure after a prior %s join and leave arrive out of order', async mode => {
+	const duplicate = client.duplicate;
+	let park = true;
+	const host = worker();
+	let first;
+	if (mode === 'unseen') first = await host.join('alice', 'Old');
+	const held = holdFrames(client, f => park && f.payload?.key === 'alice');
+	const viewer = worker();
+	await viewer.join('observer');
+	client.duplicate = duplicate;
+	first ??= await host.join('alice', 'Old');
+	await host.tracker.leave(first, host.platform);
+	expect(held.frames.map(item => item.frame.event)).toEqual(mode === 'delayed' ? ['join', 'leave'] : ['leave']);
+	park = false;
+	const fresh = await host.join('alice', 'New');
+	expect(viewer.roster().alice?.name).toBe('New');
+	held.releaseAll();
+	expect(viewer.roster().alice?.name).toBe('New');
+	await vi.advanceTimersByTimeAsync(1100);
+	await host.tracker.leave(fresh, host.platform);
+	expect(viewer.roster()).not.toHaveProperty('alice');
+});
+
+it('orders cluster announcements with the leave script on the roster slot', async () => {
+	const redis = client.redis;
+	redis.nodes = () => [redis];
+	const viewer = worker(), host = worker();
+	await viewer.join('bob');
+	const evaluated = vi.spyOn(redis, 'eval');
+	const ws = await host.join('alice');
+	const other = await host.join('alice', 'Renamed');
+	await host.tracker.update(ws, 'room', { color: 'red' }, host.platform);
+	const relays = evaluated.mock.calls.filter(([, count, , channel]) =>
+		count === 1 && channel === client.key('presence:events:room'));
+	expect(relays.map(([, , key, , message]) => [key, JSON.parse(message).event])).toEqual(
+		['join', 'updated', 'fields'].map(event => [client.key('presence:topic:{room}'), event])
+	);
+	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Renamed', color: 'red' });
+	await host.tracker.leave(ws, host.platform);
+	await host.tracker.leave(other, host.platform);
+	expect(viewer.roster()).not.toHaveProperty('alice');
+});
+
+it('still sends the leave when only the optional token exceeds maxEnvelopeBytes', async () => {
+	const viewer = worker(), host = worker({ maxEnvelopeBytes: 170 });
+	await viewer.join('bob');
+	const ws = await host.join('alice');
+	await vi.advanceTimersByTimeAsync(1100);
+	expect(viewer.roster().alice?.name).toBe('alice');
+	await host.tracker.leave(ws, host.platform);
+	expect(viewer.roster()).not.toHaveProperty('alice');
+});
+
 describe.each([0, 5000])('a join that follows an erasure (grace %i)', grace => {
 	it('survives the announcement that arrives after it', async () => {
 		const { peer: host, parked, ready } = delayed(announcesErasure, { grace });

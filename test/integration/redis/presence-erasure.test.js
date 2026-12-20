@@ -7,7 +7,7 @@ import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 import { scanKeys } from '../../../src/shared/redis-scan.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
-import { announcesErasure, clientRoster, parkFrame } from '../../helpers/park-frame.js';
+import { announcesErasure, clientRoster, holdFrames, parkFrame } from '../../helpers/park-frame.js';
 
 const ROOM = '__presence:room';
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -125,6 +125,44 @@ describe.skipIf(!hashFieldTtl)('presence erasure and row loss across workers', (
 		}
 		await expect.poll(() => Object.keys(a.roster()).sort()).toEqual(['bob', 'dan']);
 		expect(await ids(a.tracker)).toEqual(['bob', 'dan']);
+	});
+
+	it('ignores a rejoin delivered after its departure without losing the next membership', async () => {
+		const reader = connection();
+		let hold = false;
+		const delayed = holdFrames(reader, frame => hold && frame.payload?.key === 'alice' && !announcesErasure(frame));
+		const viewer = worker({ client: reader, heartbeat: 60_000 }), host = worker({ heartbeat: 60_000 });
+		await viewer.join('bob');
+		await host.join('alice', 'First');
+		await expect.poll(() => viewer.roster().alice?.name).toBe('First');
+		expect(await viewer.tracker.purgeUser(null, 'alice')).toBe(1);
+		viewer.tracker.flushDiffs();
+		expect(viewer.roster()).not.toHaveProperty('alice');
+
+		hold = true;
+		const again = await host.join('alice', 'Second');
+		await host.tracker.update(again, 'room', { color: 'red' }, host.platform);
+		await host.tracker.leave(again, host.platform);
+		await expect.poll(() => delayed.frames.map(({ frame }) => frame.event)).toEqual(['join', 'fields', 'leave']);
+		hold = false;
+		const [join, fields, leave] = delayed.frames;
+		leave.deliver();
+		viewer.tracker.flushDiffs();
+		join.deliver();
+		viewer.tracker.flushDiffs();
+		expect(viewer.roster()).not.toHaveProperty('alice');
+		expect(await ids(viewer.tracker)).toEqual(['bob']);
+
+		const fresh = await host.join('alice', 'Third');
+		await expect.poll(() => viewer.roster().alice?.name).toBe('Third');
+		fields.deliver();
+		viewer.tracker.flushDiffs();
+		expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Third' });
+		expect(fresh.isSubscribed(ROOM)).toBe(true);
+		expect(await ids(viewer.tracker)).toEqual(['alice', 'bob']);
+		await host.tracker.leave(fresh, host.platform);
+		await expect.poll(() => viewer.roster()).not.toHaveProperty('alice');
+		expect(await ids(viewer.tracker)).toEqual(['bob']);
 	});
 
 	it.each(['lost data', 'a clear() elsewhere', 'an outage past the TTL'])('keeps connected members through %s', async cause => {
