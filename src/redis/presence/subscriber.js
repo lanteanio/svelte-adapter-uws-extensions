@@ -143,7 +143,7 @@ function isValidPresencePayload(event, payload) {
  *   hasRecipients: (topic: string) => boolean,
  *   applyErasure: (topic: string, key: string, stamp: number) => void,
  *   observeErasure: (topic: string, key: string, stamp: number) => boolean,
- *   acceptMembership: (topic: string, key: string, joined: number | undefined) => boolean,
+ *   acceptMembership: (topic: string, key: string, joined: number | undefined, leaving?: boolean, heartbeat?: boolean) => boolean | 'refresh',
  *   localData: Map<string, Map<string, { data: Record<string, any>, fields: Record<string, any> | null }>>,
  *   emit: (fullTopic: string, event: string, data: any, platform: any, opts?: any) => void,
  *   topicHashKey?: (topic: string) => string,
@@ -775,6 +775,15 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					// A join names the erasure it followed, whose own leave can
 					// arrive later from another node.
 					if (payload.erased !== undefined) observeErasure(topic, payload.key, payload.erased);
+					// Reject another incarnation before its stamp can advance the fence.
+					if (ev !== INTERNAL_EVENTS.LEAVE) {
+						const clock = localData.get(topic)?.get(payload.key)?.relayClock;
+						if (clock && typeof payload.incarnation === 'string') {
+							if (payload.incarnation !== clock.incarnation) return;
+							if ((ev === INTERNAL_EVENTS.JOIN || ev === INTERNAL_EVENTS.UPDATED) &&
+								(!Number.isSafeInteger(payload.revision) || payload.revision <= clock.identity)) return;
+						}
+					}
 					// Every event names one member another instance presents
 					// or retired, which ends a local hold's roster carry.
 					if (onRemoteMember?.(topic, ev, payload) === false) return;

@@ -509,6 +509,38 @@ it.each([
 	expect(a.roster()).toHaveProperty('bob');
 });
 
+it.each(['join', 'updated', 'fields'])('does not let a rejected incarnation poison the departure fence (%s)', async event => {
+	const viewer = worker(), host = worker();
+	await viewer.join('bob');
+	const remote = await host.join('alice', 'Remote');
+	const local = await viewer.join('alice', 'Local');
+	const pending = client.key('presence:pending:{room}');
+	const metadata = JSON.parse(await client.redis.hget(pending, 'alice'));
+	const payload = event === 'fields'
+		? { key: 'alice', durable: { color: 'red' }, transient: {} }
+		: { key: 'alice', data: { id: 'alice', name: 'Ghost' }, identity: true };
+	await client.redis.publish(client.key('presence:events:room'), JSON.stringify({
+		instanceId: 'forged', topic: 'room', event,
+		payload: { ...payload, joined: metadata.joined + 100, incarnation: metadata.epoch + '-stale', revision: 999 }
+	}));
+	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Local' });
+	await host.tracker.leave(remote, host.platform);
+	await viewer.tracker.leave(local, viewer.platform);
+	expect(viewer.roster()).not.toHaveProperty('alice');
+});
+
+it('accepts a slower worker rejoin after an erasure', async () => {
+	const viewer = worker(), host = worker(), next = worker();
+	await viewer.join('bob');
+	await host.join('alice', 'Old');
+	const now = Date.now();
+	vi.setSystemTime(now + 60_000);
+	expect(await viewer.tracker.purgeUser(null, 'alice')).toBe(1);
+	vi.setSystemTime(now - 60_000);
+	await next.join('alice', 'Fresh');
+	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Fresh' });
+});
+
 it('retires an older erased tab when a second tab rejoins before the erasure leave arrives', async () => {
 	const { peer: host, ready } = delayed(announcesErasure, { heartbeat: 60000 });
 	const tab1 = await host.join('alice', 'Old');

@@ -128,6 +128,27 @@ describe.skipIf(!hashFieldTtl)('presence erasure and row loss across workers', (
 		expect(await ids(a.tracker)).toEqual(['bob', 'dan']);
 	});
 
+	it('does not let a rejected incarnation suppress the local departure', async () => {
+		const viewer = worker({ heartbeat: 60_000 }), host = worker({ heartbeat: 60_000 });
+		await viewer.join('bob');
+		const remote = await host.join('alice', 'Remote');
+		const local = await viewer.join('alice', 'Local');
+		await expect.poll(() => viewer.roster().alice?.name).toBe('Local');
+		const metadata = JSON.parse(await admin.redis.hget(admin.key('presence:pending:{room}'), 'alice'));
+		await admin.redis.publish(admin.key('presence:events:room'), JSON.stringify({
+			instanceId: 'forged', topic: 'room', event: 'updated',
+			payload: {
+				key: 'alice', data: { id: 'alice', name: 'Ghost' }, identity: true,
+				joined: metadata.joined + 100, incarnation: metadata.epoch + '-stale', revision: 999
+			}
+		}));
+		await wait(100);
+		expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Local' });
+		await host.tracker.leave(remote, host.platform);
+		await viewer.tracker.leave(local, viewer.platform);
+		await expect.poll(() => viewer.roster().alice).toBeUndefined();
+	});
+
 	it('ignores a rejoin delivered after its departure without losing the next membership', async () => {
 		const reader = connection();
 		let hold = false;
