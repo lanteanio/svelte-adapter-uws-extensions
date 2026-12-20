@@ -111,11 +111,16 @@ export const ERASE_SCRIPT = `
 local value = redis.call('GET', KEYS[1])
 if value == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 if value and string.sub(value, 1, string.len(ARGV[2])) == ARGV[2] then
-  local ok, envelope = pcall(cjson.decode, string.sub(value, string.len(ARGV[2]) + 1))
-  if not ok or type(envelope) ~= 'table' or type(envelope[1]) ~= 'string' then
+  -- The first field is a pending token. Match only at the start of the
+  -- array: the result can quote another owner or contain lone surrogates.
+  -- An unreadable header must leave the index in place for another purge.
+  local ws = '[ \\t\\r\\n]*'
+  local pattern = '^' .. ws .. '%[' .. ws .. '"(__idem_pending__:[%w_%-]+)"' .. ws .. ',' .. ws .. '[%[{"%-0-9ntf]'
+  local owner = string.match(value, pattern, string.len(ARGV[2]) + 1)
+  if not owner or (string.sub(value, -1) ~= ']' and not string.match(value, '%]' .. ws .. '$')) then
     return redis.error_reply('invalid idempotency result envelope')
   end
-  if envelope[1] == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+  if owner == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 end
 return 0
 `;

@@ -1,7 +1,7 @@
 import { hashFieldTTLSupport } from '../../../src/shared/redis-version.js';
 import { isCluster } from '../../../src/shared/cluster.js';
 import { createIdempotencyStore } from '../../../src/redis/idempotency.js';
-import { ACQUIRE_SCRIPT } from '../../../src/redis/_idempotency-ownership.js';
+import { ACQUIRE_SCRIPT, RESULT_PREFIX } from '../../../src/redis/_idempotency-ownership.js';
 import { waitRedisMs } from '../helpers/backend-clock.js';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
@@ -14,6 +14,49 @@ idempotencyErasureContract(() => client);
 
 const identity = { tenant: 'tenant-a', user: 'alice' };
 const indexKey = () => client.key('idem:byuser:v2\0tenant-a\0alice');
+
+it('erases an indexed result containing unpaired surrogates without decoding it', async () => {
+	const store = createIdempotencyStore(client);
+	const result = { ['\ud800']: ['\0', '\udc00'] };
+	await (await store.acquire('preview', 60, identity)).commit(result);
+	expect((await store.acquire('preview')).result).toEqual(result);
+	expect(await store.purgeUser('tenant-a', 'alice')).toBe(1);
+	expect(await client.redis.get(client.key('idem:preview'))).toBeNull();
+	expect(await store.purgeUser('tenant-a', 'alice')).toBe(0);
+});
+
+it('accepts JSON whitespace around the owner and retains malformed records for another purge', async () => {
+	const store = createIdempotencyStore(client);
+	const key = client.key('idem:preview');
+	await (await store.acquire('preview', 60, identity)).commit('\ud83d');
+	const original = await client.redis.get(key);
+	const [owner] = JSON.parse(original.slice(RESULT_PREFIX.length));
+	const quoted = JSON.stringify(owner);
+	for (const text of ['[]', '[false,1]', '["bad",1]', '[' + quoted + ' 1]', '[' + quoted + ', ]', '[' + quoted + ',1']) {
+		await client.redis.set(key, RESULT_PREFIX + text, 'KEEPTTL');
+		await expect(store.purgeUser('tenant-a', 'alice')).rejects.toThrow('invalid idempotency result envelope');
+		expect(await client.redis.hget(indexKey(), owner)).not.toBeNull();
+		expect(await client.redis.get(key)).toBe(RESULT_PREFIX + text);
+	}
+	const spaced = ' \n[ ' + quoted + ' \t,\r\n"\\ud83d" ]\n';
+	await client.redis.set(key, RESULT_PREFIX + spaced, 'KEEPTTL');
+	expect((await store.acquire('preview')).result).toBe('\ud83d');
+	expect(await store.purgeUser('tenant-a', 'alice')).toBe(1);
+	expect(await client.redis.get(key)).toBeNull();
+});
+
+it('does not erase a successor whose result contains the previous owner token', async () => {
+	const store = createIdempotencyStore(client);
+	await store.acquire('preview', 60, identity);
+	const token = await client.redis.get(client.key('idem:preview'));
+	expect(token).toMatch(/^__idem_pending__:/);
+	await store.purge('preview');
+	const result = [token, '\ud83d'];
+	await (await store.acquire('preview', 60, { ...identity, user: 'bob' })).commit(result);
+	expect(await store.purgeUser('tenant-a', 'alice')).toBe(0);
+	expect((await store.acquire('preview')).result).toEqual(result);
+	expect(await store.purgeUser('tenant-a', 'bob')).toBe(1);
+});
 
 it('retains pending ownership beyond a shorter result lifetime', async () => {
 	const store = createIdempotencyStore(client, { acquireTtl: 5 });
