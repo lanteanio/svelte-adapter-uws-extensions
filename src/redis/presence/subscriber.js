@@ -817,8 +817,13 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					// publicData, which drops these names too, so only a forged
 					// envelope loses anything.
 					if (ev === INTERNAL_EVENTS.JOIN || ev === INTERNAL_EVENTS.UPDATED) {
-						const snapshot = mergeFields(newFieldMap(), payload.data);
 						const localEntry = localData.get(topic)?.get(payload.key);
+						// The combined public value may include fields allowed only
+						// on the sending worker. Project the separate identity and
+						// fields just as the Redis roster reader does.
+						const split = !localEntry && payload.identity && payload.identity !== true;
+						const snapshot = mergeFields(newFieldMap(), split ? payload.identity : payload.data);
+						if (split) mergeFields(snapshot, payload.fields, name => acceptsField(name) && !transientFields.has(name));
 						const clock = localEntry?.relayClock;
 						if (clock && typeof payload.incarnation === 'string') {
 							if (payload.incarnation !== clock.incarnation || !Number.isSafeInteger(payload.revision) || payload.revision <= clock.identity) return;

@@ -2,11 +2,14 @@ import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
+import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createBackendClient, resetBackendKeys, setBackendConfig } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 import { subscriberGap } from '../helpers/subscriber-gap.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+import { parkFrame } from '../../helpers/park-frame.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 
 const keyPrefix = 'inttest-presence-recovery:';
@@ -237,6 +240,184 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 		expect(viewer.frames('diff')).toHaveLength(0);
 	});
 
+	async function expectRecovered(viewer, read, roster) {
+		read.release();
+		await expect.poll(() => viewer.frames('state').length).toBe(1);
+		await viewer.watch();
+		expect(viewer.platform.sent.at(-1).data).toEqual(roster);
+		expect(viewer.frames('state')[0].data).toEqual(roster);
+		viewer.tracker.flushDiffs();
+		expect(viewer.platform.published.at(-1).event).toBe('state');
+	}
+
+	it('checks a delayed join against the roster after missing its erasure', async () => {
+		const client = connection(), peer = worker();
+		const parked = parkFrame(client, frame => frame.event === 'join');
+		const viewer = worker({}, client);
+		await viewer.watch();
+		await peer.join('gone');
+		const deliver = await parked;
+		const read = holdRoster(viewer);
+		await viewer.reconnect(async () => {
+			expect(await peer.tracker.purgeUser(null, 'gone')).toBe(1);
+		});
+		await read.wait();
+		deliver();
+		await expectRecovered(viewer, read, {});
+	});
+
+	it('checks a delayed departure against the replacement that joined during the gap', async () => {
+		const client = connection(), peer = worker();
+		const parked = parkFrame(client, frame => frame.event === 'leave');
+		const viewer = worker({}, client);
+		const member = await peer.join('member');
+		await viewer.watch();
+		await peer.leave(member);
+		const deliver = await parked;
+		const read = holdRoster(viewer);
+		await viewer.reconnect(() => peer.join('member', 'room', 'Fresh'));
+		await read.wait();
+		deliver();
+		await expectRecovered(viewer, read, { member: { id: 'member', name: 'Fresh' } });
+	});
+
+	it('preserves the newer durable value when an older peer update arrives during recovery', async () => {
+		const client = connection(), peer = worker();
+		const parked = parkFrame(client, frame => frame.payload?.durable?.color === 'red');
+		const viewer = worker({}, client);
+		const member = await peer.join('member');
+		await viewer.watch();
+		await peer.update(member, { color: 'red' });
+		const deliver = await parked;
+		const read = holdRoster(viewer);
+		await viewer.reconnect(() => peer.update(member, { color: 'blue' }));
+		await read.wait();
+		deliver();
+		await expectRecovered(viewer, read, { member: { id: 'member', name: 'member', color: 'blue' } });
+	});
+
+	it.each(['update', 'heartbeat'])('keeps the replacement when a stale local %s discovers the erasure', async cause => {
+		const viewer = worker({ heartbeat: cause === 'heartbeat' ? 500 : 60000 }), peer = worker();
+		const tab = await viewer.join('member');
+		await viewer.watch();
+		const read = holdRoster(viewer);
+		await viewer.reconnect(async () => {
+			expect(await peer.tracker.purgeUser(null, 'member')).toBe(1);
+			const fresh = await peer.join('member', 'room', 'Fresh');
+			await peer.update(fresh, { color: 'blue' });
+		});
+		await read.wait();
+		expect(tab.isSubscribed('__presence:room')).toBe(true);
+		if (cause === 'update') await viewer.update(tab, { color: 'red', typing: true });
+		if (cause === 'heartbeat') await expect.poll(() => tab.isSubscribed('__presence:room')).toBe(false);
+		await expectRecovered(viewer, read, { member: { id: 'member', name: 'Fresh', color: 'blue' } });
+		expect(tab.isSubscribed('__presence:room')).toBe(false);
+	});
+
+	it('filters fields on a peer identity change exactly as sync does', async () => {
+		const viewer = worker({ clientUpdateFields: ['color'] }), peer = worker();
+		const member = await peer.join('member');
+		await peer.update(member, { color: 'blue', extra: 'private' });
+		await viewer.watch();
+		const read = holdRoster(viewer);
+		await viewer.reconnect();
+		await read.wait();
+		const delivered = viewer.message(f => f.event === 'updated' && f.payload.data.name === 'Fresh');
+		await peer.join('member', 'room', 'Fresh');
+		await delivered;
+		await expectRecovered(viewer, read, { member: { id: 'member', name: 'Fresh', color: 'blue' } });
+	});
+
+	it('checks a departure that overtakes a changed member read', async () => {
+		const viewer = worker(), peer = worker();
+		const gone = await peer.join('gone');
+		await peer.join('steady');
+		await viewer.watch();
+		const read = holdRoster(viewer);
+		const resume = Promise.withResolvers();
+		const hmget = viewer.redis.hmget.bind(viewer.redis);
+		const checks = [];
+		viewer.redis.hmget = async (...args) => {
+			const rows = await hmget(...args);
+			checks.push(args);
+			await resume.promise;
+			return rows;
+		};
+		await viewer.reconnect();
+		await read.wait();
+		const updated = viewer.message(f => f.payload?.durable?.color === 'red');
+		await peer.update(gone, { color: 'red' });
+		await updated;
+		read.release();
+		try {
+			await expect.poll(() => checks.length).toBe(1);
+			const left = viewer.message(f => f.event === 'leave');
+			await peer.leave(gone);
+			await left;
+		} finally { resume.resolve(); }
+		await expect.poll(() => viewer.frames('state').length).toBe(1);
+		expect(viewer.frames('state')[0].data).toEqual({ steady: { id: 'steady', name: 'steady' } });
+		expect(checks).toEqual([[roomKey, 'gone'], [roomKey, 'gone']]);
+	});
+
+	it('bounds repeated changes during member checks and leaves pending diffs intact', async () => {
+		const viewer = worker();
+		const member = await viewer.join('member');
+		viewer.tracker.flushDiffs();
+		const read = holdRoster(viewer, 2);
+		const hmget = viewer.redis.hmget.bind(viewer.redis);
+		let checks = 0;
+		viewer.redis.hmget = async (...args) => {
+			const rows = await hmget(...args);
+			if (checks < 6) await viewer.update(member, { n: checks + 1 });
+			checks++;
+			return rows;
+		};
+		await viewer.reconnect();
+		for (let pass = 0; pass < 2; pass++) {
+			await expect.poll(read.reads).toBe(pass + 1);
+			await read.wait(pass);
+			await viewer.update(member, { n: -1 });
+			read.release(pass);
+		}
+		await expect.poll(() => checks).toBe(6);
+		await viewer.redis.ping();
+		expect(read.reads()).toBe(2);
+		expect(viewer.frames('state')).toHaveLength(0);
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('diff').at(-1).data.updates.member).toEqual({ n: 6 });
+	});
+
+	it('keeps a late local write reply from undoing a newer committed field', async () => {
+		const viewer = worker(), peer = worker();
+		const local = await viewer.join('member'), remote = await peer.join('member');
+		const read = holdRoster(viewer);
+		await viewer.reconnect();
+		await read.wait();
+		const name = evalCachedName(viewer.redis, UPDATE_SCRIPT);
+		const write = viewer.redis[name].bind(viewer.redis);
+		const committed = Promise.withResolvers(), resume = Promise.withResolvers();
+		viewer.redis[name] = async (...args) => {
+			const reply = await write(...args);
+			committed.resolve();
+			await resume.promise;
+			return reply;
+		};
+		const first = viewer.update(local, { color: 'red' });
+		try {
+			await committed.promise;
+			const delivered = viewer.message(f => f.payload?.durable?.color === 'blue');
+			await peer.update(remote, { color: 'blue' });
+			await delivered;
+			read.release();
+			await expect.poll(() => viewer.frames('state').length).toBe(1);
+		} finally { resume.resolve(); }
+		await first;
+		expect(viewer.frames('state')[0].data.member.color).toBe('blue');
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('diff')).toHaveLength(0);
+	});
+
 	it('honors both key prefixes, rechecks recreated keys and supersedes a slow read on deletion', async () => {
 		const prefix = 'driver:';
 		const topic = 'part{a}b';
@@ -364,7 +545,7 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 		expect(viewer.platform.published.at(-1).event).toBe('state');
 	});
 
-	it.each(['members', 'fields', 'retry'])('bounds churn and retries only once (%s)', async kind => {
+	it.each(['members', 'fields', 'retry', 'late transient'])('bounds churn and retries only once (%s)', async kind => {
 		const viewer = worker(), peer = worker();
 		await viewer.watch();
 		const gone = await peer.join('gone');
@@ -375,8 +556,8 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 			await read.wait(pass);
 			if (!pass) {
 				await peer.leave(gone);
-				await viewer.update(local, { typing: true });
-			} else if (kind === 'retry') {
+				if (kind !== 'late transient') await viewer.update(local, { typing: true });
+			} else if (kind === 'retry' || kind === 'late transient') {
 				await viewer.update(local, { color: 'green' });
 				read.release(pass);
 				await expect.poll(() => viewer.frames('state').length).toBe(1);
@@ -402,6 +583,7 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 			const replies = await pipe.exec();
 			expect(replies.every(([err]) => !err)).toBe(true);
 			await last;
+			if (kind === 'late transient') await viewer.update(local, { typing: true });
 			read.release(pass);
 			await viewer.redis.ping();
 			expect(viewer.frames('state')).toHaveLength(0);

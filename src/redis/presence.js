@@ -82,7 +82,7 @@ import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCR
 import { makeKeys } from './presence/keys.js';
 import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, acceptsDurable } from './presence/data.js';
 import { createLocalIndex } from './presence/local-index.js';
-import { mergeFields, newFieldMap, withoutReservedNames } from './presence/field-policy.js';
+import { newFieldMap, withoutReservedNames } from './presence/field-policy.js';
 import { createDiffBuffer } from './presence/diff-buffer.js';
 import { createSubscriber } from './presence/subscriber.js';
 import { createPresenceState } from './presence/state.js';
@@ -99,6 +99,7 @@ import { createSnapshotRateLimiter, SNAPSHOT_RATE_LIMIT_KEYS } from '../shared/s
 // cap to preserve the rate_limited reason and refuse a full socket before I/O.
 const MAX_SUBSCRIPTIONS_PER_CONNECTION = 65_536;
 const MAX_RESTORE_CHANGES = 4096;
+const MAX_RESTORE_RECHECKS = 3;
 
 function atSubscriptionCap(ws, presenceTopic) {
 	try {
@@ -322,7 +323,7 @@ export function createPresence(client, options = {}) {
 		let readers = pendingRosters.get(topic);
 		if (!readers) pendingRosters.set(topic, readers = new Set());
 		readers.add(reader);
-		return readRoster(topic, reader.changes !== undefined);
+		return readRoster(topic);
 	}
 	function endRoster(topic, reader) {
 		const readers = pendingRosters.get(topic);
@@ -333,13 +334,9 @@ export function createPresence(client, options = {}) {
 	}
 
 	function omitFromRosters(topic, key) {
+		if (restoring.size) markChanged(topic, key);
 		const readers = pendingRosters.get(topic);
-		if (!readers) return;
-		for (const reader of readers) {
-			if (reader.changes === null || reader.omitted?.has(key)) continue;
-			if (reader.changes && !retainChange(reader)) continue;
-			(reader.omitted ??= new Set()).add(key);
-		}
+		if (readers) for (const reader of readers) (reader.omitted ??= new Set()).add(key);
 	}
 
 	// Field of the private roster hash that records the last erasure of a key.
@@ -462,48 +459,47 @@ export function createPresence(client, options = {}) {
 		return newest;
 	}
 
-	// Keep only the latest operation per member and value per changed
-	// field. Count distinct field names too: a single busy member could
-	// otherwise grow the overlay without bound while Redis is stalled.
+	// Delivery order does not identify which changes came after a read.
+	// Keep the affected keys, never values from an unverified publication
+	// or a local write that might still be refused by Redis.
 	const restoring = new Map();
-	function retainChange(reader) {
-		if (++reader.size <= MAX_RESTORE_CHANGES) return true;
-		reader.changes = null;
-		delete reader.omitted;
-		return false;
+	function markChanged(topic, key, fields) {
+		const reader = restoring.get(topic);
+		if (!reader?.changes) return;
+		let names = reader.changes.get(key);
+		if (!names) {
+			reader.changes.set(key, names = new Set());
+			reader.size++;
+		}
+		if (fields) {
+			for (const name of Object.keys(fields)) {
+				if (names.has(name)) continue;
+				names.add(name);
+				if (++reader.size > MAX_RESTORE_CHANGES) break;
+			}
+		}
+		if (reader.size > MAX_RESTORE_CHANGES) reader.changes = null;
 	}
 
 	function bufferDiff(topic, op, key, data, platform) {
 		// A later observer must not join a read started before a departure.
 		if (op === 'leave') hgetallInflight.delete(topicHashKey(topic));
 		else if (keyspaceNotifications) subscriberCtx.cancelEmptyCheck(topic);
-		if (restoring.size) {
-			const reader = restoring.get(topic);
-			if (reader?.changes && (reader.changes.has(key) || retainChange(reader))) {
-				const prior = reader.changes.get(key);
-				if (prior?.fields) reader.size -= Object.keys(prior.fields).length;
-				reader.changes.set(key, { op, data: op === 'join' ? data : null });
-			}
-		}
+		if (restoring.size) markChanged(topic, key);
 		if (platform) queueDiff(topic, op, key, data, platform);
 	}
 
 	function bufferUpdate(topic, key, changed, platform) {
-		if (!restoring.size) return queueUpdate(topic, key, changed, platform);
-		const reader = restoring.get(topic);
-		if (reader?.changes) {
-			let delta = reader.changes.get(key);
-			if (!delta && retainChange(reader)) reader.changes.set(key, delta = { op: 'update' });
-			if (delta && delta.op !== 'leave') {
-				const fields = delta.fields ??= newFieldMap();
-				for (const name of Object.keys(changed)) {
-					if (!Object.hasOwn(fields, name) && !retainChange(reader)) break;
-					fields[name] = changed[name];
-				}
-			}
-		}
 		queueUpdate(topic, key, changed, platform);
-		if (reader?.changes && transientFields.size) rememberTransient(topic, key, changed, reader.token);
+		if (!restoring.size) return;
+		const reader = restoring.get(topic);
+		if (!reader) return;
+		// The pending diff survives even if this read overflowed. Its live
+		// fields belong to the same recovery through the retry.
+		if (transientFields.size) rememberTransient(topic, key, changed, reader);
+		if (!transientFields.size || Object.keys(changed).some(name => !transientFields.has(name))) {
+			markChanged(topic, key, changed);
+		}
 	}
 
 	// Heartbeat: refresh timestamps on local entries, TTL on hash keys,
@@ -655,6 +651,16 @@ export function createPresence(client, options = {}) {
 		}
 		renewTopicFields();
 	}
+	async function checkMissedErasure(topic, key, entry) {
+		try {
+			const result = await withBreaker(b, () => evalCached(redis, CHECK_ERASED_HOLD_SCRIPT, 2,
+				pendingHashKey(topic), topicHashKey(topic), receiptField(key), key));
+			if (!destroyed && result && Number(result[0]) >= entry.joined) {
+				applyErasure(topic, key, Number(result[0]), Number(result[1]) === 1);
+			}
+		} catch { /* The heartbeat checks missing memberships again. */ }
+	}
+
 	function endErasedHold(pending, receipt, stamp, visible) {
 		for (const [topic, holds] of heldMembers) {
 			if (pendingHashKey(topic) !== pending) continue;
@@ -907,45 +913,43 @@ export function createPresence(client, options = {}) {
 	 * pub/sub was interrupted.
 	 * @param {string} topic
 	 * @param {any} platform
-	 * @param {object} [retry] - identifies live diffs across both read attempts
 	 */
-	async function reconcileTopic(topic, platform, retry) {
+	async function reconcileTopic(topic, platform) {
 		if (destroyed || !platform || !hasRecipients(topic)) return;
-		const reader = { changes: new Map(), size: 0, token: retry ?? {} };
+		const reader = { changes: null, size: 0 };
 		restoring.set(topic, reader);
-		let entries;
-		let shared;
-		let omitted;
+		const current = () => restoring.get(topic) === reader && subscriberCtx.activePlatform && hasRecipients(topic);
 		try {
-			({ entries, shared } = await withBreaker(b, () => beginRoster(topic, reader)));
-			if (restoring.get(topic) !== reader) return;
+			for (let attempt = 0; attempt < 2; attempt++) {
+				reader.changes = new Map();
+				reader.size = 0;
+				const { entries } = await withBreaker(b, () => readRoster(topic, true));
+				if (!current()) return;
+				// Recheck only members touched during the read. A second change
+				// while HMGET is outstanding goes into the next bounded pass.
+				for (let pass = 0; reader.changes?.size && pass < MAX_RESTORE_RECHECKS; pass++) {
+					const keys = [...reader.changes.keys()];
+					reader.changes.clear();
+					reader.size = 0;
+					const rows = await withBreaker(b, () => redis.hmget(topicHashKey(topic), ...keys));
+					if (!current()) return;
+					const raw = Object.create(null);
+					for (let i = 0; i < keys.length; i++) {
+						entries.delete(keys[i]);
+						if (rows[i] !== null) raw[keys[i]] = rows[i];
+					}
+					for (const [key, entry] of parseEntries(raw, fieldNames.fromServer)) entries.set(key, entry);
+				}
+				// Overflow or continuing churn: retry once, then leave live diffs
+				// alone instead of replacing them with a known-stale snapshot.
+				if (!reader.changes || reader.changes.size) continue;
+				restoring.delete(topic);
+				replaceWithState(topic, reader, rosterState(entries, false), subscriberCtx.activePlatform);
+				return;
+			}
 		} finally {
 			if (restoring.get(topic) === reader) restoring.delete(topic);
-			omitted = endRoster(topic, reader);
 		}
-		if (destroyed || !subscriberCtx.activePlatform || !hasRecipients(topic)) return;
-		const changes = reader.changes;
-		if (!changes) {
-			// Retry overflow just once. Never send a known-stale snapshot.
-			if (!retry) return reconcileTopic(topic, platform, reader.token);
-			return;
-		}
-		const state = rosterState(entries, shared, omitted);
-		for (const [key, delta] of changes) {
-			if (delta.op === 'leave') {
-				delete state[key];
-				continue;
-			}
-			// A local tab can have missed both updates and erasures. Only a
-			// join can create a member. Patch fields onto the read-back so a
-			// change to one field cannot rewind another tab's changes.
-			if (delta.op === 'join') {
-				const local = localData.get(topic)?.get(key);
-				state[key] = copyRosterData(local ? publicData(local) : delta.data);
-			}
-			if (state[key] && delta.fields) mergeFields(state[key], delta.fields, name => !transientFields.has(name));
-		}
-		replaceWithState(topic, reader.token, state, subscriberCtx.activePlatform);
 	}
 
 	// Cross-instance subscriber: receives peers' join/leave/update events on the
@@ -2523,10 +2527,12 @@ export function createPresence(client, options = {}) {
 			}
 			entry.fieldsBytes = totalBytes;
 
-			// Local fan-out: buffer the update diff (durable + transient together)
-			// for this instance's subscribers. Coalesces with same-tick ops per
-			// the bufferUpdate collapse rules.
-			bufferUpdate(topic, key, changed, platform);
+			// Normally the local diff is queued immediately. During recovery
+			// let Redis reject writes from erased tabs before they can affect
+			// a replacement. A committed write may outlive its reply window.
+			const waitForWrite = changedDurable && restoring.has(topic);
+			if (waitForWrite) markChanged(topic, key, changedDurable);
+			else bufferUpdate(topic, key, changed, platform);
 
 			// Persist durable fields to the per-topic hash value so a cross-instance
 			// state read (HGETALL) reconstructs them. Best-effort under the breaker:
@@ -2549,13 +2555,23 @@ export function createPresence(client, options = {}) {
 								key, encoded, ts, presenceTtlMs, preserveLease, ...(clock ? [clock.incarnation] : [])
 							);
 							admittedBreaker(b, release)?.success();
-							if (result === -1) return;
+							if (result === -1) {
+								// Missing rows can also mean eviction. Only an erasure
+								// receipt authorizes retiring the old local tabs.
+								if (waitForWrite) await checkMissedErasure(topic, key, entry);
+								return;
+							}
 							if (clock && result > 0) {
 								revision = result;
 								const current = localData.get(topic)?.get(key);
 								if (current?.relayClock !== clock) return;
 								for (const name of Object.keys(changedDurable)) {
-									if (acceptsDurable(clock, name, revision) && !deepEqual(current.fields[name], changedDurable[name])) {
+									if (!acceptsDurable(clock, name, revision)) {
+										if (waitForWrite) {
+											delete changedDurable[name];
+											delete changed[name];
+										}
+									} else if (!deepEqual(current.fields[name], changedDurable[name])) {
 										current.fields[name] = changedDurable[name];
 										current.fieldsBytes = undefined;
 									}
@@ -2573,6 +2589,10 @@ export function createPresence(client, options = {}) {
 			// buffers it as an `updates` diff entry and, if it also presents the
 			// user, merges the durable value into its own field view.
 			if (wsTopics.get(ws)?.get(topic) !== connEntry) return;
+			if (waitForWrite) {
+				if (!Object.keys(changed).length) return;
+				bufferUpdate(topic, key, changed, platform);
+			}
 			const payload = { key, durable: changedDurable || EMPTY_FIELDS, transient: changedTransient || EMPTY_FIELDS };
 			if (clock) payload.incarnation = clock.incarnation;
 			if (entry.joined !== undefined) payload.joined = entry.joined;

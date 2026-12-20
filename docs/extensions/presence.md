@@ -337,9 +337,11 @@ callback, and the synchronous accessor.
 
 When Redis restores the subscription, the worker reads one roster for each topic with local members or observers. Up to eight topics recover at once. The worker publishes a local `state` on `__presence:<topic>` using the same field rules as `sync()`. A room held open only for a reconnect grace period needs no snapshot.
 
-Clients keep receiving live changes while Redis answers. The worker folds joins, departures, erasures and durable field changes received during the read into the snapshot. A field update alone cannot bring back an absent member. The snapshot replaces that topic's queued diffs, including changes waiting for `topicThrottle` before the interruption. Pending transient updates received during the read still go out as a diff for members who remain present. Transient updates never enter the snapshot.
+Clients keep receiving live changes while Redis answers. A join, departure, erasure or durable field change during the read marks that member for a fresh read. The worker uses `HMGET` on the same topic hash to check just those members. Allow that command alongside `HGETALL` in Redis ACLs. The snapshot uses the stored identities and allowed fields, so a delayed join cannot restore an erased member and an old update cannot overwrite a newer value.
 
-The worker keeps up to 4096 changes per read, counting member keys, changed field names per member and erasure exclusions. Repeated writes to the same field take one slot. If the limit is reached and another slot is needed, the worker discards the result and reads once more. A second overflow skips the snapshot. A failed read or publication leaves queued diffs available for the usual flush. A further interruption invalidates the unfinished read.
+The snapshot replaces queued diffs for that topic, including changes waiting for `topicThrottle` before the interruption. Pending transient updates received during recovery still go out as a diff for members who remain present, including across a retry. Transient updates never enter the snapshot.
+
+Each read tracks up to 4096 member keys and changed field names combined. Repeated writes to the same field take one slot. If members change during a recheck, the worker checks them again, up to three rechecks per roster. On overflow or continued changes after the third check it starts one fresh roster read. If that attempt also exceeds either bound, the worker skips the snapshot. A skipped snapshot, failed read or failed publication leaves queued diffs available for the usual flush. A further interruption invalidates the unfinished read.
 
 ### Keyspace cleanup mode
 

@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createRedisClient } from '../src/redis/index.js';
 import { createPresence } from '../src/redis/presence.js';
+import { subscriberGap } from '../test/integration/helpers/subscriber-gap.js';
 import { mockPlatform } from '../test/helpers/mock-platform.js';
 import { mockWs } from '../test/helpers/mock-ws.js';
 
@@ -70,4 +71,74 @@ try {
 	for (let i = 0; i < rounds + 3; i++) for (const run of runs.reverse()) await run.round(i < 3);
 } finally {
 	for (const run of runs) await run.finish();
+}
+
+// Cut the real subscriber connection. Time from HGETALL dispatch through
+// local publication, omitting the driver's reconnect delay. In the busy
+// case eight updates commit after the read but before its reply is used.
+async function recovery([name, create]) {
+	const client = createRedisClient({ url, keyPrefix: randomUUID() + ':', autoShutdown: false });
+	const gap = subscriberGap(client);
+	const tracker = create(client, { binary: false, topicThrottle: 60000, heartbeat: 60000 });
+	const platform = mockPlatform();
+	const members = Array.from({ length: 256 }, (_, i) => mockWs({ id: 'm' + i }));
+	await Promise.all(members.map(ws => tracker.join(ws, 'room', platform)));
+	tracker.flushDiffs();
+	platform.reset();
+	const read = client.redis.hgetall.bind(client.redis);
+	const publish = platform.publish;
+	let start, updates, value, delivered;
+	client.redis.hgetall = async key => {
+		start = performance.now();
+		const result = await read(key);
+		if (updates) await Promise.all(members.slice(0, updates).map(ws => tracker.update(ws, 'room', { value }, platform)));
+		return result;
+	};
+	platform.publish = (topic, event, data, options) => {
+		const result = publish(topic, event, data, options);
+		if (event === 'state') delivered.resolve({ elapsed: performance.now() - start, data });
+		return result;
+	};
+	return {
+		async round(n, i) {
+			updates = n;
+			value = i;
+			delivered = Promise.withResolvers();
+			await gap.reconnect();
+			const { elapsed, data } = await delivered.promise;
+			assert.equal(Object.keys(data).length, members.length);
+			const fresh = members.slice(0, n).every((_, k) => data['m' + k].value === i);
+			if (name === 'current') assert(fresh);
+			tracker.flushDiffs();
+			platform.reset();
+			return { elapsed, fresh };
+		},
+		async finish() {
+			await tracker.clear();
+			tracker.destroy();
+			await client.quit();
+		}
+	};
+}
+
+const readers = await Promise.all(variants.map(recovery));
+try {
+	for (const n of [0, 8]) {
+		const samples = readers.map(() => []);
+		for (let i = 0; i < rounds + 3; i++) {
+			for (let j = 0; j < readers.length; j++) {
+				const k = i % 2 ? j : readers.length - 1 - j;
+				const sample = await readers[k].round(n, i);
+				if (i >= 3) samples[k].push(sample);
+			}
+		}
+		for (const [k, results] of samples.entries()) {
+			const ms = results.map(r => r.elapsed).sort((a, b) => a - b);
+			console.log(variants[k][0], '256 members,', n, 'updates, ms (min, median, max):',
+				...[ms[0], ms[Math.floor(ms.length / 2)], ms.at(-1)].map(t => t.toFixed(2)),
+				'fresh snapshots:', results.filter(r => r.fresh).length, '/', rounds);
+		}
+	}
+} finally {
+	for (const reader of readers) await reader.finish();
 }
