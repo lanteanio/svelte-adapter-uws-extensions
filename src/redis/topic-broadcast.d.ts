@@ -78,7 +78,7 @@ export interface TopicBroadcast {
 	 * instance's own subscribers first, then every other live instance's.
 	 * Resolves once every live instance answers. At `timeoutMs`, peer collection
 	 * ends after one turn to read buffered replies. Local socket timers may
-	 * settle later by the time spent starting them synchronously. The total
+	 * settle later, including when dispatch starts asynchronously. The total
 	 * timer budget is at most twice `timeoutMs`, plus a final event-loop turn.
 	 * When presence reads fail, the coordinator
 	 * falls back to peers known within `presenceTtlMs`, or waits out one full

@@ -57,7 +57,7 @@ describe('redis topic-broadcast coordinator', () => {
 		expect(out.length).toBe(3);
 	});
 
-	it.each(['local', 'remote'])('retains the %s subscriber results when one socket never replies', async where => {
+	it.each(['local', 'remote', 'delayed local'])('retains the %s subscriber results when one socket never replies', async where => {
 		const server = await createTestServer();
 		const sockets = [];
 		try {
@@ -76,8 +76,11 @@ describe('redis topic-broadcast coordinator', () => {
 				});
 			}
 			const origin = make();
-			const host = where === 'local' ? origin : make();
-			host.onRequest((...args) => server.platform.requestTopic(...args));
+			const host = where === 'remote' ? make() : origin;
+			host.onRequest(async (...args) => {
+				if (where === 'delayed local') await new Promise(resolve => setTimeout(resolve, 30));
+				return server.platform.requestTopic(...args);
+			});
 			await flush();
 			const replies = await origin.broadcast('room', 'ping', null, { timeoutMs: 300 });
 			expect(replies).toHaveLength(2);
@@ -177,6 +180,64 @@ describe('redis topic-broadcast coordinator', () => {
 			const elapsed = origin.broadcast('room', 'ping', null, { timeoutMs }).then(() => performance.now() - start);
 			await vi.advanceTimersByTimeAsync(limit + 1);
 			expect(await elapsed).toBe(limit);
+		});
+
+		it('allows a rounded socket timer to finish after a fractional deadline', async () => {
+			const origin = make();
+			origin.onRequest((_topic, _event, _data, { timeoutMs }) => {
+				expect(timeoutMs).toBe(31);
+				const early = Promise.resolve('ready');
+				const last = new Promise(resolve => setTimeout(() => resolve('timeout'), timeoutMs + 2));
+				return Promise.all([early, last]);
+			});
+			const result = origin.broadcast('room', 'ping', null, { timeoutMs: 31.99 });
+			await vi.advanceTimersByTimeAsync(65);
+			expect(await result).toEqual(['ready', 'timeout']);
+		});
+
+		it('bounds an unresponsive local handler that used the socket timeout', async () => {
+			const origin = make();
+			origin.onRequest((_topic, _event, _data, { timeoutMs }) => new Promise(resolve => setTimeout(() => resolve(['late']), timeoutMs * 3)));
+			const start = performance.now();
+			const result = origin.broadcast('room', 'ping', null, { timeoutMs: 100 }).then(r => [r, performance.now() - start]);
+			await vi.advanceTimersByTimeAsync(301);
+			const [replies, elapsed] = await result;
+			expect(replies).toEqual([]);
+			expect(elapsed).toBeLessThanOrEqual(201);
+		});
+
+		it('does not reintroduce a departed peer while settling a previous local request', async () => {
+			const origin = make(), old = make(), current = make();
+			old.onRequest(serve(['old']));
+			current.onRequest(serve(['current']));
+			origin.onRequest((_topic, event, _data, { timeoutMs }) => {
+				if (event !== 'first') return Promise.resolve([]);
+				vi.advanceTimersByTime(75);
+				return new Promise(resolve => setTimeout(() => resolve(['first']), timeoutMs));
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			const run = client.redis.eval.bind(client.redis);
+			let fail = true;
+			client.redis.eval = async (script, ...args) => {
+				if (fail && String(script).includes('ZRANGEBYSCORE')) throw new Error('NOPERM');
+				return run(script, ...args);
+			};
+			const began = performance.now();
+			const first = origin.broadcast('room', 'first', null, { timeoutMs: 200 });
+			await vi.advanceTimersByTimeAsync(0);
+			await vi.advanceTimersByTimeAsync(205 - (performance.now() - began));
+			expect(performance.now() - began).toBe(205);
+			await old.destroy();
+			fail = false;
+			const second = origin.broadcast('room', 'second', null, { timeoutMs: 500 });
+			await vi.advanceTimersByTimeAsync(80);
+			expect(await second).toEqual(['current']);
+			expect(await first).toContain('old');
+			fail = true;
+			const start = performance.now();
+			const third = origin.broadcast('room', 'last', null, { timeoutMs: 500 }).then(() => performance.now() - start);
+			await vi.advanceTimersByTimeAsync(501);
+			expect(await third).toBeLessThan(50);
 		});
 
 		it('keeps peer replies when the local handler misses the deadline', async () => {
