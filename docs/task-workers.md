@@ -12,8 +12,10 @@ remain the pool configuration options.
 An inline `run()` that cannot reserve capacity throws `RangeError` before its
 row is inserted. Use `enqueue()` for bursts that should wait durably in Postgres.
 Dispatch and recovery reserve idle or spawnable threads before claiming worker
-rows; saturated pools leave rows eligible for another compatible worker. Inline
-handlers keep their remaining sweep budget when a worker pool has little capacity available.
+rows. Saturated pools leave rows eligible for another compatible worker.
+When both sweeps need the same thread, a sweep can retry the blocked worker
+names once within its remaining batch budget. Inline handlers and workers
+with spare threads can still run while the other sweep queries PostgreSQL.
 Reservations span retries and are released on success, failure and SQL errors.
 
 A foreground job waiting for a thread for 30 seconds rejects with `TimeoutError`.

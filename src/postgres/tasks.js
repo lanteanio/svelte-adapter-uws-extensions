@@ -728,7 +728,7 @@ export function createTaskRunner(client, options = {}) {
 		}
 	}
 
-	async function runRegisteredTask(name, input, idempotencyKey, taskId, startingAttempt, startingFence, requestId, traceContext, tracePlatform, awaitCanonical = false, initialEncodedInput, workerPermit, claim, stamp = UNSTAMPED, retryScope, startingFenceSeq) {
+	async function runRegisteredTask(name, input, idempotencyKey, taskId, startingAttempt, startingFence, requestId, traceContext, tracePlatform, awaitCanonical = false, initialEncodedInput, workerPermit, claim, stamp = UNSTAMPED, receipt, startingFenceSeq) {
 		try {
 			const reg = handlers.get(name);
 			if (!reg) throw new UnknownTaskError(name);
@@ -763,7 +763,7 @@ export function createTaskRunner(client, options = {}) {
 									requestId,
 									stamp,
 									traceContext,
-									retryScope
+									receipt?.scope
 								);
 							});
 							if (priorRun) return;
@@ -793,7 +793,11 @@ export function createTaskRunner(client, options = {}) {
 				// claim CTE; no Postgres row mutation needed (the dispatch/recovery sweep
 				// already fired the state-change event).
 
-				if (priorRun) return priorRun.result;
+				if (priorRun) {
+					if (priorRun.status === 'running') throw new TaskInFlightError(idempotencyKey);
+					receipt.taskId = priorRun.id;
+					return priorRun.result;
+				}
 				if (rearmLost) {
 					// The fence was taken over before this retry could rearm; the
 					// successor owns the row. Report its canonical outcome instead of
@@ -1007,6 +1011,7 @@ export function createTaskRunner(client, options = {}) {
 		} finally {
 			workerPermit?.release();
 			if (claim) settleWork(claim);
+			if (workerPermit && claim) resumeWorkers(claim.status === 'pending' ? 'recovery' : 'dispatch');
 		}
 	}
 
@@ -1023,7 +1028,18 @@ export function createTaskRunner(client, options = {}) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_SWEEP, { error: err, attributes: { sweep } });
 	}
 
-	async function claimWithCapacity(method, limit, admission) {
+	// A sweep can reserve the last thread before learning that its query is
+	// empty. Keep one missed turn per sweep, for the blocked workers only.
+	// Inline handlers and spare threads continue to run independently.
+	const waiting = new Map();
+	function resumeWorkers(sweep) {
+		const turn = waiting.get(sweep);
+		if (!turn || !turn.names.some(name => handlers.get(name).pool.threadCapacity(maxPayloadBytes))) return;
+		waiting.delete(sweep);
+		turn.tick(turn);
+	}
+
+	async function claimWithCapacity(method, limit, admission, only, missed) {
 		const current = () => !destroyed && (!b || admittedBreaker(b, admission) !== undefined);
 		if (!current()) return;
 		const dispatch = method === 'claimPending';
@@ -1032,6 +1048,7 @@ export function createTaskRunner(client, options = {}) {
 			const started = monotonicNow();
 			const status = dispatch ? 'pending' : 'running';
 			const rows = await sql[method](count, eligible, destroyController.signal);
+			missed.remaining -= rows.length;
 			if (!destroyed) admittedBreaker(b, admission)?.success();
 			if (onStateChange) for (const row of rows) fireClaimChange(row, status, 'running');
 			for (let i = 0; i < rows.length; i++) {
@@ -1061,11 +1078,27 @@ export function createTaskRunner(client, options = {}) {
 		const pools = new Map();
 		let batchLimit = limit;
 		for (const [name, reg] of handlers) {
+			if (only && !only.has(name)) continue;
 			if (!reg.pool) { names.push(name); inlineNames.push(name); continue; }
 			const available = reg.pool.threadCapacity(maxPayloadBytes);
-			if (available === 0) continue;
+			if (available === 0) {
+				if (reg.reserving) reg.nextClaim = method;
+				if (!only) missed.names.push(name);
+				continue;
+			}
+			// A full inline batch or an earlier free pool can consume the retry.
+			// Give the skipped sweep first choice of this thread once.
+			const next = reg.nextClaim;
+			reg.nextClaim = null;
+			if (next && next !== method) {
+				if (!only) {
+					missed.names.push(name);
+					missed.yielded = true;
+				}
+				continue;
+			}
 			names.push(name);
-			pools.set(name, reg.pool);
+			pools.set(name, reg);
 			batchLimit = Math.min(batchLimit, available);
 		}
 		if (names.length === 0) return;
@@ -1074,14 +1107,19 @@ export function createTaskRunner(client, options = {}) {
 			// Reserve before SQL awaits: dispatch, recovery and inline callers
 			// share input permits. Sweeps also retain an immediately usable thread
 			// through the claim and retries instead of entering the timed queue.
-			for (const [name, pool] of pools) {
+			for (const [name, reg] of pools) {
 				const permits = [];
 				reserved.set(name, permits);
-				for (let i = 0; i < batchLimit; i++) permits.push(pool.reserveThread(maxPayloadBytes));
+				reg.reserving = method;
+				for (let i = 0; i < batchLimit; i++) permits.push(reg.pool.reserveThread(maxPayloadBytes));
 			}
 			await claimRows(batchLimit, names);
 		} finally {
-			for (const permits of reserved.values()) for (const permit of permits) permit.release();
+			for (const [name, permits] of reserved) {
+				const reg = pools.get(name);
+				if (reg.reserving === method) reg.reserving = null;
+				for (const permit of permits) permit.release();
+			}
 		}
 		// A nearly full worker pool must not shrink the inline handlers' sweep.
 		// Fill its remaining budget after the mixed FIFO claim has been started.
@@ -1092,29 +1130,37 @@ export function createTaskRunner(client, options = {}) {
 	}
 	function claimSweep(sweep, method, limit) {
 		let running = false;
-		return async () => {
+		const tick = async (retry) => {
 			try {
 				await withTraceContext(defaultTracePlatform, null, async () => {
 					if (running || destroyed || handlers.size === 0 || (b && !b.isHealthy)) return;
 					running = true;
+					waiting.delete(sweep);
 					trackWork(sweep);
 					let admission;
 					try {
 						admission = guardBreaker(b);
 						await sql.ensureTable();
-						await claimWithCapacity(method, limit, admission);
+						const missed = { tick, names: [], remaining: retry?.remaining ?? limit };
+						await claimWithCapacity(method, missed.remaining, admission, retry && new Set(retry.names), missed);
+						if (!destroyed && missed.names.length && missed.remaining > 0) waiting.set(sweep, missed);
 					} catch (error) {
 						if (admission) pgFailure(b, error, admission);
 						reportSweepFailure(sweep, error);
 					} finally {
 						running = false;
 						settleWork(sweep);
+						resumeWorkers(sweep === 'dispatch' ? 'recovery' : 'dispatch');
+						// Let the preferred timer run first. Its own finally returns any
+						// thread it didn't need, even if it filled its batch inline.
+						if (!waiting.get(sweep)?.yielded) resumeWorkers(sweep);
 					}
 				});
 			} catch (error) {
 				reportSweepFailure(sweep, error);
 			}
 		};
+		return () => tick();
 	}
 
 	// Cleanup passes are single-flight. Keep their admission through checkout,
@@ -1132,7 +1178,8 @@ export function createTaskRunner(client, options = {}) {
 				const count = await sql.deleteOldTerminal(budget, limit);
 				if (count < limit) break;
 			}
-			// Expired enqueue receipts only; a live receipt outlives its task row.
+			// An enqueue receipt can outlive its task. A running task can
+			// outlive its receipt deadline.
 			while (budget.available) {
 				const limit = budget.limit;
 				const count = await sql.deleteExpiredReceipts(budget, limit);
@@ -1169,6 +1216,7 @@ export function createTaskRunner(client, options = {}) {
 
 	function destroy() {
 		destroyed = true;
+		waiting.clear();
 		offShutdown();
 		holdClose();
 		if (!destroyController.signal.aborted) {
@@ -1266,7 +1314,7 @@ export function createTaskRunner(client, options = {}) {
 				executor = (ctx) => handler(ctx);
 			}
 
-			handlers.set(name, { executor, retry, pool, labels: taskLabelCache ? taskLabelCache(mapTask(name)) : null });
+			handlers.set(name, { executor, retry, pool, reserving: null, nextClaim: null, labels: taskLabelCache ? taskLabelCache(mapTask(name)) : null });
 		},
 
 		async run(name, runOptions = {}) {
@@ -1313,15 +1361,20 @@ export function createTaskRunner(client, options = {}) {
 					: await idempotency.acquire(cacheKey);
 				if (slot.acquired) {
 					let result;
-					const taskId = randomUuid();
-					// Scope fallback receipts to the stamped owner, independently of
+					// Scope run receipts to the stamped owner, independently of
 					// enqueueOnce's JSON triples. Bound the indexed key for long ids.
-					const retryScope = createHash('sha256')
+					const scope = createHash('sha256')
 						.update(JSON.stringify([name, idempotencyKey, stamp.version, stamp.tenantId, stamp.userId]))
 						.digest('hex');
+					const receipt = { scope, taskId: randomUuid() };
 					try {
-						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, taskId, retryScope);
+						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, receipt);
 					} catch (err) {
+						// A lost commit reply is not a confirmed failure. Only
+						// release a pointer whose task is durably failed.
+						if (!(err instanceof TaskInFlightError)) {
+							try { await withBreaker(b, () => sql.clearRun(scope, receipt.taskId, true)); } catch { /* best-effort */ }
+						}
 						try {
 							await slot.abort();
 						} catch {
@@ -1338,10 +1391,16 @@ export function createTaskRunner(client, options = {}) {
 						// committed work. Keep a database fallback across slot expiry.
 						let recorded = false;
 						try {
-							const write = await withBreaker(b, () => sql.rememberRun(retryScope, taskId, stamp));
-							recorded = write.rowCount > 0;
+							const current = await withBreaker(b, () => sql.readReceipt(scope));
+							recorded = current?.id === receipt.taskId;
 						} catch { /* The durable result remains the caller's answer. */ }
 						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_RESULT_CACHE, { attributes: { recorded } });
+						return result;
+					}
+					// The cache now controls expiry and explicit invalidation.
+					try { await withBreaker(b, () => sql.clearRun(scope, receipt.taskId, false)); }
+					catch {
+						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_RESULT_CACHE, { attributes: { operation: 'release' } });
 					}
 					return result;
 				}
@@ -1568,7 +1627,7 @@ export function createTaskRunner(client, options = {}) {
 		},
 
 		/**
-		 * Right-to-erasure (`live.forget`): delete every task row and enqueue
+		 * Right-to-erasure (`live.forget`): delete every task row and
 		 * receipt stamped with this user's id (requires a `forgetUserId` or
 		 * `forgetIdentity` extractor; a no-op otherwise).
 		 *
@@ -1590,7 +1649,7 @@ export function createTaskRunner(client, options = {}) {
 		 *
 		 * @param {string | null} tenantId - The exact scope with forgetIdentity; ignored with forgetUserId.
 		 * @param {string} userId
-		 * @returns {Promise<number>} task rows and enqueue receipts removed
+		 * @returns {Promise<number>} task rows and receipts removed
 		 */
 		async purgeUser(tenantId, userId) {
 			if ((!forgetUserId && !qualified) || typeof userId !== 'string' || userId.length === 0) return 0;
@@ -1632,7 +1691,7 @@ export function createTaskRunner(client, options = {}) {
 		destroy
 	};
 
-	function runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, taskId = randomUuid(), retryScope) {
+	function runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, receipt) {
 		// Foreground caller: must report the CANONICAL outcome (and the idempotency
 		// store caches whatever this returns), so poll the durable row on a lost
 		// fence rather than surfacing the stale local attempt.
@@ -1642,7 +1701,7 @@ export function createTaskRunner(client, options = {}) {
 			// Worker queues retain the bounded JSON snapshot that was persisted,
 			// not a caller-owned object that may grow or change while waiting.
 			const workerInput = pool ? JSON.parse(encodedInput) : input;
-			return runRegisteredTask(name, workerInput, idempotencyKey, taskId, 1, null, requestId, traceContext, tracePlatform, true, encodedInput, permit, undefined, stamp, retryScope, 1);
+			return runRegisteredTask(name, workerInput, idempotencyKey, receipt?.taskId ?? randomUuid(), 1, null, requestId, traceContext, tracePlatform, true, encodedInput, permit, undefined, stamp, receipt, 1);
 		} catch (error) { permit?.release(); throw error; }
 	}
 }

@@ -377,11 +377,11 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 	direct({
 		id: EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_RESULT_CACHE,
 		event: 'postgres.tasks.result-cache.failed', component: 'runtime.postgres.tasks', severity: 'warn',
-		problemPrefix: 'The task committed but its result cache write failed.',
-		cause: 'The result exceeded the cache limit, the lease expired or the cache was unavailable.',
-		consequence: 'The caller receives the committed result. Without a retained receipt, a later retry can run the task again.',
-		automaticRecovery: 'The runner attempts to record a pointer to the committed row until its retention period ends.',
-		nextAction: 'Check the cache result limit, acquire lease and backend health. Keep external effects idempotent.',
+		problemPrefix: 'The task committed but result caching did not finish.',
+		cause: 'The cache rejected the result or the runner could not release the retry receipt after caching it.',
+		consequence: 'The caller receives the committed result. If operation is release, retries may still return that result after cache invalidation.',
+		automaticRecovery: 'A retained receipt points to the committed task until rowTtl expires or the row is erased.',
+		nextAction: 'Check the cache size limit, lease duration and database permissions for receipt cleanup. Keep external effects idempotent.',
 		sources: ['src/postgres/tasks.js'], anchor: 'extensions-err-postgres-tasks-result-cache'
 	}),
 	direct({

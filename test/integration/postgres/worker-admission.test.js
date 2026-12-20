@@ -2,15 +2,54 @@ import { expect, it, vi } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
+import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 
-it('leaves default-sized durable rows pending beyond the local queue deadline until a thread returns', async () => {
+async function withWorker(options, run) {
 	const client = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
 	const ticks = new Map();
 	setRuntimeEnv({ timers: { setInterval: (fn, ms) => { ticks.set(ms, fn); return { unref() {} }; }, clearInterval: () => {} } });
 	const table = 'svti_tasks_worker_admission';
-	const runner = createTaskRunner(client, { table, dispatchInterval: 1000, recoveryInterval: 0, heartbeatInterval: 0, cleanupInterval: 0 });
+	const runner = createTaskRunner(client, { table, dispatchInterval: 1000, recoveryInterval: 0, heartbeatInterval: 0, cleanupInterval: 0, ...options });
 	runner.register('work', null, { worker: { path: new URL('../../helpers/workers/count-runs.js', import.meta.url), pool: { idleTimeout: 0 } } });
 	try {
+		await run(runner, ticks, client, table);
+	} finally {
+		runner.destroy();
+		resetRuntimeEnv();
+		try {
+			await client.query(`DROP TABLE IF EXISTS ${table}, ${table}_pending, ${table}_receipts, ${table}_sampler`);
+			await client.query(`DROP FUNCTION IF EXISTS ${table}_pending_sync(), ${table}_pending_release()`);
+			await forgetFixtureMigrations(client, [table]);
+		} finally { await client.end(); }
+	}
+}
+
+it('dispatches a waiting worker when overlapping recovery finds no rows', async () => {
+	await withWorker({ recoveryInterval: 2000 }, async (runner, ticks) => {
+		const pending = await runner.enqueue('work', { input: { value: 'ready' } });
+		await Promise.all([ticks.get(2000)(), ticks.get(1000)()]);
+		expect(await runner.await(pending, { pollInterval: 20, timeout: 5000 })).toEqual({ count: 1, value: 'ready' });
+	});
+});
+
+it('recovers a worker on consecutive sweeps even when inline work fills dispatch', async () => {
+	await withWorker({ recoveryInterval: 2000, dispatchBatchSize: 1, recoveryBatchSize: 1 }, async (runner, ticks, client, table) => {
+		runner.register('inline', async ({ input }) => input);
+		for (let i = 1; i <= 2; i++) {
+			const expired = await runner.enqueue('work', { input: { value: i } });
+			await client.query(`UPDATE ${table} SET status = 'running', attempts = 1,
+				fence_expires_at = now() - interval '1 minute' WHERE svti_tasks_id = $1`, [expired]);
+			const local = await runner.enqueue('inline', { input: i });
+			await Promise.all([ticks.get(2000)(), ticks.get(1000)()]);
+			const poll = { pollInterval: 20, timeout: 5000 };
+			expect(await runner.await(local, poll)).toBe(i);
+			expect(await runner.await(expired, poll)).toEqual({ count: i, value: i });
+		}
+	});
+});
+
+it('leaves default-sized durable rows pending beyond the local queue deadline until a thread returns', async () => {
+	await withWorker({}, async (runner, ticks, client, table) => {
 		const first = await runner.enqueue('work', { input: { value: 'first', delay: 31000 } });
 		// Admit the long job before any other row is eligible. A server clock
 		// step can give later enqueues earlier created_at timestamps.
@@ -31,5 +70,5 @@ it('leaves default-sized durable rows pending beyond the local queue deadline un
 		expect(results.map(result => result.count).sort()).toEqual([2, 3]);
 		const completed = await runner.list({ status: 'committed' });
 		for (const id of [first, second, third]) expect(completed.find(row => row.id === id)).toMatchObject({ attempts: 1 });
-	} finally { runner.destroy(); resetRuntimeEnv(); await client.query(`DROP TABLE IF EXISTS ${table}`); await client.end(); }
+	});
 }, 60000);

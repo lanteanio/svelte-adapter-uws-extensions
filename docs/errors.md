@@ -42,7 +42,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER](#extensions-err-postgres-migrations-transaction-pooler) | `postgres.migrations.transaction-pooler` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.migrations event=postgres.migrations.transaction-pooler severity=warn] Postgres migrations are running over a connection that appears to use transaction pooling; session advisory locks and session timeouts are unsafe through a transaction pooler.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT](#extensions-err-postgres-notify-payload-near-limit) | `postgres.notify.payload-near-limit` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.payload-near-limit severity=warn] A Postgres NOTIFY payload is approaching the 8000-byte transport limit.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-PARSE](#extensions-err-postgres-notify-parse) | `postgres.notify.parse.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.parse.failed severity=warn] The application-owned Postgres NOTIFY parser, or the publish of its result, threw.` |
-| [EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE](#extensions-err-postgres-tasks-result-cache) | `postgres.tasks.result-cache.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.result-cache.failed severity=warn] The task committed but its result cache write failed.` |
+| [EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE](#extensions-err-postgres-tasks-result-cache) | `postgres.tasks.result-cache.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.result-cache.failed severity=warn] The task committed but result caching did not finish.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER](#extensions-err-postgres-tasks-state-listener) | `postgres.tasks.state-listener.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.state-listener.failed severity=warn] The task state-change listener failed; task execution continues.` |
 | [EXTENSIONS-ERR-FORGET-JOB-EVICTED](#extensions-err-forget-job-evicted) | `forget.job-evicted` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.forget-jobs event=forget.job-evicted severity=error] The erasure job store dropped an exhausted job to record a new erasure.` |
 | [EXTENSIONS-ERR-FORGET-JOB-MAINTENANCE](#extensions-err-forget-job-maintenance) | `forget.job-maintenance-failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.forget-jobs event=forget.job-maintenance-failed severity=error] Erasure job metadata maintenance failed.` |
@@ -391,11 +391,11 @@ The adapter ships its own reference for its runtime at
 ## `EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE`
 
 - **Code/event:** `postgres.tasks.result-cache.failed`
-- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.result-cache.failed severity=warn] The task committed but its result cache write failed.`
-- **Cause:** The result exceeded the cache limit, the lease expired or the cache was unavailable.
-- **Consequence:** The caller receives the committed result. Without a retained receipt, a later retry can run the task again.
-- **Automatic recovery:** The runner attempts to record a pointer to the committed row until its retention period ends.
-- **Next action:** Check the cache result limit, acquire lease and backend health. Keep external effects idempotent.
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.result-cache.failed severity=warn] The task committed but result caching did not finish.`
+- **Cause:** The cache rejected the result or the runner could not release the retry receipt after caching it.
+- **Consequence:** The caller receives the committed result. If operation is release, retries may still return that result after cache invalidation.
+- **Automatic recovery:** A retained receipt points to the committed task until rowTtl expires or the row is erased.
+- **Next action:** Check the cache size limit, lease duration and database permissions for receipt cleanup. Keep external effects idempotent.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-tasks-result-cache`
 - **Runtime sources:** [src/postgres/tasks.js](../src/postgres/tasks.js)
 

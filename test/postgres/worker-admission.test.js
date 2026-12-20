@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createMetrics } from '../../src/prometheus/index.js';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { createTaskRunner } from '../../src/postgres/tasks.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
@@ -100,6 +101,83 @@ function runnerSetup(options = {}) {
 	owned.push(runner);
 	return { runner, client, metrics, ticks };
 }
+
+it.each(['dispatch', 'recovery'])('gives %s the idle worker after an overlapping empty claim', async mode => {
+	const { runner, client, ticks } = runnerSetup();
+	const id = await runner.enqueue('work', { input: 42 });
+	const row = client._getTaskRows().get(id);
+	const recovery = mode === 'recovery';
+	if (recovery) Object.assign(row, { status: 'running', attempts: 1, fence_expires_at: Date.now() - 1000 });
+	const first = ticks.get(recovery ? 1000 : 2000);
+	const second = ticks.get(recovery ? 2000 : 1000);
+	// Both timers fire in the same turn. The first reserves the only thread
+	// before finding out that the row belongs to the other sweep.
+	await Promise.all([first(), second(), second()]);
+	await vi.waitFor(() => expect(Worker.instances[0]?.dispatched).toHaveLength(1));
+	expect(row.attempts).toBe(recovery ? 2 : 1);
+	finish(Worker.instances[0]);
+	await vi.waitFor(() => expect(row.status).toBe('committed'));
+});
+
+it.each([1, 2])('dispatches inline work during recovery without exceeding a batch of %i', async dispatchBatchSize => {
+	const { runner, client, ticks } = runnerSetup({ dispatchBatchSize });
+	runner.register('inline', async () => 'done');
+	const pending = await runner.enqueue('work', { input: 1 });
+	const local = await runner.enqueue('inline');
+	const started = Promise.withResolvers(), held = Promise.withResolvers();
+	vi.spyOn(client, 'query').mockImplementationOnce(() => { started.resolve(); return held.promise; });
+	const recovery = ticks.get(2000)();
+	await started.promise;
+	try {
+		await ticks.get(1000)();
+		await vi.waitFor(() => expect(client._getTaskRows().get(local).status).toBe('committed'));
+		expect(client._getTaskRows().get(pending).status).toBe('pending');
+	} finally { held.resolve({ rows: [] }); await recovery; }
+	await flush();
+	if (dispatchBatchSize === 1) {
+		expect(client._getTaskRows().get(pending).status).toBe('pending');
+		await runner.enqueue('inline');
+		await Promise.all([ticks.get(2000)(), ticks.get(1000)()]);
+	}
+	await vi.waitFor(() => expect(Worker.instances[0]?.dispatched).toHaveLength(1));
+	finish(Worker.instances[0]);
+	await vi.waitFor(() => expect(client._getTaskRows().get(pending).status).toBe('committed'));
+});
+
+it('returns a skipped thread to recovery when dispatch fills its batch with inline rows', async () => {
+	const { runner, client, ticks } = runnerSetup({ dispatchBatchSize: 1, recoveryBatchSize: 1 });
+	runner.register('inline', async () => 'done');
+	for (let i = 1; i <= 2; i++) {
+		const expired = client._getTaskRows().get(await runner.enqueue('work', { input: i }));
+		Object.assign(expired, { status: 'running', attempts: 1, fence_expires_at: Date.now() - 1000 });
+		const local = await runner.enqueue('inline');
+		await Promise.all([ticks.get(2000)(), ticks.get(1000)()]);
+		await flush();
+		expect(client._getTaskRows().get(local).status).toBe('committed');
+		expect(Worker.instances[0]?.dispatched).toHaveLength(i);
+		finish(Worker.instances[0]);
+		await vi.waitFor(() => expect(expired.status).toBe('committed'));
+	}
+});
+
+it.each(['shutdown', 'open breaker'])('drops the waiting sweep after %s', async reason => {
+	const breaker = createCircuitBreaker({ failureThreshold: 1 });
+	owned.push(breaker);
+	const { runner, client, ticks } = runnerSetup({ breaker, metrics: undefined });
+	const id = await runner.enqueue('work', { input: 42 });
+	const started = Promise.withResolvers(), held = Promise.withResolvers();
+	const query = vi.spyOn(client, 'query').mockImplementationOnce(() => { started.resolve(); return held.promise; });
+	const recovery = ticks.get(2000)();
+	await started.promise;
+	await ticks.get(1000)();
+	if (reason === 'shutdown') { runner.destroy(); held.resolve({ rows: [] }); }
+	else held.reject(new Error('database unavailable'));
+	await recovery;
+	await flush();
+	expect(query).toHaveBeenCalledTimes(1);
+	expect(client._getTaskRows().get(id).status).toBe('pending');
+	if (reason === 'open breaker') expect(breaker.state).toBe('broken');
+});
 
 it('reserves before SQL so concurrent sweeps and inline callers cannot consume the same worker capacity', async () => {
 	const { runner, client, ticks } = runnerSetup({ maxPayloadBytes: 8 * 1024 * 1024 });

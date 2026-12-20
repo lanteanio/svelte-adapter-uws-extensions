@@ -28,8 +28,8 @@ function boundSanitizedText(value, maxChars) {
 }
 
 /**
- * Thrown when a task is acquired by another worker (idempotency store
- * reports the slot as pending). Caller may retry after a backoff.
+ * Thrown while the cache slot is pending or the matching task is running.
+ * The caller may retry after a backoff.
  */
 export class TaskInFlightError extends Error {
 	constructor(idempotencyKey) {

@@ -1,4 +1,6 @@
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
+import { outageProxy } from '../helpers/outage-proxy.js';
+import { captureRegistered } from '../../helpers/diagnostic-line.js';
 /**
  * Integration tests for postgres/tasks against a real Postgres 16 server.
  *
@@ -12,6 +14,8 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createTaskRunner, UnknownTaskError, TaskInFlightError } from '../../../src/postgres/tasks.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
+import { createForgetStore } from '../../../src/shared/forget-store.js';
+import { createTaskSql } from '../../../src/postgres/_tasks-sql.js';
 
 function wait(ms) {
 	return new Promise((r) => setTimeout(r, ms));
@@ -47,7 +51,7 @@ describe('postgres tasks core (integration)', () => {
 		await seed.run('noop', { input: null });
 		seed.destroy();
 
-		await client.query(`TRUNCATE ${TABLE}`);
+		await client.query(`TRUNCATE ${TABLE}, ${TABLE}_receipts`);
 	});
 
 	afterEach(() => {
@@ -389,6 +393,175 @@ describe('postgres tasks core (integration)', () => {
 			if (runnerA) { runnerA.destroy(); runnerA = undefined; }
 			if (runnerB) { runnerB.destroy(); runnerB = undefined; }
 			if (store) { store.destroy(); store = undefined; }
+		});
+
+		const quiet = { recoveryInterval: 0, dispatchInterval: 0, cleanupInterval: 0 };
+
+		it('erases a cached task and its owner without affecting the same user in another tenant', async () => {
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store, forgetIdentity: input => input });
+			let calls = 0;
+			runnerA.register('profile', async () => ++calls);
+			const run = tenantId => runnerA.run('profile', {
+				input: { tenantId, userId: 'user' }, idempotencyKey: tenantId + '-user'
+			});
+			expect(await run('alpha')).toBe(1);
+			expect(await run('beta')).toBe(2);
+			expect(await run('alpha')).toBe(1);
+			const forget = createForgetStore({ tasks: runnerA, idempotency: store });
+			expect(await forget.purgeUser('alpha', 'user')).toEqual({ tasks: 1, idempotency: 1 });
+			expect((await client.query(`SELECT tenant_id FROM ${TABLE}`)).rows).toEqual([{ tenant_id: 'beta' }]);
+			expect((await client.query('SELECT tenant_id FROM svti_idempotency')).rows).toEqual([{ tenant_id: 'beta' }]);
+			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+			expect(await run('beta')).toBe(2);
+			expect(await run('alpha')).toBe(3);
+		});
+
+		it('recovers the committed result when only the task commit reply is lost', async () => {
+			const url = new URL(process.env.INTEGRATION_POSTGRES_URL);
+			const proxy = await outageProxy({ host: url.hostname, port: Number(url.port || 5432), postgres: true });
+			url.hostname = proxy.host;
+			url.port = String(proxy.port);
+			const via = createPgClient({ connectionString: url.toString(), autoShutdown: false });
+			try {
+				runnerA = createTaskRunner(via, { ...quiet, idempotency: store });
+				runnerB = createTaskRunner(client, { ...quiet, idempotency: store });
+				const args = { idempotencyKey: 'lost-reply' };
+				let calls = 0;
+				runnerA.register('work', async () => { calls++; return 'lost-commit-marker'; });
+				runnerB.register('work', async () => { calls++; return 'duplicate'; });
+				proxy.loseRepliesTo('lost-commit-marker');
+				await expect(runnerA.run('work', args)).rejects.toThrow();
+				expect(proxy.lost).toBe(1);
+				expect((await client.query(`SELECT status, result FROM ${TABLE}`)).rows)
+					.toEqual([{ status: 'committed', result: 'lost-commit-marker' }]);
+				await expect(runnerB.run('work', args)).resolves.toBe('lost-commit-marker');
+				expect(calls).toBe(1);
+				expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+			} finally {
+				await via.end();
+				await proxy.down();
+			}
+		});
+
+		it('keeps an interrupted run reserved until another runner recovers that task', async () => {
+			const args = { idempotencyKey: 'interrupted' };
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store });
+			runnerA.register('work', async () => {
+				runnerA.destroy();
+				throw new Error('interrupted');
+			}, { retry: { maxAttempts: 2 } });
+			await expect(runnerA.run('work', args)).rejects.toMatchObject({ code: 'TASK_RUNNER_DESTROYED' });
+
+			runnerB = createTaskRunner(client, { ...quiet, recoveryInterval: 100, idempotency: store });
+			const attempts = [];
+			runnerB.register('work', async ({ attempt }) => { attempts.push(attempt); return 'recovered'; });
+			const [row] = await runnerB.list({ status: 'running' });
+			await expect(runnerB.run('work', args)).rejects.toBeInstanceOf(TaskInFlightError);
+			expect(await runnerB.takeover(row.id)).toBe(true);
+			expect(await runnerB.await(row.id, { pollInterval: 20, timeout: 5000 })).toBe('recovered');
+			expect(await runnerB.run('work', args)).toBe('recovered');
+			expect(attempts).toEqual([2]);
+			expect(await runnerB.list()).toHaveLength(1);
+			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+		});
+
+		it('keeps a running task exclusive past cache lease expiry, then replays its result', async () => {
+			const options = { ...quiet, idempotency: store, rowTtl: 30, forgetIdentity: input => input };
+			runnerA = createTaskRunner(client, options);
+			runnerB = createTaskRunner(client, options);
+			const args = { input: { userId: 'user', tenantId: 'tenant' }, idempotencyKey: 'expired-lease' };
+			const started = Promise.withResolvers();
+			const finish = Promise.withResolvers();
+			runnerA.register('slow', async () => { started.resolve(); return finish.promise; });
+			runnerB.register('slow', async () => 'duplicate');
+			const first = runnerA.run('slow', args);
+			await started.promise;
+			const sql = createTaskSql({ client, table: TABLE, fenceTtl: 30, rowTtl: 30, autoMigrate: true });
+			const budget = { remove: async (text, values) => (await client.query(text, values)).rowCount };
+			try {
+				await client.query("UPDATE svti_idempotency SET expires_at = now() - interval '1 second'");
+				// Simulate a handler outliving its initial receipt deadline.
+				await client.query(`UPDATE ${TABLE}_receipts SET created_at = created_at - 60000, dedup_expires_at = dedup_expires_at - 60000`);
+				expect(await sql.deleteExpiredReceipts(budget, 10)).toBe(0);
+				await expect(runnerB.run('slow', args)).rejects.toBeInstanceOf(TaskInFlightError);
+			} finally {
+				finish.resolve('original');
+				await first;
+			}
+			expect(await sql.deleteExpiredReceipts(budget, 10)).toBe(0);
+			await expect(runnerB.run('slow', args)).resolves.toBe('original');
+			expect((await client.query(`SELECT * FROM ${TABLE}`)).rowCount).toBe(1);
+			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+		});
+
+		it.each([
+			['DELETE', 'raise'],
+			['DELETE OR UPDATE', 'raise'],
+			['DELETE OR UPDATE', 'skip'],
+			['DELETE OR UPDATE', 'keep old expiry']
+		])('handles refused receipt cleanup (%s, %s) after caching a committed result', async (operations, behavior) => {
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store });
+			let calls = 0;
+			runnerA.register('work', async () => ++calls);
+			const run = key => runnerA.run('work', { idempotencyKey: key });
+			const cap = captureRegistered();
+			try {
+				const refusal = behavior === 'raise' ? "RAISE EXCEPTION 'receipt cleanup unavailable'" :
+					behavior === 'skip' ? 'RETURN NULL' : "IF TG_OP = 'UPDATE' THEN RETURN OLD; END IF; RETURN NULL";
+				await client.query(`CREATE FUNCTION refuse_task_receipt_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN ${refusal}; END $$`);
+				await client.query(`CREATE TRIGGER refuse_cleanup BEFORE ${operations} ON ${TABLE}_receipts
+					FOR EACH ROW EXECUTE FUNCTION refuse_task_receipt_cleanup()`);
+				expect(await run('purged')).toBe(1);
+				expect(await run('expired')).toBe(2);
+				expect(await run('purged')).toBe(1);
+			} finally {
+				cap.stop();
+				await client.query(`DROP TRIGGER IF EXISTS refuse_cleanup ON ${TABLE}_receipts`);
+				await client.query('DROP FUNCTION IF EXISTS refuse_task_receipt_cleanup()');
+			}
+			const uncertain = operations.includes('UPDATE');
+			expect(cap.records.filter(record => record.attributes?.operation === 'release')).toHaveLength(uncertain ? 2 : 0);
+			await store.purge('task:work:purged');
+			await client.query("UPDATE svti_idempotency SET expires_at = now() - interval '1 second'");
+			expect(await run('purged')).toBe(uncertain ? 1 : 3);
+			expect(await run('expired')).toBe(uncertain ? 2 : 4);
+			expect(calls).toBe(uncertain ? 2 : 4);
+			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+		});
+
+		it('does not call the handler if PostgreSQL skips the task insert', async () => {
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store });
+			let calls = 0;
+			runnerA.register('work', async () => ++calls);
+			const run = () => runnerA.run('work', { idempotencyKey: 'skipped' });
+			try {
+				await client.query(`CREATE FUNCTION skip_task_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RETURN NULL; END $$`);
+				await client.query(`CREATE TRIGGER skip_insert BEFORE INSERT ON ${TABLE}
+					FOR EACH ROW EXECUTE FUNCTION skip_task_insert()`);
+				await expect(run()).rejects.toThrow('did not insert the reserved task');
+				expect(calls).toBe(0);
+			} finally {
+				await client.query(`DROP TRIGGER IF EXISTS skip_insert ON ${TABLE}`);
+				await client.query('DROP FUNCTION IF EXISTS skip_task_insert()');
+			}
+			expect(await run()).toBe(1);
+			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+		});
+
+		it('allows another attempt after a confirmed handler failure', async () => {
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store });
+			let calls = 0;
+			runnerA.register('work', async () => {
+				if (++calls === 1) throw new Error('try again');
+				return 'done';
+			});
+			const args = { idempotencyKey: 'failed' };
+			await expect(runnerA.run('work', args)).rejects.toThrow('try again');
+			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+			await expect(runnerA.run('work', args)).resolves.toBe('done');
+			expect(calls).toBe(2);
 		});
 
 		it('only one runner executes; the other returns the cached result', async () => {

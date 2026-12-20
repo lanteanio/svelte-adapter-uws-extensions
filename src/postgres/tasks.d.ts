@@ -446,7 +446,7 @@ export interface TaskRunner extends PostgresStoreReadiness {
 	counts(options?: { name?: string }): Promise<TaskCounts>;
 
 	/**
-	 * Right-to-erasure: delete every task row and enqueue receipt stamped with
+	 * Right-to-erasure: delete every task row and receipt stamped with
 	 * a user's id (needs `forgetUserId` or `forgetIdentity`; resolves 0 without
 	 * either), resolving how many of both it removed.
 	 *
@@ -488,9 +488,8 @@ export interface TaskRunner extends PostgresStoreReadiness {
 }
 
 /**
- * Thrown by run() when the idempotency store reports the slot as pending
- * (another caller is mid-flight for the same key). Caller may retry after
- * a backoff or surface a 409 to the upstream HTTP request.
+ * Thrown by run() while the cache slot is pending or the matching task is
+ * still running. Retry after a backoff or return HTTP 409 to the caller.
  */
 export class TaskInFlightError extends Error {
 	readonly code: 'TASK_IN_FLIGHT';

@@ -1,10 +1,14 @@
 import { createServer, connect } from 'node:net';
 
+// PostgreSQL ReadyForQuery ('Z'), length 5, idle ('I'). Only then is the
+// autocommit statement visible to the independent reader.
+const pgIdle = Buffer.from([0x5a, 0, 0, 0, 5, 0x49]);
+
 /**
  * A TCP proxy in front of one server of a backend, to take that server away
  * from a client without touching it for the other suites.
  *
- * @param {{ host: string, port: number }} target
+ * @param {{ host: string, port: number, postgres?: boolean }} target
  */
 export async function outageProxy(target) {
 	const sockets = new Set();
@@ -13,21 +17,28 @@ export async function outageProxy(target) {
 	const server = createServer(inbound => {
 		const outbound = connect(target.port, target.host);
 		let silent = false;
+		let tail = Buffer.alloc(0);
 		for (const socket of [inbound, outbound]) {
 			sockets.add(socket);
 			socket.on('error', () => {});
 			socket.on('close', () => { sockets.delete(socket); inbound.destroy(); outbound.destroy(); });
 		}
 		inbound.on('data', chunk => {
-			if (marker !== null && chunk.includes(marker)) {
+			if (!silent && marker !== null && chunk.includes(marker)) {
 				seen++;
 				silent = true;
-				// Long enough for the server to run the request.
-				setTimeout(() => inbound.destroy(), 150);
+				if (!target.postgres) setTimeout(() => inbound.destroy(), 150);
 			}
 			outbound.write(chunk);
 		});
-		outbound.on('data', chunk => { if (!silent) inbound.write(chunk); });
+		outbound.on('data', chunk => {
+			if (!silent) inbound.write(chunk);
+			else if (target.postgres) {
+				// Notices can arrive before commit and the final reply can span reads.
+				tail = Buffer.concat([tail, chunk]).subarray(-pgIdle.length);
+				if (tail.equals(pgIdle)) inbound.destroy();
+			}
+		});
 	});
 	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 	const { port } = server.address();

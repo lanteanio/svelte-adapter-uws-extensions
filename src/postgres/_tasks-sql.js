@@ -177,9 +177,15 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		user_id: 'text', traceparent: 'text', tracestate: 'text', identity_version: 'integer', tenant_id: 'text'
 	};
 	const FENCE_KEY = (first) => `hashtextextended($${first}::regclass::oid::text || ':' || $${first + 1}::text, 0)`;
-	function insertStatement(name, columns, expressions, values, stamp, guarded = false, retry = false) {
-		const fenced = !guarded && stamp.version === 1 && stamp.userId !== null;
-		if (!fenced && !guarded && !retry) {
+	function identityFence(values, stamp) {
+		const key = FENCE_KEY(values.length + 1);
+		values.push(table, JSON.stringify([stamp.tenantId, stamp.userId]));
+		return `FROM (SELECT pg_advisory_xact_lock_shared(${key})) AS fence`;
+	}
+
+	function insertStatement(name, columns, expressions, values, stamp, source = '') {
+		const fenced = !source && stamp.version === 1 && stamp.userId !== null;
+		if (!fenced && !source) {
 			return { name: name + table, text: `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${expressions.join(', ')})`, values };
 		}
 		// INSERT ... SELECT infers no parameter types from the target columns,
@@ -189,9 +195,8 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			name: name + (fenced ? 'f_' : '') + table,
 			text: `INSERT INTO ${table} (${columns.join(', ')})
 			       SELECT ${typed.join(', ')}
-			         ${fenced ? `FROM (SELECT pg_advisory_xact_lock_shared(${FENCE_KEY(values.length + 1)})) AS fence` : ''}
-			         ${guarded ? 'WHERE (SELECT refused IS NULL FROM gate)' : ''}`,
-			values: fenced ? [...values, table, JSON.stringify([stamp.tenantId, stamp.userId])] : values
+			         ${fenced ? identityFence(values, stamp) : source}`,
+			values
 		};
 	}
 
@@ -217,51 +222,73 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			await client.query(insertStatement(traceContext != null ? 'tasks_insert_trace_' : 'tasks_insert_', columns, expressions, values, stamp));
 			return null;
 		}
-		// Check the exceptional cache-write receipt in the insertion round trip.
-		// A receipt alone is never sufficient: verify the owner and fetch only
-		// the result of a still-retained, committed task.
+		// Reserve the scope and start the task together, before the handler
+		// can run. A conflicting INSERT can see a newer receipt than our
+		// snapshot. Replace only the exact, inactive mapping we inspected.
 		const version = values.length - 1;
 		const tenant = values.length;
-		const insert = insertStatement(traceContext != null ? 'tasks_retry_trace_' : 'tasks_retry_', columns, expressions, values, stamp, false, true);
-		const scope = insert.values.push(retryScope);
+		const lock = stamp.userId !== null ? identityFence(values, stamp) : '';
+		const scope = values.push(retryScope);
+		const ttl = values.push(rowTtl);
+		const insert = insertStatement(traceContext != null ? 'tasks_retry_trace_' : 'tasks_retry_', columns, expressions, values, stamp, 'FROM reserved WHERE svti_tasks_id = $1');
 		const res = await client.query({
-			name: insert.name,
+			name: (lock ? 'f_' : '') + insert.name,
 			text: `WITH prior_run AS MATERIALIZED (
-			         SELECT t.result FROM ${receipts} r JOIN ${table} t USING (svti_tasks_id)
-			          WHERE r.scope = $${scope} AND r.dedup_expires_at > ${NOW_MS} AND t.status = 'committed'
+			         SELECT r.svti_tasks_id AS id, t.status, t.result
+			           FROM ${receipts} r LEFT JOIN ${table} t ON t.svti_tasks_id = r.svti_tasks_id
 			            AND t.identity_version IS NOT DISTINCT FROM $${version}::integer
 			            AND t.tenant_id IS NOT DISTINCT FROM $${tenant}::text
 			            AND t.user_id IS NOT DISTINCT FROM $8::text
-			       ), started AS (
-			         ${insert.text} WHERE NOT EXISTS (SELECT 1 FROM prior_run)
-			       ) SELECT result FROM prior_run`,
-			values: insert.values
+			            AND ${LIVE_RUN}
+			          WHERE r.scope = $${scope}
+			       ), reserved AS (
+			         INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
+			         SELECT $${scope}::text, $1::uuid, 'null', $${version}::integer, $${tenant}::text, $8::text,
+			                ${NOW_MS}, ${NOW_MS} + $${ttl}::bigint * 1000
+			           ${lock}
+			          WHERE NOT EXISTS (SELECT 1 FROM prior_run WHERE status IS NOT NULL)
+			         ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id,
+			            identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id, user_id = EXCLUDED.user_id,
+			            created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
+			          WHERE r.svti_tasks_id = (SELECT id FROM prior_run)
+			      RETURNING svti_tasks_id
+			       ), started AS (${insert.text} RETURNING svti_tasks_id)
+			       SELECT id, status, result FROM prior_run WHERE status IS NOT NULL
+			       UNION ALL SELECT (SELECT svti_tasks_id FROM started), 'started', NULL FROM reserved`,
+			values
 		});
-		return res.rows[0] ?? null;
+		const row = res.rows[0];
+		if (row?.status !== 'started') return row ?? { status: 'running' };
+		// A trigger can suppress the task insert even when the receipt was reserved.
+		if (row.id !== taskId) throw new Error('Postgres did not insert the reserved task');
+		return null;
 	}
 
-	// Record only a pointer, never another copy of a potentially large result.
-	// The separate lock statement ensures that a concurrent purge either sees
-	// this receipt or removes its source row before the INSERT takes a snapshot.
-	async function rememberRun(scope, taskId, stamp) {
-		return withTransaction(client, async tx => {
-			if (stamp.userId !== null) {
-				await tx.query(`SELECT pg_advisory_xact_lock_shared(${FENCE_KEY(1)})`, [table, JSON.stringify([stamp.tenantId, stamp.userId])]);
-			}
-			return tx.query({
-				name: 'tasks_remember_' + table,
-				text: `INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
-				       SELECT $1, svti_tasks_id, 'null', identity_version, tenant_id, user_id, ${NOW_MS},
-				              floor(extract(epoch FROM updated_at) * 1000)::bigint + $3::bigint * 1000
-				         FROM ${table} WHERE svti_tasks_id = $2 AND status = 'committed'
-				          AND updated_at > now() - ($3::bigint * interval '1 second')
-				       ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id,
-				          identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id,
-				          user_id = EXCLUDED.user_id, created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
-				        WHERE r.dedup_expires_at <= EXCLUDED.created_at`,
-				values: [scope, taskId, rowTtl]
+	async function clearRun(scope, taskId, failedOnly) {
+		try {
+			const removed = await client.query({
+				name: 'tasks_clear_run_' + table,
+				text: `DELETE FROM ${receipts} WHERE scope = $1 AND svti_tasks_id = $2
+				         AND (NOT $3::boolean OR EXISTS (SELECT 1 FROM ${table} WHERE svti_tasks_id = $2 AND status = 'failed'))`,
+				values: [scope, taskId, failedOnly]
 			});
-		}, { isolation: 'read committed' });
+			if (removed.rowCount || failedOnly) return removed;
+		} catch (error) {
+			if (failedOnly) throw error;
+		}
+		// Only after a successful cache write, expire the exact pointer if
+		// deletion failed. Zero marks a released receipt even for a long
+		// handler. The schema requires creation strictly before expiry.
+		const expired = await client.query({
+			name: 'tasks_expire_run_' + table,
+			text: `UPDATE ${receipts} SET created_at = -1, dedup_expires_at = 0 WHERE scope = $1 AND svti_tasks_id = $2`,
+			values: [scope, taskId]
+		});
+		// A trigger returning OLD can report a match without changing expiry.
+		// A concurrent removal or a new owner also detaches this task.
+		const current = await readReceipt(scope);
+		if (current?.id === taskId && current.expires !== '0') throw new Error('Task receipt release was refused');
+		return expired;
 	}
 
 	async function rearmAttempt(taskId, priorFence, nextFence, attempt) {
@@ -506,7 +533,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		values.push(stamp.version, stamp.tenantId);
 		columns.push('pending_input_bytes');
 		expressions.push('$' + values.push(Buffer.byteLength(encodedInput)) + '::bigint');
-		const stmt = insertStatement(traceContext != null ? 'tasks_enqueue_trace_' : 'tasks_enqueue_', columns, expressions, values, stamp, true);
+		const stmt = insertStatement(traceContext != null ? 'tasks_enqueue_trace_' : 'tasks_enqueue_', columns, expressions, values, stamp, 'WHERE (SELECT refused IS NULL FROM gate)');
 		const gate = capacityGate(stmt.values, stamp, encodedInput);
 		stmt.text = `WITH ${gate}, inserted AS (${stmt.text} RETURNING 1) SELECT refused FROM gate`;
 		return refusal((await admittedQuery(stmt, stamp)).rows[0]);
@@ -525,6 +552,12 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	const receipts = table + '_receipts';
 	const NOW_MS = 'floor(extract(epoch FROM now()) * 1000)::bigint';
 	const ADMISSION_MS = 'floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint';
+	// A handler can outlive both its cache lease and its receipt deadline.
+	// Count the original retention period from commit. Older receipts were
+	// written after commit and already carry the final deadline.
+	const LIVE_RUN = `(t.status = 'running' OR (t.status = 'committed' AND r.dedup_expires_at <> 0
+		AND greatest(r.created_at, floor(extract(epoch FROM t.updated_at) * 1000)::bigint)
+		    + (r.dedup_expires_at - r.created_at) > ${NOW_MS}))`;
 
 	async function insertReceiptTask(scope, taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, ttlMs) {
 		const fenced = stamp.version === 1 && stamp.userId !== null;
@@ -576,8 +609,11 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 
 	async function deleteExpiredReceipts(budget, limit) {
 		return budget.remove(`WITH expired AS (
-			SELECT scope FROM ${receipts}
+			SELECT scope FROM ${receipts} r
 			WHERE dedup_expires_at <= ${NOW_MS}
+			  AND (left(scope, 1) = '[' OR NOT EXISTS (
+			    SELECT 1 FROM ${table} t WHERE t.svti_tasks_id = r.svti_tasks_id AND ${LIVE_RUN}
+			  ))
 			ORDER BY dedup_expires_at LIMIT $1 FOR UPDATE SKIP LOCKED
 		) DELETE FROM ${receipts} r USING expired WHERE r.scope = expired.scope AND r.dedup_expires_at <= ${NOW_MS}`, [limit]);
 	}
@@ -816,7 +852,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		) DELETE FROM ${table} r USING expired WHERE r.svti_tasks_id = expired.svti_tasks_id`, [rowTtl, limit]);
 	}
 
-	// Right-to-erasure: delete every unqualified task row and enqueue receipt
+	// Right-to-erasure: delete every unqualified task row and receipt
 	// stamped with this user's id, in one statement. Rows a forgetIdentity
 	// runner stamped belong to one tenant's user and are erased only through
 	// their exact identity.
@@ -841,7 +877,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		return Number(res.rows[0]?.removed) || 0;
 	}
 
-	// Qualified erasure: delete the task rows and enqueue receipts stamped with
+	// Qualified erasure: delete the task rows and receipts stamped with
 	// exactly (tenantId, userId), and in the same statement report whether
 	// unqualified task rows or receipts remain
 	// that could still be this user's: rows with the same raw user id, or with
@@ -887,7 +923,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		ensureTable,
 		schema,
 		insertAttempt,
-		rememberRun,
+		clearRun,
 		rearmAttempt,
 		heartbeatFence,
 		commitRow,

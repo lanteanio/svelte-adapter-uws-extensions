@@ -250,6 +250,44 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		expect(client._getTaskRows().size).toBe(1);
 	});
 
+	it('honors explicit invalidation after a disconnect during receipt deletion', async () => {
+		const client = mockPgClient();
+		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0 });
+		const runner = createTaskRunner(client, { ...quiet, idempotency });
+		cleaners.push(() => runner.destroy(), () => idempotency.destroy());
+		let calls = 0;
+		runner.register('work', async () => ++calls);
+		client._injectFault({ kind: 'DISCONNECT', match: /^DELETE FROM svti_tasks_receipts/ });
+		const run = () => runner.run('work', { idempotencyKey: 'key' });
+		expect(await run()).toBe(1);
+		expect(client._getReceiptRows().size).toBe(1);
+		expect(await run()).toBe(1);
+		await idempotency.purge('task:work:key');
+		expect(await run()).toBe(2);
+		expect(client._getReceiptRows().size).toBe(0);
+	});
+
+	it('bounds an uncached result by the original row TTL counted from commit', async () => {
+		let now = 100000;
+		setRuntimeEnv({ clock: { wallEpoch: () => now } });
+		const client = mockPgClient();
+		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0, maxResultBytes: 1 });
+		const first = createTaskRunner(client, { ...quiet, idempotency, rowTtl: 10 });
+		const peer = createTaskRunner(client, { ...quiet, idempotency });
+		cleaners.push(resetRuntimeEnv, captureRegistered().stop, () => first.destroy(), () => peer.destroy(), () => idempotency.destroy());
+		first.register('slow', async () => { now += 15000; return 'original'; });
+		peer.register('slow', async () => 'new');
+		const args = { idempotencyKey: 'ttl', traceContext: { traceparent: TRACE_A } };
+		expect(await first.run('slow', args)).toBe('original');
+		await idempotency.purge('task:slow:ttl');
+		now += 9000;
+		expect(await peer.run('slow', args)).toBe('original');
+		await idempotency.purge('task:slow:ttl');
+		now += 1000;
+		expect(await peer.run('slow', args)).toBe('new');
+		expect(client._getTaskRows().size).toBe(2);
+	});
+
 	it('keeps fallback receipts separate for reused keys across task owners', async () => {
 		const client = mockPgClient();
 		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0, maxResultBytes: 1 });

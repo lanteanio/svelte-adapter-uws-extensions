@@ -139,10 +139,16 @@ export function mockPgClient(options = {}) {
 	// the BIGSERIAL primary key Postgres assigns each INSERT).
 	let taskInsSeq = 1;
 	/**
-	 * Durable enqueue receipts by scope. Times are epoch milliseconds.
+	 * Durable task receipts by scope. Times are epoch milliseconds.
 	 * @type {Map<string, {id: string, input: string, identity_version: number|null, tenant_id: string|null, user_id: string|null, created_at: number, dedup_expires_at: number}>}
 	 */
 	const receiptRows = new Map();
+	function liveRun(receipt, ts) {
+		const row = receipt && taskRows.get(receipt.id);
+		if (row?.status === 'running') return row;
+		if (row?.status === 'committed' && receipt.dedup_expires_at !== 0 &&
+			receipt.dedup_expires_at + Math.max(0, row.updated_at - receipt.created_at) > ts) return row;
+	}
 
 	/** @type {Map<number, {id: number, queue: string, payload: any, request_id: string|null, traceparent: string|null, tracestate: string|null, claimed_at: number|null, claimed_until: number|null, attempts: number, created_at: Date}>} */
 	const jobRows = new Map();
@@ -410,6 +416,7 @@ export function mockPgClient(options = {}) {
 			let count = 0;
 			for (const [scope, row] of [...receiptRows].sort((a, b) => a[1].dedup_expires_at - b[1].dedup_expires_at)) {
 				if (count >= limit || row.dedup_expires_at > ts) break;
+				if (!scope.startsWith('[') && liveRun(row, ts)) continue;
 				receiptRows.delete(scope); count++;
 			}
 			return { rows: [], rowCount: count };
@@ -655,17 +662,17 @@ export function mockPgClient(options = {}) {
 
 		// ----- Task runner dispatch (markers: `fence_expires_at`, `svti_tasks_id`)
 
-		if (sql.startsWith('INSERT INTO') && sql.includes('dedup_expires_at') && sql.includes("status = 'committed'")) {
-			const [scope, id, ttl] = values;
-			const row = taskRows.get(id);
-			const ts = now();
-			if (row?.status !== 'committed' || row.updated_at + ttl * 1000 <= ts || receiptRows.get(scope)?.dedup_expires_at > ts) {
-				return { rowCount: 0, rows: [] };
-			}
-			receiptRows.set(scope, {
-				id, input: 'null', identity_version: row.identity_version, tenant_id: row.tenant_id, user_id: row.user_id,
-				created_at: ts, dedup_expires_at: row.updated_at + ttl * 1000
-			});
+		if (sql.startsWith('DELETE FROM') && sql.includes('WHERE scope = $1 AND svti_tasks_id = $2')) {
+			const [scope, id, failedOnly] = values;
+			const remove = receiptRows.get(scope)?.id === id && (!failedOnly || taskRows.get(id)?.status === 'failed');
+			if (remove) receiptRows.delete(scope);
+			return { rowCount: remove ? 1 : 0, rows: [] };
+		}
+		if (sql.startsWith('UPDATE') && sql.includes('SET created_at = -1, dedup_expires_at = 0')) {
+			const receipt = receiptRows.get(values[0]);
+			if (receipt?.id !== values[1]) return { rowCount: 0, rows: [] };
+			receipt.created_at = -1;
+			receipt.dedup_expires_at = 0;
 			return { rowCount: 1, rows: [] };
 		}
 
@@ -681,14 +688,18 @@ export function mockPgClient(options = {}) {
 			const ts = now();
 			// The identity stamp follows user_id, or the trace columns when present.
 			const traced = sql.includes('traceparent');
-			if (sql.startsWith('WITH prior_run AS')) {
-				const receipt = receiptRows.get(values.at(-1));
-				const row = receipt && taskRows.get(receipt.id);
-				if (receipt?.dedup_expires_at > ts && row?.status === 'committed' &&
-					row.user_id === values[7] && row.identity_version === values[traced ? 10 : 8] &&
+			const reserving = sql.startsWith('WITH prior_run AS');
+			if (reserving) {
+				const ttl = Number(values.at(-1)), scope = values.at(-2);
+				const row = liveRun(receiptRows.get(scope), ts);
+				if (row && row.user_id === values[7] && row.identity_version === values[traced ? 10 : 8] &&
 					row.tenant_id === values[traced ? 11 : 9]) {
-					return { rows: [{ result: row.result }], rowCount: 1 };
+					return { rows: [{ id: row.id, status: row.status, result: row.result }], rowCount: 1 };
 				}
+				receiptRows.set(scope, {
+					id: values[0], input: 'null', identity_version: values[traced ? 10 : 8], tenant_id: values[traced ? 11 : 9],
+					user_id: values[7], created_at: ts, dedup_expires_at: ts + ttl * 1000
+				});
 			}
 			taskRows.set(values[0], {
 				id: values[0],
@@ -712,7 +723,7 @@ export function mockPgClient(options = {}) {
 				updated_at: ts,
 				_ins: taskInsSeq++
 			});
-			return { rows: [], rowCount: 1 };
+			return { rows: reserving ? [{ id: values[0], status: 'started', result: null }] : [], rowCount: 1 };
 		}
 
 		// Task INSERT (enqueue path): status='pending', server-generated fence, attempts=0
