@@ -52,6 +52,10 @@ One installed provider is selected automatically. If you have more than one,
 set `SVELTE_REALTIME_ADAPTER` to the active package name, for example
 `svelte-adapter-ws`, for the build and every server process. Use the same
 name in TypeScript's `compilerOptions.customConditions` for its declarations.
+Without that condition, TypeScript tries `svelte-adapter-uws`, then
+`svelte-adapter-ws`, then `svelte-adapter-bunserve`. This fallback only
+selects declarations. The server still requires an explicit choice when
+multiple adapters are installed.
 
 Copy the [build check](examples/adapter-selection.mjs) beside `vite.config.js`.
 Import its default export as `verifyAdapter` and add `verifyAdapter()` to

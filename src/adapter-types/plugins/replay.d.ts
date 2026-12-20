@@ -1,1 +1,1 @@
-export * from 'svelte-adapter-uws/plugins/replay';
+export * from 'svelte-adapter-bunserve/plugins/replay';

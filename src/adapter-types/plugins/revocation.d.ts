@@ -1,1 +1,1 @@
-export * from 'svelte-adapter-uws/plugins/revocation';
+export * from 'svelte-adapter-bunserve/plugins/revocation';

@@ -1,1 +1,1 @@
-export * from 'svelte-adapter-uws/platform-contract';
+export * from 'svelte-adapter-bunserve/platform-contract';

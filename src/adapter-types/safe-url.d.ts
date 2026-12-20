@@ -1,1 +1,1 @@
-export * from 'svelte-adapter-uws/safe-url';
+export * from 'svelte-adapter-bunserve/safe-url';

@@ -1,1 +1,1 @@
-export * from 'svelte-adapter-uws/observability';
+export * from 'svelte-adapter-bunserve/observability';

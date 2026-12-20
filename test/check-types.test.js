@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -92,17 +93,64 @@ describe('check-types', () => {
 		expect(status).toBe(0);
 	});
 
-	it('maps #adapter imports without fallback arrays and keeps @types/pg as a caret range', () => {
+	// Each nested types condition lets TypeScript try the next provider when
+	// resolution fails. The last target is a local declaration re-export.
+	it('resolves the only installed adapter and honors explicit selection', () => {
+		const providers = ['svelte-adapter-uws', 'svelte-adapter-ws', 'svelte-adapter-bunserve'];
+		const dir = mkdtempSync(join(tmpdir(), 'extensions-adapter-types-'));
+		fixtures.push(dir);
+		const manifest = readFileSync(join(root, 'package.json'));
+		for (let mask = 1; mask < 1 << providers.length; mask++) {
+			const installed = providers.filter((_name, index) => mask & (1 << index));
+			const base = join(dir, installed.join('+'));
+			for (const name of installed) {
+				const peer = join(base, 'node_modules', name);
+				mkdirSync(peer, { recursive: true });
+				writeFileSync(join(peer, 'package.json'), JSON.stringify({
+					name, type: 'module', exports: { '.': './index.d.ts', './testing': './testing.d.ts' }
+				}));
+				for (const file of ['index.d.ts', 'testing.d.ts']) {
+					writeFileSync(join(peer, file), `export type Provider = '${name}/${file}';\n`);
+				}
+			}
+			writeFileSync(join(base, 'package.json'), manifest);
+			cpSync(join(root, 'src/adapter-types'), join(base, 'src/adapter-types'), { recursive: true });
+			const entry = join(base, 'app.mts');
+			for (const selection of [undefined, ...providers]) {
+				const chosen = selection ?? installed[0];
+				writeFileSync(entry, [
+					`const adapter: import('#adapter').Provider = '${chosen}/index.d.ts';`,
+					`const testing: import('#adapter/testing').Provider = '${chosen}/testing.d.ts';`
+				].join('\n'));
+				for (const module of [ts.ModuleKind.NodeNext, ts.ModuleKind.Preserve]) {
+					const options = {
+						module, strict: true, noEmit: true, noLib: true, types: [], customConditions: selection ? [selection] : []
+					};
+					// A temporary directory can live below another installation.
+					// Keep resolution inside this consumer, including its peers.
+					const host = ts.createCompilerHost(options);
+					const directoryExists = host.directoryExists;
+					host.directoryExists = path => resolve(path).startsWith(base) && directoryExists(path);
+					const program = ts.createProgram([entry], options, host);
+					const diagnostics = program.getSemanticDiagnostics();
+					if (installed.includes(chosen)) {
+						expect(diagnostics.map(d => d.messageText), chosen + ' in ' + base).toEqual([]);
+					} else {
+						// An explicit missing provider must not silently resolve to a different peer.
+						expect(diagnostics.some(d => d.code === 2307 || d.code === 2694), chosen + ' in ' + base).toBe(true);
+					}
+				}
+			}
+		}
+	}, 30_000);
+
+	it('keeps adapter defaults type-only and @types/pg on a caret range', () => {
 		const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 		const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
 
-		for (const [key, expectedTypes] of [
-			['#adapter', './src/adapter-types/index.d.ts'],
-			['#adapter/*', './src/adapter-types/*.d.ts']
-		]) {
+		for (const key of ['#adapter', '#adapter/*']) {
 			const entry = pkg.imports[key];
 			expect(Array.isArray(entry.types)).toBe(false);
-			expect(entry.types).toBe(expectedTypes);
 			expect(Object.hasOwn(entry, 'default')).toBe(false);
 			const keys = Object.keys(entry);
 			const typesIndex = keys.indexOf('types');

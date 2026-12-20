@@ -21,13 +21,31 @@
 			"svelte-adapter-bunserve": "svelte-adapter-bunserve",
 			"svelte-adapter-uws": "svelte-adapter-uws",
 			"svelte-adapter-ws": "svelte-adapter-ws",
-			"types": "./src/adapter-types/index.d.ts"
+			"types": {
+				"svelte-adapter-bunserve": "./src/adapter-types/unavailable.d.ts",
+				"svelte-adapter-uws": "./src/adapter-types/unavailable.d.ts",
+				"svelte-adapter-ws": "./src/adapter-types/unavailable.d.ts",
+				"types": "svelte-adapter-uws",
+				"default": {
+					"types": "svelte-adapter-ws",
+					"default": "./src/adapter-types/index.d.ts"
+				}
+			}
 		},
 		"#adapter/*": {
 			"svelte-adapter-bunserve": "svelte-adapter-bunserve/*",
 			"svelte-adapter-uws": "svelte-adapter-uws/*",
 			"svelte-adapter-ws": "svelte-adapter-ws/*",
-			"types": "./src/adapter-types/*.d.ts"
+			"types": {
+				"svelte-adapter-bunserve": "./src/adapter-types/unavailable.d.ts",
+				"svelte-adapter-uws": "./src/adapter-types/unavailable.d.ts",
+				"svelte-adapter-ws": "./src/adapter-types/unavailable.d.ts",
+				"types": "svelte-adapter-uws/*",
+				"default": {
+					"types": "svelte-adapter-ws/*",
+					"default": "./src/adapter-types/*.d.ts"
+				}
+			}
 		}
 	},
 	"exports": {

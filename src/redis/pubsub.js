@@ -78,7 +78,7 @@ const MAX_PENDING_RELAY_MS = 5000;
 
 /**
  * @typedef {Object} PubSubBusHooks
- * @property {(ws: import('#adapter').WS, ctx: { platform: import('#adapter').Platform }) => Promise<void>} open -
+ * @property {(ws: import('#adapter').WebSocket<any>, ctx: { platform: import('#adapter').Platform }) => Promise<void>} open -
  *   Drop-in `hooks.ws.open` that subscribes `ws` to the bus's `systemChannel`
  *   (so `degraded` / `recovered` events reach this connection) and activates
  *   the Redis subscriber. Both calls are idempotent: per-connection subscribe

@@ -1,1 +1,1 @@
-export * from 'svelte-adapter-uws';
+export * from 'svelte-adapter-bunserve';
