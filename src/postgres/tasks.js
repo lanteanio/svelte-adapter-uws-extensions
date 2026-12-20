@@ -54,7 +54,7 @@ import {
 	setIntervalTimer,
 	clearIntervalTimer
 } from '../shared/runtime.js';
-import { taskLease } from '../shared/task-slot.js';
+import { acquireTaskSlot } from '../shared/task-slot.js';
 import { operationError } from '../shared/errors.js';
 import {
 	TaskInFlightError,
@@ -796,6 +796,7 @@ export function createTaskRunner(client, options = {}) {
 				// already fired the state-change event).
 
 				if (priorRun) {
+					if (priorRun.status === 'unverified') throw priorRun.error;
 					if (priorRun.status === 'running') throw new TaskInFlightError(idempotencyKey);
 					receipt.taskId = priorRun.id;
 					return priorRun.result;
@@ -1369,19 +1370,22 @@ export function createTaskRunner(client, options = {}) {
 				const acquireMeta = stamp.userId !== null
 					? { user: stamp.userId, tenant: stamp.tenantId }
 					: undefined;
-				const slot = acquireMeta !== undefined
-					? await idempotency.acquire(cacheKey, undefined, acquireMeta)
-					: await idempotency.acquire(cacheKey);
+				const { slot, lease } = await acquireTaskSlot(cacheKey, client, b, () => acquireMeta !== undefined
+					? idempotency.acquire(cacheKey, undefined, acquireMeta)
+					: idempotency.acquire(cacheKey));
 				if (slot.acquired) {
 					let result;
-					// Scope run receipts to the stamped owner, independently of
-					// enqueueOnce's JSON triples. Bound the indexed key for long ids.
-					const scope = createHash('sha256')
-						.update(JSON.stringify([name, idempotencyKey, stamp.version, stamp.tenantId, stamp.userId]))
-						.digest('hex');
-					const receipt = { scope, taskId: randomUuid() };
+					// Use the cache namespace and actual owner. Switching identity
+					// extractors need not change an untenanted user's retry key.
+					const digest = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+					const scope = digest([lease?.namespace, name, idempotencyKey, stamp.tenantId, stamp.userId]);
+					// Older receipts lack a cache namespace. They can still block
+					// duplicate work, but cannot safely supply a result.
+					const versions = stamp.tenantId === null ? [null, 1] : [1];
+					const legacy = versions.map(v => digest([name, idempotencyKey, v, stamp.tenantId, stamp.userId]));
+					const receipt = { scope, legacy, taskId: randomUuid(), lease };
 					try {
-						receipt.lease = slot[taskLease]?.(client, statement => sql.publishRun(statement, receipt));
+						if (lease?.table) lease.publish = statement => sql.publishRun(statement, receipt);
 						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, receipt);
 					} catch (err) {
 						// A lost commit reply is not a confirmed failure. Only
@@ -1405,11 +1409,13 @@ export function createTaskRunner(client, options = {}) {
 						// A rejected cache write must not tell the caller to repeat
 						// committed work. Keep a database fallback across slot expiry.
 						let recorded = false;
+						let uncertain = false;
 						try {
 							const current = await withBreaker(b, () => sql.readReceipt(scope));
 							recorded = current?.id === receipt.taskId && current.expires !== '0';
+							uncertain = recorded && current.input === 'publishing';
 						} catch { /* The durable result remains the caller's answer. */ }
-						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_RESULT_CACHE, { attributes: { recorded } });
+						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_RESULT_CACHE, { attributes: uncertain ? { operation: 'confirm' } : { recorded } });
 						return result;
 					}
 					// The cache now controls expiry and explicit invalidation.

@@ -14,13 +14,7 @@ Three guarantees:
 
 - **Caller-retry idempotency.** Pair the runner with the idempotency store via the `idempotency` option. For `run()`, repeating the same task name and `idempotencyKey` within the store TTL returns the cached result. `enqueue()` does not use this result cache.
   Include trusted tenant and user identifiers in the key when sharing a store. The cache matches on task name and key alone. Erasure metadata does not partition cache hits.
-  Before starting the handler, the runner verifies that the caller still owns the cache slot and saves the task and its receipt together. A superseded caller gets `TaskInFlightError` even if another runner already finished and released the receipt. Retry with the same key after a backoff to read the committed result, including after a lost task commit reply.
-
-  With a shared PostgreSQL pool, the cache write removes the receipt in the same statement. If deletion is refused, the runner tries to expire the receipt with the write. Purge and TTL expiry take effect even if the caller is still waiting for the reply. With Redis or a separate PostgreSQL pool, the runner holds a receipt lock during publication. A retry that encounters the lock gets `TaskInFlightError`. A cache write can succeed even if the receipt is already gone.
-
-  If PostgreSQL refuses both expiry and deletion, the runner reports `EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE` with `operation: "release"`. The receipt may still return the committed result after cache purge or expiry, until the next successful release, task erasure or `rowTtl` expiry.
-
-  If the cache write fails after commit, `run()` returns the committed result and reports `EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE`. After the lease expires, a matching retry can recover that result until `rowTtl` expires or the row is erased. With `forgetUserId`, a tenant-specific purge also clears the paired store's untenanted slots for that globally unique user. Use `forgetIdentity` for tenant-local ids. Erase both stores with `createForgetStore({ tasks, idempotency }).purgeUser(tenantId, userId)`. The task count includes any retained receipts for that owner.
+  With a cache slot the runner saves the task and a retry receipt together before starting the handler. A lost task commit reply leaves that receipt intact. Retry with the same key after a backoff to read the committed result. See [retry receipts](#retry-receipts) for ownership, cache failures and retention.
 - **Worker-crash recovery.** Every attempt holds a fence UUID and a `fence_expires_at` timestamp. The conditional commit `UPDATE ... WHERE fence = $current_fence` is atomic, so a stuck attempt that comes back from the dead cannot overwrite a completed attempt's result. A periodic recovery sweep reclaims rows whose fence has expired and re-drives the handler on a live instance where that name is registered.
 - **External-service idempotency.** The `idempotencyKey` is forwarded to the handler, where you pass it on to Stripe / SendGrid / S3 so the side-effect target de-duplicates retries too.
 
@@ -32,6 +26,20 @@ successor, so handler execution itself is not exactly once. **Verified:** run
 `npm exec vitest -- run test/postgres/tasks.test.js
 test/postgres/tasks-fence-lost.test.js`; the reclaim and stale-commit cases bind
 the result-state guarantee, not downstream effect uniqueness.
+
+### Retry receipts
+
+A receipt points to a task in the same PostgreSQL database. All runners for a key must share the task table and the cache. Use a distinct key prefix for independent deployments, including on separate clusters with identical database and table names or Redis prefixes. The runner distinguishes PostgreSQL caches by database and table identity (including the table OID), and Redis caches by logical database and full key. Recreating a cache table changes its identity. Drain outstanding retries before replacing it or changing prefixes.
+
+The receipt also matches the extracted tenant and user. Switching from `forgetUserId` to `forgetIdentity` with the same user and a null tenant keeps the same reservation. Existing rows keep their original erasure metadata. During an upgrade, stop older runners before admitting new work. A live receipt without a cache namespace blocks a cache miss with `TaskInFlightError` until the task expires or is erased. Its result cannot safely be attributed to a cache.
+
+The supplied stores verify ownership before dispatch, including through wrappers forwarding `acquire` for the same key and returning only `acquired`, `commit` and `abort`. A superseded caller gets `TaskInFlightError` even if another runner already finished. With separate services the check is a snapshot. A lease can still be revoked after the check. Custom stores that implement only the public slot methods supply no owner check or namespace. Give them disjoint keys and ensure they return a current lease. Keep external effects idempotent.
+
+- **Shared PostgreSQL pool.** The reservation locks the pending cache row. Publication deletes the receipt in the cache write statement. If deletion is refused or silently skipped, the runner tries to expire the receipt atomically. Purge and TTL expiry then take effect even with the reply outstanding. If PostgreSQL refuses both operations, `operation: "release"` warns that a retained result may outlive invalidation. Restore receipt permissions and erase both stores before reusing the key.
+- **Redis or a separate pool.** Before publishing, the runner marks the receipt in PostgreSQL. Cache misses during publication get `TaskInFlightError`. After a lost write reply the runner makes one owner-token check, even if the write opened the cache breaker. A confirmed write releases the receipt. An inconclusive reply (`operation: "confirm"`), a crash during publication or a failed release leaves misses blocked until task erasure or `rowTtl` expiry. A missing cache entry alone cannot distinguish a rejected write from a purged result.
+- **Rejected write.** If the cache refuses a result, for example because of a size limit, `run()` still returns the committed result and reports `EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE`. After the lease expires, a matching retry can recover a retained result until `rowTtl` from commit. Purging just the cache does not erase this fallback. Use `createForgetStore({ tasks, idempotency }).purgeUser(tenantId, userId)` to erase both stores. With `forgetUserId`, a tenant-specific purge also clears the paired store's untenanted slots for that globally unique user. Use `forgetIdentity` for tenant-local ids. The task count includes retained receipts.
+
+Separate breakers account for cache ownership reads and task SQL independently. If both stores use one breaker, the task insert decides the outcome of an acquired slot. Successful cache acquisition and abort cannot reset consecutive insert failures.
 
 ### Setup
 

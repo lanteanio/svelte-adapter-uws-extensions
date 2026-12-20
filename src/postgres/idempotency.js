@@ -28,7 +28,8 @@
  * @module svelte-adapter-uws-extensions/postgres/idempotency
  */
 
-import { taskLease } from '../shared/task-slot.js';
+import { taskAcquisition } from '../shared/task-slot.js';
+import { sendRegardless } from '../shared/breaker-admission.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker, pgFailure } from './_breaker.js';
@@ -240,7 +241,7 @@ export function createIdempotencyStore(client, options = {}) {
 				        WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending'`,
 				values: [idempotencyKey, payload, resultTtl, ownerToken]
 			};
-			const res = await withBreaker(b, () => owner.publish ? owner.publish(statement) : client.query(statement));
+			const res = await withBreaker(b, () => owner.lease?.publish ? owner.lease.publish(statement) : client.query(statement));
 			if (!res || res.rowCount === 0) {
 				throw new IdempotencyLeaseLostError(idempotencyKey);
 			}
@@ -248,14 +249,14 @@ export function createIdempotencyStore(client, options = {}) {
 		};
 	}
 
-	function abortFor(idempotencyKey, ownerToken, inFlightEntry) {
+	function abortFor(idempotencyKey, ownerToken, inFlightEntry, breaker) {
 		return async function abort() {
 			// Token- and status-guarded DELETE: release the row only if this
 			// owner still holds it in the pending state. A token mismatch (a
 			// successor re-acquired) or an already-committed row matches zero
 			// rows and is a silent no-op.
 			try {
-				await withBreaker(b, () => client.query({
+				await withBreaker(breaker, () => client.query({
 					name: 'idem_abort_' + table,
 					text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
 					values: [idempotencyKey, ownerToken]
@@ -289,7 +290,7 @@ export function createIdempotencyStore(client, options = {}) {
 			             tenant_id = EXCLUDED.tenant_id,
 			             owner_token = EXCLUDED.owner_token
 			         WHERE ${table}.expires_at < now()
-			       RETURNING owner_token`,
+			       RETURNING owner_token, current_database() AS database, tableoid AS relation`,
 			values: [idempotencyKey, acquireTtl, userId ?? null, tenantId ?? null, ownerToken]
 		});
 
@@ -297,7 +298,8 @@ export function createIdempotencyStore(client, options = {}) {
 			if (resultTtl !== 0) {
 				settleZeroTtl(inFlightZeroTtl.get(idempotencyKey), { committed: false });
 			}
-			return { acquired: true, ownerToken: ins.rows[0].owner_token };
+			const row = ins.rows[0];
+			return { acquired: true, ownerToken: row.owner_token, database: row.database, relation: row.relation };
 		}
 
 		const sel = await client.query({
@@ -364,9 +366,11 @@ export function createIdempotencyStore(client, options = {}) {
 				}
 			}
 
+			const task = taskAcquisition(idempotencyKey, b);
+			const cacheBreaker = task?.release ? undefined : b;
 			let outcome;
 			try {
-				outcome = await withBreaker(b, async () => {
+				outcome = await withBreaker(cacheBreaker, async () => {
 					await ensureTable();
 					// Retry once if a row was deleted between the conflict and the read.
 					return await attemptAcquire(idempotencyKey, userId, tenantId, resultTtl)
@@ -380,24 +384,26 @@ export function createIdempotencyStore(client, options = {}) {
 
 			if (outcome.acquired) {
 				mAcquired?.inc();
-				return {
-					acquired: true,
-					[taskLease](tasks, publish) {
-						if (tasks === client || (client.pool && tasks.pool === client.pool)) {
-							outcome.publish = publish;
-							return { table, key: idempotencyKey, token: outcome.ownerToken };
-						}
-						return { current: async status => {
-							const res = await withBreaker(b, () => client.query({
+				if (task) {
+					const namespace = ['postgres', outcome.database, outcome.relation, table.toLowerCase()];
+					if (task.client === client || (client.pool && task.client.pool === client.pool)) {
+						task.lease = outcome.lease = { namespace, table, key: idempotencyKey, token: outcome.ownerToken };
+					} else {
+						task.lease = { namespace, shared: !!task.release, current: async status => {
+							const check = status === 'pending' ? withBreaker : sendRegardless;
+							const res = await check(status === 'pending' ? cacheBreaker : b, () => client.query({
 								name: 'idem_owner_' + table,
 								text: `SELECT 1 FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = $3`,
 								values: [idempotencyKey, outcome.ownerToken, status]
 							}));
 							return res.rowCount > 0;
 						} };
-					},
+					}
+				}
+				return {
+					acquired: true,
 					commit: commitFor(idempotencyKey, outcome, resultTtl, inFlightEntry),
-					abort: abortFor(idempotencyKey, outcome.ownerToken, inFlightEntry)
+					abort: abortFor(idempotencyKey, outcome.ownerToken, inFlightEntry, cacheBreaker)
 				};
 			}
 			if (outcome.pending) {

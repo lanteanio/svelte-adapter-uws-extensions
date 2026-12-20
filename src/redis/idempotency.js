@@ -29,7 +29,8 @@
  * @module svelte-adapter-uws-extensions/redis/idempotency
  */
 
-import { taskLease } from '../shared/task-slot.js';
+import { taskAcquisition } from '../shared/task-slot.js';
+import { sendRegardless } from '../shared/breaker-admission.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { RESULT_PREFIX, ACQUIRE_SCRIPT, COMMIT_SCRIPT, ABORT_SCRIPT, OWNERSHIP_SCRIPT, ERASE_SCRIPT, LEGACY_ERASE_SCRIPT } from './_idempotency-ownership.js';
@@ -282,7 +283,9 @@ export function createIdempotencyStore(client, options = {}) {
 			// the successor's slot.
 			const ownerToken = PENDING_PREFIX + ':' + randomUuid();
 			const idxKey = forgetUser !== null ? byUserKey(forgetTenant, forgetUser) : null;
-			const ownership = (op, ...args) => withBreaker(b, () =>
+			const task = taskAcquisition(userKey, b);
+			const cacheBreaker = task?.release ? undefined : b;
+			const ownership = (op, ...args) => withBreaker(cacheBreaker, () =>
 				evalCached(redis, OWNERSHIP_SCRIPT, 1, idxKey, op, ownerToken, k, ...args));
 			let raw;
 			try {
@@ -291,11 +294,11 @@ export function createIdempotencyStore(client, options = {}) {
 					if (!clustered || keySlot(driverPrefix + k) === keySlot(driverPrefix + idxKey)) {
 						// When the primary and index share a server, check the hit and
 						// conditionally register a miss in the same round trip.
-						const checked = await withBreaker(b, () => evalCached(redis, OWNERSHIP_SCRIPT, 2, idxKey, k, 'register', ownerToken, k));
+						const checked = await withBreaker(cacheBreaker, () => evalCached(redis, OWNERSHIP_SCRIPT, 2, idxKey, k, 'register', ownerToken, k));
 						if (Array.isArray(checked)) [existing] = checked;
 						else if (checked !== 1) throw new IdempotencyLeaseLostError(userKey);
 					} else {
-						existing = await withBreaker(b, () => redis.get(k));
+						existing = await withBreaker(cacheBreaker, () => redis.get(k));
 						if (existing === null && await ownership('register') !== 1) throw new IdempotencyLeaseLostError(userKey);
 					}
 					if (existing !== null) raw = typeof existing === 'string' && existing.startsWith(PENDING_PREFIX) ? [0, '', 1] : [0, existing, 0];
@@ -303,7 +306,7 @@ export function createIdempotencyStore(client, options = {}) {
 				if (raw === undefined) {
 					// A command error can have an ambiguous outcome. Keep its durable
 					// registration so a later purge can retry erasing the primary.
-					raw = await withBreaker(b, () =>
+					raw = await withBreaker(cacheBreaker, () =>
 						evalCached(redis, ACQUIRE_SCRIPT, 1, k, ownerToken, acquireTtl, PENDING_PREFIX));
 					if (raw[0] === 1 && resultTtl !== 0) {
 						settleZeroTtl(inFlightZeroTtl.get(userKey), { committed: false });
@@ -318,7 +321,7 @@ export function createIdempotencyStore(client, options = {}) {
 								const armed = await ownership('arm', (acquireTtl + resultTtl) * 1000, hexOk ? '1' : '0');
 								if (armed !== 1) {
 									settleZeroTtl(inFlightEntry, { committed: false });
-									await withBreaker(b, () => evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken));
+									await withBreaker(cacheBreaker, () => evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken));
 									throw new IdempotencyLeaseLostError(userKey);
 								}
 							} catch (error) {
@@ -339,15 +342,17 @@ export function createIdempotencyStore(client, options = {}) {
 
 			if (status === 1) {
 				mAcquired?.inc();
+				if (task) {
+					const namespace = ['redis', redis.options?.db ?? 0, driverPrefix + k];
+					task.lease = { namespace, shared: !!task.release, current: async status => {
+						const check = status === 'pending' ? withBreaker : sendRegardless;
+						const value = await check(status === 'pending' ? cacheBreaker : b, () => redis.get(k));
+						if (status === 'pending') return value === ownerToken;
+						return typeof value === 'string' && value.startsWith(RESULT_PREFIX + '[' + JSON.stringify(ownerToken) + ',');
+					} };
+				}
 				return {
 					acquired: true,
-					[taskLease]() {
-						return { current: async status => {
-							const value = await withBreaker(b, () => redis.get(k));
-							if (status === 'pending') return value === ownerToken;
-							return typeof value === 'string' && value.startsWith(RESULT_PREFIX + '[' + JSON.stringify(ownerToken) + ',');
-						} };
-					},
 					async commit(result) {
 						if (resultTtl === 0) {
 							let won;
@@ -392,7 +397,7 @@ export function createIdempotencyStore(client, options = {}) {
 						// still holds it. A token mismatch (a successor re-acquired)
 						// is a silent no-op - never delete their slot.
 						try {
-							const removed = await withBreaker(b, () =>
+							const removed = await withBreaker(cacheBreaker, () =>
 								evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken)
 							);
 							// An abort after commit must not drop that result's index.

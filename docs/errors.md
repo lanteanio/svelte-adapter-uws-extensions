@@ -392,9 +392,9 @@ The adapter ships its own reference for its runtime at
 
 - **Code/event:** `postgres.tasks.result-cache.failed`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.result-cache.failed severity=warn] The task committed but result caching did not finish.`
-- **Cause:** The cache rejected the result or the runner could not release the retry receipt after caching it.
-- **Consequence:** The caller receives the committed result. If operation is release, retries may still return that result after cache invalidation.
-- **Automatic recovery:** A retained receipt points to the committed task until rowTtl expires or the row is erased.
+- **Cause:** The cache rejected the result, the write outcome is unknown or the runner could not release the receipt.
+- **Consequence:** The caller receives the committed result. An unconfirmed publication blocks cache misses. Failed cleanup on a shared pool can leave the result available after cache invalidation.
+- **Automatic recovery:** A confirmed rejection allows recovery from the receipt. An unresolved publication blocks retries on a miss until rowTtl expires or the task is erased.
 - **Next action:** Check the cache size limit, lease duration and database permissions for receipt cleanup. Keep external effects idempotent.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-tasks-result-cache`
 - **Runtime sources:** [src/postgres/tasks.js](../src/postgres/tasks.js)

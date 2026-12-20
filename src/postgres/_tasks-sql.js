@@ -234,6 +234,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		// Lock the exact pending token through the insert. A lease may have
 		// changed hands while this caller waited to send the statement.
 		const { lease } = receipt;
+		const legacy = values.push(receipt.legacy);
 		const cacheTable = lease?.table;
 		let owned = 'TRUE';
 		if (cacheTable) {
@@ -250,21 +251,26 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			// Two valid table names together can exceed the server identifier limit.
 			...(statementName.length <= 63 && { name: statementName }),
 			text: `WITH prior_run AS MATERIALIZED (
-			         SELECT r.svti_tasks_id AS id, t.status, t.result
+			         SELECT r.svti_tasks_id AS id, t.result,
+			                CASE WHEN t.status = 'committed' AND r.input = 'publishing' THEN 'running' ELSE t.status END AS status
 			           FROM ${receipts} r LEFT JOIN ${table} t ON t.svti_tasks_id = r.svti_tasks_id
-			            AND t.identity_version IS NOT DISTINCT FROM $${version}::integer
 			            AND t.tenant_id IS NOT DISTINCT FROM $${tenant}::text
 			            AND t.user_id IS NOT DISTINCT FROM $8::text
 			            AND ${LIVE_RUN}
 			          WHERE r.scope = $${scope} FOR UPDATE OF r SKIP LOCKED
-			       ), owner AS MATERIALIZED (SELECT ${owned} AS ok), reserved AS (
+			       ), owner AS MATERIALIZED (
+			         SELECT ${owned} AND NOT EXISTS (
+			           SELECT 1 FROM ${receipts} r JOIN ${table} t USING (svti_tasks_id)
+			            WHERE r.scope = ANY($${legacy}::text[]) AND ${LIVE_RUN}
+			         ) AS ok
+			       ), reserved AS (
 			         INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
 			         SELECT $${scope}::text, $1::uuid, 'null', $${version}::integer, $${tenant}::text, $8::text,
 			                ${NOW_MS}, ${NOW_MS} + $${ttl}::bigint * 1000
 			           ${lock}
 			          WHERE (SELECT ok FROM owner) AND NOT EXISTS (SELECT 1 FROM prior_run WHERE status IS NOT NULL)
 			            AND (EXISTS (SELECT 1 FROM prior_run) OR NOT EXISTS (SELECT 1 FROM ${receipts} WHERE scope = $${scope}))
-			         ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id,
+			         ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id, input = EXCLUDED.input,
 			            identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id, user_id = EXCLUDED.user_id,
 			            created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
 			          WHERE r.svti_tasks_id = (SELECT id FROM prior_run)
@@ -285,19 +291,22 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// A missing receipt must not suppress a successful cache write.
 	async function publishRun(statement, receipt) {
 		const values = [...statement.values, receipt.scope, receipt.taskId];
-		const write = change => client.query({
+		const target = `scope = $${values.length - 1} AND svti_tasks_id = $${values.length}
+			AND EXISTS (SELECT 1 FROM cached WHERE status = 'committed')`;
+		// A BEFORE DELETE trigger can skip the row without raising an error.
+		// Expire only a skipped row, before the cache write becomes visible.
+		const write = remove => client.query({
 			text: `WITH cached AS (${statement.text} RETURNING status),
-			             released AS (
-			               ${change}
-			                WHERE scope = $${values.length - 1} AND svti_tasks_id = $${values.length}
-			                  AND EXISTS (SELECT 1 FROM cached WHERE status = 'committed')
-			            RETURNING 1
+			             released AS (${remove ? `DELETE FROM ${receipts} WHERE ${target} RETURNING 1` : 'SELECT 1 WHERE false'}),
+			             expired AS (
+			               UPDATE ${receipts} SET created_at = -1, dedup_expires_at = 0
+			                WHERE NOT EXISTS (SELECT 1 FROM released) AND ${target}
 			             )
 			       SELECT EXISTS (SELECT 1 FROM released) AS removed FROM cached WHERE status = 'committed'`,
 			values
 		});
 		try {
-			const res = await write(`DELETE FROM ${receipts}`);
+			const res = await write(true);
 			receipt.removed = res.rows[0]?.removed === true;
 			return res;
 		} catch (error) {
@@ -306,7 +315,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			if (!rejectedStatement(error)) throw error;
 		}
 		try {
-			return await write(`UPDATE ${receipts} SET created_at = -1, dedup_expires_at = 0`);
+			return await write(false);
 		} catch (error) {
 			if (!rejectedStatement(error)) throw error;
 			return client.query(statement);
@@ -318,57 +327,65 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// must never see a runnable row for the stale owner.
 	const superseded = new Error('Task slot superseded');
 	async function reserveRun(statement, lease) {
+		if (!lease?.current) return client.query(statement);
+		let failure;
 		try {
-			if (!lease?.current) return await client.query(statement);
 			return await withTransaction(client, async tx => {
 				const result = await tx.query(statement);
-				if (!await lease.current('pending')) throw superseded;
+				let owned;
+				try {
+					owned = await lease.current('pending');
+				} catch (error) {
+					// Roll back the reservation, then propagate a separate cache
+					// failure outside the task breaker's PostgreSQL operation.
+					if (lease.shared) throw error;
+					failure = { status: 'unverified', error };
+					throw superseded;
+				}
+				if (!owned) throw superseded;
 				return result;
 			});
 		} catch (error) {
-			if (error === superseded) return { rows: [] };
+			if (error === superseded) return { rows: failure ? [failure] : [] };
 			throw error;
 		}
 	}
 
-	// A caller that skips a locked receipt can still see its scope. It
-	// reports in-flight until the external write and removal finish.
-	// Return true if the receipt no longer needs a separate DELETE.
+	// A separate cache can commit even if this process never sees its reply.
+	// Mark the receipt first, durably. A miss while publication is uncertain
+	// proves neither that the result was rejected nor that it was purged.
 	async function cacheRun(slot, receipt, result) {
-		if (!receipt.lease?.current) {
+		const { lease, scope, taskId } = receipt;
+		if (lease?.table) {
 			await slot.commit(result);
 			return receipt.removed === true;
 		}
-		let published = false;
-		try {
-			return await withTransaction(client, async tx => {
-				const values = [receipt.scope, receipt.taskId];
-				const held = await tx.query({
-					text: `SELECT 1 FROM ${receipts} WHERE scope = $1 AND svti_tasks_id = $2 FOR UPDATE`,
-					values
-				});
-				try {
-					await slot.commit(result);
-				} catch (error) {
-					// The cache may have lost just the reply. Only the exact
-					// committed token proves it is safe to release this receipt.
-					let confirmed = false;
-					try { confirmed = await receipt.lease.current('committed'); } catch { /* inconclusive */ }
-					if (!confirmed) throw error;
-				}
-				published = true;
-				if (!held.rowCount) return true;
-				const removed = await tx.query({
-					text: `DELETE FROM ${receipts} WHERE scope = $1 AND svti_tasks_id = $2`,
-					values
-				});
-				return removed.rowCount > 0;
-			});
-		} catch (error) {
-			// Resolve an uncertain deletion with the ordinary guarded cleanup.
-			if (!published) throw error;
-			return false;
+		// Run receipts use no input bytes. Keep the publication state here
+		// without changing the owner, retention deadline or enqueue receipts.
+		const change = (from, to) => client.query({
+			name: 'tasks_publish_run_' + table,
+			text: `UPDATE ${receipts} SET input = $3
+			        WHERE scope = $1 AND svti_tasks_id = $2 AND input = $4 RETURNING input`,
+			values: [scope, taskId, to, from]
+		});
+		const mark = await change('null', 'publishing');
+		const marked = mark.rows[0]?.input === 'publishing';
+		if (!marked && (await readReceipt(scope))?.id === taskId) {
+			throw new Error('Task receipt unavailable for publication');
 		}
+		try {
+			await slot.commit(result);
+		} catch (error) {
+			if (error?.code === 'IDEMPOTENCY_RESULT_TOO_LARGE' || error?.code === 'IDEMPOTENCY_LEASE_LOST' ||
+				error?.code === 'CIRCUIT_BROKEN' || error?.code === 'PG_CAPACITY_EXCEEDED' || rejectedStatement(error)) {
+				if (marked) await change('publishing', 'null');
+				throw error;
+			}
+			// A single owner-token check can settle a lost reply even if the
+			// failed write just opened the cache breaker. Never retry the write.
+			if (!await lease?.current('committed')) throw error;
+		}
+		return !marked;
 	}
 
 	async function clearRun(scope, taskId, failedOnly) {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
 import { captureRegistered } from '../../helpers/diagnostic-line.js';
@@ -423,6 +424,74 @@ describe('postgres tasks core (integration)', () => {
 			expect(await run('alpha')).toBe(3);
 		});
 
+		it('blocks a live receipt of unknown cache origin without returning its result', async () => {
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store, forgetIdentity: input => input });
+			let calls = 0;
+			runnerA.register('work', async () => ++calls);
+			const args = { input: { userId: 'owner', tenantId: null }, idempotencyKey: 'older' };
+			await runnerA.run('work', args);
+			await store.purge('task:work:older');
+			const scope = createHash('sha256').update(JSON.stringify(['work', 'older', null, null, 'owner'])).digest('hex');
+			await client.query(`INSERT INTO ${TABLE}_receipts (scope, svti_tasks_id, input, user_id, created_at, dedup_expires_at)
+				SELECT $1, svti_tasks_id, 'null', user_id, 0, 60000 FROM ${TABLE}`, [scope]);
+			await expect(runnerA.run('work', args)).rejects.toBeInstanceOf(TaskInFlightError);
+			expect(calls).toBe(1);
+			expect((await client.query('SELECT * FROM svti_idempotency')).rowCount).toBe(0);
+			await client.query(`UPDATE ${TABLE} SET updated_at = 'epoch'`);
+			expect(await runnerA.run('work', args)).toBe(2);
+		});
+
+		it('isolates receipts for distinct cache tables sharing one task table', async () => {
+			const table = 'svti_other_cache';
+			const small = createIdempotencyStore(client, { cleanupInterval: 0, maxResultBytes: 1 });
+			const other = createIdempotencyStore(separate, { table, cleanupInterval: 0 });
+			const cap = captureRegistered();
+			try {
+				runnerA = createTaskRunner(client, { ...quiet, idempotency: small });
+				runnerB = createTaskRunner(client, { ...quiet, idempotency: other });
+				let calls = 0;
+				runnerA.register('work', async () => ({ call: ++calls }));
+				runnerB.register('work', async () => 'independent');
+				const args = { idempotencyKey: 'same' };
+				expect(await runnerA.run('work', args)).toEqual({ call: 1 });
+				expect(await runnerB.run('work', args)).toBe('independent');
+				expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(1);
+				await client.query("UPDATE svti_idempotency SET expires_at = 'epoch'");
+				expect(await runnerA.run('work', args)).toEqual({ call: 1 });
+				expect(calls).toBe(1);
+				expect(await runnerA.list()).toHaveLength(2);
+			} finally {
+				cap.stop();
+				small.destroy();
+				other.destroy();
+				await client.query(`DROP TABLE IF EXISTS ${table}`);
+				await forgetFixtureMigrations(client, [table]);
+			}
+		});
+
+		it.each([false, true])('excludes the same untenanted user across identity extractors (qualified first: %s)', async qualified => {
+			const legacy = { forgetUserId: input => input.userId };
+			const current = { forgetIdentity: input => input };
+			const options = { ...quiet, idempotency: store };
+			runnerA = createTaskRunner(client, { ...options, ...qualified ? current : legacy });
+			runnerB = createTaskRunner(client, { ...options, ...qualified ? legacy : current });
+			const started = Promise.withResolvers(), resume = Promise.withResolvers();
+			const args = { input: { userId: 'owner', tenantId: null }, idempotencyKey: 'same' };
+			runnerA.register('work', async () => { started.resolve(); return resume.promise; });
+			runnerB.register('work', async () => 'duplicate');
+			const first = runnerA.run('work', args);
+			try {
+				await started.promise;
+				await client.query("UPDATE svti_idempotency SET expires_at = 'epoch'");
+				await expect(runnerB.run('work', args)).rejects.toBeInstanceOf(TaskInFlightError);
+			} finally {
+				resume.resolve('first');
+				await first;
+			}
+			expect(await runnerB.run('work', args)).toBe('first');
+			expect(await runnerB.list()).toHaveLength(1);
+		});
+
 		it('recovers the committed result when only the task commit reply is lost', async () => {
 			const url = new URL(process.env.INTEGRATION_POSTGRES_URL);
 			const proxy = await outageProxy({ host: url.hostname, port: Number(url.port || 5432), postgres: true });
@@ -571,7 +640,10 @@ describe('postgres tasks core (integration)', () => {
 			expect(calls).toBe(2);
 		});
 
-		it.each([[false, false], [true, false], [true, true]])('rejects a superseded lease before dispatch (receipt: %s, separate pool: %s)', async (recover, split) => {
+		it.each([
+			[false, false, false], [true, false, false], [true, true, false],
+			[false, false, true], [true, true, true]
+		])('rejects a superseded lease before dispatch (receipt: %s, separate pool: %s, public fields: %s)', async (recover, split, wrap) => {
 			const args = { idempotencyKey: 'delayed' };
 			let calls = 0;
 			const work = async () => ({ call: ++calls });
@@ -592,7 +664,8 @@ describe('postgres tasks core (integration)', () => {
 					const slot = await store.acquire(...params);
 					held.resolve(slot.acquired);
 					await resume.promise;
-					return slot;
+					if (!wrap) return slot;
+					return { acquired: true, commit: value => slot.commit(value), abort: () => slot.abort() };
 				}
 			};
 			runnerA = createTaskRunner(split ? separate : client, { ...quiet, idempotency: delayed });
@@ -614,7 +687,9 @@ describe('postgres tasks core (integration)', () => {
 			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
 		});
 
-		it.each([['purge', false], ['expiry', false], ['purge', true]])('honors %s while the cache commit reply is delayed (separate pool: %s)', async (invalidation, split) => {
+		it.each([
+			['purge', false, false], ['expiry', false, false], ['purge', true, false], ['purge', false, true]
+		])('honors %s while the cache commit reply is delayed (separate pool: %s, skipped delete: %s)', async (invalidation, split, skip) => {
 			const visible = Promise.withResolvers(), resume = Promise.withResolvers();
 			const delayed = {
 				async acquire(...params) {
@@ -633,6 +708,12 @@ describe('postgres tasks core (integration)', () => {
 			runnerA.register('work', work);
 			runnerB.register('work', work);
 			const args = { idempotencyKey: 'published' };
+			if (skip) {
+				await client.query(`CREATE FUNCTION skip_release() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RETURN NULL; END $$`);
+				await client.query(`CREATE TRIGGER skip_release BEFORE DELETE ON ${TABLE}_receipts
+					FOR EACH ROW EXECUTE FUNCTION skip_release()`);
+			}
 			const first = runnerA.run('work', args);
 			try {
 				await visible.promise;
@@ -641,7 +722,14 @@ describe('postgres tasks core (integration)', () => {
 				else await client.query("UPDATE svti_idempotency SET expires_at = now() - interval '1 second'");
 				if (split) await expect(runnerB.run('work', args)).rejects.toBeInstanceOf(TaskInFlightError);
 				else expect(await runnerB.run('work', args)).toBe(2);
-			} finally { resume.resolve(); await first; }
+			} finally {
+				resume.resolve();
+				await first;
+				if (skip) {
+					await client.query(`DROP TRIGGER skip_release ON ${TABLE}_receipts`);
+					await client.query('DROP FUNCTION skip_release()');
+				}
+			}
 			expect(await runnerB.run('work', args)).toBe(2);
 			expect(calls).toBe(2);
 		});
@@ -720,31 +808,48 @@ describe('postgres tasks core (integration)', () => {
 			}
 		});
 
-		it.each([false, true])('does not replay the receipt after a lost cache write reply and purge (separate pool: %s)', async split => {
+		it.each([
+			[false, false, false], [true, false, false], [true, true, false], [true, true, true]
+		])('does not replay after lost cache replies and purge (separate pool: %s, breaker: %s, confirmation lost: %s)', async (split, trip, unknown) => {
 			const url = new URL(process.env.INTEGRATION_POSTGRES_URL);
 			const proxy = await outageProxy({ host: url.hostname, port: Number(url.port || 5432), postgres: true });
 			url.hostname = proxy.host;
 			url.port = String(proxy.port);
 			const via = createPgClient({ connectionString: url.toString(), autoShutdown: false, options: { max: 1 } });
-			const paired = createIdempotencyStore(via, { cleanupInterval: 0 });
+			const breaker = trip ? createCircuitBreaker({ failureThreshold: 1 }) : undefined;
+			const paired = createIdempotencyStore(via, { cleanupInterval: 0, breaker });
 			const cap = captureRegistered();
 			try {
 				runnerA = createTaskRunner(split ? client : via, { ...quiet, idempotency: paired });
 				runnerB = createTaskRunner(client, { ...quiet, idempotency: store });
 				const args = { idempotencyKey: 'cache-reply' };
 				let calls = 0;
-				runnerA.register('work', async () => { proxy.loseRepliesTo(split ? 'UPDATE svti_idempotency' : 'WITH cached AS'); return ++calls; });
+				runnerA.register('work', async () => {
+					proxy.loseRepliesTo(unknown ? 'owner_token' : split ? 'UPDATE svti_idempotency' : 'WITH cached AS');
+					return ++calls;
+				});
 				runnerB.register('work', async () => ++calls);
 				expect(await runnerA.run('work', args)).toBe(1);
-				expect(proxy.lost).toBe(1);
+				expect(proxy.lost).toBe(unknown ? 2 : 1);
 				if (!split) expect(cap.records.some(record => record.attributes?.recorded === false)).toBe(true);
-				else expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+				if (trip) expect(breaker.state).toBe('broken');
 				expect(await runnerB.run('work', args)).toBe(1);
 				await store.purge('task:work:cache-reply');
+				expect((await client.query('SELECT * FROM svti_idempotency')).rowCount).toBe(0);
+				if (unknown) {
+					expect(cap.records.some(record => record.attributes?.operation === 'confirm')).toBe(true);
+					await expect(runnerB.run('work', args)).rejects.toBeInstanceOf(TaskInFlightError);
+					expect(calls).toBe(1);
+					expect((await client.query('SELECT * FROM svti_idempotency')).rowCount).toBe(0);
+					await client.query(`UPDATE ${TABLE} SET updated_at = 'epoch'`);
+					await client.query(`UPDATE ${TABLE}_receipts SET created_at = 0, dedup_expires_at = 1`);
+				}
 				expect(await runnerB.run('work', args)).toBe(2);
 				expect(calls).toBe(2);
+				expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
 			} finally {
 				cap.stop();
+				breaker?.destroy();
 				paired.destroy();
 				runnerA?.destroy();
 				await via.end();
@@ -781,8 +886,12 @@ describe('postgres tasks core (integration)', () => {
 			expect(await runnerA.run('work', args)).toBe(2);
 		});
 
-		it('opens the breaker on repeated task insert failures with an acquired cache slot', async () => {
+		it.each([false, true])('opens the breaker on repeated task insert failures (shared: %s)', async shared => {
 			const breaker = createCircuitBreaker({ failureThreshold: 2 });
+			if (shared) {
+				store.destroy();
+				store = createIdempotencyStore(client, { cleanupInterval: 0, breaker });
+			}
 			runnerA = createTaskRunner(client, { ...quiet, idempotency: store, breaker });
 			let calls = 0;
 			runnerA.register('work', async () => ++calls);

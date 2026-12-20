@@ -195,6 +195,72 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		while (cleaners.length) cleaners.pop()();
 	});
 
+	it('charges a failed Redis ownership read only to the cache breaker', async () => {
+		const client = mockPgClient(), redis = mockRedisClient('work:');
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const cache = createCircuitBreaker({ failureThreshold: 1 });
+		const store = createRedisStore(redis, { breaker: cache });
+		const runner = createTaskRunner(client, { ...quiet, idempotency: store, breaker });
+		cleaners.push(() => runner.destroy(), () => breaker.destroy(), () => cache.destroy());
+		let calls = 0;
+		runner.register('work', async () => ++calls);
+		vi.spyOn(redis.redis, 'get').mockRejectedValueOnce(new Error('Redis unavailable'));
+		await expect(runner.run('work', { idempotencyKey: 'key' })).rejects.toThrow('Redis unavailable');
+		expect(cache.state).toBe('broken');
+		expect(breaker.state).toBe('healthy');
+		expect(client._getTaskRows().size).toBe(0);
+		expect(client._getReceiptRows().size).toBe(0);
+		expect(await runner.run('work')).toBe(1);
+	});
+
+	it('counts failed inserts with a shared Redis breaker and resets on a cache hit', async () => {
+		const client = mockPgClient(), redis = mockRedisClient('work:');
+		const breaker = createCircuitBreaker({ failureThreshold: 2 });
+		const idempotency = createRedisStore(redis, { breaker });
+		const runner = createTaskRunner(client, { ...quiet, idempotency, breaker });
+		cleaners.push(() => runner.destroy(), () => breaker.destroy());
+		let calls = 0;
+		runner.register('work', async () => ++calls);
+		const run = key => runner.run('work', { idempotencyKey: key });
+		const failInsert = async () => {
+			client._injectFault({ kind: '40001', match: /^WITH prior_run AS/ });
+			await expect(run('refused')).rejects.toMatchObject({ code: '40001' });
+		};
+		expect(await run('cached')).toBe(1);
+		await failInsert();
+		expect(breaker.failures).toBe(1);
+		expect(await run('cached')).toBe(1);
+		expect(breaker.failures).toBe(0);
+		await failInsert();
+		await failInsert();
+		expect(breaker.state).toBe('broken');
+		await expect(run('refused')).rejects.toBeInstanceOf(CircuitBrokenError);
+		expect(calls).toBe(1);
+	});
+
+	it('keeps Redis prefixes independent and restores a receipt on a rejected write', async () => {
+		const client = mockPgClient(), redis = mockRedisClient('work:');
+		const small = createRedisStore(redis, { keyPrefix: 'first:', maxResultBytes: 1 });
+		const other = createRedisStore(redis, { keyPrefix: 'other:' });
+		const retry = createRedisStore(redis, { keyPrefix: 'first:' });
+		let calls = 0;
+		const run = idempotency => {
+			const runner = createTaskRunner(client, { ...quiet, idempotency });
+			cleaners.push(() => runner.destroy());
+			runner.register('work', async () => ({ call: ++calls }));
+			return runner.run('work', { idempotencyKey: 'key' });
+		};
+		const cap = captureRegistered();
+		cleaners.push(cap.stop);
+		expect(await run(small)).toEqual({ call: 1 });
+		expect(cap.records[0].attributes.recorded).toBe(true);
+		expect(await run(other)).toEqual({ call: 2 });
+		await small.purge('task:work:key');
+		expect(await run(retry)).toEqual({ call: 1 });
+		expect(calls).toBe(2);
+		expect(client._getReceiptRows().size).toBe(0);
+	});
+
 	it('rolls back a delayed reservation when the Redis slot has changed hands', async () => {
 		const client = mockPgClient(), redis = mockRedisClient('work:');
 		const store = createRedisStore(redis);
@@ -204,7 +270,7 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 				const slot = await store.acquire(...params);
 				held.resolve();
 				await resume.promise;
-				return slot;
+				return { acquired: slot.acquired, commit: slot.commit, abort: slot.abort };
 			}
 		};
 		const first = createTaskRunner(client, { ...quiet, idempotency: delayed });

@@ -681,10 +681,12 @@ export function mockPgClient(options = {}) {
 
 		// ----- Task runner dispatch (markers: `fence_expires_at`, `svti_tasks_id`)
 
-		if (sql.startsWith('SELECT 1 FROM') && sql.includes('WHERE scope = $1 AND svti_tasks_id = $2 FOR UPDATE')) {
-			const owns = receiptRows.get(values[0])?.id === values[1];
-			if (owns && txState?.inTx) lockRow('receipt', values[0], connId);
-			return { rows: owns ? [{}] : [], rowCount: Number(owns) };
+		if (sql.startsWith('UPDATE') && sql.includes('SET input = $3 WHERE scope = $1 AND svti_tasks_id = $2')) {
+			const [scope, id, input, prior] = values;
+			const receipt = receiptRows.get(scope);
+			if (receipt?.id !== id || receipt.input !== prior) return { rows: [], rowCount: 0 };
+			receipt.input = input;
+			return { rows: [{ input }], rowCount: 1 };
 		}
 		if (sql.startsWith('DELETE FROM') && sql.includes('WHERE scope = $1 AND svti_tasks_id = $2')) {
 			const [scope, id, failedOnly] = values;
@@ -716,16 +718,18 @@ export function mockPgClient(options = {}) {
 			let receipt;
 			if (reserving) {
 				const ttl = Number(values.at(-1)), scope = values.at(-2);
-				if (sql.includes('AND owner_token =')) {
+				const paired = sql.includes('AND owner_token =');
+				if (values.at(paired ? -5 : -3).some(key => liveRun(receiptRows.get(key), ts))) return { rows: [], rowCount: 0 };
+				if (paired) {
 					const owner = idemRows.get(values.at(-4));
 					if (owner?.status !== 'pending' || owner.owner_token !== values.at(-3)) return { rows: [], rowCount: 0 };
 				}
 				if (isRowLockedByOther('receipt', scope, connId)) return { rows: [], rowCount: 0 };
 				if (txState?.inTx) lockRow('receipt', scope, connId);
 				const row = liveRun(receiptRows.get(scope), ts);
-				if (row && row.user_id === values[7] && row.identity_version === values[traced ? 10 : 8] &&
-					row.tenant_id === values[traced ? 11 : 9]) {
-					return { rows: [{ id: row.id, status: row.status, result: row.result }], rowCount: 1 };
+				if (row && row.user_id === values[7] && row.tenant_id === values[traced ? 11 : 9]) {
+					const status = receiptRows.get(scope).input === 'publishing' ? 'running' : row.status;
+					return { rows: [{ id: row.id, status, result: row.result }], rowCount: 1 };
 				}
 				receipt = {
 					id: values[0], input: 'null', identity_version: values[traced ? 10 : 8], tenant_id: values[traced ? 11 : 9],
