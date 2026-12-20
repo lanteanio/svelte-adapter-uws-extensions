@@ -1092,23 +1092,29 @@ export function createTaskRunner(client, options = {}) {
 	}
 	function claimSweep(sweep, method, limit) {
 		let running = false;
-		return () => withTraceContext(defaultTracePlatform, null, async () => {
-			if (running || destroyed || handlers.size === 0 || (b && !b.isHealthy)) return;
-			running = true;
-			trackWork(sweep);
-			let admission;
+		return async () => {
 			try {
-				admission = guardBreaker(b);
-				await sql.ensureTable();
-				await claimWithCapacity(method, limit, admission);
+				await withTraceContext(defaultTracePlatform, null, async () => {
+					if (running || destroyed || handlers.size === 0 || (b && !b.isHealthy)) return;
+					running = true;
+					trackWork(sweep);
+					let admission;
+					try {
+						admission = guardBreaker(b);
+						await sql.ensureTable();
+						await claimWithCapacity(method, limit, admission);
+					} catch (error) {
+						if (admission) pgFailure(b, error, admission);
+						reportSweepFailure(sweep, error);
+					} finally {
+						running = false;
+						settleWork(sweep);
+					}
+				});
 			} catch (error) {
-				if (admission) pgFailure(b, error, admission);
 				reportSweepFailure(sweep, error);
-			} finally {
-				running = false;
-				settleWork(sweep);
 			}
-		});
+		};
 	}
 
 	// Cleanup passes are single-flight. Keep their admission through checkout,

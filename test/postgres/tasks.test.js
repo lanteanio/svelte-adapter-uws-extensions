@@ -1387,6 +1387,43 @@ describe('postgres tasks sweep failure report', () => {
 	});
 
 	it.each([
+		['dispatch', 1000, 'sync'], ['dispatch', 1000, 'async'],
+		['recovery', 2000, 'sync'], ['recovery', 2000, 'async']
+	])('contains %s trace provider failures at %d ms (%s)', async (sweep, interval, mode) => {
+		const client = mockPgClient();
+		const error = new Error('timer provider exploded');
+		let calls = 0;
+		const platform = { trace: {
+			enabled: true,
+			current: () => null,
+			withContext: (_context, fn) => {
+				if (calls++ === 0) {
+					if (mode === 'sync') throw error;
+					return Promise.reject(error);
+				}
+				return fn();
+			},
+			run: (_name, _meta, fn) => fn()
+		} };
+		const runner = createTaskRunner(client, { platform, dispatchInterval: 1000, recoveryInterval: 2000, cleanupInterval: 0 });
+		runner.register('local', async () => 'done');
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			await runner.ready();
+			const id = await runner.enqueue('local', { traceContext: null });
+			if (sweep === 'recovery') Object.assign(client._getTaskRows().get(id), {
+				status: 'running', fence: 'expired', fence_expires_at: Date.now() - 1000, attempts: 1
+			});
+			await expect(ticks.get(interval)()).resolves.toBeUndefined();
+			expect(client._getTaskRows().get(id).status).not.toBe('committed');
+			expect(runner.sweepFailures()[sweep]).toBeDefined();
+			await ticks.get(interval)();
+			await vi.waitFor(() => expect(client._getTaskRows().get(id).status).toBe('committed'));
+			expect(calls).toBeGreaterThanOrEqual(2);
+		} finally { runner.destroy(); }
+	});
+
+	it.each([
 		['dispatch', 1000, 'query'], ['recovery', 2000, 'query'], ['cleanup', 3000, 'connect']
 	])('keeps late %s sweep results from settling a newer breaker probe', async (sweep, interval, method) => {
 		const client = mockPgClient();

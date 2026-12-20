@@ -58,6 +58,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- PostgreSQL task dispatch and recovery report tracing-provider failures as sweep errors and retry on the next tick instead of escaping the timer.
 - Updated the development toolchain to Vite 8.3.7 and semver 7.8.6. Runtime dependencies are unchanged.
 
 - Redis and PostgreSQL idempotency stores hand the committed result to concurrent `acquire(key, 0)` calls on the same store instance instead of reporting them pending, so `live.idempotent` with `ttlSeconds: 0` no longer runs the handler twice for duplicates that reach the same worker. Such a call now waits for the running owner, at most `acquireTtl`, where it used to return `pending` at once; if the owner's own acquire fails, one waiter retries for the rest, and a waiter rejects with the error of the second failed acquire it waits through. Nothing is cached for later calls, and callers on other instances or workers still see `pending` and can run again after the owner releases the slot.
