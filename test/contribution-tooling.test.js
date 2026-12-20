@@ -1,10 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmdirSync, symlinkSync, unlinkSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { checkText, parseEditorConfig, propertiesFor } from '../scripts/check-formatting.js';
+import { checkText, findOffenses, parseEditorConfig, propertiesFor } from '../scripts/check-formatting.js';
 import { exerciseSharedCursors } from '../scripts/smoke.js';
 import { mockRedisClient } from '../src/testing/mock-redis.js';
 
@@ -19,6 +19,24 @@ describe('format conformance', () => {
 		expect(checkText('a.js', '\tlet a;\r\n', properties, 'lf')).toEqual([]);
 		expect(checkText('a.js', '\tlet a;\n', properties, 'crlf')).toEqual([expect.stringContaining('committed end-of-line')]);
 	});
+	it('checks index endings for quoted paths and working text for untracked files', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'extensions-eol-'));
+		const git = (...args) => execFileSync('git', ['-C', dir, ...args], { windowsHide: true });
+		const name = 'gr\u00f6sse.md';
+		try {
+			git('init', '-q');
+			git('config', 'core.quotePath', 'true');
+			writeFileSync(join(dir, '.editorconfig'), '[*]\nend_of_line = lf\ninsert_final_newline = true\n');
+			writeFileSync(join(dir, name), '# Guide\r\n');
+			git('-c', 'core.autocrlf=false', 'add', '--', name);
+			writeFileSync(join(dir, name), '# Guide\n');
+			writeFileSync(join(dir, 'new.md'), '# New');
+			expect(findOffenses(dir).offenses.sort()).toEqual([
+				name + ': committed end-of-line is crlf, declared lf',
+				'new.md: no final newline'
+			]);
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}, 30_000);
 	it('detects missing final newline, trailing whitespace, indentation and BOM', () => {
 		expect(checkText('a.txt', 'text', properties, 'none')).toEqual([expect.stringContaining('no final newline')]);
 		expect(checkText('a.js', ' let a; \n', properties, 'lf')).toHaveLength(2);

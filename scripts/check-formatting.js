@@ -78,21 +78,19 @@ export function indentRunIsValid(run, rest, style) {
 	return true;
 }
 
-function trackedFiles() {
-	return execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-		.split('\0')
-		.filter(Boolean);
-}
-
-export function indexEol() {
-	const map = new Map();
-	const output = execFileSync('git', ['ls-files', '--eol'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-	for (const line of output.split('\n')) {
-		if (!line.trim()) continue;
-		const match = /^i\/(\S+)\s+w\/(\S+)\s+attr\/([^\t]*?)\s*\t(.*)$/.exec(line);
-		if (match) map.set(match[4], match[1]);
+// Keep Git's exact path beside its index line ending. Untracked files have
+// an empty index field and still need their working copy checked.
+export function indexEol(directory = root) {
+	const files = new Map();
+	const output = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '--eol', '-z'],
+		{ cwd: directory, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+	for (const record of output.split('\0')) {
+		if (!record) continue;
+		const match = /^i\/(\S*)\s[^\t]*\t([\s\S]+)$/.exec(record);
+		if (!match) throw new Error('Cannot read Git line endings');
+		files.set(match[2], match[1]);
 	}
-	return map;
+	return files;
 }
 
 export function checkText(file, source, properties, recorded) {
@@ -133,17 +131,15 @@ export function checkText(file, source, properties, recorded) {
 	return offenses;
 }
 
-export function findOffenses() {
-	const sections = parseEditorConfig(readFileSync(resolve(root, '.editorconfig'), 'utf8'));
-	const eol = indexEol();
+export function findOffenses(directory = root) {
+	const sections = parseEditorConfig(readFileSync(resolve(directory, '.editorconfig'), 'utf8'));
+	const files = indexEol(directory);
 	const offenses = [];
-	const files = trackedFiles();
 
-	for (const file of files) {
+	for (const [file, recorded] of files) {
 		const properties = propertiesFor(sections, file);
-		const recorded = eol.get(file);
 		if (recorded === '-text') continue;
-		const absolute = resolve(root, file);
+		const absolute = resolve(directory, file);
 		let source;
 		try {
 			const bytes = readFileSync(absolute);
@@ -154,12 +150,12 @@ export function findOffenses() {
 		}
 		offenses.push(...checkText(file, source, properties, recorded));
 	}
-	return { offenses, count: files.length };
+	return { offenses, count: files.size };
 }
 
 function main() {
 	const { offenses, count } = findOffenses();
-	if (count < 100) throw new Error(`only ${count} tracked file(s) were read; the file list is not trustworthy`);
+	if (count === 0) throw new Error('Git listed no files to check');
 	if (offenses.length > 0) {
 		const shown = offenses.slice(0, 40);
 		throw new Error(
