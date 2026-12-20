@@ -109,6 +109,7 @@ function commandDeadline(err) {
  * @property {{ retained: number } | null} owner - Current owner's admission, also held in flight.
  * @property {string} script
  * @property {string[]} keys
+ * @property {number} slot - Cluster slot of the prefixed keys.
  * @property {Array<string | number>} args
  * @property {boolean} body - Send the script text (EVAL) rather than its digest.
  * @property {number} attempts - Sends that came back redirected.
@@ -180,6 +181,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	function releaseConnection(conn) {
 		conn.removeListener?.('error', reportConnectionError);
 		conn.removeListener?.('ready', connectionReady);
+		if (onCluster) conn.removeListener?.('-node', forgetPrimary);
 		// A late socket error after teardown must have a listener without
 		// retaining the writer through its old connection callbacks.
 		if (conn.listenerCount?.('error') === 0) conn.on('error', ignoreClosedError);
@@ -240,6 +242,8 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 					retryDelayOnClusterDown: 0,
 					redisOptions: { ...shared.options?.redisOptions, ...connectionOptions }
 				});
+				sentByPrimary.clear();
+				conn.on('-node', forgetPrimary);
 			} else {
 				conn = client.duplicate(connectionOptions);
 			}
@@ -252,13 +256,27 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		return own;
 	}
 
-	// Scripts this writer has sent as text at least once. A first send goes as
-	// EVAL, later ones as EVALSHA; a node that answers NOSCRIPT (a Cluster
-	// master that has not seen the script, a failover, SCRIPT FLUSH) gets the
-	// text in the next pipeline. Never ioredis's own resend: it goes out after
-	// the WAIT, which would then not cover the write.
+	// A script known to one primary may be cold on another. Guessing EVALSHA
+	// there would retry a NOSCRIPT behind later writes in the same pipeline.
 	/** @type {Set<string>} */
-	const sent = new Set();
+	const standaloneScripts = new Set();
+	/** @type {Map<string | number, Set<string>>} */
+	const sentByPrimary = new Map();
+
+	function forgetPrimary(node) {
+		sentByPrimary.delete(node.options.host + ':' + node.options.port);
+	}
+
+	function scriptsFor(conn, slot) {
+		if (!onCluster) return standaloneScripts;
+		// The duplicate discovers its slots during the first pipeline. Clients
+		// without a slot map can only share a digest within the same slot.
+		const primary = Array.isArray(conn.slots) ? conn.slots[slot]?.[0] : slot;
+		if (primary === undefined) return null;
+		let scripts = sentByPrimary.get(primary);
+		if (!scripts) sentByPrimary.set(primary, scripts = new Set());
+		return scripts;
+	}
 
 	/** @type {Map<string, { busy: boolean, retained: number, queue: PendingWrite[], active: PendingWrite[] | null }>} */
 	const groups = new Map();
@@ -273,11 +291,10 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	 * The node a key's pipeline goes to: the owner allocation the client's
 	 * slot map names, or the slot itself while the map does not name one.
 	 * @param {any} conn
-	 * @param {string} key
+	 * @param {number} slot
 	 */
-	function groupOf(conn, key) {
+	function groupOf(conn, slot) {
 		if (!onCluster) return '';
-		const slot = keySlot(clusterPrefix(conn) + key);
 		const owners = Array.isArray(conn.slots) ? conn.slots[slot] : undefined;
 		return Array.isArray(owners) && owners.length > 0 ? owners.join(';') : 'slot:' + slot;
 	}
@@ -290,7 +307,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		if (destroyed) { write.reject(stoppedError()); return; }
 		let id;
 		try {
-			id = write.ask !== null ? 'ask:' + write.ask : groupOf(connection(), write.keys[0]);
+			id = write.ask !== null ? 'ask:' + write.ask : groupOf(connection(), write.slot);
 		} catch (err) {
 			write.reject(err);
 			return;
@@ -401,6 +418,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		let conn;
 		let transport;
 		let askNode;
+		let scripts;
 		try {
 			conn = connection();
 			transport = conn;
@@ -410,7 +428,8 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			if (ask !== null) {
 				// A slot being imported: the importing node answers only a
 				// command right behind ASKING, on its own connection, and the
-				// WAIT follows on that same connection.
+				// WAIT follows on that same connection. Keep the original command
+				// for this single write without warming the source's script cache.
 				const target = askTarget(conn, ask);
 				batch[0].ask = null;
 				if (target === null) {
@@ -425,9 +444,11 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				prefix = target.prefix;
 			} else {
 				pipe = conn.pipeline();
+				scripts = scriptsFor(conn, batch[0].slot);
 			}
 			for (const write of batch) {
 				const keys = prefix === '' ? write.keys : write.keys.map((k) => prefix + k);
+				if (ask === null && !scripts?.has(write.script)) write.body = true;
 				if (write.body) pipe.eval(write.script, keys.length, ...keys, ...write.args);
 				else pipe.evalsha(digest(write.script), keys.length, ...keys, ...write.args);
 				if (write.follow) followQueued(pipe, write.follow);
@@ -436,6 +457,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			results = await pipe.exec();
 			if (!Array.isArray(results)) throw new Error('the pipeline returned no replies');
 			if (ask !== null) results = results.slice(1);
+			else if (!scripts) scripts = scriptsFor(conn, batch[0].slot);
 		} catch (err) {
 			if (transport && commandDeadline(err)) retireWriterConnection(transport);
 			// The slot map moved between grouping and sending; nothing was
@@ -469,12 +491,13 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			const write = batch[i];
 			const [err, reply] = results[i] ?? [new Error('the pipeline returned no reply for a write'), undefined];
 			if (!err) {
-				sent.add(write.script);
+				if (write.body) scripts?.add(write.script);
 				write.resolve({ reply, ack, waitError: waitError ?? null });
 				continue;
 			}
 			const message = messageOf(err);
 			if (!write.body && message.startsWith('NOSCRIPT')) {
+				scripts?.delete(write.script);
 				write.follow?.refused();
 				write.body = true;
 				again.push(write);
@@ -546,15 +569,16 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				// Keys on more than one slot are refused for this write alone,
 				// as the server would refuse the script, rather than letting the
 				// client refuse the whole pipeline it would share.
-				if (onCluster && keys.length > 1) {
+				let slot = 0;
+				if (onCluster) {
 					const prefix = clusterPrefix(shared);
-					const slot = keySlot(prefix + keys[0]);
+					slot = keySlot(prefix + keys[0]);
 					for (let i = 1; i < keys.length; i++) {
 						if (keySlot(prefix + keys[i]) !== slot) throw new Error("CROSSSLOT Keys in request don't hash to the same slot");
 					}
 				}
 				outcome = await new Promise((resolve, reject) => {
-					write = { script, keys, args, body: !sent.has(script), attempts: 0, ask: null, owner: null, follow, resolve, reject };
+					write = { script, keys, slot, args, body: false, attempts: 0, ask: null, owner: null, follow, resolve, reject };
 					enqueue(write);
 				});
 			} catch (err) {
