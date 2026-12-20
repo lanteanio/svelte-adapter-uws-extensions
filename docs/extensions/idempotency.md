@@ -51,6 +51,8 @@ export const idempotency = createIdempotencyStore(pg, {
 
 The Postgres backend drains expired rows in bounded, jittered passes (maximum delay `cleanupInterval`, default 60s, 0 to disable). Stale pending rows clear over successive passes without manual intervention; [ownership, budgets and metrics](../postgres-retention.md).
 
+PostgreSQL keys must fit both the 1,024 UTF-16 code unit limit and 2,692 UTF-8 bytes for the primary index on standard 8 KiB pages. User and tenant IDs together can use up to 2,684 UTF-8 bytes. Older compressed rows above the byte limits can still be read and purged. Use shorter inputs before renewing an expired entry. Keys and IDs must be well-formed Unicode without NUL characters. For composite keys use `JSON.stringify([tenant, user, requestId])` to keep components distinct. Invalid text is rejected before the database call and does not count against the circuit breaker.
+
 Automatic migration creates the base table below; the versioned migrations add its constraints and later columns:
 
 ```sql

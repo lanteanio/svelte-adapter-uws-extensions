@@ -13,6 +13,8 @@ import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
+import { createCircuitBreaker } from '../../../src/shared/breaker.js';
+import { createMetrics } from '../../../src/prometheus/index.js';
 import { waitPgMs } from '../helpers/backend-clock.js';
 
 function wait(ms) {
@@ -52,6 +54,73 @@ describe('postgres idempotency (integration)', () => {
 	afterAll(async () => {
 		await client.query(`DROP TABLE IF EXISTS ${TABLE}`); await forgetFixtureMigrations(client, [TABLE]);
 		await client.end();
+	});
+
+	it('keeps invalid text out of the database and the shared breaker', async () => {
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const guarded = createIdempotencyStore(client, { table: TABLE, cleanupInterval: 0, breaker });
+		try {
+			const invalid = 'rpc:save:' + 'a'.repeat(32) + '\0request';
+			await expect(guarded.acquire(invalid)).rejects.toThrow(/postgres idempotency: idempotencyKey.*NUL/);
+			await expect(guarded.purge(invalid)).rejects.toThrow(/idempotencyKey.*NUL/);
+			await expect(guarded.acquire('key', 0, { user: 'a\0b' })).rejects.toThrow(/user.*NUL/);
+			await expect(guarded.acquire('key', 0, { tenant: 'a\0b' })).rejects.toThrow(/tenant.*NUL/);
+			await expect(guarded.purgeUser('a\0b', 'user')).rejects.toThrow(/tenant.*NUL/);
+			await expect(guarded.purgeUser(null, 'a\0b')).rejects.toThrow(/user.*NUL/);
+			await expect(guarded.acquire('key\ud800')).rejects.toThrow(/idempotencyKey.*Unicode/);
+			const wide = Array.from({ length: 897 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('');
+			await expect(guarded.acquire(wide + 'ab')).rejects.toThrow(/2692 UTF-8 bytes/);
+			await expect(guarded.acquire('user', 0, { user: wide.slice(0, 895) })).rejects.toThrow(/2684 UTF-8 bytes/);
+			await expect(guarded.acquire('both', 0, { user: wide.slice(0, 450), tenant: wide.slice(450) })).rejects.toThrow(/2684 UTF-8 bytes/);
+			expect(breaker.state).toBe('healthy');
+			const slot = await guarded.acquire(wide + 'a', 60, { user: wide.slice(0, 894) + 'ab' });
+			await slot.commit('ok');
+			expect(await guarded.acquire(wide + 'a')).toEqual({ acquired: false, result: 'ok' });
+		} finally {
+			guarded.destroy();
+			breaker.destroy();
+		}
+	});
+
+	it('counts hits and pending replies even when the caller can only read', async () => {
+		await store.ready();
+		store.destroy();
+		const metrics = createMetrics();
+		store = createIdempotencyStore(client, { table: TABLE, cleanupInterval: 0, metrics });
+		const meta = { user: 'x'.repeat(3000) };
+		const owner = await store.acquire('shared', 0);
+		expect(await store.acquire('shared', 60, meta)).toEqual({ acquired: false, pending: true });
+		const waiter = store.acquire('shared', 0, meta);
+		await owner.commit('ok');
+		expect(await waiter).toEqual({ acquired: false, result: 'ok' });
+		const next = await store.acquire('shared');
+		await next.commit('saved');
+		expect(await store.acquire('shared', 60, meta)).toEqual({ acquired: false, result: 'saved' });
+		expect(metrics.serialize()).toContain('idempotency_hits_total 2');
+		expect(metrics.serialize()).toContain('idempotency_pending_total 1');
+	});
+
+	it('reads and purges compressed keys written before the byte limit', async () => {
+		await store.ready();
+		const key = '一'.repeat(1024);
+		await client.query(`INSERT INTO ${TABLE} (svti_idempotency_key, status, result, expires_at)
+			VALUES ($1, 'committed', '42', now() + interval '1 minute')`, [key]);
+		expect(await store.acquire(key)).toEqual({ acquired: false, result: 42 });
+		await store.purge(key);
+		await expect(store.acquire(key)).rejects.toThrow(/2692 UTF-8 bytes/);
+	});
+
+	it('round trips distinct authenticated, tenant and anonymous RPC keys', async () => {
+		const user = 'a'.repeat(32);
+		const keys = [`rpc:save:${user}:req`, `team:rpc:save:${user}:req`, 'rpc:save:a:req'];
+		for (const key of keys) {
+			const slot = await store.acquire(key);
+			expect(slot.acquired).toBe(true);
+			await slot.commit({ key });
+		}
+		for (const key of keys) {
+			expect(await store.acquire(key)).toEqual({ acquired: false, result: { key } });
+		}
 	});
 
 	it.each([undefined, 0, 5, 864000])('per-acquire retention %s replaces the pending lease', async (ttl) => {

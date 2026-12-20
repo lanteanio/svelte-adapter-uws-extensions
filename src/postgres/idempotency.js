@@ -46,6 +46,24 @@ const DEFAULT_MAX_RESULT_BYTES = 256 * 1024;
 // and timestamptz arithmetic without overflowing interval parsing (22008).
 const MAX_TTL_SECONDS = 315_360_000;
 
+// Standard 8 KiB PostgreSQL pages allow 2704 bytes per B-tree entry.
+// The index tuple and the text length header take 8 and 4 bytes.
+const MAX_KEY_BYTES = 2692;
+// The ownership index has two length headers and up to three alignment
+// bytes, or a NULL bitmap and one length header when one ID is absent.
+const MAX_OWNER_BYTES = 2684;
+
+function validateText(value, field) {
+	if (value === null) return;
+	if (value.includes('\0')) throw new Error(`postgres idempotency: ${field} must not contain NUL`);
+	if (!value.isWellFormed()) throw new Error(`postgres idempotency: ${field} must be well-formed Unicode`);
+}
+
+// A UTF-16 code unit takes at most three bytes. Only long text needs counting.
+function exceedsBytes(text, max) {
+	return text.length * 3 > max && Buffer.byteLength(text) > max;
+}
+
 /**
  * @typedef {Object} PgIdempotencyOptions
  * @property {string} [table='svti_idempotency'] - Table name. Must match `[a-zA-Z_][a-zA-Z0-9_]*`.
@@ -172,6 +190,7 @@ export function createIdempotencyStore(client, options = {}) {
 		if (idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
 			throw new Error('postgres idempotency: idempotencyKey must be at most ' + MAX_IDEMPOTENCY_KEY_LENGTH + ' characters');
 		}
+		validateText(idempotencyKey, 'idempotencyKey');
 	}
 
 	const failedSweeps = {};
@@ -302,6 +321,10 @@ export function createIdempotencyStore(client, options = {}) {
 			return { acquired: true, ownerToken: row.owner_token, database: row.database, relation: row.relation };
 		}
 
+		return readSlot(idempotencyKey);
+	}
+
+	async function readSlot(idempotencyKey) {
 		const sel = await client.query({
 			name: 'idem_read_' + table,
 			text: `SELECT status, result FROM ${table} WHERE svti_idempotency_key = $1 AND expires_at >= now()`,
@@ -331,6 +354,10 @@ export function createIdempotencyStore(client, options = {}) {
 			// the Redis backend so non-string tenants never miss erasure.
 			const userId = meta && typeof meta.user === 'string' ? meta.user : null;
 			const tenantId = meta && meta.tenant != null ? String(meta.tenant) : null;
+			validateText(userId, 'user');
+			validateText(tenantId, 'tenant');
+			const wideKey = exceedsBytes(idempotencyKey, MAX_KEY_BYTES);
+			const wideOwner = exceedsBytes((userId ?? '') + (tenantId ?? ''), MAX_OWNER_BYTES);
 
 			// Coalesce concurrent same-process ttlSec === 0 callers before issuing
 			// a DB write so a mid-flight commit cannot race with an incoming waiter
@@ -361,17 +388,21 @@ export function createIdempotencyStore(client, options = {}) {
 					if (retry) throw settled.error;
 					retry = true;
 				}
-				if (!b || b.state !== 'broken') {
+				if (!wideKey && !wideOwner && (!b || b.state !== 'broken')) {
 					inFlightEntry = registerZeroTtl(idempotencyKey, userId, tenantId);
 				}
 			}
 
-			const task = taskAcquisition(idempotencyKey, b);
+			// A refused size is the caller's error, not a verdict on the backend.
+			const task = wideKey || wideOwner ? undefined : taskAcquisition(idempotencyKey, b);
 			const cacheBreaker = task?.release ? undefined : b;
 			let outcome;
 			try {
 				outcome = await withBreaker(cacheBreaker, async () => {
 					await ensureTable();
+					// Compression can make older oversized rows fit the index.
+					// Read those rows without attempting another insert.
+					if (wideKey || wideOwner) return readSlot(idempotencyKey);
 					// Retry once if a row was deleted between the conflict and the read.
 					return await attemptAcquire(idempotencyKey, userId, tenantId, resultTtl)
 						?? await attemptAcquire(idempotencyKey, userId, tenantId, resultTtl)
@@ -382,6 +413,10 @@ export function createIdempotencyStore(client, options = {}) {
 				throw err;
 			}
 
+			if (!outcome) {
+				if (wideKey) throw new Error(`postgres idempotency: idempotencyKey must be at most ${MAX_KEY_BYTES} UTF-8 bytes`);
+				throw new Error(`postgres idempotency: user and tenant must total at most ${MAX_OWNER_BYTES} UTF-8 bytes`);
+			}
 			if (outcome.acquired) {
 				mAcquired?.inc();
 				if (task) {
@@ -441,6 +476,8 @@ export function createIdempotencyStore(client, options = {}) {
 		async purgeUser(tenantId, userId) {
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
 			const normalizedTenant = tenantId != null ? String(tenantId) : null;
+			validateText(userId, 'user');
+			validateText(normalizedTenant, 'tenant');
 			for (const entry of [...inFlightZeroTtl.values()]) {
 				if (entry.userId === userId && entry.tenantId === normalizedTenant) {
 					settleZeroTtl(entry, { committed: false });

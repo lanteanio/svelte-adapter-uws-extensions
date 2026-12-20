@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { createIdempotencyStore } from '../../src/postgres/idempotency.js';
+import { createTaskRunner } from '../../src/postgres/tasks.js';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
 
 describe('postgres idempotency', () => {
 	let client;
@@ -184,6 +186,40 @@ describe('postgres idempotency', () => {
 
 			const second = await store.acquire('order:42');
 			expect(second.acquired).toBe(true);
+		});
+	});
+
+	describe('refused keys and owners', () => {
+		it('refuses NUL and malformed text before sending a query', async () => {
+			await store.ready();
+			const query = vi.spyOn(client, 'query');
+			for (const bad of ['a\0b', 'a\ud83d']) {
+				await expect(store.acquire(bad)).rejects.toThrow('postgres idempotency: idempotencyKey');
+				await expect(store.purge(bad)).rejects.toThrow('postgres idempotency: idempotencyKey');
+				await expect(store.acquire('key', 60, { user: bad })).rejects.toThrow('postgres idempotency: user');
+				await expect(store.acquire('key', 60, { user: 'u', tenant: bad })).rejects.toThrow('postgres idempotency: tenant');
+				await expect(store.purgeUser(null, bad)).rejects.toThrow('postgres idempotency: user');
+				await expect(store.purgeUser(bad, 'u')).rejects.toThrow('postgres idempotency: tenant');
+			}
+			expect(query).not.toHaveBeenCalled();
+		});
+
+		it('leaves a breaker shared with tasks healthy when an owner is too long', async () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 1 });
+			const shared = createIdempotencyStore(client, { cleanupInterval: 0, breaker });
+			const runner = createTaskRunner(client, {
+				idempotency: shared, breaker, forgetUserId: () => 'x'.repeat(3000),
+				cleanupInterval: 0, recoveryInterval: 0, dispatchInterval: 0
+			});
+			try {
+				runner.register('work', async () => 'done');
+				await expect(runner.run('work', { idempotencyKey: 'key' })).rejects.toThrow('2684 UTF-8 bytes');
+				expect(breaker.state).toBe('healthy');
+			} finally {
+				runner.destroy();
+				shared.destroy();
+				breaker.destroy();
+			}
 		});
 	});
 
