@@ -5,11 +5,12 @@ import { createConnectionRegistry } from '../../../src/redis/registry.js';
 import { createBackendClient, isClusterBackend, resetBackendKeys } from '../helpers/backend.js';
 import { subscriberGap } from '../helpers/subscriber-gap.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+import { parkFrame } from '../../helpers/park-frame.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 
 const clients = [], registries = [];
 const keyPrefix = 'inttest-registry-reconnect:';
-function worker(heartbeat = 60000) {
+function worker(heartbeat = 60000, options = {}) {
 	const client = createBackendClient({ keyPrefix });
 	clients.push(client);
 	const gap = subscriberGap(client);
@@ -17,7 +18,8 @@ function worker(heartbeat = 60000) {
 	const registry = createConnectionRegistry(client, {
 		heartbeat,
 		identify: ws => ws.getUserData().userId,
-		attributes: ws => ({ group: ws.getUserData().group })
+		attributes: ws => ({ group: ws.getUserData().group }),
+		...options
 	});
 	registries.push(registry);
 	return {
@@ -162,4 +164,152 @@ it('distinguishes successive erasures and logins in the same millisecond', async
 	});
 	await expect.poll(() => old.registry.size()).toBe(0);
 	expect(await peer.registry.lookup('member')).toBeNull();
+});
+
+function holdOpen({ client }) {
+	const { redis } = client;
+	const committed = Promise.withResolvers(), resume = Promise.withResolvers();
+	const multi = redis.multi.bind(redis);
+	redis.multi = (...args) => {
+		const tx = multi(...args);
+		redis.multi = multi;
+		const exec = tx.exec.bind(tx);
+		tx.exec = async () => {
+			const results = await exec();
+			committed.resolve();
+			await resume.promise;
+			return results;
+		};
+		return tx;
+	};
+	return { committed: committed.promise, release: resume.resolve };
+}
+
+it.each([false, true])('checks an open whose EXEC reply spans reconnect (erased: %s)', async erased => {
+	const owner = worker();
+	await peer.registry.purgeUser(null, 'member');
+	const gate = holdOpen(owner);
+	const opening = owner.open('member', 'first');
+	try {
+		await gate.committed;
+		await owner.reconnect(async () => {
+			if (erased) expect(await peer.registry.purgeUser(null, 'member')).toBe(1);
+		});
+		if (erased) {
+			await expect.poll(() => owner.registry.size()).toBe(0);
+			expect(await owner.send('first')).toBe(0);
+		}
+	} finally {
+		gate.release();
+		await opening;
+	}
+	await owner.client.redis.ping();
+	expect(await owner.send('first')).toBe(erased ? 0 : 1);
+	expect(owner.platform.sent).toHaveLength(erased ? 0 : 1);
+	if (erased) {
+		expect(await owner.client.redis.hgetall(keyPrefix + 'conns:member')).toEqual({ __erased__: expect.any(String) });
+	} else {
+		expect(await peer.registry.lookup('member')).toMatchObject({ sessionId: 'member-first' });
+	}
+});
+
+it('withdraws the remote attribute match when both owners missed the purge', async () => {
+	const owner = worker(), latest = worker();
+	await owner.open('member', 'local');
+	const advertised = owner.message(f => f.type === 'open' && f.attrs.group === 'remote');
+	await latest.open('member', 'remote');
+	await advertised;
+	await owner.reconnect(() => latest.reconnect(async () => {
+		expect(await peer.registry.purgeUser(null, 'member')).toBe(1);
+	}));
+	await expect.poll(() => [owner.registry.size(), latest.registry.size()]).toEqual([0, 0]);
+	expect(await owner.send('remote')).toBe(0);
+	expect(await owner.send('local')).toBe(0);
+});
+
+it.each([false, true])('keeps a login committed before delivery of an earlier forget (pending reply: %s)', async pending => {
+	const owner = worker(), viewer = worker();
+	const deliver = parkFrame(owner.client, frame => frame.type === 'forget');
+	const deliverRemote = parkFrame(viewer.client, frame => frame.type === 'forget');
+	await viewer.open('other', 'other');
+	const old = await owner.open('member', 'old');
+	await peer.registry.purgeUser(null, 'member');
+	const release = await deliver, releaseRemote = await deliverRemote;
+	const advertised = viewer.message(f => f.type === 'open' && f.attrs.group === 'fresh');
+	const gate = pending ? holdOpen(owner) : null;
+	const opening = owner.open('member', 'fresh');
+	try {
+		await (gate?.committed ?? opening);
+		await advertised;
+		release();
+		releaseRemote();
+		await owner.registry.hooks.close(old);
+		expect(await peer.registry.lookup('member')).toMatchObject({ sessionId: 'member-fresh' });
+	} finally { gate?.release(); }
+	const fresh = await opening;
+	await owner.client.redis.ping();
+	expect(await owner.send('old')).toBe(0);
+	expect(await owner.send('fresh')).toBe(1);
+	expect(await viewer.send('fresh')).toBe(1);
+	await expect.poll(() => owner.platform.sent.length).toBe(2);
+	expect(owner.platform.sent.every(f => f.ws === fresh)).toBe(true);
+	expect(await peer.registry.lookup('member')).toMatchObject({ sessionId: 'member-fresh' });
+});
+
+it('does not rebind an erased open over a new socket on the same worker', async () => {
+	const owner = worker(60000, { attributes: undefined });
+	const gate = holdOpen(owner);
+	const opening = owner.open('member', 'old');
+	let fresh;
+	try {
+		await gate.committed;
+		await owner.reconnect(() => peer.registry.purgeUser(null, 'member'));
+		await expect.poll(() => owner.registry.size()).toBe(0);
+		fresh = await owner.open('member', 'fresh');
+	} finally { gate.release(); }
+	await owner.registry.hooks.close(await opening);
+	expect(await peer.registry.lookup('member')).toMatchObject({ sessionId: 'member-fresh' });
+	await peer.registry.send('member', 'room', 'ping', {});
+	await expect.poll(() => owner.platform.sent.length).toBe(1);
+	expect(owner.platform.sent[0].ws).toBe(fresh);
+});
+
+it('preserves a tenant login when two older erasures arrive in reverse order', async () => {
+	const options = {
+		identify: undefined,
+		identifyIdentity: ws => ({ tenantId: 'tenant', userId: ws.getUserData().userId })
+	};
+	const owner = worker(60000, options), eraser = worker(60000, options);
+	const first = parkFrame(owner.client, frame => frame.type === 'forget');
+	const second = parkFrame(owner.client, frame => frame.type === 'forget');
+	await owner.open('member', 'old');
+	expect(await eraser.registry.purgeUser('tenant', 'member')).toBe(1);
+	await owner.open('member', 'next');
+	expect(await eraser.registry.purgeUser('tenant', 'member')).toBe(1);
+	const fresh = await owner.open('member', 'fresh');
+	(await second)();
+	(await first)();
+	await owner.client.redis.ping();
+	expect(await owner.send('fresh')).toBe(1);
+	expect(owner.platform.sent[0].ws).toBe(fresh);
+	expect(await eraser.registry.lookup({ tenantId: 'tenant', userId: 'member' })).toMatchObject({ sessionId: 'member-fresh' });
+});
+
+it('restores a surviving open when another owner closes before its EXEC reply', async () => {
+	const owner = worker();
+	const gate = holdOpen(owner);
+	const opening = owner.open('member', 'first');
+	try {
+		await gate.committed;
+		const advertised = owner.message(f => f.type === 'open' && f.attrs.group === 'second');
+		const latest = await peer.open('member', 'second');
+		await advertised;
+		const closed = owner.message(f => f.type === 'close' && f.userId === 'member');
+		await peer.registry.hooks.close(latest);
+		await closed;
+	} finally { gate.release(); }
+	const first = await opening;
+	await expect.poll(async () => (await peer.registry.lookup('member'))?.sessionId).toBe('member-first');
+	expect(await owner.send('first')).toBe(1);
+	expect(owner.platform.sent[0].ws).toBe(first);
 });
