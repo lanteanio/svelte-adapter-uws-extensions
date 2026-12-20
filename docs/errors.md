@@ -42,6 +42,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER](#extensions-err-postgres-migrations-transaction-pooler) | `postgres.migrations.transaction-pooler` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.migrations event=postgres.migrations.transaction-pooler severity=warn] Postgres migrations are running over a connection that appears to use transaction pooling; session advisory locks and session timeouts are unsafe through a transaction pooler.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT](#extensions-err-postgres-notify-payload-near-limit) | `postgres.notify.payload-near-limit` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.payload-near-limit severity=warn] A Postgres NOTIFY payload is approaching the 8000-byte transport limit.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-PARSE](#extensions-err-postgres-notify-parse) | `postgres.notify.parse.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.parse.failed severity=warn] The application-owned Postgres NOTIFY parser, or the publish of its result, threw.` |
+| [EXTENSIONS-ERR-POSTGRES-TASKS-OUTCOME](#extensions-err-postgres-tasks-outcome) | `postgres.tasks.outcome.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.outcome.failed severity=error] Postgres could not confirm a task outcome.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE](#extensions-err-postgres-tasks-result-cache) | `postgres.tasks.result-cache.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.result-cache.failed severity=warn] The task committed but result caching did not finish.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER](#extensions-err-postgres-tasks-state-listener) | `postgres.tasks.state-listener.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.state-listener.failed severity=warn] The task state-change listener failed; task execution continues.` |
 | [EXTENSIONS-ERR-FORGET-JOB-EVICTED](#extensions-err-forget-job-evicted) | `forget.job-evicted` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.forget-jobs event=forget.job-evicted severity=error] The erasure job store dropped an exhausted job to record a new erasure.` |
@@ -386,6 +387,18 @@ The adapter ships its own reference for its runtime at
 - **Next action:** Make parse() return null for payloads it cannot handle instead of throwing, and fix the producer that emits the unexpected shape.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-notify-parse`
 - **Runtime sources:** [src/postgres/notify.js](../src/postgres/notify.js)
+
+<a id="extensions-err-postgres-tasks-outcome"></a>
+## `EXTENSIONS-ERR-POSTGRES-TASKS-OUTCOME`
+
+- **Code/event:** `postgres.tasks.outcome.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.outcome.failed severity=error] Postgres could not confirm a task outcome.`
+- **Cause:** The outcome write threw or left the same fence running. The report includes the SQLSTATE when available and sets suppressed for a skipped update.
+- **Consequence:** The handler may already have completed its work. A row still running after fence expiry can run again.
+- **Automatic recovery:** Recovery can reclaim the row. A successful outcome write for this task name enables the next report.
+- **Next action:** Check the SQLSTATE, update triggers, row policies and durable task status before repeating any external effect.
+- **Runtime help:** `docs/errors.md#extensions-err-postgres-tasks-outcome`
+- **Runtime sources:** [src/postgres/tasks.js](../src/postgres/tasks.js)
 
 <a id="extensions-err-postgres-tasks-result-cache"></a>
 ## `EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE`

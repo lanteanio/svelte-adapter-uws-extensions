@@ -80,6 +80,8 @@ links to individual options and examples.
 - Redis presence uses [distinct roster keys](docs/extensions/presence.md) for IDs containing unpaired surrogates. Pass the original ID to `purgeUser()`.
 - Redis cursor erasure, removal and expiry handle formatted snapshots and unpaired surrogates in names or positions. A stale removal still leaves a newer activation intact.
 - The Redis test double now rejects unpaired surrogate escapes on Lua JSON decode and writes numbers with 14 significant digits, matching Redis.
+- PostgreSQL tasks, replay, jobs, idempotency, dead letters and alarms preserve NUL and unpaired surrogates in JSON values and keys using a [versioned `svti:json` wrapper](MIGRATION.md#postgresql-json-values). Task results and error text containing these characters no longer cause repeated execution after fence expiry. Failed or suppressed outcome writes report the task name and available SQLSTATE once per streak.
+- The [idempotency example](docs/extensions/idempotency.md#usage) releases the key only if the work failed.
 - Redis `purgeUser()` removes cached idempotency results containing unpaired surrogates. It accepts whitespace around the owner token and keeps unreadable ownership records available for retry.
 - PostgreSQL idempotency rejects NUL and malformed Unicode in keys and ownership IDs before querying the database. New rows allow up to 2,692 UTF-8 bytes per key and 2,684 bytes for the user and tenant together. Older compressed rows remain readable and erasable.
 - Redis and PostgreSQL idempotency stores accept the same maximum lifetime of 2,251,799,813,685 seconds. On Redis a deadline past the hash field expiry range no longer fails the call of a signed-in user.

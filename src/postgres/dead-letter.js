@@ -79,6 +79,7 @@ import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { boundedDeadLetterWrite } from '../shared/dead-letter-writes.js';
 import { pageRequest, decodeBoundary, encodeBoundary, selectPage } from '../shared/dead-letter-page.js';
 import { withBreaker, pgFailure } from './_breaker.js';
+import { decodeJsonb, displayText, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { TENANT_TOPIC_NS, tenantTopicSql, topicTenantScope } from '../shared/tenant-topic.js';
@@ -211,7 +212,7 @@ export function createDeadLetter(client, options = {}) {
 			webhookId: row.webhook_id,
 			topic: row.topic,
 			event: row.event,
-			data: row.data,
+			data: decodeJsonb(row.data),
 			attempts: row.attempts | 0,
 			error: row.error,
 			failedAt: Number(row.failed_at),
@@ -437,7 +438,7 @@ export function createDeadLetter(client, options = {}) {
 		// eviction.
 		const tenantScope = topicTenantScope(snap.topic);
 		const scope = userId === null ? null : tenantScope;
-		// data_bytes is the UTF-8 length of the data JSON text this store writes.
+		// Page budgets count the original JSON, before any jsonb escaping.
 		let data, serializationError;
 		try { data = JSON.stringify(snap.data) ?? 'null'; } catch (error) { serializationError = { error }; }
 		// No fence can apply and no receipt can answer: an unserializable
@@ -445,7 +446,8 @@ export function createDeadLetter(client, options = {}) {
 		if (serializationError && snap.key === null && scope === null) throw serializationError.error;
 		const traceparent = snap.traceContext?.traceparent ?? null;
 		const tracestate = snap.traceContext?.tracestate ?? null;
-		const values = [snap.webhookId, snap.topic, snap.event, data, snap.attempts | 0, snap.error, failedAt, userId, tenantScope ?? '', traceparent, tracestate];
+		const error = typeof snap.error === 'string' ? displayText(snap.error) : snap.error;
+		const values = [snap.webhookId, snap.topic, snap.event, encodeJsonb(data), snap.attempts | 0, error, failedAt, userId, tenantScope ?? '', traceparent, tracestate];
 		const dataBytes = serializationError ? 0 : Buffer.byteLength(data);
 		const res = await withBreaker(b, () => withTransaction(client, async (tx) => {
 			// Pool checkout and BEGIN can both wait past the caller's deadline.

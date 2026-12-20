@@ -2,6 +2,27 @@ import { wallEpoch, randomUuid, microtask, setTimer } from '../shared/runtime.js
 import { mockPgSchema } from './_mock-pg-schema.js';
 import { createPgFaultController, isPgBeginSql, isPgCommitSql, isPgRollbackSql, isPgRollbackToSavepointSql } from './_store-faults.js';
 
+// Check decoded strings and property names independently of how the stores
+// escape them. Reject the whole replay write before advancing its counters.
+function parseJsonb(text) {
+	if (typeof text !== 'string') return text;
+	if (!text.includes('\\u')) return JSON.parse(text);
+	function check(value) {
+		const code = value.includes('\0') ? '22P05' : !value.isWellFormed() ? '22P02' : null;
+		if (code) {
+			const error = new Error('unsupported Unicode escape sequence');
+			error.code = code;
+			error.severity = 'ERROR';
+			throw error;
+		}
+	}
+	return JSON.parse(text, (key, value) => {
+		check(key);
+		if (typeof value === 'string') check(value);
+		return value;
+	});
+}
+
 /**
  * In-memory mock that implements the PgClient interface.
  * Parses SQL enough to simulate:
@@ -388,13 +409,14 @@ export function mockPgClient(options = {}) {
 			if (existing && existing.dedup_expires_at > ts) return { rows: [], rowCount: 0 };
 			const refused = capacityRefusal(values);
 			if (refused) return { rows: [{ refused }], rowCount: 1 };
+			const input = parseJsonb(values[12] ?? values[2]);
 			const receipt = {
 				id: values[1], input: values[2], identity_version: values[3] ?? null, tenant_id: values[4] ?? null,
 				user_id: values[5] ?? null, created_at: ts, dedup_expires_at: ts + Number(values[6])
 			};
 			receiptRows.set(values[0], receipt);
 			taskRows.set(values[1], {
-				id: values[1], name: values[7], input: JSON.parse(values[2]), pending_input_bytes: Buffer.byteLength(values[2]), idempotency_key: values[8],
+				id: values[1], name: values[7], input, pending_input_bytes: values.at(-5), idempotency_key: values[8],
 				request_id: values[9] ?? null, traceparent: values[10] ?? null, tracestate: values[11] ?? null,
 				user_id: values[5] ?? null, identity_version: values[3] ?? null, tenant_id: values[4] ?? null,
 				status: 'pending', result: null, error: null, fence: randomUuid(), fence_expires_at: ts, attempts: 0, fence_seq: 0,
@@ -589,18 +611,20 @@ export function mockPgClient(options = {}) {
 		// changes the cache and receipt only when this fence committed the task.
 		if (sql.startsWith('WITH committed AS') && sql.includes('cache_commits')) {
 			const [key, payload, ttlSec, ownerToken, scope, taskId, encodedResult, fence] = values;
+			const cached = parseJsonb(payload);
+			const result = parseJsonb(encodedResult);
 			const task = taskRows.get(taskId);
 			const taskCommits = Number(task?.fence === fence && task.status === 'running');
 			let cacheCommits = 0;
 			let removed = false;
 			if (taskCommits) {
 				task.status = 'committed';
-				task.result = typeof encodedResult === 'string' ? JSON.parse(encodedResult) : encodedResult;
+				task.result = result;
 				task.updated_at = now();
 				const cache = idemRows.get(key);
 				if (cache?.owner_token === ownerToken && cache.status === 'pending') {
 					cache.status = 'committed';
-					cache.result = typeof payload === 'string' ? JSON.parse(payload) : payload;
+					cache.result = cached;
 					cache.expires_at = idemNow() + Number(ttlSec) * 1000;
 					cacheCommits = 1;
 					const receipt = receiptRows.get(scope);
@@ -624,7 +648,7 @@ export function mockPgClient(options = {}) {
 			sql.includes('WHERE svti_idempotency_key = $1')
 		) {
 			const key = values[0];
-			const result = typeof values[1] === 'string' ? JSON.parse(values[1]) : values[1];
+			const result = parseJsonb(values[1]);
 			const ttlSec = Number(values[2]);
 			const ownerToken = values[3];
 			const row = idemRows.get(key);
@@ -767,7 +791,7 @@ export function mockPgClient(options = {}) {
 			const task = {
 				id: values[0],
 				name: values[1],
-				input: typeof values[2] === 'string' ? JSON.parse(values[2]) : values[2],
+				input: parseJsonb(values[2]),
 				idempotency_key: values[3],
 				request_id: values[4] ?? null,
 				traceparent: traced ? values[8] ?? null : null,
@@ -813,7 +837,7 @@ export function mockPgClient(options = {}) {
 			taskRows.set(values[0], {
 				id: values[0],
 				name: values[1],
-				input: typeof values[2] === 'string' ? JSON.parse(values[2]) : values[2],
+				input: parseJsonb(values[2]),
 				idempotency_key: values[3],
 				request_id: values[4] ?? null,
 				traceparent: traced ? values[6] ?? null : null,
@@ -822,7 +846,7 @@ export function mockPgClient(options = {}) {
 				identity_version: values[traced ? 8 : 6] ?? null,
 				tenant_id: values[traced ? 9 : 7] ?? null,
 				status: 'pending',
-				pending_input_bytes: Buffer.byteLength(values[2]),
+				pending_input_bytes: values.at(-5),
 				result: null,
 				error: null,
 				fence: randomUuid(),
@@ -871,7 +895,7 @@ export function mockPgClient(options = {}) {
 		) {
 			const taskId = values[0];
 			const fence = values[1];
-			const result = typeof values[2] === 'string' ? JSON.parse(values[2]) : values[2];
+			const result = parseJsonb(values[2]);
 			const row = taskRows.get(taskId);
 			if (row && row.fence === fence && row.status === 'running') {
 				row.status = 'committed';
@@ -890,7 +914,7 @@ export function mockPgClient(options = {}) {
 		) {
 			const taskId = values[0];
 			const fence = values[1];
-			const error = typeof values[2] === 'string' ? JSON.parse(values[2]) : values[2];
+			const error = parseJsonb(values[2]);
 			const row = taskRows.get(taskId);
 			if (row && row.fence === fence && row.status === 'running') {
 				row.status = 'failed';
@@ -1234,11 +1258,12 @@ export function mockPgClient(options = {}) {
 			sql.includes('(queue, payload, request_id') &&
 			sql.includes('RETURNING svti_jobs_id AS id')
 		) {
+			const payload = parseJsonb(values[1]);
 			const id = jobNextId++;
 			jobRows.set(id, {
 				id,
 				queue: values[0],
-				payload: typeof values[1] === 'string' ? JSON.parse(values[1]) : values[1],
+				payload,
 				request_id: values[2] ?? null,
 				traceparent: sql.includes('traceparent') ? values[3] ?? null : null,
 				tracestate: sql.includes('tracestate') ? values[4] ?? null : null,
@@ -1415,11 +1440,12 @@ export function mockPgClient(options = {}) {
 			const state = alarmGenerations.get(topic);
 			const value = BigInt(generation);
 			if (!state || state.reserved !== value || state.committed >= value) return { rows: [], rowCount: 0 };
+			const meta = parseJsonb(metaJson);
 			state.committed = value;
 			alarmRows.set(topic, {
 				topic,
 				fire_at: String(fireAt),
-				meta: metaJson == null ? null : JSON.parse(metaJson),
+				meta: meta ?? null,
 				tenant: tenant ?? null,
 				generation: String(generation)
 			});
@@ -1648,6 +1674,7 @@ export function mockPgClient(options = {}) {
 		// { topic, new_high, epoch, created }.
 		if (sql.includes('UNNEST') && sql.includes('ON CONFLICT') && sql.includes('new_high')) {
 			const [batchTopics, batchEvents, batchDatas, batchUserIds, batchEpochs] = values;
+			const data = batchDatas.map(parseJsonb);
 			for (const topic of batchTopics) {
 				if (callerFloors.has(topic)) throw replayRefusal('P0RS1', seqCounters.get(topic));
 			}
@@ -1680,7 +1707,7 @@ export function mockPgClient(options = {}) {
 						topic,
 						seq,
 						event: batchEvents[i],
-						data: typeof batchDatas[i] === 'string' ? JSON.parse(batchDatas[i]) : batchDatas[i],
+						data: data[i],
 						user_id: batchUserIds?.[i] ?? null,
 						created_at: new Date(now()) // determinism-allow: created_at is the seam clock (now()) as a Date
 					});
@@ -1700,6 +1727,7 @@ export function mockPgClient(options = {}) {
 			const topic = values[0];
 			const hadRow = seqCounters.has(topic) && !vacantUntil.has(topic);
 			const current = seqCounters.get(topic) || 0;
+			const data = parseJsonb(values[2]);
 			const given = values[5];
 			if (current && callerFloors.has(topic) !== (given != null)) throw replayRefusal('P0RS1', current);
 			if (given != null && given <= current) throw replayRefusal('P0RS2', current);
@@ -1720,7 +1748,7 @@ export function mockPgClient(options = {}) {
 				topic,
 				seq: next,
 				event: values[1],
-				data: typeof values[2] === 'string' ? JSON.parse(values[2]) : values[2],
+				data,
 				user_id: values[3] ?? null,
 				created_at: new Date(now()) // determinism-allow: created_at is the seam clock (now()) as a Date
 			};
@@ -1744,7 +1772,7 @@ export function mockPgClient(options = {}) {
 				topic: values[0],
 				seq: parseInt(values[1], 10),
 				event: values[2],
-				data: typeof values[3] === 'string' ? JSON.parse(values[3]) : values[3],
+				data: parseJsonb(values[3]),
 				created_at: new Date(now()) // determinism-allow: created_at is the seam clock (now()) as a Date
 			};
 			rows.push(row);

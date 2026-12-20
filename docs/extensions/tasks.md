@@ -178,6 +178,28 @@ With `autoMigrate: false`, run `migrate(client, { store: 'tasks' })` with the de
 
 That asymmetry is why the default is a starting point rather than a setting to leave alone. A task that returns a report, an export, or a batch of rows can sit under 256KB on an ordinary run and pass it on a large one - the failure arrives in production, on the big customer, after the work is done. Either raise the bound to cover the largest result the task can produce, or return a **reference** (an object-store key, a row id) and keep the bytes out of the task row. The refusal message names the option so the lever is findable from the error alone. Values below 80 bytes are rejected: no smaller ceiling can retain the required `name` / `message` fields on a terminal error row.
 
+PostgreSQL preserves NUL and unpaired surrogates in task inputs and results
+using the [stored JSON format](../../MIGRATION.md#postgresql-json-values).
+The byte limit and enqueue receipts use the original JSON. In displayed
+error names, messages and stacks, each such character becomes U+FFFD after
+truncation. The runner stores affected `code` and `cause` fields separately
+so `error->>'message'` stays searchable. Worker retry predicates still see
+the original characters.
+
+If the outcome write throws or an update is suppressed, the runner reports
+[`postgres.tasks.outcome.failed`](../errors.md#extensions-err-postgres-tasks-outcome)
+once per task name until a terminal write succeeds for that name. The report
+contains the task name and SQLSTATE when available. Check the row before
+retrying. A running row can be reclaimed after fence expiry even if the
+handler already completed its work.
+
+Application triggers and row policies must allow terminal updates with
+wrapped results. If an update affects zero rows and the same fence still
+owns the running row, the report sets `suppressed: true` and `run()`
+rejects with `err.code === 'TASK_OUTCOME_NOT_RECORDED'`. Check for a
+`BEFORE UPDATE` trigger returning `NULL` or a policy filtering the row.
+A changed fence still directs the caller to the winning worker's outcome.
+
 ### Live observation
 
 The runner owns every state-machine transition; expose what it knows via the `onStateChange` callback or read directly with `list()` / `counts()`. Both work without standing up `postgres/notify`.

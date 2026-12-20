@@ -31,6 +31,7 @@
 import { taskAcquisition } from '../shared/task-slot.js';
 import { sendRegardless } from '../shared/breaker-admission.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
+import { decodeJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { randomUuid, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
@@ -239,8 +240,7 @@ export function createIdempotencyStore(client, options = {}) {
 			const bytes = Buffer.byteLength(payload);
 			if (bytes > maxResultBytes) {
 				// Throw BEFORE writing so the row stays in the pending state.
-				// The caller can call abort() to release it; otherwise the
-				// acquireTtl expiration sweeps it.
+				// After successful work, leave the lease to expire.
 				throw new IdempotencyResultTooLargeError(bytes, maxResultBytes);
 			}
 			// Token- and status-guarded UPDATE: only commit if this owner still
@@ -255,7 +255,7 @@ export function createIdempotencyStore(client, options = {}) {
 				              result = $2::jsonb,
 				              expires_at = now() + ($3 || ' seconds')::interval
 				        WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending'`,
-				values: [idempotencyKey, payload, resultTtl, ownerToken]
+				values: [idempotencyKey, encodeJsonb(payload), resultTtl, ownerToken]
 			};
 			const res = await withBreaker(b, () => owner.lease?.commitResult ? owner.lease.commitResult(statement) : client.query(statement));
 			if (!res || res.rowCount === 0) {
@@ -336,7 +336,7 @@ export function createIdempotencyStore(client, options = {}) {
 		if (row.status === 'pending') {
 			return { acquired: false, pending: true };
 		}
-		return { acquired: false, result: row.result };
+		return { acquired: false, result: decodeJsonb(row.result) };
 	}
 
 	return {

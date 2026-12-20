@@ -13,6 +13,7 @@
  */
 
 import { capacityScopes, DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
+import { displayText, encodeErrorJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { serialiseError, unserialisableErrorShape } from './_tasks-errors.js';
 import { MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
@@ -78,6 +79,21 @@ export function encodeTaskPayload(value, what, maxBytes = MAX_STORE_PAYLOAD_BYTE
 	return json;
 }
 
+// JSON.rawJSON can put a literal lone surrogate in JSON text. A text bind
+// would replace it in UTF-8. Keep such receipts distinct from all valid JSON.
+export function receiptInput(text) {
+	return text.isWellFormed() ? text : 'raw:' + JSON.stringify(text);
+}
+
+// Clean only the stored display text, after truncation. Worker retry
+// predicates and structured code and cause fields need their original keys.
+function displayError(error) {
+	for (const key of ['name', 'message', 'stack']) {
+		if (typeof error[key] === 'string') error[key] = displayText(error[key]);
+	}
+	return error;
+}
+
 /**
  * JSON-encode a task error for the `error` column.
  *
@@ -105,20 +121,20 @@ export function encodeTaskPayload(value, what, maxBytes = MAX_STORE_PAYLOAD_BYTE
  */
 export function encodeTaskError(err, includeCause, maxBytes = MAX_STORE_PAYLOAD_BYTES) {
 	try {
-		const serialized = serialiseError(err, { includeCause });
+		const serialized = displayError(serialiseError(err, { includeCause }));
 		const full = JSON.stringify(serialized);
 		if (Buffer.byteLength(full) <= maxBytes) return full;
 		const lean = { ...serialized };
 		delete lean.stack;
 		delete lean.cause;
 		if (typeof lean.message === 'string') {
-			lean.message = lean.message.slice(0, 2048);
+			lean.message = displayText(lean.message.slice(0, 2048));
 		}
 		lean.truncated = true;
 		const trimmed = JSON.stringify(lean);
 		if (Buffer.byteLength(trimmed) <= maxBytes) return trimmed;
 		const discarded = JSON.stringify({
-			name: typeof lean.name === 'string' ? lean.name.slice(0, 256) : 'Error',
+			name: typeof lean.name === 'string' ? displayText(lean.name.slice(0, 256)) : 'Error',
 			message: `error exceeded the ${maxBytes}-byte payload cap and was discarded`,
 			truncated: true
 		});
@@ -128,7 +144,7 @@ export function encodeTaskError(err, includeCause, maxBytes = MAX_STORE_PAYLOAD_
 		// encoding it cannot fail - but this is the branch that must not
 		// throw under any circumstances, so it has a constant floor.
 		try {
-			const fallback = JSON.stringify(unserialisableErrorShape(err));
+			const fallback = JSON.stringify(displayError(unserialisableErrorShape(err)));
 			return Buffer.byteLength(fallback) <= maxBytes ? fallback : UNSERIALISABLE_ERROR_JSON;
 		} catch {
 			return UNSERIALISABLE_ERROR_JSON;
@@ -211,7 +227,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	async function insertAttempt(taskId, name, encodedInput, idempotencyKey, fence, requestId, stamp, traceContext, receipt) {
 		const columns = ['svti_tasks_id', 'name', 'input', 'svti_idempotency_key', 'request_id', 'status', 'fence', 'fence_expires_at', 'fence_seq', 'user_id'];
 		const expressions = ['$1', '$2', '$3::jsonb', '$4', '$5', "'running'", '$6', "now() + ($7 || ' seconds')::interval", '1', '$8'];
-		const values = [taskId, name, encodedInput, idempotencyKey ?? null, requestId ?? null, fence, fenceTtl, stamp.userId];
+		const values = [taskId, name, encodeJsonb(encodedInput), idempotencyKey ?? null, requestId ?? null, fence, fenceTtl, stamp.userId];
 		if (traceContext != null) {
 			columns.push('traceparent', 'tracestate');
 			expressions.push('$9', '$10');
@@ -291,7 +307,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// stores share a PostgreSQL client and breaker.
 	async function publishTaskRun(statement, receipt) {
 		const { fence, encodedResult } = receipt.taskCommit;
-		const values = [...statement.values, receipt.scope, receipt.taskId, encodedResult, fence];
+		const values = [...statement.values, receipt.scope, receipt.taskId, encodeJsonb(encodedResult), fence];
 		const target = `scope = $5 AND svti_tasks_id = $6
 			AND EXISTS (SELECT 1 FROM cached WHERE status = 'committed')`;
 		receipt.inlineStarted = true;
@@ -499,7 +515,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              result = $3::jsonb,
 			              updated_at = now()
 			        WHERE svti_tasks_id = $1 AND fence = $2 AND status = 'running'`,
-			values: [taskId, fence, encodedResult]
+			values: [taskId, fence, encodeJsonb(encodedResult)]
 		});
 		return res.rowCount > 0;
 	}
@@ -512,7 +528,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              error = $3::jsonb,
 			              updated_at = now()
 			        WHERE svti_tasks_id = $1 AND fence = $2 AND status = 'running'`,
-			values: [taskId, fence, encodedError]
+			values: [taskId, fence, encodeErrorJsonb(encodedError)]
 		});
 		return res.rowCount > 0;
 	}
@@ -664,7 +680,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			WHEN coalesce(t.records,0)-coalesce(dt.records,0) >= ${bound(capacity.maxPendingPerTenant)} THEN 'maxPendingPerTenant'
 			WHEN u.records-coalesce(du.records,0) >= ${bound(capacity.maxPendingPerUser)} THEN 'maxPendingPerUser'
 			WHEN g.input_bytes-coalesce(dg.input_bytes,0) > ${bound(capacity.maxPendingBytes)} - ${bytes} THEN 'maxPendingBytes'
-			END AS refused FROM (SELECT 1) anchor
+			END AS refused, ${bytes} AS input_bytes FROM (SELECT 1) anchor
 			LEFT JOIN ${table}_pending g ON g.scope='g'
 			LEFT JOIN ${table}_pending t ON t.scope=${scope.tenant}
 			LEFT JOIN ${table}_pending u ON u.scope=${scope.user}
@@ -681,7 +697,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	async function insertPending(taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext) {
 		const columns = ['svti_tasks_id', 'name', 'input', 'svti_idempotency_key', 'request_id', 'user_id'];
 		const expressions = ['$1', '$2', '$3::jsonb', '$4', '$5', '$6'];
-		const values = [taskId, name, encodedInput, idempotencyKey ?? null, requestId ?? null, stamp.userId];
+		const values = [taskId, name, encodeJsonb(encodedInput), idempotencyKey ?? null, requestId ?? null, stamp.userId];
 		if (traceContext != null) {
 			columns.push('traceparent', 'tracestate');
 			expressions.push('$7', '$8');
@@ -691,7 +707,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		expressions.push("'pending'", 'gen_random_uuid()', 'now()', '0', '$' + (values.length + 1), '$' + (values.length + 2));
 		values.push(stamp.version, stamp.tenantId);
 		columns.push('pending_input_bytes');
-		expressions.push('$' + values.push(Buffer.byteLength(encodedInput)) + '::bigint');
+		expressions.push('(SELECT input_bytes FROM gate)');
 		const stmt = insertStatement(traceContext != null ? 'tasks_enqueue_trace_' : 'tasks_enqueue_', columns, expressions, values, stamp, 'WHERE (SELECT refused IS NULL FROM gate)');
 		const gate = capacityGate(stmt.values, stamp, encodedInput);
 		stmt.text = `WITH ${gate}, inserted AS (${stmt.text} RETURNING 1) SELECT refused FROM gate`;
@@ -720,8 +736,12 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 
 	async function insertReceiptTask(scope, taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, ttlMs) {
 		const fenced = stamp.version === 1 && stamp.userId !== null;
-		const values = [scope, taskId, encodedInput, stamp.version, stamp.tenantId, stamp.userId, ttlMs, name, idempotencyKey, requestId ?? null,
-			traceContext?.traceparent ?? null, traceContext?.tracestate ?? null];
+		// Keep $3 for exact receipt comparisons. Only send the jsonb text
+		// separately if it differs. Capacity uses the original byte count.
+		const stored = encodeJsonb(encodedInput);
+		const values = [scope, taskId, receiptInput(encodedInput), stamp.version, stamp.tenantId, stamp.userId,
+			ttlMs, name, idempotencyKey, requestId ?? null, traceContext?.traceparent ?? null,
+			traceContext?.tracestate ?? null, stored === encodedInput ? null : stored];
 		const gate = capacityGate(values, stamp, encodedInput);
 		const res = await admittedQuery({
 			name: (fenced ? 'tasks_receipt_fenced_' : 'tasks_receipt_') + table,
@@ -739,8 +759,8 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			       ), task AS (
 			         INSERT INTO ${table} (svti_tasks_id, name, input, svti_idempotency_key, request_id, user_id, traceparent, tracestate,
 			                               status, fence, fence_expires_at, attempts, identity_version, tenant_id, pending_input_bytes)
-			         SELECT receipt.svti_tasks_id, $8::text, $3::text::jsonb, $9::text, $10::text, $6::text, $11::text, $12::text,
-			                'pending', gen_random_uuid(), now(), 0, $4::integer, $5::text, octet_length(convert_to($3::text,'UTF8'))
+			         SELECT receipt.svti_tasks_id, $8::text, coalesce($13::text, $3::text)::jsonb, $9::text, $10::text, $6::text, $11::text, $12::text,
+			                'pending', gen_random_uuid(), now(), 0, $4::integer, $5::text, (SELECT input_bytes FROM gate)
 			           FROM receipt
 			       )
 			       SELECT svti_tasks_id AS id, dedup_expires_at::text AS expires, NULL::text AS refused FROM receipt

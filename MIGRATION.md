@@ -131,6 +131,28 @@ stored is lost.
       calling `mockWs.close()` twice now throws like a real socket. See
       [Test-only](#5-test-only).
 
+### PostgreSQL JSON values
+
+No schema change is needed. PostgreSQL stores JSON containing NUL or an
+unpaired surrogate in a key or value as `{"svti:json":"v1:<JSON text>"}`.
+Only a single-key object with the exact canonical JSON spelling and content
+that needs wrapping is decoded. The stores protect new values matching
+that shape and unwrap one layer on read. Check for existing objects
+identical to a stored wrapper before upgrading. Older workers and direct
+SQL see the wrapper. Other values keep their usual `jsonb` paths.
+
+Update application triggers, constraints and row policies to accept the
+wrapper before enabling writes. For example, a trigger requiring
+`NEW.result->>'preview'` can suppress a wrapped task result. Read the
+original value through the store. Casting the enclosed text to `jsonb`
+would encounter the same unsupported characters.
+
+Displayed task and dead-letter error text uses U+FFFD for these characters.
+Task error fields such as `code` and `cause` are wrapped individually so
+`error->>'message'` remains searchable. Alarms retain the exact `meta.tenantId` and leave
+the optional `tenant` column null if the id cannot fit PostgreSQL text.
+Tenant scope still comes from the wire topic.
+
 ## Prerequisites and upgrade order
 
 Use Node.js 22 or later, the adapter's matching native addon, and the versions

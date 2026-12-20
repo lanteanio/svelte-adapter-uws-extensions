@@ -29,6 +29,7 @@
 
 import { singleLabel, safeLabelMapper } from '../shared/metric-labels.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
+import { decodeJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker } from './_breaker.js';
 import {
@@ -315,6 +316,7 @@ export function createJobQueue(client, options = {}) {
 			if (Buffer.byteLength(encodedPayload) > maxPayloadBytes) {
 				throw new RangeError('postgres jobs: encoded payload exceeds maxPayloadBytes (' + maxPayloadBytes + ')');
 			}
+			const stored = encodeJsonb(encodedPayload);
 			const insert = (traceContext) => withBreaker(b, async () => {
 				await ensureTable();
 				if (traceContext === null) {
@@ -323,7 +325,7 @@ export function createJobQueue(client, options = {}) {
 						text: `INSERT INTO ${table} (queue, payload, request_id, max_attempts)
 						            VALUES ($1, $2, $3, $4)
 						        RETURNING svti_jobs_id AS id`,
-						values: [queue, encodedPayload, requestId, maxAttempts]
+						values: [queue, stored, requestId, maxAttempts]
 					});
 				}
 				return client.query({
@@ -333,7 +335,7 @@ export function createJobQueue(client, options = {}) {
 					        RETURNING svti_jobs_id AS id`,
 					values: [
 						queue,
-						encodedPayload,
+						stored,
 						requestId,
 						traceContext.traceparent,
 						traceContext.tracestate ?? null,
@@ -418,7 +420,7 @@ export function createJobQueue(client, options = {}) {
 				id: row.id,
 				claimToken: row.claim_token,
 				queue: row.queue,
-				payload: row.payload,
+				payload: decodeJsonb(row.payload),
 				requestId: row.request_id ?? null,
 				traceContext: carriedTraceContext(row),
 				attempts: row.attempts,

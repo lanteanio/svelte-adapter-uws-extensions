@@ -8,7 +8,7 @@ Caches the result of an effectful operation under a stable key so retries within
 
 The store exposes three states via `acquire(key)`:
 
-- **acquired** - you own the slot. Run the work, then call `commit(result)` on success or `abort()` on failure.
+- **acquired** - you own the slot. Run the work, then call `commit(result)` on success or `abort()` if the work failed.
 - **pending** - another caller acquired the slot and has not committed yet. Decide locally whether to return a 409, retry later, or wait.
 - **result** - a previous run committed. The cached value is returned.
 
@@ -74,18 +74,23 @@ The migration also adds `owner_token` (lease-token safety, below) and `user_id` 
 // Wrap an effectful handler.  The caller passes a stable key per logical
 // operation; identical retries return the cached result.
 export async function placeOrder(input, ctx) {
-  const idempotencyKey = `order:${ctx.user.id}:${input.clientOrderId}`;
+  const idempotencyKey = JSON.stringify(['order', ctx.user.id, input.clientOrderId]);
 
   const slot = await idempotency.acquire(idempotencyKey);
   if (slot.acquired) {
+    let order;
     try {
-      const order = await db.createOrder(input);
-      await slot.commit(order);
-      return order;
+      order = await db.createOrder(input);
     } catch (err) {
       await slot.abort();
       throw err;
     }
+    try {
+      await slot.commit(order);
+    } catch {
+      console.warn('Order placed but caching the reply could not be confirmed');
+    }
+    return order;
   }
   if (slot.pending) {
     throw new Error('duplicate request in flight');
@@ -93,6 +98,11 @@ export async function placeOrder(input, ctx) {
   return slot.result;
 }
 ```
+
+Call `abort()` only when the work failed. Once the order exists, return it
+even if `commit()` fails. Releasing the key could let an immediate retry
+create a second order. Enforce uniqueness on the user and client order ID
+in the database as well, since a pending lease eventually expires.
 
 ### Options
 
@@ -135,11 +145,12 @@ try {
   await slot.commit(result);
 } catch (err) {
   if (err.code === 'IDEMPOTENCY_LEASE_LOST') {
-    // Our lease expired and a retry took over; it owns the outcome now.
-    return;
+    console.warn('The cache lease expired before the result could be saved');
+  } else {
+    console.warn('Could not confirm the cache write');
   }
-  throw err;
 }
+return result;
 ```
 
 Keeping `acquireTtl` comfortably above the handler's worst-case latency makes lease loss rare; the token guarantee is the safety net for the tail that exceeds it.

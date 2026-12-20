@@ -34,6 +34,7 @@
 
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { withTransaction } from '../shared/pg-tx.js';
+import { decodeJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { withTimeoutSignal } from './_timeout-signal.js';
 import { withBreaker } from './_breaker.js';
@@ -125,7 +126,7 @@ export function createAlarmStore(client, options = {}) {
 			throw new Error('postgres alarm store: topic must be a non-empty string');
 		}
 	}
-	const row = value => value ? ({ topic: value.topic, at: Number(value.fire_at), meta: value.meta ?? null, generation: value.generation }) : null;
+	const row = value => value ? ({ topic: value.topic, at: Number(value.fire_at), meta: decodeJsonb(value.meta) ?? null, generation: value.generation }) : null;
 	const execution = value => {
 		if (!value) return null;
 		const failed = value.status === 'failed';
@@ -193,6 +194,11 @@ export function createAlarmStore(client, options = {}) {
 			assertAlarmGeneration(generation, 'postgres alarm store');
 			return withBreaker(b, async () => {
 				await ensureTable();
+				const json = encodeJsonb(JSON.stringify(meta ?? null));
+				// The optional text mirror cannot represent every metadata string.
+				// Keep the exact id in meta. Tenant accounting uses the wire topic.
+				const tenant = meta?.tenantId ?? null;
+				const mirror = typeof tenant === 'string' && (!tenant.isWellFormed() || tenant.includes('\0')) ? null : tenant;
 				const result = await client.query({
 					name: 'alarm_set_g_' + table,
 					text: `WITH accepted AS (UPDATE ${authority} g SET committed = $5::bigint WHERE g.topic = $1 AND reserved = $5::bigint AND committed < $5::bigint AND NOT EXISTS (SELECT 1 FROM ${table} a WHERE a.topic = g.topic AND a.generation <> g.committed) RETURNING g.topic)
@@ -200,7 +206,7 @@ export function createAlarmStore(client, options = {}) {
 					       SELECT topic, $2, $3::jsonb, $4, $5::bigint FROM accepted
 					       ON CONFLICT (topic) DO UPDATE
 					         SET fire_at = EXCLUDED.fire_at, meta = EXCLUDED.meta, tenant = EXCLUDED.tenant, generation = EXCLUDED.generation, attempt = 1 RETURNING topic`,
-					values: [topic, Math.trunc(at), JSON.stringify(meta ?? null), (meta && meta.tenantId != null) ? meta.tenantId : null, generation]
+					values: [topic, Math.trunc(at), json, mirror, generation]
 				});
 				const accepted = result.rowCount === 1;
 				if (accepted) mSet?.inc();

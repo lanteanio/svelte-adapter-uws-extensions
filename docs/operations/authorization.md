@@ -33,10 +33,14 @@ export async function message(ws, { data, platform }) {
   if (slot.acquired) {
     try {
       order = await persistOrder(userId, input);
-      await slot.commit(order);
     } catch (error) {
       await slot.abort();
       throw error;
+    }
+    try {
+      await slot.commit(order);
+    } catch {
+      console.warn('Order placed but caching the reply could not be confirmed');
     }
   } else if (slot.pending) {
     return platform.send(ws, 'orders', 'pending', { clientOrderId: input.clientOrderId });
@@ -47,7 +51,7 @@ export async function message(ws, { data, platform }) {
 }
 ```
 
-Use the [idempotency store](../extensions/idempotency.md) setup below. Your application's `orders.js` supplies the policy, validation and storage functions. Have `persistOrder` enforce uniqueness on the user and client order ID in the database, too. The write can succeed even if saving the cached reply fails.
+Use the [idempotency store](../extensions/idempotency.md) setup below. Your application's `orders.js` supplies the policy, validation and storage functions. Have `persistOrder` enforce uniqueness on the user and client order ID in the database, too. If saving the cached reply fails after the order is placed, send the order and leave the lease intact. Call `abort()` only when the work failed.
 
 Higher-level frameworks built on this adapter (e.g. [`svelte-realtime`](https://github.com/lanteanio/svelte-realtime)) wrap this pattern: `ctx.user` is the same identity object the adapter's `upgrade()` hook returned, and the framework's `_guard` / `live.public()` / `// realtime-allow-public` machinery is the authorization layer at the RPC seam. The framework supplies that policy; any additional replay check uses the platform's configured policy.
 

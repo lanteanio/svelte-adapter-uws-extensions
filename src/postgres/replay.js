@@ -40,6 +40,7 @@
 
 import { singleLabel } from '../shared/metric-labels.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
+import { decodeJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, MAX_STORE_PAYLOAD_BYTES, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
 import { monotonicNow, randomU32 } from '../shared/runtime.js';
@@ -94,7 +95,7 @@ function encodeReplayPayload(data, op, maxDataBytes) {
 			new Error(`postgres replay: data exceeds maxDataBytes (${maxDataBytes} bytes)`)
 		);
 	}
-	return payload;
+	return encodeJsonb(payload);
 }
 
 /**
@@ -574,7 +575,7 @@ export function createReplay(client, options = {}) {
 				if (row.seq == null) continue;
 				const seq = Number(row.seq);
 				if (events.length && seq < events[events.length - 1].seq) ordered = false;
-				events.push({ seq, topic: row.topic, event: row.event, data: row.data });
+				events.push({ seq, topic: row.topic, event: row.event, data: decodeJsonb(row.data) });
 			}
 			if (!ordered) events.sort((a, b) => a.seq - b.seq);
 			const floor = head?.caller_floor == null ? null : Number(head.caller_floor);
@@ -1066,7 +1067,7 @@ export function createReplay(client, options = {}) {
 				seq: parseInt(row.seq, 10),
 				topic: row.topic,
 				event: row.event,
-				data: row.data
+				data: decodeJsonb(row.data)
 			}));
 		},
 

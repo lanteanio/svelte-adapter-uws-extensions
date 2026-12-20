@@ -70,7 +70,8 @@ import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_clea
 import { startTaskHeartbeat } from './_tasks-heartbeat.js';
 import { createWorkerPool, WorkerShutdownError } from './_tasks-worker-pool.js';
 import { DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
-import { createTaskSql, encodeTaskError, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES } from './_tasks-sql.js';
+import { decodeErrorJsonb, decodeJsonb } from './_jsonb.js';
+import { createTaskSql, encodeTaskError, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES, receiptInput } from './_tasks-sql.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { rejectedStatement } from './_pool-operations.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
@@ -224,7 +225,7 @@ function definiteFailure(error) {
 }
 
 function sameSubmission(row, encodedInput, stamp) {
-	return row.input === encodedInput
+	return row.input === receiptInput(encodedInput)
 		&& (row.identity_version ?? null) === stamp.version
 		&& (row.tenant_id ?? null) === stamp.tenantId
 		&& (row.user_id ?? null) === stamp.userId;
@@ -668,11 +669,13 @@ export function createTaskRunner(client, options = {}) {
 	// returns null if the row is not yet terminal - no polling, so a fenced-out
 	// background worker never piles readback load onto the winner during a
 	// fence-expiry storm.
-	async function readCanonicalTerminal(taskId, name, poll, abandonedFence) {
+	async function readCanonicalTerminal(taskId, name, poll, { abandonedFence, row } = {}) {
 		const start = monotonicNow();
 		while (true) {
-			let row;
-			try { row = await sql.readRow(taskId); } catch (error) {
+			try {
+				// A zero-row outcome write already read the current fence.
+				if (row === undefined) row = await sql.readRow(taskId);
+			} catch (error) {
 				// Without an authoritative read after abandonment, retain the
 				// attempt's original error instead of replacing it with read failure.
 				if (abandonedFence !== undefined) return null;
@@ -680,11 +683,11 @@ export function createTaskRunner(client, options = {}) {
 			}
 			if (row && row.status === 'committed') {
 				mRunCommit?.inc(taskLabels(name));
-				return { result: row.result };
+				return { result: decodeJsonb(row.result) };
 			}
 			if (row && row.status === 'failed') {
 				mRunFail?.inc(taskLabels(name));
-				throw deserialiseError(row.error);
+				throw deserialiseError(decodeErrorJsonb(row.error));
 			}
 			// A confidence lapse leaves our own running row for recovery. Only a
 			// successor's fence needs canonical polling on this abandonment path.
@@ -696,6 +699,7 @@ export function createTaskRunner(client, options = {}) {
 			}
 			const remaining = awaitTimeout > 0 ? Math.max(1, awaitTimeout - (monotonicNow() - start)) : awaitPollInterval;
 			await delay(Math.min(awaitPollInterval, remaining), destroyController.signal);
+			row = undefined;
 		}
 	}
 
@@ -799,7 +803,7 @@ export function createTaskRunner(client, options = {}) {
 					if (priorRun.status === 'unverified') throw priorRun.error;
 					if (priorRun.status === 'running') throw new TaskInFlightError(idempotencyKey);
 					receipt.taskId = priorRun.id;
-					return priorRun.result;
+					return decodeJsonb(priorRun.result);
 				}
 				if (rearmLost) {
 					// The fence was taken over before this retry could rearm; the
@@ -835,13 +839,13 @@ export function createTaskRunner(client, options = {}) {
 							throw error;
 						}
 						const encodedError = encodeTaskError(error, serializeErrorCause, maxPayloadBytes);
-						let failed = false;
+						let outcome;
 						try {
-							failed = await sql.failRow(taskId, fence, error, encodedError);
+							outcome = await recordOutcome(name, taskId, fence, () => sql.failRow(taskId, fence, error, encodedError));
 						} catch {
 							// Best-effort cleanup: never mask the external fence error.
 						}
-						if (failed) {
+						if (outcome?.recorded) {
 							if (onStateChange) fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodedError) });
 							mRunFail?.inc(taskLabels(name));
 						}
@@ -876,7 +880,7 @@ export function createTaskRunner(client, options = {}) {
 							lease.stop();
 							// Nobody reads the outcome of a claim this runner gave up,
 							// and a pool that has ended would only delay the rejection.
-							const canonical = clientClosing || (claim && destroyed) ? null : await readCanonicalTerminal(taskId, name, awaitCanonical, fence);
+							const canonical = clientClosing || (claim && destroyed) ? null : await readCanonicalTerminal(taskId, name, awaitCanonical, { abandonedFence: fence });
 							if (canonical) return canonical.result;
 							throw err.error;
 						}
@@ -902,14 +906,14 @@ export function createTaskRunner(client, options = {}) {
 						}
 						if (encodeError !== undefined) {
 							const encodedError = encodeTaskError(encodeError, serializeErrorCause, maxPayloadBytes);
-							const failed = await sql.failRow(taskId, fence, encodeError, encodedError);
+							const outcome = await recordOutcome(name, taskId, fence, () => sql.failRow(taskId, fence, encodeError, encodedError));
 							if (fenceProvider) {
 								try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
 							}
-							if (!failed) {
+							if (!outcome.recorded) {
 								// Fence lost before we could record it; the winning
 								// worker owns the canonical outcome.
-								const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical);
+								const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, outcome);
 								if (canonical) return canonical.result;
 								throw encodeError;
 							}
@@ -917,18 +921,18 @@ export function createTaskRunner(client, options = {}) {
 							mRunFail?.inc(taskLabels(name));
 							throw encodeError;
 						}
-						const committed = receipt?.commitTask
-							? await receipt.commitTask(taskId, fence, encodedResult)
-							: await sql.commitRow(taskId, fence, encodedResult);
-						if (committed && fenceProvider) {
+						const outcome = await recordOutcome(name, taskId, fence, () => receipt?.commitTask
+							? receipt.commitTask(taskId, fence, encodedResult)
+							: sql.commitRow(taskId, fence, encodedResult));
+						if (outcome.recorded && fenceProvider) {
 							try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
 						}
-						if (!committed) {
+						if (!outcome.recorded) {
 							// Our fence was lost; another worker took over. The canonical
 							// outcome is whatever that worker commits - never the result we
 							// just produced (it may differ from the durable row, and via the
 							// idempotency store it would be cached).
-							const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical);
+							const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, outcome);
 							if (canonical) return canonical.result;
 							// Background caller only (poll === false): the row is still
 							// running under the new fence and this result is discarded, so
@@ -955,15 +959,15 @@ export function createTaskRunner(client, options = {}) {
 					if (!canRetry) {
 						lease.stop();
 						const encodedError = encodeTaskError(handlerError, serializeErrorCause, maxPayloadBytes);
-						const failed = await sql.failRow(taskId, fence, handlerError, encodedError);
+						const outcome = await recordOutcome(name, taskId, fence, () => sql.failRow(taskId, fence, handlerError, encodedError));
 						if (fenceProvider) {
 							try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
 						}
-						if (!failed) {
+						if (!outcome.recorded) {
 							// Our fence was lost before we could record the failure; another
 							// worker owns the row and its canonical outcome may even be a
 							// success. Report that, never our stale local error.
-							const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical);
+							const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, outcome);
 							if (canonical) return canonical.result;
 							// Background caller only: outcome not yet terminal; discarded.
 							return result;
@@ -1007,7 +1011,7 @@ export function createTaskRunner(client, options = {}) {
 					}
 					if (lease.isLost()) {
 						lease.stop();
-						const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, fence);
+						const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, { abandonedFence: fence });
 						if (canonical) return canonical.result;
 						throw handlerError;
 					}
@@ -1023,6 +1027,40 @@ export function createTaskRunner(client, options = {}) {
 				if (claim?.status !== 'running') resumeWorkers('recovery');
 				if (claim?.status !== 'pending') resumeWorkers('dispatch');
 			}
+		}
+	}
+
+	// A rejected terminal write can leave completed work eligible for
+	// recovery. Report once per task name until an outcome actually lands.
+	// PostgreSQL error messages and details can quote the submitted value.
+	const failedOutcomes = new Set();
+	async function recordOutcome(name, taskId, fence, write) {
+		let suppressed = false;
+		try {
+			if (await write()) {
+				failedOutcomes.delete(name);
+				return { recorded: true };
+			}
+			// A BEFORE UPDATE trigger can return NULL without raising an
+			// error. Only our own still-running fence proves suppression.
+			const row = await sql.readRow(taskId);
+			if (row?.status !== 'running' || row.fence !== fence) return { recorded: false, row };
+			suppressed = true;
+			throw operationError('TASK_OUTCOME_NOT_RECORDED', 'postgres tasks: outcome update affected no rows but this attempt still owns the running task. Check table triggers and update policies.');
+		} catch (error) {
+			if (!failedOutcomes.has(name)) {
+				failedOutcomes.add(name);
+				let sqlState = sweepFailureCode(error);
+				if (!sqlState) {
+					// The driver can wrap a server cancellation in a timeout.
+					try { sqlState = sweepFailureCode(Object.getOwnPropertyDescriptor(error, 'cause')?.value); }
+					catch { /* Uninspectable rejection. */ }
+				}
+				const attributes = { task: name, sqlState };
+				if (suppressed) attributes.suppressed = true;
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_OUTCOME, { attributes });
+			}
+			throw error;
 		}
 	}
 
@@ -1080,12 +1118,12 @@ export function createTaskRunner(client, options = {}) {
 				const claim = { started, status };
 				trackWork(claim);
 				runRegisteredTask(
-					row.name, row.input, row.idempotency_key, row.id, row.attempts, row.fence,
+					row.name, decodeJsonb(row.input), row.idempotency_key, row.id, row.attempts, row.fence,
 					row.request_id, carriedTraceContext(row), defaultTracePlatform, false, undefined,
 					reserved.get(row.name)?.pop(), claim, UNSTAMPED, undefined,
 					row.fence_seq != null ? Number(row.fence_seq) : undefined
 				).catch(() => {
-					// Handler errors are recorded on the row.
+					// Terminal writes report their own failures.
 				});
 			}
 		}
@@ -1613,8 +1651,8 @@ export function createTaskRunner(client, options = {}) {
 					error.code = 'TASK_NOT_FOUND';
 					throw error;
 				}
-				if (row.status === 'committed') return row.result;
-				if (row.status === 'failed') throw deserialiseError(row.error);
+				if (row.status === 'committed') return decodeJsonb(row.result);
+				if (row.status === 'failed') throw deserialiseError(decodeErrorJsonb(row.error));
 
 				if (timeout > 0 && monotonicNow() - start >= timeout) {
 					const error = new Error(`postgres tasks: await timeout for task "${taskId}" (waited ${timeout}ms, status=${row.status})`);
@@ -1776,14 +1814,14 @@ function summarizeTaskError(stored) {
 }
 
 function shapeTaskRow(row, includeStack) {
-	const stored = row.error ?? null;
+	const stored = decodeErrorJsonb(row.error) ?? null;
 	const error = stored !== null && !includeStack ? summarizeTaskError(stored) : stored;
 	return {
 		id: row.id,
 		name: row.name,
-		input: row.input,
+		input: decodeJsonb(row.input),
 		status: row.status,
-		result: row.result,
+		result: decodeJsonb(row.result),
 		error,
 		attempts: row.attempts,
 		requestId: row.request_id ?? null,
