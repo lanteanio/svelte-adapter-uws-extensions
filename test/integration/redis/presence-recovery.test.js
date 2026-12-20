@@ -1,0 +1,443 @@
+import { once } from 'node:events';
+import { WebSocket } from 'ws';
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createPresence } from '../../../src/redis/presence.js';
+import { createBackendClient, resetBackendKeys, setBackendConfig } from '../helpers/backend.js';
+import { hashFieldTtl } from '../helpers/capabilities.js';
+import { subscriberGap } from '../helpers/subscriber-gap.js';
+import { mockPlatform } from '../../helpers/mock-platform.js';
+import { mockWs } from '../../helpers/mock-ws.js';
+
+const keyPrefix = 'inttest-presence-recovery:';
+const roomKey = keyPrefix + 'presence:topic:{room}';
+const clients = [], trackers = [];
+let admin;
+function connection(options) {
+	const client = createBackendClient({ keyPrefix, options });
+	clients.push(client);
+	return client;
+}
+
+function worker(options = {}, client = connection()) {
+	const gap = subscriberGap(client);
+	const platform = mockPlatform();
+	const tracker = createPresence(client, {
+		heartbeat: 60000, topicThrottle: 60000, transient: ['typing'],
+		select: ({ id, name }) => ({ id, name }), ...options
+	});
+	trackers.push(tracker);
+	return {
+		...gap, tracker, platform, redis: client.redis,
+		async join(id, topic = 'room', name = id) {
+			const ws = mockWs({ id, name });
+			await tracker.join(ws, topic, platform);
+			return ws;
+		},
+		watch: (topic = 'room') => tracker.sync(mockWs({}), topic, platform),
+		leave: ws => tracker.leave(ws, platform),
+		update: (ws, fields) => tracker.update(ws, 'room', fields, platform),
+		frames: (event, topic = 'room') => platform.published.filter(f => f.event === event && f.topic === '__presence:' + topic)
+	};
+}
+
+// Redis has already read the hash. Only delivery to the tracker waits.
+function holdRoster({ redis }, count = 1, target = roomKey) {
+	const read = redis.hgetall.bind(redis);
+	const gates = Array.from({ length: count }, () => ({
+		captured: Promise.withResolvers(), resume: Promise.withResolvers()
+	}));
+	let reads = 0;
+	redis.hgetall = async key => {
+		const gate = key === target && gates[reads++];
+		const result = await read(key);
+		if (gate) {
+			gate.captured.resolve();
+			await gate.resume.promise;
+		}
+		return result;
+	};
+	return {
+		wait: (i = 0) => gates[i].captured.promise,
+		release: (i = 0) => gates[i].resume.resolve(),
+		reads: () => reads
+	};
+}
+
+describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
+	beforeEach(async () => { admin = connection(); await resetBackendKeys(admin); });
+	afterEach(async () => {
+		for (const tracker of trackers.splice(0)) tracker.destroy();
+		await resetBackendKeys(admin);
+		await resetBackendKeys(admin, 'driver:' + keyPrefix + '*');
+		await Promise.all(clients.splice(0).map(client => client.quit()));
+	});
+
+	it('delivers the recovered state and only the pending live change to a WebSocket', async () => {
+		const viewer = worker({ binary: false }), peer = worker();
+		const server = await createTestServer({
+			handler: {
+				upgrade: () => ({ id: 'local', name: 'Local' }),
+				subscribe: (ws, topic, ctx) => viewer.tracker.hooks.subscribe(ws, topic, ctx),
+				close: viewer.tracker.hooks.close
+			}
+		});
+		const ws = server.track(new WebSocket(server.wsUrl));
+		const frames = [];
+		const receive = f => {
+			if (f.type === 'batch') f.events.forEach(receive);
+			else if (f.topic === '__presence:room') frames.push(f);
+		};
+		ws.on('message', (raw, binary) => { if (!binary) receive(JSON.parse(raw.toString())); });
+		try {
+			await once(ws, 'open');
+			ws.send(JSON.stringify({ type: 'subscribe', topic: 'room', ref: 'join' }));
+			await expect.poll(() => frames[0]?.event).toBe('state');
+			const sent = viewer.message(f => f.payload?.key === 'old');
+			const old = await peer.join('old');
+			await sent;
+			const read = holdRoster(viewer);
+			await viewer.reconnect(() => peer.leave(old));
+			await read.wait();
+			const fresh = await peer.join('fresh');
+			const delivered = viewer.message(f => f.payload?.durable?.color === 'red');
+			await peer.update(fresh, { color: 'red', typing: true });
+			await delivered;
+			read.release();
+			await expect.poll(() => frames[1]?.event).toBe('state');
+			viewer.tracker.flushDiffs();
+			await expect.poll(() => frames[2]?.event).toBe('diff');
+			expect(frames[1].data).toEqual({
+				local: { id: 'local', name: 'Local' },
+				fresh: { id: 'fresh', name: 'fresh', color: 'red' }
+			});
+			expect(frames[2].data).toEqual({ joins: {}, leaves: {}, updates: { fresh: { typing: true } } });
+		} finally {
+			ws.terminate();
+			await server.close();
+		}
+	});
+
+	it('preserves local and remote changes across a slow state read', async () => {
+		const viewer = worker(), peer = worker();
+		const local = await viewer.join('local'), out = await viewer.join('out');
+		const gone = await peer.join('gone'), keep = await peer.join('keep');
+		await peer.join('erased');
+		await peer.join('back', 'room', 'Old');
+		const read = holdRoster(viewer);
+		await viewer.reconnect();
+		await read.wait();
+		await viewer.leave(out);
+		await viewer.update(local, { color: 'green', typing: true });
+		await viewer.join('here');
+		await peer.leave(gone);
+		expect(await peer.tracker.purgeUser(null, 'erased')).toBe(1);
+		expect(await peer.tracker.purgeUser(null, 'back')).toBe(1);
+		await peer.join('back', 'room', 'New');
+		const fresh = await peer.join('fresh');
+		await peer.update(fresh, { color: 'red', typing: true });
+		const delivered = viewer.message(f => f.payload?.durable?.value === 19);
+		for (let i = 0; i < 20; i++) await peer.update(keep, { value: i, typing: true });
+		await delivered;
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('diff').at(-1).data.leaves).toHaveProperty('gone');
+		read.release();
+		await expect.poll(() => viewer.frames('state').length).toBe(1);
+		const [state] = viewer.frames('state');
+		expect(state.options).toEqual({ relay: false, compress: true, seq: false });
+		expect(state.data).toEqual({
+			local: { id: 'local', name: 'local', color: 'green' },
+			here: { id: 'here', name: 'here' },
+			back: { id: 'back', name: 'New' },
+			fresh: { id: 'fresh', name: 'fresh', color: 'red' },
+			keep: { id: 'keep', name: 'keep', value: 19 }
+		});
+		expect(read.reads()).toBe(2); // recovery and the local join
+	});
+
+	it('replaces pre-gap throttled diffs only for the restored topic and keeps live transient fields', async () => {
+		const viewer = worker({ clientUpdateFields: ['color', 'typing'] }), peer = worker();
+		await viewer.watch();
+		const gone = await peer.join('gone'), back = await peer.join('back');
+		await peer.leave(back);
+		const arrived = viewer.message(f => f.payload?.key === 'keep');
+		const keep = await peer.join('keep');
+		await arrived;
+		const read = holdRoster(viewer);
+		await viewer.reconnect(async () => {
+			await peer.leave(gone);
+			await peer.join('back', 'room', 'New');
+			await peer.update(keep, { color: 'blue', hidden: 'ignored' });
+		});
+		await read.wait();
+		await viewer.join('here', 'other');
+		const delivered = viewer.message(f => f.payload?.transient?.typing === true);
+		await peer.update(keep, { typing: true });
+		await delivered;
+		read.release();
+		await expect.poll(() => viewer.frames('state').length).toBe(1);
+		expect(viewer.frames('state')[0].data).toEqual({
+			back: { id: 'back', name: 'New' },
+			keep: { id: 'keep', name: 'keep', color: 'blue' }
+		});
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('diff', 'other')[0].data.joins.here.id).toBe('here');
+		expect(viewer.frames('diff').map(f => f.data)).toEqual([
+			{ joins: {}, leaves: {}, updates: { keep: { typing: true } } }
+		]);
+		expect(read.reads()).toBe(1);
+	});
+
+	it.each([true, false])('discards the first read across a second outage (still disconnected: %s)', async offline => {
+		const viewer = worker(), peer = worker();
+		await viewer.watch();
+		const gone = await peer.join('gone');
+		const read = holdRoster(viewer);
+		await viewer.reconnect();
+		await read.wait();
+		await viewer.reconnect(async () => {
+			await peer.leave(gone);
+			if (offline) {
+				read.release();
+				await viewer.redis.ping();
+			}
+		});
+		if (!offline) read.release();
+		await expect.poll(() => viewer.frames('state').at(-1)?.data).toEqual({});
+		expect(viewer.frames('state').map(f => f.data)).toEqual([{}]);
+		expect(read.reads()).toBe(2);
+	});
+
+	it('keeps fields learned during the gap when another tab updates during the read', async () => {
+		const viewer = worker(), peer = worker();
+		const local = await viewer.join('both'), remote = await peer.join('both');
+		const read = holdRoster(viewer);
+		await viewer.reconnect(() => peer.update(remote, { shape: 'circle' }));
+		await read.wait();
+		await viewer.update(local, { color: 'blue', typing: true });
+		read.release();
+		await expect.poll(() => viewer.frames('state').length).toBe(1);
+		expect(viewer.frames('state')[0].data.both).toEqual({ id: 'both', name: 'both', shape: 'circle', color: 'blue' });
+	});
+
+	it('does not reinsert a missed erasure from a stale local field update', async () => {
+		const viewer = worker(), peer = worker();
+		const gone = await viewer.join('gone');
+		await viewer.watch();
+		const read = holdRoster(viewer);
+		await viewer.reconnect(async () => {
+			expect(await peer.tracker.purgeUser(null, 'gone')).toBe(1);
+		});
+		await read.wait();
+		await viewer.update(gone, { typing: true });
+		read.release();
+		await expect.poll(() => viewer.frames('state').length).toBe(1);
+		expect(viewer.frames('state')[0].data).toEqual({});
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('diff')).toHaveLength(0);
+	});
+
+	it('honors both key prefixes, rechecks recreated keys and supersedes a slow read on deletion', async () => {
+		const prefix = 'driver:';
+		const topic = 'part{a}b';
+		const key = keyPrefix + 'presence:topic:{' + topic + '}';
+		await setBackendConfig(admin, 'notify-keyspace-events', 'Eg');
+		const viewer = worker({ keyspaceNotifications: true }, connection({ keyPrefix: prefix }));
+		const { redis } = viewer;
+		await viewer.watch(topic);
+		const member = await viewer.join('here', topic);
+		expect(member.isSubscribed('__presence:' + topic)).toBe(true);
+		const row = await admin.redis.hget(prefix + key, 'here');
+		expect(JSON.parse(row).data.id).toBe('here');
+		const checks = [];
+		const exists = redis.exists.bind(redis);
+		redis.exists = async k => {
+			const n = await exists(k);
+			checks.push([k, n]);
+			return n;
+		};
+		await admin.redis.multi().del(prefix + key).hset(prefix + key, 'here', row).exec();
+		await expect.poll(() => checks).toEqual([[key, 1]]);
+		expect(viewer.frames('state', topic)).toHaveLength(0);
+
+		const read = holdRoster(viewer, 1, key);
+		await viewer.reconnect();
+		await read.wait();
+		await admin.redis.del(prefix + key);
+		await expect.poll(() => viewer.frames('state', topic).length).toBe(1);
+		expect(checks).toEqual([[key, 1], [key, 0]]);
+		read.release();
+		await redis.ping();
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('state', topic).map(f => f.data)).toEqual([{}]);
+		expect(viewer.frames('diff', topic)).toHaveLength(0);
+	});
+
+	it('keeps a fresh join when the confirmation of an empty key arrives late', async () => {
+		await setBackendConfig(admin, 'notify-keyspace-events', 'Eg');
+		const viewer = worker({ keyspaceNotifications: true }), peer = worker();
+		await viewer.watch();
+		const gone = await peer.join('gone');
+		const checked = Promise.withResolvers(), resume = Promise.withResolvers();
+		const exists = viewer.redis.exists.bind(viewer.redis);
+		viewer.redis.exists = async key => {
+			const n = await exists(key);
+			if (key === roomKey) {
+				checked.resolve(n);
+				await resume.promise;
+			}
+			return n;
+		};
+		await peer.leave(gone);
+		expect(await checked.promise).toBe(0);
+		const delivered = viewer.message(f => f.payload?.key === 'fresh');
+		await peer.join('fresh');
+		await delivered;
+		viewer.tracker.flushDiffs();
+		resume.resolve();
+		await viewer.redis.ping();
+		expect(viewer.frames('diff').at(-1).data.joins.fresh.id).toBe('fresh');
+		expect(viewer.frames('state')).toHaveLength(0);
+	});
+
+	it('bounds restore reads, skips held rooms and leaves other observers independent of a stalled room', async () => {
+		const viewer = worker({ grace: 60000 });
+		const dropped = await viewer.join('held', 'idle');
+		await viewer.tracker.hooks.close(dropped, { code: 1006, platform: viewer.platform });
+		const rooms = Array.from({ length: 16 }, (_, i) => 'room' + i);
+		for (const topic of rooms) await viewer.watch(topic);
+		const read = viewer.redis.hgetall.bind(viewer.redis);
+		const gate = Promise.withResolvers(), busy = Promise.withResolvers();
+		const keys = [];
+		viewer.redis.hgetall = async key => {
+			const result = await read(key);
+			keys.push(key);
+			await gate.promise;
+			if (key.endsWith('{room0}')) await busy.promise;
+			return result;
+		};
+		await viewer.reconnect();
+		await expect.poll(() => keys.length).toBe(8);
+		gate.resolve();
+		await expect.poll(() => viewer.platform.published.filter(f => f.event === 'state').length).toBe(15);
+		expect(viewer.frames('state', 'room0')).toHaveLength(0);
+		expect(keys.sort()).toEqual(rooms.map(topic => keyPrefix + 'presence:topic:{' + topic + '}').sort());
+		busy.resolve();
+		await expect.poll(() => viewer.frames('state', 'room0').length).toBe(1);
+	});
+
+	it('shares a fresh read between observers without borrowing the stalled recovery reply', async () => {
+		const viewer = worker(), peer = worker();
+		await viewer.watch();
+		const gone = await peer.join('gone');
+		const read = holdRoster(viewer, 2);
+		await viewer.reconnect();
+		await read.wait();
+		const departed = viewer.message(f => f.event === 'leave' && f.payload.key === 'gone');
+		await peer.leave(gone);
+		await departed;
+		const observers = Promise.all([viewer.watch(), viewer.watch()]);
+		await read.wait(1);
+		read.release(1);
+		await observers;
+		expect(read.reads()).toBe(2);
+		expect(viewer.platform.sent.slice(-2).map(f => f.data)).toEqual([{}, {}]);
+		read.release();
+		await expect.poll(() => viewer.frames('state').map(f => f.data)).toEqual([{}]);
+	});
+
+	it('does not replay a transient field that was already flushed during recovery', async () => {
+		const viewer = worker();
+		const local = await viewer.join('local');
+		viewer.tracker.flushDiffs();
+		const read = holdRoster(viewer);
+		await viewer.reconnect();
+		await read.wait();
+		await viewer.update(local, { typing: true });
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('diff').at(-1).data.updates.local.typing).toBe(true);
+		await viewer.update(local, { color: 'blue' });
+		read.release();
+		await expect.poll(() => viewer.frames('state').length).toBe(1);
+		expect(viewer.frames('state')[0].data.local).toEqual({ id: 'local', name: 'local', color: 'blue' });
+		viewer.tracker.flushDiffs();
+		expect(viewer.platform.published.at(-1).event).toBe('state');
+	});
+
+	it.each(['members', 'fields', 'retry'])('bounds churn and retries only once (%s)', async kind => {
+		const viewer = worker(), peer = worker();
+		await viewer.watch();
+		const gone = await peer.join('gone');
+		const local = await viewer.join('local');
+		const read = holdRoster(viewer, 2);
+		await viewer.reconnect();
+		for (let pass = 0; pass < 2; pass++) {
+			await read.wait(pass);
+			if (!pass) {
+				await peer.leave(gone);
+				await viewer.update(local, { typing: true });
+			} else if (kind === 'retry') {
+				await viewer.update(local, { color: 'green' });
+				read.release(pass);
+				await expect.poll(() => viewer.frames('state').length).toBe(1);
+				expect(viewer.frames('state')[0].data).toEqual({ local: { id: 'local', name: 'local', color: 'green' } });
+				viewer.tracker.flushDiffs();
+				expect(viewer.frames('diff').map(f => f.data)).toEqual([
+					{ joins: {}, leaves: {}, updates: { local: { typing: true } } }
+				]);
+				expect(read.reads()).toBe(2);
+				return;
+			}
+			const pipe = peer.redis.pipeline();
+			const last = viewer.message(f => f.payload?.key === 'end' + pass);
+			for (let i = 0; i < 4100; i++) {
+				const change = kind === 'members'
+					? { event: 'leave', payload: { key: 'gone' + i, data: {} } }
+					: { event: 'fields', payload: { key: 'one', durable: { ['v' + i]: i }, transient: {} } };
+				pipe.publish(keyPrefix + 'presence:events:room', JSON.stringify({ instanceId: 'publisher', topic: 'room', ...change }));
+			}
+			pipe.publish(keyPrefix + 'presence:events:room', JSON.stringify({
+				instanceId: 'publisher', topic: 'room', event: 'leave', payload: { key: 'end' + pass, data: {} }
+			}));
+			const replies = await pipe.exec();
+			expect(replies.every(([err]) => !err)).toBe(true);
+			await last;
+			read.release(pass);
+			await viewer.redis.ping();
+			expect(viewer.frames('state')).toHaveLength(0);
+			expect(read.reads()).toBe(2);
+		}
+		await viewer.reconnect();
+		await expect.poll(() => viewer.frames('state').map(f => f.data)).toEqual([{ local: { id: 'local', name: 'local' } }]);
+		expect(read.reads()).toBe(3);
+	});
+
+	it.each(['throw', 'refuse'])('keeps diffs through read and send failures (%s) and still restores another topic', async mode => {
+		const viewer = worker({ binary: false });
+		await viewer.join('local');
+		await viewer.watch('other');
+		await viewer.redis.set(roomKey, 'wrong type');
+		await viewer.reconnect();
+		await expect.poll(() => viewer.frames('state', 'other').length).toBe(1);
+		expect(viewer.frames('state')).toHaveLength(0);
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('diff')[0].data.joins.local.id).toBe('local');
+		await viewer.redis.del(roomKey);
+		await viewer.join('another');
+		const publish = viewer.platform.publish;
+		let failed = false;
+		viewer.platform.publish = (topic, event, ...args) => {
+			if (topic === '__presence:room' && event === 'state') {
+				failed = true;
+				if (mode === 'refuse') return false;
+				throw new Error('unavailable');
+			}
+			return publish(topic, event, ...args);
+		};
+		await viewer.reconnect();
+		await expect.poll(() => failed).toBe(true);
+		await expect.poll(() => viewer.frames('state', 'other').length).toBe(2);
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('diff').at(-1).data.joins.another.id).toBe('another');
+	});
+});

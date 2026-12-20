@@ -300,7 +300,10 @@ export function createPresence(client, options = {}) {
 	const { indexAdd, indexRemove, socketsFor, findOtherWsData, topicKeyCount, clear: clearIndex } = createLocalIndex(wsTopics);
 
 	// Per-topic diff coalescer; disposeDiffBuffer() is the clear()/destroy() teardown.
-	const { bufferDiff: queueDiff, bufferUpdate: queueUpdate, replaceWithState, flushPendingDiffs, dispose: disposeDiffBuffer } = createDiffBuffer({
+	const {
+		bufferDiff: queueDiff, bufferUpdate: queueUpdate, rememberTransient,
+		replaceWithState, flushPendingDiffs, dispose: disposeDiffBuffer
+	} = createDiffBuffer({
 		emit,
 		localData,
 		publicData,
@@ -319,7 +322,7 @@ export function createPresence(client, options = {}) {
 		let readers = pendingRosters.get(topic);
 		if (!readers) pendingRosters.set(topic, readers = new Set());
 		readers.add(reader);
-		return readRoster(topic);
+		return readRoster(topic, reader.changes !== undefined);
 	}
 	function endRoster(topic, reader) {
 		const readers = pendingRosters.get(topic);
@@ -333,11 +336,8 @@ export function createPresence(client, options = {}) {
 		const readers = pendingRosters.get(topic);
 		if (!readers) return;
 		for (const reader of readers) {
-			if (reader.changes === null) continue;
-			if (reader.changes && reader.omitted?.size >= MAX_RESTORE_CHANGES) {
-				reader.changes = null;
-				continue;
-			}
+			if (reader.changes === null || reader.omitted?.has(key)) continue;
+			if (reader.changes && !retainChange(reader)) continue;
 			(reader.omitted ??= new Set()).add(key);
 		}
 	}
@@ -462,38 +462,48 @@ export function createPresence(client, options = {}) {
 		return newest;
 	}
 
-	// Coalesce by member only during a reconnect read. A stalled read must
-	// not retain an unbounded history of everyone who visited the room.
+	// Keep only the latest operation per member and value per changed
+	// field. Count distinct field names too: a single busy member could
+	// otherwise grow the overlay without bound while Redis is stalled.
 	const restoring = new Map();
-	function restoreChanges(topic, key) {
-		const reader = restoring.get(topic);
-		const changes = reader?.changes;
-		if (changes && changes.size >= MAX_RESTORE_CHANGES && !changes.has(key)) {
-			reader.changes = null;
-			return;
-		}
-		return changes;
+	function retainChange(reader) {
+		if (++reader.size <= MAX_RESTORE_CHANGES) return true;
+		reader.changes = null;
+		delete reader.omitted;
+		return false;
 	}
 
 	function bufferDiff(topic, op, key, data, platform) {
-		// A later observer must not join a read started before this local
-		// or remote departure, even while the diff is still buffered.
-		const changes = restoreChanges(topic, key);
-		if (op === 'leave' || changes) hgetallInflight.delete(topicHashKey(topic));
-		if (changes) changes.set(key, { op, data: op === 'join' ? data : null });
-		if (!platform) return;
-		queueDiff(topic, op, key, data, platform);
+		// A later observer must not join a read started before a departure.
+		if (op === 'leave') hgetallInflight.delete(topicHashKey(topic));
+		else if (keyspaceNotifications) subscriberCtx.cancelEmptyCheck(topic);
+		if (restoring.size) {
+			const reader = restoring.get(topic);
+			if (reader?.changes && (reader.changes.has(key) || retainChange(reader))) {
+				const prior = reader.changes.get(key);
+				if (prior?.fields) reader.size -= Object.keys(prior.fields).length;
+				reader.changes.set(key, { op, data: op === 'join' ? data : null });
+			}
+		}
+		if (platform) queueDiff(topic, op, key, data, platform);
 	}
 
 	function bufferUpdate(topic, key, changed, platform) {
-		const changes = restoreChanges(topic, key);
-		if (changes) {
-			hgetallInflight.delete(topicHashKey(topic));
-			let delta = changes.get(key);
-			if (!delta) changes.set(key, delta = { op: 'update' });
-			if (delta.op !== 'leave') mergeFields(delta.fields ??= newFieldMap(), changed);
+		if (!restoring.size) return queueUpdate(topic, key, changed, platform);
+		const reader = restoring.get(topic);
+		if (reader?.changes) {
+			let delta = reader.changes.get(key);
+			if (!delta && retainChange(reader)) reader.changes.set(key, delta = { op: 'update' });
+			if (delta && delta.op !== 'leave') {
+				const fields = delta.fields ??= newFieldMap();
+				for (const name of Object.keys(changed)) {
+					if (!Object.hasOwn(fields, name) && !retainChange(reader)) break;
+					fields[name] = changed[name];
+				}
+			}
 		}
 		queueUpdate(topic, key, changed, platform);
+		if (reader?.changes && transientFields.size) rememberTransient(topic, key, changed, reader.token);
 	}
 
 	// Heartbeat: refresh timestamps on local entries, TTL on hash keys,
@@ -897,13 +907,11 @@ export function createPresence(client, options = {}) {
 	 * pub/sub was interrupted.
 	 * @param {string} topic
 	 * @param {any} platform
+	 * @param {object} [retry] - identifies live diffs across both read attempts
 	 */
-	async function reconcileTopic(topic, platform, retry = true) {
+	async function reconcileTopic(topic, platform, retry) {
 		if (destroyed || !platform || !hasRecipients(topic)) return;
-		const reader = { changes: new Map() };
-		// A coalesced read from before the interruption can miss the very
-		// changes that recovery is meant to restore.
-		hgetallInflight.delete(topicHashKey(topic));
+		const reader = { changes: new Map(), size: 0, token: retry ?? {} };
 		restoring.set(topic, reader);
 		let entries;
 		let shared;
@@ -912,14 +920,14 @@ export function createPresence(client, options = {}) {
 			({ entries, shared } = await withBreaker(b, () => beginRoster(topic, reader)));
 			if (restoring.get(topic) !== reader) return;
 		} finally {
-			restoring.delete(topic);
+			if (restoring.get(topic) === reader) restoring.delete(topic);
 			omitted = endRoster(topic, reader);
 		}
 		if (destroyed || !subscriberCtx.activePlatform || !hasRecipients(topic)) return;
 		const changes = reader.changes;
 		if (!changes) {
 			// Retry overflow just once. Never send a known-stale snapshot.
-			if (retry) return reconcileTopic(topic, platform, false);
+			if (!retry) return reconcileTopic(topic, platform, reader.token);
 			return;
 		}
 		const state = rosterState(entries, shared, omitted);
@@ -928,14 +936,16 @@ export function createPresence(client, options = {}) {
 				delete state[key];
 				continue;
 			}
-			const local = localData.get(topic)?.get(key);
-			if (local) state[key] = publicData(local);
-			else {
-				if (delta.op === 'join') state[key] = copyRosterData(delta.data);
-				if (state[key] && delta.fields) mergeFields(state[key], delta.fields, name => !transientFields.has(name));
+			// A local tab can have missed both updates and erasures. Only a
+			// join can create a member. Patch fields onto the read-back so a
+			// change to one field cannot rewind another tab's changes.
+			if (delta.op === 'join') {
+				const local = localData.get(topic)?.get(key);
+				state[key] = copyRosterData(local ? publicData(local) : delta.data);
 			}
+			if (state[key] && delta.fields) mergeFields(state[key], delta.fields, name => !transientFields.has(name));
 		}
-		replaceWithState(topic, changes, state, subscriberCtx.activePlatform);
+		replaceWithState(topic, reader.token, state, subscriberCtx.activePlatform);
 	}
 
 	// Cross-instance subscriber: receives peers' join/leave/update events on the
@@ -958,6 +968,15 @@ export function createPresence(client, options = {}) {
 		topicHashKey,
 		eventChannel,
 		reconcileTopic,
+		cancelReconcile(topic) {
+			if (topic === undefined) restoring.clear();
+			else restoring.delete(topic);
+		},
+		onEmpty(topic, platform) {
+			restoring.delete(topic);
+			hgetallInflight.delete(topicHashKey(topic));
+			replaceWithState(topic, null, {}, platform);
+		},
 		mKeyspaceCleanups,
 		acceptsField: fieldNames.fromServer,
 		transientFields,
@@ -2129,8 +2148,7 @@ export function createPresence(client, options = {}) {
 					const prior = erasures.get(reservation.fenceId);
 					if (!prior || prior.stamp < after) {
 						hgetallInflight.delete(topicHashKey(topic));
-						const readers = pendingRosters.get(topic);
-						if (readers) for (const reader of readers) (reader.omitted ??= new Set()).add(key);
+						omitFromRosters(topic, key);
 					}
 				}
 				if (prevCount === 0) isNewUser = reply[0] === 1;

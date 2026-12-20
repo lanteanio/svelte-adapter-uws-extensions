@@ -19,7 +19,7 @@ import { mergeFields, newFieldMap } from './field-policy.js';
  * Create the per-topic pending-diff buffer.
  *
  * @param {{
- *   emit: (fullTopic: string, event: string, data: any, platform: any, opts?: any) => void,
+ *   emit: (fullTopic: string, event: string, data: any, platform: any, opts?: any) => boolean | void,
  *   localData: Map<string, Map<string, { data: Record<string, any>, fields: Record<string, any> | null }>>,
  *   publicData: (entry: { data: Record<string, any>, fields?: Record<string, any> | null }) => Record<string, any>,
  *   transientFields?: Set<string>,
@@ -50,7 +50,10 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 	 * many task boundaries separate them. Same structural choice the
 	 * 0.5.7 cursor always-tick rewrite locked in.
 	 *
-	 * @type {Map<string, Map<string, { op: 'join' | 'leave', data: Record<string, any> }>>}
+	 * @type {Map<string, Map<string, {
+	 *   op: 'join' | 'leave' | 'update', data?: Record<string, any> | null,
+	 *   changed?: Record<string, any>, recovery?: object, live?: Record<string, any>
+	 * }>>}
 	 */
 	const pendingDiffs = new Map();
 	/** @type {ReturnType<typeof setTimeout> | null} */
@@ -126,23 +129,40 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		armDiffFlush(platform);
 	}
 
+	// Tie live fields to this pending diff. A flush or a new membership
+	// discards them, even if a durable update for the same key follows.
+	function rememberTransient(topic, key, changed, recovery) {
+		const entry = pendingDiffs.get(topic)?.get(key);
+		if (!entry) return;
+		for (const name of Object.keys(changed)) {
+			if (!transientFields.has(name)) continue;
+			if (entry.recovery !== recovery) {
+				entry.recovery = recovery;
+				entry.live = newFieldMap();
+			}
+			entry.live[name] = changed[name];
+		}
+	}
+
 	// A restored roster supersedes even a throttled pre-disconnect diff.
-	// Keep only live transient changes made while that roster was read.
-	function replaceWithState(topic, changes, state, platform) {
+	function replaceWithState(topic, recovery, state, platform) {
 		const entries = pendingDiffs.get(topic);
 		if (entries) pendingDiffs.delete(topic);
+		let sent = false;
 		try {
-			emit('__presence:' + topic, 'state', state, platform, { relay: false });
-		} catch (error) {
-			if (entries && !pendingDiffs.has(topic)) pendingDiffs.set(topic, entries);
-			throw error;
+			sent = emit('__presence:' + topic, 'state', state, platform, { relay: false }) !== false;
+		} finally {
+			if (!sent && entries) {
+				const newer = pendingDiffs.get(topic);
+				if (!newer) pendingDiffs.set(topic, entries);
+				else for (const [key, entry] of entries) if (!newer.has(key)) newer.set(key, entry);
+				armDiffFlush(platform);
+			}
 		}
-		if (!entries || !transientFields.size) return;
-		for (const key of entries.keys()) {
-			const fields = changes.get(key)?.fields;
-			if (!fields || !state[key] || pendingDiffs.get(topic)?.has(key)) continue;
-			const changed = mergeFields(newFieldMap(), fields, name => transientFields.has(name));
-			if (Object.keys(changed).length) bufferUpdate(topic, key, changed, platform);
+		if (!sent || !entries || !recovery || !transientFields.size) return;
+		for (const [key, entry] of entries) {
+			if (entry.recovery !== recovery || !state[key] || pendingDiffs.get(topic)?.has(key)) continue;
+			bufferUpdate(topic, key, entry.live, platform);
 		}
 	}
 
@@ -209,5 +229,5 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		diffFlushPlatform = null;
 	}
 
-	return { bufferDiff, bufferUpdate, replaceWithState, flushPendingDiffs, dispose };
+	return { bufferDiff, bufferUpdate, rememberTransient, replaceWithState, flushPendingDiffs, dispose };
 }

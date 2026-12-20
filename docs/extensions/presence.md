@@ -333,11 +333,19 @@ unconditional immediate eviction. Observability: the
 the `presence_self_preservation_activations_total` counter, the `onChange`
 callback, and the synchronous accessor.
 
+### Redis subscriber recovery
+
+When Redis restores the subscription, the worker reads one roster for each topic with local members or observers. Up to eight topics recover at once. The worker publishes a local `state` on `__presence:<topic>` using the same field rules as `sync()`. A room held open only for a reconnect grace period needs no snapshot.
+
+Clients keep receiving live changes while Redis answers. The worker folds joins, departures, erasures and durable field changes received during the read into the snapshot. A field update alone cannot bring back an absent member. The snapshot replaces that topic's queued diffs, including changes waiting for `topicThrottle` before the interruption. Pending transient updates received during the read still go out as a diff for members who remain present. Transient updates never enter the snapshot.
+
+The worker keeps up to 4096 changes per read, counting member keys, changed field names per member and erasure exclusions. Repeated writes to the same field take one slot. If the limit is reached and another slot is needed, the worker discards the result and reads once more. A second overflow skips the snapshot. A failed read or publication leaves queued diffs available for the usual flush. A further interruption invalidates the unfinished read.
+
 ### Keyspace cleanup mode
 
-By default a sync-only observer (a connection that called `presence.sync()` to watch a room without joining it) only learns about leaves when the tracking instance broadcasts a `diff` with the user in `leaves`. If the tracking instance crashes, the broadcast never fires and the observer's UI shows stale data until the page is reloaded.
+If a worker crashes, it cannot publish leave diffs. A sync-only observer can keep showing the previous roster until the client ages it out or receives a fresh snapshot.
 
-`keyspaceNotifications: true` closes that gap by `psubscribe`-ing to `__keyevent@*__:del`. The per-topic hash carries only per-field TTLs (no whole-key TTL), so the server removes the key the moment its last field's TTL lapses - i.e. once no instance is heartbeating the topic anymore (typically because the only tracker crashed). On that deletion this instance emits an empty `state` event on `__presence:<topic>` so local subscribers can replace their entire local map with "no one here." A deletion can race a fresh join that re-creates the key, so the handler re-checks that the key is still gone before emitting - a re-populated topic is never wrongly cleared.
+With `keyspaceNotifications: true`, the worker subscribes to `__keyevent@*__:del`. Redis removes the topic hash when its last field expires. The worker checks that the key is still absent before publishing an empty `state`. It matches both the driver's and the application's key prefixes and lets the driver add its own prefix to the existence check. A new join supersedes a pending check. A confirmed deletion supersedes an older recovery read and any queued diff for that topic.
 
 <!-- doc-code: ambient names="createPresence,redis" -->
 ```js

@@ -116,9 +116,9 @@ export function createPresenceState(client, options = {}) {
 	function emit(fullTopic, event, data, platform, opts) {
 		const wireOptions = opts ? { ...opts, compress: true, seq: false } : EMIT_OPTIONS;
 		if (wireCodec && typeof platform.publishWire === 'function') {
-			platform.publishWire(fullTopic, event, data, wireCodec, wireOptions);
+			return platform.publishWire(fullTopic, event, data, wireCodec, wireOptions);
 		} else {
-			platform.publish(fullTopic, event, data, wireOptions);
+			return platform.publish(fullTopic, event, data, wireOptions);
 		}
 	}
 
@@ -301,8 +301,12 @@ export function createPresenceState(client, options = {}) {
 	// the KEYS arity documented in lua.js).
 	const { topicHashKey, userHashKey, pendingHashKey, leaseHashKey, eventChannel } = makeKeys(client);
 
-	function readRoster(topic) {
+	function readRoster(topic, recovery = false) {
 		const key = topicHashKey(topic);
+		// A restore must start after resubscription. Its reply is reconciled
+		// with live events, so ordinary joins and observers cannot share that
+		// raw reply either. They still coalesce with one another.
+		if (recovery) hgetallInflight.delete(key);
 		let pending = hgetallInflight.get(key);
 		if (pending) {
 			pending.shared = true;
@@ -315,7 +319,7 @@ export function createPresenceState(client, options = {}) {
 			if (hgetallInflight.get(key) === pending) hgetallInflight.delete(key);
 		});
 		pending = { shared: false, read };
-		hgetallInflight.set(key, pending);
+		if (!recovery) hgetallInflight.set(key, pending);
 		return read;
 	}
 

@@ -29,7 +29,7 @@ import { makePublicData, parseEntries, deepEqual, acceptsDurable } from './data.
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
 import { keepCommandDataOutOfErrors } from '../../shared/command-errors.js';
-import { openSubscriber, watchLiveness, closeConnection, isReplyError, SUBSCRIBER_RESTORED } from '../../shared/redis-subscriber.js';
+import { openSubscriber, watchLiveness, closeConnection, isReplyError, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../shared/redis-subscriber.js';
 import { makeKeys } from './keys.js';
 
 // Maximum concurrent roster reads when reconciling subscribed topics after
@@ -149,13 +149,15 @@ function isValidPresencePayload(event, payload) {
  *   topicHashKey?: (topic: string) => string,
  *   eventChannel: (topic: string) => string,
  *   reconcileTopic?: (topic: string, platform: any) => Promise<void>,
+ *   cancelReconcile?: (topic?: string) => void,
+ *   onEmpty?: (topic: string, platform: any) => void,
  *   mKeyspaceCleanups: { inc: () => void } | null | undefined,
  *   transientFields?: Set<string>,
  *   acceptsField: (k: string) => boolean,
  *   onRemoteMember?: (topic: string, event: string, payload: any) => boolean
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, cancelReconcile, onEmpty, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
 	const topicHashKey = providedTopicHashKey || makeKeys(client).topicHashKey;
 	const eventPrefix = client.key('presence:events:');
 	const publicData = makePublicData(transientFields);
@@ -304,6 +306,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	// gone. If it exists again a user is present and the join's own diff carries the
 	// truth. The existence re-check runs on the main client, which routes to the
 	// key's owning node on a cluster.
+	const emptyChecks = new Map();
 	function onKeyspaceDel(_pattern, _channel, deletedKey) {
 		if (typeof deletedKey !== 'string') return;
 		if (!deletedKey.startsWith(fullTopicPrefix) || !deletedKey.endsWith('}')) return;
@@ -316,20 +319,32 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 		} catch {
 			return;
 		}
-		if (driverPrefix + unprefixedKey !== deletedKey) return;
-		client.redis.exists(unprefixedKey).then((stillThere) => {
-			if (stillThere || disposed || !activePlatform) return;
-			emit('__presence:' + topic, 'state', {}, activePlatform, { relay: false });
+		if (driverPrefix + unprefixedKey !== deletedKey || !hasRecipients(topic)) return;
+		// A join or a newer deletion can overtake even the EXISTS reply.
+		const check = client.redis.exists(unprefixedKey);
+		emptyChecks.set(topic, check);
+		check.then((stillThere) => {
+			if (emptyChecks.get(topic) !== check || stillThere || disposed || !activePlatform || !hasRecipients(topic)) return;
+			if (onEmpty) onEmpty(topic, activePlatform);
+			else emit('__presence:' + topic, 'state', {}, activePlatform, { relay: false });
 			mKeyspaceCleanups?.inc();
-		}).catch(() => {});
+		}).catch(() => {}).finally(() => {
+			if (emptyChecks.get(topic) === check) emptyChecks.delete(topic);
+		});
 	}
 
 	let restoreReconciling = false;
 	let restoreReconcileAgain = false;
+	let interrupted = false;
 
 	function reconcileOnRestore() {
 		if (disposed || !activePlatform || typeof reconcileTopic !== 'function') return;
+		interrupted = false;
+		emptyChecks.clear();
 		if (restoreReconciling) {
+			// A second interruption may have hidden a departure. No older
+			// read can cover the gap. Finish those reads before the next pass.
+			cancelReconcile?.();
 			restoreReconcileAgain = true;
 			return;
 		}
@@ -348,7 +363,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					let cursor = 0;
 					const workerCount = Math.min(RESTORE_RECONCILE_CONCURRENCY, topics.length);
 					await Promise.all(Array.from({ length: workerCount }, async () => {
-						while (!disposed && activePlatform) {
+						while (!interrupted && !restoreReconcileAgain && !disposed && activePlatform) {
 							const index = cursor++;
 							if (index >= topics.length) return;
 							const topic = topics[index];
@@ -725,6 +740,15 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 			sub.on('error', (err) => {
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PRESENCE_SUBSCRIBER, { error: err });
 			});
+			const interrupt = () => {
+				if (subscriber !== sub || disposed) return;
+				interrupted = true;
+				restoreReconcileAgain = false;
+				cancelReconcile?.();
+				emptyChecks.clear();
+			};
+			sub.on('close', interrupt);
+			sub.on(SUBSCRIBER_RESTORING, interrupt);
 			sub.on(SUBSCRIBER_RESTORED, () => {
 				if (subscriber !== sub || disposed) return;
 				reconcileOnRestore();
@@ -921,6 +945,8 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	}
 
 	async function unsubscribeFromTopic(topic) {
+		emptyChecks.delete(topic);
+		cancelReconcile?.(topic);
 		if (!subscriber) return;
 		const ch = eventChannel(topic);
 		const attempt = subscribing.get(ch);
@@ -948,6 +974,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	}
 
 	async function unsubscribeAllChannels() {
+		emptyChecks.clear();
 		if (subscriber) {
 			const channels = new Set(subscribedChannels);
 			for (const [ch, attempt] of subscribing) {
@@ -972,6 +999,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 		// Set first: a sweep awaiting MYID/psubscribe, or a `+node`/error-driven
 		// reconcile, must not repopulate keyspaceSubs with connections nothing quits.
 		disposed = true;
+		emptyChecks.clear();
 		restoreReconcileAgain = false;
 		fieldReads.clear();
 		if (idleTimer) {
@@ -1023,6 +1051,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 
 	return {
 		reconcileFields,
+		cancelEmptyCheck: topic => emptyChecks.delete(topic),
 		subscribeToTopic,
 		unsubscribeFromTopic,
 		unsubscribeAllChannels,
