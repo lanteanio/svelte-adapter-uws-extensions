@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { verifyPostgresVersion } from '../scripts/check-postgres-support.js';
+import MarkdownIt from 'markdown-it';
+import { MIN_POSTGRES_VERSION, verifyPostgresVersion } from '../scripts/check-postgres-support.js';
 
 describe('Postgres server preflight', () => {
 	it.each(['90525', '90624', '150019'])('refuses unsupported server version %s before initialization', async version => {
@@ -30,8 +31,19 @@ describe('Postgres server preflight', () => {
 	it('documents every exported PostgreSQL entry point', () => {
 		const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 		const doc = readFileSync(new URL('../docs/postgres-support.md', import.meta.url), 'utf8');
+		const floors = new Map();
+		let cells;
+		for (const token of new MarkdownIt().parse(doc, {})) {
+			if (token.type === 'tr_open') cells = [];
+			if (cells && token.type === 'inline') cells.push(token.children.map(child => child.content).join('').trim());
+			if (token.type === 'tr_close') {
+				floors.set(cells[0], cells[1]);
+				cells = null;
+			}
+		}
+		const minimum = String(Math.floor(MIN_POSTGRES_VERSION / 10000));
 		for (const entry of Object.keys(pkg.exports).filter(key => key === './postgres' || key.startsWith('./postgres/'))) {
-			expect(doc).toContain('| `' + entry.slice(2) + '` | 16 |');
+			expect(floors.get(entry.slice(2)), entry).toBe(minimum);
 		}
 	});
 });
