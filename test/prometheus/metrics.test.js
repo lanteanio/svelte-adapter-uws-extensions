@@ -1,3 +1,4 @@
+import { createTransportMetricHooks, WS_CONNECTION_DURATION_BUCKETS } from '../../node_modules/svelte-adapter-uws/src/runtime/transport-metrics.js';
 import { subscribedWs } from '../helpers/mock-ws.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
@@ -1674,8 +1675,8 @@ describe('prometheus metrics', () => {
 			});
 
 			const out = m.serialize();
-			expect(out).toContain('ws_connection_duration_seconds_count{outcome="clean"} 1');
-			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="clean"} 5');
+			expect(out).toContain('ws_connection_duration_seconds_count 1');
+			expect(out).toContain('ws_connection_duration_seconds_sum 5');
 			expect(out).toContain('ws_connection_messages_in_count 1');
 			expect(out).toContain('ws_connection_messages_in_sum 12');
 			expect(out).toContain('ws_connection_messages_out_sum 8');
@@ -1683,7 +1684,7 @@ describe('prometheus metrics', () => {
 			expect(out).toContain('ws_connection_bytes_out_sum 1024');
 		});
 
-		it('labels standalone duration observations as clean (1000/1001) or abnormal', async () => {
+		it('retains a single standalone histogram for every close outcome', async () => {
 			const m = createMetrics();
 			const close = connectionMetricsHook(m);
 
@@ -1693,10 +1694,9 @@ describe('prometheus metrics', () => {
 			await close({}, { duration: 1000 });
 
 			const out = m.serialize();
-			expect(out).toContain('ws_connection_duration_seconds_count{outcome="clean"} 2');
-			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="clean"} 5');
-			expect(out).toContain('ws_connection_duration_seconds_count{outcome="abnormal"} 2');
-			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="abnormal"} 5');
+			expect(out).toContain('ws_connection_duration_seconds_count 4');
+			expect(out).toContain('ws_connection_duration_seconds_sum 10');
+			expect(out).not.toContain('ws_connection_duration_seconds_count{');
 		});
 
 		it('counts close codes as labels', async () => {
@@ -1840,36 +1840,129 @@ describe('prometheus metrics', () => {
 			await closeB({}, { code: 1006, duration: 3000 });
 
 			const out = m.serialize();
-			expect(out).toContain('ws_connection_duration_seconds_count{outcome="clean"} 1');
-			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="clean"} 2');
-			expect(out).toContain('ws_connection_duration_seconds_count{outcome="abnormal"} 1');
-			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="abnormal"} 3');
+			expect(out).toContain('ws_connection_duration_seconds_count 2');
+			expect(out).toContain('ws_connection_duration_seconds_sum 5');
+			expect(() => m.histogram('ws_connection_duration_seconds', 'WebSocket connection lifetime in seconds',
+				['outcome'], [...WS_CONNECTION_DURATION_BUCKETS])).toThrow(/different labels/);
+			await closeA({}, { duration: 1000 });
+			expect(m.serialize()).toContain('ws_connection_duration_seconds_sum 6');
 		});
 
-		it('deduplicates duration through a forwarding wrapper over createMetrics', async () => {
-			const base = createMetrics();
-			const wrapped = Object.freeze({
-				counter: base.counter,
-				gauge: base.gauge,
-				histogram: base.histogram,
-				serialize: base.serialize
-			});
-			const close = connectionMetricsHook(wrapped);
-			const adapterDuration = wrapped.histogram(
-				'ws_connection_duration_seconds',
-				'WebSocket connection lifetime in seconds',
-				{
-					labelNames: ['outcome'],
-					buckets: [1, 5, 15, 30, 60, 300, 900, 3600, 21600, 86400]
+		it.each(['forward', 'bound', 'facade', 'other copy', 'positional', 'prefixed'])('counts each real transport close once through %s in either order', async mode => {
+			const lib = mode === 'other copy' ? await import('../../src/prometheus/index.js?other') : { createMetrics };
+			for (const first of [true, false]) {
+				const base = lib.createMetrics({ prefix: mode === 'prefixed' ? '' : 'app_' });
+				const histogram = mode === 'bound' ? base.histogram.bind(base) : (...args) => {
+					if (mode === 'prefixed') args[0] = 'app_' + args[0];
+					if (mode === 'positional' && !Array.isArray(args[2])) {
+						return base.histogram(args[0], args[1], args[2].labelNames, args[2].buckets);
+					}
+					if (args[2] && !Array.isArray(args[2])) args[2] = { ...args[2] };
+					const h = base.histogram(...args);
+					return mode === 'facade' ? { observe: (...values) => h.observe(...values) } : h;
+				};
+				const wrapped = Object.freeze({ ...base, histogram });
+				const register = () => wrapped.histogram('ws_connection_duration_seconds', 'WebSocket connection lifetime in seconds', {
+					labelNames: ['outcome'], buckets: [...WS_CONNECTION_DURATION_BUCKETS]
+				});
+				const before = first && register();
+				const close = connectionMetricsHook(wrapped);
+				let now = 0;
+				const transport = createTransportMetricHooks({ wsConnectionDuration: before || register() }, () => now);
+				const server = transport.instrumentWebSocket({
+					open() {},
+					close(ws, code) { return close(ws, { code, duration: 2000, messagesIn: 4 }); }
+				});
+				for (const code of [1000, 1001, 1006]) {
+					const ws = {};
+					server.open(ws);
+					now += 2000;
+					await server.close(ws, code);
 				}
-			);
+				const out = base.serialize();
+				expect(out).toContain('app_ws_connection_duration_seconds_count{outcome="clean"} 2');
+				expect(out).toContain('app_ws_connection_duration_seconds_count{outcome="abnormal"} 1');
+				expect(out).toContain('app_ws_connection_duration_seconds_sum{outcome="clean"} 4');
+				expect(out).toContain('app_ws_connection_messages_in_sum 12');
+			}
+		});
 
-			adapterDuration.observe({ outcome: 'clean' }, 8);
-			await close({}, { code: 1000, duration: 8000 });
+		it('keeps cached handles live across registration with a custom suffix', async () => {
+			const m = createMetrics();
+			const handles = new Map();
+			const wrapped = { ...m, histogram(name, ...args) {
+				const h = m.histogram(name + '_public', ...args);
+				if (!handles.has(name)) handles.set(name, { observe: h.observe.bind(h) });
+				return handles.get(name);
+			} };
+			const close = connectionMetricsHook(wrapped);
+			const transport = wrapped.histogram('ws_connection_duration_seconds', 'WebSocket connection lifetime in seconds',
+				['outcome'], WS_CONNECTION_DURATION_BUCKETS);
+			await close({}, { duration: 2000 });
+			transport.observe({ outcome: 'clean' }, 2);
+			expect(m.serialize()).toContain('ws_connection_duration_seconds_public_count{outcome="clean"} 1');
+		});
 
-			const out = wrapped.serialize();
-			expect(out).toContain('ws_connection_duration_seconds_count{outcome="clean"} 1');
-			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="clean"} 8');
+		it.each([true, false])('records a close in independent registries with mixed duration ownership (transport first: %s)', async first => {
+			const a = createMetrics(), b = createMetrics();
+			const transport = a.histogram('ws_connection_duration_seconds', 'WebSocket connection lifetime in seconds',
+				['outcome'], WS_CONNECTION_DURATION_BUCKETS);
+			const wrapped = { ...a, histogram(...args) {
+				// Two views of the standalone registry return the same handle.
+				const handles = new Set((first ? [a, b, b] : [b, b, a]).map(m => m.histogram(...args)));
+				return { observe: (...values) => handles.forEach(h => h.observe(...values)) };
+			} };
+			let closed = 0;
+			const close = connectionMetricsHook(wrapped, () => { closed++; });
+			await close({}, { duration: 2000 });
+			transport.observe({ outcome: 'clean' }, 2);
+			expect(closed).toBe(1);
+			expect(a.serialize()).toContain('ws_connection_duration_seconds_count{outcome="clean"} 1');
+			expect(b.serialize()).toContain('ws_connection_duration_seconds_count 1');
+		});
+
+		it.each([{ allowNegative: true }, { maxSeries: 1 }, { maxBuckets: 42 }])('refuses mismatched transport options %j in either order', options => {
+			for (const first of [true, false]) {
+				const m = createMetrics();
+				const register = () => m.histogram('ws_connection_duration_seconds', 'WebSocket connection lifetime in seconds',
+					{ labelNames: ['outcome'], buckets: WS_CONNECTION_DURATION_BUCKETS, ...options });
+				if (first) {
+					register();
+					expect(() => connectionMetricsHook(m)).toThrow(/different labels/);
+				} else {
+					connectionMetricsHook(m);
+					expect(register).toThrow(/different labels/);
+				}
+			}
+		});
+
+		it('keeps positional collectors and rejects an incompatible duration histogram', async () => {
+			const m = createMetrics();
+			const close = connectionMetricsHook({
+				counter: m.counter,
+				histogram(name, help, labels, buckets) {
+					expect(Array.isArray(labels)).toBe(true);
+					return m.histogram(name, help, labels, buckets);
+				}
+			});
+			expect(() => m.histogram('ws_connection_duration_seconds', 'WebSocket connection lifetime in seconds',
+				['outcome'], [1, 5, 11])).toThrow(/different labels/);
+			await close({}, { duration: 3000 });
+			expect(m.serialize()).toContain('ws_connection_duration_seconds_sum 3');
+		});
+
+		it.each([true, false])('keeps the unlabelled standalone descriptor, pre-registered: %s', async first => {
+			const m = createMetrics();
+			const register = () => m.histogram('ws_connection_duration_seconds', 'Connection duration in seconds at close',
+				[], [1, 10, 60, 300, 1800, 3600, 14400, 86400]);
+			const h = first && register();
+			const close = connectionMetricsHook(m);
+			await close({}, { duration: 9000, code: 1001 });
+			(h || register()).observe(12);
+			expect(m.serialize()).toContain('ws_connection_duration_seconds_count 2');
+			expect(m.serialize()).toContain('ws_connection_duration_seconds_bucket{le="10"} 1');
+			expect(m.serialize()).toContain('ws_connection_duration_seconds_sum 21');
+			expect(() => m.histogram('ws_connection_duration_seconds', 'custom', ['room'])).toThrow(/different labels/);
 		});
 	});
 

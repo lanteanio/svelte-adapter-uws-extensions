@@ -593,7 +593,17 @@ const validateHistogramOptions = defineOptions({
 	maxBuckets: option.known
 });
 
-const registryState = new WeakMap();
+// Wrappers may replace both the registration method and the returned handle.
+// Use the original label array to identify the hook across module copies.
+const DURATION_HOOK = Symbol.for('svelte-adapter-uws-extensions.prometheus.connectionDuration');
+const TRANSPORT_BUCKETS = [1, 5, 15, 30, 60, 300, 900, 3600, 21600, 86400];
+
+function isTransportDuration(h, maxSeries, maxBuckets) {
+	return h instanceof Histogram && h.help === 'WebSocket connection lifetime in seconds' &&
+		h.labelNames.length === 1 && h.labelNames[0] === 'outcome' &&
+		!h.allowNegative && h.maxSeries === maxSeries && h.maxBuckets === maxBuckets &&
+		h.buckets.length === TRANSPORT_BUCKETS.length && h.buckets.every((v, i) => v === TRANSPORT_BUCKETS[i]);
+}
 
 export function createMetrics(options = {}) {
 	options = validateRegistryOptions(options);
@@ -610,7 +620,7 @@ export function createMetrics(options = {}) {
 		throw new Error(`createMetrics: maxBuckets must be a positive integer or Infinity, got ${describeValue(defaultMaxBuckets)}`);
 	}
 	const registry = new Map();
-	const externalHistograms = new Set();
+	const hookOnly = new WeakSet();
 
 	/**
 	 * Lazily-registered counter that records each (metric, drop) event.
@@ -731,7 +741,7 @@ export function createMetrics(options = {}) {
 		return g;
 	}
 
-	function registerHistogram(name, help, labelNames, buckets, allowNegative, maxSeries, maxBuckets, isInternal) {
+	function histogram(name, help, labelNames, buckets, allowNegative, maxSeries, maxBuckets) {
 		const a = resolveMetricArgs(labelNames, { buckets, allowNegative, maxSeries, maxBuckets }, validateHistogramOptions);
 		const fullName = prefix + name;
 		if (fullName === droppedCounterName) {
@@ -747,20 +757,26 @@ export function createMetrics(options = {}) {
 			a.maxBuckets ?? defaultMaxBuckets
 		);
 		const existing = registry.get(fullName);
+		const hook = a.labelNames?.[DURATION_HOOK];
 		if (existing) {
 			if (!(existing instanceof Histogram)) throw new Error(`metric "${fullName}" already registered as a different type`);
-			assertSameDescriptor(existing, h, fullName);
-			if (!isInternal) externalHistograms.add(fullName);
-			return existing;
+			// A wrapper may cache the first handle. Promote it in place, and
+			// only before any explicit registration or observation.
+			if (hookOnly.has(existing) && !existing.samples.size &&
+				isTransportDuration(h, defaultMaxSeries, defaultMaxBuckets)) {
+				Object.assign(existing, h);
+				attachDropHook(existing);
+			} else if (!hook || !isTransportDuration(existing, defaultMaxSeries, defaultMaxBuckets)) {
+				assertSameDescriptor(existing, h, fullName);
+			}
+			if (!hook) hookOnly.delete(existing);
+		} else {
+			attachDropHook(h);
+			registry.set(fullName, h);
+			if (hook) hookOnly.add(h);
 		}
-		attachDropHook(h);
-		registry.set(fullName, h);
-		if (!isInternal) externalHistograms.add(fullName);
-		return h;
-	}
-
-	function histogram(name, help, labelNames, buckets, allowNegative, maxSeries, maxBuckets) {
-		return registerHistogram(name, help, labelNames, buckets, allowNegative, maxSeries, maxBuckets, false);
+		if (hook) hook(existing ?? h);
+		return existing ?? h;
 	}
 
 	function serialize() {
@@ -854,13 +870,6 @@ export function createMetrics(options = {}) {
 		};
 	}
 
-	registryState.set(histogram, {
-		externalHistograms,
-		fullName: (name) => prefix + name,
-		registerInternalHistogram: (name, help, opts) =>
-			registerHistogram(name, help, opts, undefined, undefined, undefined, undefined, true)
-	});
-
 	return {
 		counter,
 		gauge,
@@ -885,12 +894,8 @@ export function createMetrics(options = {}) {
  *   - Bytes: keepalive only (1KB) -> bulk transfer (256MB).
  */
 const appCloseLabels = Object.freeze({ code: 'app' });
-const cleanCloseLabels = Object.freeze({ outcome: 'clean' });
-const abnormalCloseLabels = Object.freeze({ outcome: 'abnormal' });
 const WS_CONNECTION_DURATION_NAME = 'ws_connection_duration_seconds';
-const WS_CONNECTION_DURATION_HELP = 'WebSocket connection lifetime in seconds';
-const WS_CONNECTION_DURATION_LABELS = ['outcome'];
-const DEFAULT_DURATION_BUCKETS = [1, 5, 15, 30, 60, 300, 900, 3600, 21600, 86400];
+const DEFAULT_DURATION_BUCKETS = [1, 10, 60, 300, 1800, 3600, 14400, 86400];
 const DEFAULT_MESSAGE_BUCKETS = [1, 10, 100, 1000, 10000, 100000];
 const DEFAULT_BYTE_BUCKETS = [1024, 65536, 1048576, 16777216, 268435456];
 
@@ -1031,20 +1036,12 @@ export function connectionMetricsHook(metrics, userClose) {
 		throw new TypeError('connectionMetricsHook: userClose must be a function if provided');
 	}
 
-	// Align the duration histogram descriptor with the adapter's transport
-	// metric (`ws_connection_duration_seconds{outcome}`). When the adapter
-	// registers that metric on the same registry (before or after this hook
-	// is created), defer duration observations to the adapter so closes are
-	// never double-counted.
-	const state = registryState.get(metrics.histogram);
-	const durationOptions = {
-		labelNames: WS_CONNECTION_DURATION_LABELS,
-		buckets: DEFAULT_DURATION_BUCKETS
-	};
-	const durationHist = state
-		? state.registerInternalHistogram(WS_CONNECTION_DURATION_NAME, WS_CONNECTION_DURATION_HELP, durationOptions)
-		: metrics.histogram(WS_CONNECTION_DURATION_NAME, WS_CONNECTION_DURATION_HELP, durationOptions);
-	const durationKey = state ? state.fullName(WS_CONNECTION_DURATION_NAME) : '';
+	const durations = [];
+	const labels = [];
+	Object.defineProperty(labels, DURATION_HOOK, { value(h) {
+		if (!durations.includes(h)) durations.push(h);
+	} });
+	const durationHist = metrics.histogram(WS_CONNECTION_DURATION_NAME, 'Connection duration in seconds at close', labels, DEFAULT_DURATION_BUCKETS);
 	const msgsInHist = metrics.histogram(
 		'ws_connection_messages_in',
 		'Messages received per connection at close',
@@ -1077,13 +1074,16 @@ export function connectionMetricsHook(metrics, userClose) {
 
 	return async function close(ws, ctx) {
 		if (ctx) {
-			if (
-				!(state && state.externalHistograms.has(durationKey)) &&
-				typeof ctx.duration === 'number' &&
-				ctx.duration >= 0
-			) {
-				const outcome = ctx.code === 1000 || ctx.code === 1001 ? cleanCloseLabels : abnormalCloseLabels;
-				durationHist.observe(outcome, ctx.duration / 1000);
+			if (typeof ctx.duration === 'number' && ctx.duration >= 0) {
+				// A single forwarding registry can fan out to both standalone
+				// and transport registries. Only the former need this sample.
+				if (durations.length > 1) {
+					for (const h of durations) {
+						if (!h.labelNames.length) h.observe(ctx.duration / 1000);
+					}
+				} else if (!durations[0]?.labelNames.length) {
+					durationHist.observe(ctx.duration / 1000);
+				}
 			}
 			if (typeof ctx.messagesIn === 'number' && ctx.messagesIn >= 0) {
 				msgsInHist.observe(ctx.messagesIn);
