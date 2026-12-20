@@ -68,6 +68,10 @@ Mid-flight migration (user reconnects to a different instance between lookup and
 
 Compare-and-delete on `close` removes a routing row only when its stored `instanceId` still matches this instance, preserving a connection that migrated to a peer. Each heartbeat refreshes only the matching instance and transport session. If the row is absent, a still-connected local user restores its captured registration, including attributes. This restores `request`, `send` and `sendCoalesced` routing within one heartbeat after a newer owner disconnects or expires, including registries without `attributes`. An older connection does not overwrite or renew a newer owner's row. A queued refresh is discarded if its local connection closes, is replaced, or is erased before Redis dispatch.
 
+`purgeUser()` removes the registration and leaves a numeric erasure stamp in the same Redis hash with a `ttlSeconds` expiry. Lookups ignore this marker. A fresh login can register immediately, even in the same millisecond. Each new owner records which erasure it followed. When the owner closes, the hash keeps the stamp and its remaining expiry. A worker that missed `forget` checks the stamp on heartbeat and on subscriber reconnect. This retires the old route even if another login opened and closed during the interruption. As with other expiring Redis data, losing the entire hash also loses the stamp.
+
+After resubscribing, a registry with `attributes` keeps routing through the current index while it scans Redis. It applies the scan results after the scan finishes, preserving live changes received in the meantime.
+
 ### Options
 
 | Option | Default | Description |
