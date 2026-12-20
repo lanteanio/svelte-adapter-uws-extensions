@@ -281,6 +281,10 @@ function renderedInlineText(source) {
 
 export function slugify(heading) {
 	const rendered = renderedInlineText(heading.replace(/[ \t]+#+[ \t]*$/, ''));
+	return headingSlug(rendered);
+}
+
+function headingSlug(rendered) {
 	return rendered.trim()
 		.toLowerCase()
 		.replace(/[^\p{L}\p{N}\s_-]/gu, '')
@@ -302,7 +306,8 @@ export function anchorsOf(text) {
 	const tokens = markdown.parse(text, {});
 	for (let index = 0; index < tokens.length; index++) {
 		if (tokens[index].type !== 'heading_open' || tokens[index + 1]?.type !== 'inline') continue;
-		const base = slugify(tokens[index + 1].content);
+		// Only the document parse has the definitions for reference links.
+		const base = headingSlug(inlineText(tokens[index + 1].children));
 		if (base === '') continue;
 		let n = seen.get(base) || 0;
 		let slug = n === 0 ? base : `${base}-${n}`;

@@ -57,6 +57,11 @@ describe('collecting the anchors a document defines', () => {
 		expect([...anchorsOf('## Topic\n## Topic-1\n## Topic\n')]).toEqual(['topic', 'topic-1', 'topic-2']);
 	});
 
+	it('uses the rendered label of a reference link when numbering headings', () => {
+		const text = '## [Using Redis](../README.md)\n## [Using Redis][ref]\n\n[ref]: ../README.md\n';
+		expect([...anchorsOf(text)]).toEqual(['using-redis', 'using-redis-1']);
+	});
+
 	it('numbers repeated headings in document order', () => {
 		const anchors = anchorsOf('# Options\n## Options\n### Options\n');
 		expect([...anchors]).toEqual(['options', 'options-1', 'options-2']);
@@ -410,14 +415,15 @@ it('reads only Markdown beneath the repository documentation directories', () =>
 	try {
 		put('bench/run.mjs', '// [not a link](./missing.md)\n');
 		put('bench/README.md', '# Bench\n[Gone](./missing.md)\n');
-		put('notes/guide.MD', '[Gone](../missing.md)\n');
+		put('notes/guide.MD', '## [Using Redis][ref]\n\n[Valid](#using-redis)\n[Invalid](#using-redisref)\n\n[ref]: ../README.md\n');
 		git('init', '--initial-branch=docs-fixture');
 		git('config', 'core.ignoreCase', 'false');
 		git('add', '--', 'package.json', 'README.md', 'MIGRATION.md', 'CHANGELOG.md', 'docs', 'scripts', 'bench', 'notes');
 		const result = run();
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain('bench/README.md:2');
-		expect(result.stderr).toContain('notes/guide.MD:1');
+		expect(result.stderr).not.toContain('notes/guide.MD:3');
+		expect(result.stderr).toContain('notes/guide.MD:4  #using-redisref');
 		expect(result.stdout).not.toContain('origin/main unavailable');
 		expect(result.stderr).not.toContain('bench/run.mjs');
 	} finally { cleanup(); }
