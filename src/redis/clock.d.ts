@@ -18,7 +18,7 @@
  * admission control via the `{clockTripped}` rule.
  */
 import type { RedisClient } from './index.js';
-import type { CircuitBreaker } from '../shared/breaker.js';
+import type { BreakerObserver } from '../shared/breaker.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { NtpSource } from './ntp-source.js';
 
@@ -79,7 +79,7 @@ export interface ClusterClockOptions {
 	/** Redis/NTP/leader read-write failures. The last good state is retained. */
 	onError?: (err: Error) => void;
 	/** Redis samples and leader offsets continue while open, reporting results only when admitted. */
-	breaker?: CircuitBreaker;
+	breaker?: BreakerObserver;
 	metrics?: MetricsRegistry;
 }
 

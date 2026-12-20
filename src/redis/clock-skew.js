@@ -29,7 +29,7 @@
  * @module svelte-adapter-uws-extensions/redis/clock-skew
  */
 
-import { sendRegardless } from '../shared/breaker-admission.js';
+import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import { wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -65,7 +65,7 @@ const DEFAULT_TRIP_MS = 500;
  *   it that way). A failed sample never changes fence state - losing the
  *   measurement is not evidence of drift.
  * @property {(fenced: boolean) => void} [onFence] - Called on every fence-state transition.
- * @property {import('../shared/breaker.js').CircuitBreaker} [breaker]
+ * @property {import('../shared/breaker.js').BreakerObserver} [breaker]
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics]
  */
 
@@ -190,7 +190,7 @@ export function createClockSkewSampler(client, options = {}) {
 	}
 
 	const redis = client.redis;
-	const breaker = options.breaker;
+	const breaker = observeBreaker(options.breaker);
 	const { onSkew, onWarn, onTrip, onError, onFence } = options;
 
 	const m = options.metrics;

@@ -26,7 +26,7 @@
  * @module svelte-adapter-uws-extensions/redis/publish-rate
  */
 
-import { sendRegardless } from '../shared/breaker-admission.js';
+import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { assert } from '../shared/assert.js';
 import { randomBytes, wallEpoch, monotonicNow, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
@@ -54,7 +54,7 @@ import { defineOptions, option, timerCeiling } from '../shared/options.js';
  * @property {number} [staleAfter=12000] - Drop a remote instance's slice from the merge if no fresher one arrives within this window (ms). Should be at least 2x `publishInterval` to tolerate a missed beat.
  * @property {number} [topN=20] - Cap on the per-instance slice and on the merged result. Bounds storage cost.
  * @property {() => ClusterSubject[]} [subjects] - Optional contributor for cluster-wide subscriber counts. Called fresh on every broadcast tick to gather this instance's per-topic subscriber list. Sorted descending by count and capped at `topN`. When wired, the broadcast envelope grows a `subs` field; `subscribersOf(topic)` returns the merged sum.
- * @property {import('../shared/breaker.js').CircuitBreaker} [breaker]
+ * @property {import('../shared/breaker.js').BreakerObserver} [breaker]
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics]
  */
 
@@ -124,7 +124,7 @@ export function createPublishRateAggregator(client, options = {}) {
 	if (subjects !== undefined && typeof subjects !== 'function') {
 		throw new Error('publish-rate: subjects must be a function returning Array<{topic, count}>');
 	}
-	const breaker = options.breaker;
+	const breaker = observeBreaker(options.breaker);
 
 	const m = options.metrics;
 	const mBroadcasts = m?.counter('cluster_publish_rate_broadcasts_total', 'Slices broadcast by this instance');

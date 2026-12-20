@@ -172,9 +172,13 @@ Save the resulting lockfile. Before testing the build, check these breaking chan
 - **Webhook controls.** Numeric keys throw. Use stable, distinct string keys.
 - **Clock fencing.** Create the sampler with `fence: true` or a fence
   configuration before calling `attachClockFence`. It now rejects an unfenced sampler.
-- **Redis sessions.** A custom observer without `guard()` still receives
-  outcomes. A throwing `guard()` suppresses the outcome for that call.
-  Session operations still run, including upgrade loads and revocations.
+- **Redis breaker observers.** Sessions, locks, leader election, clock and
+  skew samples and publish-rate broadcasts accept `{ success, failure }` in
+  JavaScript and TypeScript. A throwing `guard()` suppresses the outcome for
+  that call. Redis operations still run, including upgrade loads and
+  revocations. When wrapping a shared breaker, use
+  `guard(key) { return circuit.guard(key); }` to preserve probe ownership.
+  See [custom Redis observers](docs/extensions/breaker.md#custom-redis-observers).
 
 The local [packed schema rehearsal](#executable-rehearsal) covers this package's
 additive PostgreSQL transition. It does not certify application authorization,
@@ -1471,12 +1475,12 @@ without `forgetIdentity` can fail: a write or slide that is due for a renewal
 during a failover, out of memory under `noeviction`). On a Redis Cluster that
 node is the one master owning the key's slot, which may differ from the
 session's own. While the key cannot be read, qualified purges fail and report
-the erasure incomplete. A refreshing `get` or lifecycle load does
-not reject: it returns the session without extending it. Each failed renewal
-counts once against the store's circuit breaker like any failed command, so
-renewals that keep failing open a breaker the store shares with others (five
-in a row at the default threshold) even while the sessions' own masters are
-healthy.
+the erasure incomplete. A refreshing `get` or lifecycle load returns the
+session without extending it. An admitted renewal that fails
+reports a single failure even when both commands fail. Repeated failures
+can open the shared breaker (five in a row at the default threshold) even
+while the sessions' own masters are healthy. A refused renewal still runs
+without reporting an outcome.
 
 Keep both keys under a memory policy that does not evict them: `noeviction`,
 or `volatile-ttl`, which evicts the soonest-expiring keys first, and the

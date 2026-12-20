@@ -1,6 +1,6 @@
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
-import type { CircuitBreaker } from '../shared/breaker.js';
+import type { BreakerObserver } from '../shared/breaker.js';
 
 export interface DistributedLockOptions {
 	/**
@@ -60,7 +60,7 @@ export interface DistributedLockOptions {
 	mapKey?: (key: string) => string;
 
 	/** Acquisition and fencing run while open and report only admitted results. Renewal and release bypass the breaker. */
-	breaker?: CircuitBreaker;
+	breaker?: BreakerObserver;
 	metrics?: MetricsRegistry;
 }
 

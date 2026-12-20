@@ -30,7 +30,7 @@
  * @module svelte-adapter-uws-extensions/redis/session
  */
 
-import { sendRegardless } from '../shared/breaker-admission.js';
+import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { execMultiSlot, firstCommandError, isCluster, clusterTopology } from '../shared/cluster.js';
@@ -217,7 +217,7 @@ const MAX_TOKEN_LENGTH = 4096;
  * @property {(ctx: any) => (string | null | undefined)} [identify] - Extract the session token from the WS upgrade context (e.g. a cookie). Required for `withHooks`/`of`; absent or falsy => anonymous connection.
  * @property {number} [maxAgeMs] - Absolute session lifetime in ms (independent of the sliding `ttlMs`). A session older than this is treated as expired on load. Off by default.
  * @property {'reject' | 'anonymous'} [onLoadError='reject'] - `withHooks` behavior when the store is unreachable at connect or `identify` throws: `'reject'` fails closed (refuse the upgrade), `'anonymous'` fails open. An unknown/expired token is always a clean anonymous connection, not an error.
- * @property {import('../shared/breaker.js').CircuitBreaker} [breaker]
+ * @property {import('../shared/breaker.js').BreakerObserver} [breaker]
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics]
  */
 
@@ -362,7 +362,7 @@ export function createDistributedSession(client, options = {}) {
 		throw new Error("session: onLoadError must be 'reject' or 'anonymous'");
 	}
 
-	const breaker = options.breaker;
+	const breaker = observeBreaker(options.breaker);
 	const redis = client.redis;
 	const indexTtlMs = ttlMs + INDEX_GRACE_MS;
 	// Soft capability gate for per-field index TTLs. Valkey-aware: routes off
@@ -591,8 +591,20 @@ export function createDistributedSession(client, options = {}) {
 		return client.key(keyPrefix + MARKER_KEY);
 	}
 
+	// Issue both commands in the same turn. If the driver throws while
+	// building the second, the first reply still needs a rejection handler.
+	function commandPair(first, sendSecond) {
+		try {
+			return [first, sendSecond()];
+		} catch (error) {
+			Promise.resolve(first).catch(() => {});
+			throw error;
+		}
+	}
+
 	async function legacyMayExist() {
-		const [stored, covered] = await sendRegardless(breaker, () => Promise.all([redis.get(markerKey()), redis.exists(coverageKey())]));
+		const [stored, covered] = await sendRegardless(breaker, () =>
+			Promise.all(commandPair(redis.get(markerKey()), () => redis.exists(coverageKey()))));
 		// A store without forgetIdentity wrote or slid a session recently.
 		if (Number(covered) === 1) return true;
 		let marker = readMarker(stored);
@@ -755,8 +767,8 @@ export function createDistributedSession(client, options = {}) {
 			if (gtUnsupported) {
 				inserted = await created;
 			} else {
-				const extended = redis.pexpire(key, COVERAGE_TTL, 'GT');
-				const [creation, extension] = await Promise.allSettled([created, extended]);
+				const pair = commandPair(created, () => redis.pexpire(key, COVERAGE_TTL, 'GT'));
+				const [creation, extension] = await Promise.allSettled(pair);
 				if (creation.status === 'rejected') throw creation.reason;
 				inserted = creation.value;
 				if (extension.status === 'rejected') {
@@ -791,9 +803,10 @@ export function createDistributedSession(client, options = {}) {
 	function checkCoverage(gate = breaker) {
 		const mono = monotonicNow();
 		if (checking || mono - checkedAt < CHECK_EVERY_MS) return;
-		checking = true;
 		checkedAt = mono;
-		redis.exists(coverageKey()).then((found) => {
+		const check = redis.exists(coverageKey());
+		checking = true;
+		check.then((found) => {
 			checking = false;
 			if (Number(found) === 0) {
 				coveredUntil = -Infinity;

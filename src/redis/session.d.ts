@@ -1,7 +1,7 @@
 import type { UpgradeContext, CloseContext, WebSocket } from '#adapter';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
-import type { CircuitBreaker } from '../shared/breaker.js';
+import type { BreakerObserver } from '../shared/breaker.js';
 import type { ForgetIdentity } from '../shared/forget-identity.js';
 
 export type { ForgetIdentity };
@@ -149,7 +149,7 @@ export interface DistributedSessionOptions<T = unknown> {
 	 * Session operations reach Redis even while open and report outcomes only when admitted.
 	 * The final update on disconnect bypasses the breaker without a verdict and cannot recreate a deleted session.
 	 */
-	breaker?: CircuitBreaker;
+	breaker?: BreakerObserver;
 	metrics?: MetricsRegistry;
 }
 

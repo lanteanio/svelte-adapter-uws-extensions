@@ -33,7 +33,7 @@
  * @module svelte-adapter-uws-extensions/redis/leader
  */
 
-import { sendRegardless } from '../shared/breaker-admission.js';
+import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import { randomBytes, monotonicNow, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -54,7 +54,7 @@ const DEFAULT_LEASE_MS = 30_000;
  * @property {number} [renewMs] - Renewal interval in milliseconds. Must be `< leaseMs`. Default: `leaseMs / 3`. Also the interval at which non-leaders attempt fresh acquire.
  * @property {(err: Error) => void} [onError] - Called on every Redis failure (renewal, fresh acquire, release). Use for structured logging. Errors never escape the renewal interval regardless.
  * @property {(key: string) => string} [mapKey] - Map the lease key to a bounded label value for cardinality control on the four leader counters. Default: the identifier-free class "all".
- * @property {import('../shared/breaker.js').CircuitBreaker} [breaker]
+ * @property {import('../shared/breaker.js').BreakerObserver} [breaker]
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics]
  */
 
@@ -144,7 +144,7 @@ export function createLeader(client, options = {}) {
 
 	const onError = options.onError;
 	const mapKey = options.mapKey || (() => 'all');
-	const breaker = options.breaker;
+	const breaker = observeBreaker(options.breaker);
 	const redis = client.redis;
 	const fullKey = client.key(key);
 	const keyClass = mapKey(key);

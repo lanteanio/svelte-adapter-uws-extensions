@@ -43,7 +43,8 @@ export interface CircuitBreaker {
 	 * Breakers created by `createCircuitBreaker` return an idempotent `() => void`
 	 * release function that hands back an admitted probe slot if the caller stops
 	 * without recording `success()` or `failure()`; custom implementations may
-	 * return `void`.
+	 * return `void`. When forwarding to a shared breaker, return its release
+	 * function unchanged so late replies can be matched to their admission.
 	 */
 	guard(key?: string): unknown;
 	/** Record a successful operation for `key`. May transition to healthy. */
@@ -63,6 +64,13 @@ export interface CircuitBreaker {
 	/** Clear internal timers and registered listeners. */
 	destroy(): void;
 }
+
+/**
+ * Redis operations that continue during an outage accept an observer with
+ * just `success` and `failure`. If supplied, a throwing `guard` suppresses
+ * the outcome. Wrappers around a shared breaker should return its guard token.
+ */
+export type BreakerObserver = Pick<CircuitBreaker, 'success' | 'failure'> & Partial<CircuitBreaker>;
 
 /**
  * Run an async operation through a breaker. Guards before, records

@@ -2,7 +2,7 @@ import type { Platform } from '#adapter';
 import type { PlatformContract } from '#adapter/platform-contract';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
-import type { CircuitBreaker } from '../shared/breaker.js';
+import type { BreakerObserver } from '../shared/breaker.js';
 
 export interface ClusterSubject {
 	topic: string;
@@ -63,7 +63,7 @@ export interface PublishRateAggregatorOptions {
 	subjects?: () => ClusterSubject[];
 
 	/** Rate broadcasts continue while open, reporting results only when admitted. */
-	breaker?: CircuitBreaker;
+	breaker?: BreakerObserver;
 	metrics?: MetricsRegistry;
 }
 

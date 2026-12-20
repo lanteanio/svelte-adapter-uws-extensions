@@ -1,6 +1,6 @@
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
-import type { CircuitBreaker } from '../shared/breaker.js';
+import type { BreakerObserver } from '../shared/breaker.js';
 
 export interface LeaderOptions {
 	/**
@@ -41,7 +41,7 @@ export interface LeaderOptions {
 	 * New claims and `currentLeader` run while open, reporting results only when admitted.
 	 * Lease renewal, bounded reclaim after a failed or late renewal, and release bypass the breaker without a verdict.
 	 */
-	breaker?: CircuitBreaker;
+	breaker?: BreakerObserver;
 	metrics?: MetricsRegistry;
 }
 

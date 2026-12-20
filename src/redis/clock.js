@@ -46,7 +46,7 @@
  * @module svelte-adapter-uws-extensions/redis/clock
  */
 
-import { sendRegardless } from '../shared/breaker-admission.js';
+import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { monotonicNow, wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
@@ -115,7 +115,7 @@ function monotoneClamp() {
  * @property {(skewMs: number) => void} [onTrip]
  * @property {(drift: { driftMs: number, sources: { redis: number, ntp: number | null } }) => void} [onDrift] - When two sources disagree by `driftThresholdMs` or more.
  * @property {(err: Error) => void} [onError] - Redis/NTP/leader read-write failures. The last good state is retained.
- * @property {import('../shared/breaker.js').CircuitBreaker} [breaker]
+ * @property {import('../shared/breaker.js').BreakerObserver} [breaker]
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics]
  */
 
@@ -252,7 +252,7 @@ export function createClusterClock(client, options = {}) {
 	}
 
 	const redis = client.redis;
-	const breaker = options.breaker;
+	const breaker = observeBreaker(options.breaker);
 	const { onSample, onWarn, onTrip, onDrift, onError } = options;
 
 	const m = options.metrics;

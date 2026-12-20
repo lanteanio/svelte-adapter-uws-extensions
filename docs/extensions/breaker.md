@@ -71,6 +71,22 @@ Redis sessions, distributed locks, leader election, clock samples, skew checks a
 
 Fire-and-forget operations (heartbeat refresh, relay flush, cursor broadcast) are skipped entirely while the circuit is broken. This prevents piling up commands on a dead connection. While it is probing, the presence and registry heartbeats, cursor snapshot flushes, relay flushes and cursor broadcasts take a probe through `guard()` like awaited operations, so that work can close the circuit by itself; a heartbeat or snapshot flush that reaches no Redis owner returns its probe. The groups heartbeat waits until the circuit is healthy.
 
+### Custom Redis observers
+
+The six Redis components above accept a `BreakerObserver` from
+`svelte-adapter-uws-extensions/breaker`. An object with just `success()` and
+`failure(error)` receives the outcomes directly. If you add `guard()`, throwing
+from it silences both callbacks for that operation. Redis still gets the command.
+
+When wrapping a shared circuit breaker, return its release function unchanged
+with `guard(key) { return circuit.guard(key); }`. The function identifies the
+admission even if a probe times out and another starts before Redis replies.
+An independent guard can return `void`. For older wrappers that discard the
+function, these components check `stateOf()` or the live `state` property and
+use `subscribe()` to distinguish consecutive probe windows when available.
+State alone cannot distinguish two probing windows. A wrapper that hides
+these transitions must forward the original token to share a breaker safely.
+
 ### Replay publish outcomes
 
 The replay buffer reports an open circuit as a confirmed storage rejection.

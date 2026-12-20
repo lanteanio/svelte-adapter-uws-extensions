@@ -8,6 +8,49 @@ export function admittedBreaker(b, release, key) {
 
 export const noCancellation = () => {};
 
+// A custom guard can discard the underlying breaker's token. Only adapt
+// stores that accept observers, without changing admission for gated calls.
+export function observeBreaker(b) {
+	return b && 'guard' in b ? new Observer(b) : b;
+}
+
+class Observer {
+	constructor(breaker) { this.breaker = breaker; }
+	guard(key) { return guardBreaker(this.breaker, key, observeAdmission); }
+	success(key) { this.breaker.success(key); }
+	failure(error, key) { this.breaker.failure(error, key); }
+}
+
+function observeAdmission(b, key, release) {
+	// Object spread copies a state getter's value. Prefer the live method.
+	const state = () => typeof b.stateOf === 'function' ? b.stateOf(key) : b.state;
+	const initial = state();
+	if (initial === undefined && typeof b.subscribe !== 'function') return release;
+
+	// Two successive probes look identical to a state read. Watch transitions
+	// until the operation settles or its probing window ends.
+	let changed = false;
+	let unsubscribe;
+	function stop() {
+		const off = unsubscribe;
+		unsubscribe = undefined;
+		off?.();
+	}
+	if (initial !== 'healthy' && typeof b.subscribe === 'function') {
+		unsubscribe = b.subscribe((_from, _to, partition) => {
+			if ((partition ?? '') !== (key ?? '')) return;
+			changed = true;
+			stop();
+		});
+	}
+	const token = () => { stop(); release(); };
+	token[admissionCurrent] = () => {
+		stop();
+		return !changed && state() === initial;
+	};
+	return token;
+}
+
 /**
  * Run work that has to reach the backend whatever the circuit says, such as a
  * delivery or a logout. An admitted call reports its outcome as usual. A
@@ -28,11 +71,12 @@ export async function sendRegardless(b, fn, key) {
 	}
 }
 
-export function guardBreaker(b, key) {
+export function guardBreaker(b, key, observe) {
 	// Older observers only implement success and failure. They record the
 	// outcome but have no admission decision or probe slot to release.
 	const guard = b?.guard;
 	if (guard === undefined) return noCancellation;
-	const release = guard.call(b, key);
-	return typeof release === 'function' ? release : noCancellation;
+	const result = guard.call(b, key);
+	const release = typeof result === 'function' ? result : noCancellation;
+	return observe && !release[admissionCurrent] ? observe(b, key, release) : release;
 }

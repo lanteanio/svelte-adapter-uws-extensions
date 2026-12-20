@@ -29,7 +29,7 @@
  * @module svelte-adapter-uws-extensions/redis/lock
  */
 
-import { sendRegardless } from '../shared/breaker-admission.js';
+import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { assert } from '../shared/assert.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
@@ -55,7 +55,7 @@ import { defineOptions, option, assertWholeExpiry, timerCeiling, wholeExpiry } f
  * @property {number} [maxWaitMs=5000] - Total time to wait for the key to free up before throwing a `LockAcquireTimeoutError`. Override per call via `withLock(key, fn, { maxWaitMs })`.
  * @property {number} [heartbeatMs] - Interval at which the heartbeat refreshes the TTL. Defaults to `defaultTtlMs / 3` so a single missed beat still leaves margin before the TTL elapses.
  * @property {(key: string) => string} [mapKey] - Map lock key names to bounded label values for cardinality control on the `lock_acquired_total` / `lock_lost_total` / `lock_acquire_timeouts_total` counters. Default: the identifier-free class "all".
- * @property {import('../shared/breaker.js').CircuitBreaker} [breaker]
+ * @property {import('../shared/breaker.js').BreakerObserver} [breaker]
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics]
  */
 
@@ -155,7 +155,7 @@ export function createDistributedLock(client, options = {}) {
 	}
 	if (options.fence !== undefined && typeof options.fence !== 'boolean') throw new TypeError('lock: fence must be a boolean');
 	const mapKey = options.mapKey || (() => 'all');
-	const breaker = options.breaker;
+	const breaker = observeBreaker(options.breaker);
 	const redis = client.redis;
 	const counterPrefix = client.key('lock-fences:');
 

@@ -1,6 +1,6 @@
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
-import type { CircuitBreaker } from '../shared/breaker.js';
+import type { BreakerObserver } from '../shared/breaker.js';
 
 export interface ClockSkewSamplerOptions {
 	/**
@@ -55,7 +55,7 @@ export interface ClockSkewSamplerOptions {
 	/** Called on every fence-state transition. */
 	onFence?: (fenced: boolean) => void;
 	/** Skew samples continue while open, reporting results only when admitted. */
-	breaker?: CircuitBreaker;
+	breaker?: BreakerObserver;
 	metrics?: MetricsRegistry;
 }
 

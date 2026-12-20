@@ -82,6 +82,11 @@ try {
 		run(process.execPath, ['task-consumer.mjs'], work);
 		writeFileSync(join(work, 'consumer.ts'), `
 import { createDistributedSession, type DistributedSessionOptions } from 'svelte-adapter-uws-extensions/redis/session';
+import { createDistributedLock } from 'svelte-adapter-uws-extensions/redis/lock';
+import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
+import { createClusterClock } from 'svelte-adapter-uws-extensions/redis/clock';
+import { createClockSkewSampler } from 'svelte-adapter-uws-extensions/redis/clock-skew';
+import { createPublishRateAggregator } from 'svelte-adapter-uws-extensions/redis/publish-rate';
 import { createReplay as redisReplay, type ReplayPublishOutcome } from 'svelte-adapter-uws-extensions/redis/replay';
 import { createReplay as pgReplay } from 'svelte-adapter-uws-extensions/postgres/replay';
 import type { RedisClient } from 'svelte-adapter-uws-extensions/redis';
@@ -134,6 +139,21 @@ platform.publishBatched([], { compress: 'true' });
 // @ts-expect-error Coalescing keys must be strings.
 platform.publishBatched([{ topic: 'room', event: 'changed', coalesceKey: 1 }]);
 declare const redis: RedisClient;
+const observer = { success() {}, failure(error: unknown) {} };
+createDistributedSession(redis, { breaker: observer });
+createDistributedLock(redis, { breaker: observer });
+createLeader(redis, { breaker: observer });
+createClusterClock(redis, { breaker: observer });
+createClockSkewSampler(redis, { breaker: observer });
+createPublishRateAggregator(redis, { breaker: observer });
+createDistributedSession(redis, { breaker: { ...observer, guard() {} } });
+createDistributedSession(redis, { breaker: builtInBreaker });
+// @ts-expect-error Both outcome callbacks are required.
+createDistributedSession(redis, { breaker: { success() {} } });
+// @ts-expect-error A supplied guard must be callable.
+createLeader(redis, { breaker: { ...observer, guard: true } });
+// @ts-expect-error Gated operations still require a circuit breaker.
+createGroup(redis, 'room', { breaker: observer });
 createPresence(redis).join(socket, 'room:lobby', platform);
 createPubSubBus(redis).activate(platform);
 const erasureJobs: RedisForgetJobStore = createForgetJobStore(redis);
