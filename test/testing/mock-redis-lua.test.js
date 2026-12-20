@@ -10,6 +10,17 @@ import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 
 afterEach(() => resetRuntimeEnv());
 
+it('matches Redis cjson precision and surrogate handling in keys and values', async () => {
+	const { redis } = mockRedisClient();
+	const roundTrip = data => redis.eval('return cjson.encode(cjson.decode(ARGV[1]))', 0, JSON.stringify(data));
+	for (const bad of [{ a: ['\ud83d'] }, { ['\ude00']: true }]) {
+		await expect(roundTrip(bad)).rejects.toThrow('invalid unicode escape');
+	}
+	const good = { name: '\ud83d\ude00', escaped: '\\ud83d', nul: '\0' };
+	expect(JSON.parse(await roundTrip({ ...good, n: Number.MAX_SAFE_INTEGER, d: 0.1234567890123456, a: [] })))
+		.toEqual({ ...good, n: 9007199254741000, d: 0.12345678901235, a: {} });
+});
+
 it('executes a changed Lua body through EVAL, EVALSHA and a defined command', async () => {
 	const { redis } = mockRedisClient();
 	const script = "local n = tonumber(ARGV[1]) * 2; redis.call('SET', KEYS[1], n); return n";

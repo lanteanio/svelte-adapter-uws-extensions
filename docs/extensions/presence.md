@@ -59,10 +59,21 @@ in one Cluster slot so join, leave, update and grace scripts stay atomic.
 
 | Redis hash | Fields and purpose |
 | --- | --- |
-| `presence:topic:{topic}` | One field per `userKey` holding JSON `{data, ts}`. Backs `list()` and `count()`. |
+| `presence:topic:{topic}` | One field per `userKey` holding JSON `{data, ts, fields?}`. The optional `fields` object holds durable updates. Backs `list()` and `count()`. |
 | `presence:user:{topic}:{userKey}` | Membership tokens keyed by `instanceId` or, with grace, `instanceId:seq` and `grace:<owner>`. One field per live or held generation. |
-| `presence:pending:{topic}` | Private identity generations and committed-identity fences by `userKey`, and erasure receipts named by a digest of the key. Roster reads exclude this hash. |
+| `presence:pending:{topic}` | Private identity generations, the committed JSON text in `identity` and erasure receipts named by a digest of the key. Roster reads exclude this hash. |
 | `presence:grace:{topic}:{userKey}` | With `grace > 0`, one lease witness per held generation lets a late timer announce final departure once after the public row expires. Reconnects or intentional leaves on any worker retire held leases atomically. |
+
+Redis keeps the JSON text that `JSON.stringify` produced for the selected
+member data and each durable field value. Empty arrays, full-precision
+numbers and strings cut between the two halves of a surrogate pair survive
+joins, updates and roster repairs. Each `update()` merges just the changed
+durable fields atomically, so concurrent writes to different fields survive.
+Transient fields stay out of Redis storage.
+
+After a [coordinated upgrade](../../MIGRATION.md#prerequisites-and-upgrade-order),
+the next write to a retained private row converts its old `data` value to
+`identity`. This preserves the value present at upgrade time.
 
 `HPEXPIRE` expires fields individually after a crash or a grace period.
 The last field's expiry removes the hash without a whole-key TTL or an

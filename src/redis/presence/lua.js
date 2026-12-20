@@ -1,6 +1,6 @@
 /**
  * Atomic Redis Lua programs + the cross-instance pub/sub envelope event names
- * for the Redis-backed presence tracker. Immutable; no dependencies. The KEYS
+ * for the Redis-backed presence tracker. The KEYS
  * arity and the per-user/per-topic hash shapes documented here are load-bearing
  * for cluster correctness (the {topic} hash tag colocates a topic's keys on
  * one slot) - keep them in lockstep with the key builders in keys.js.
@@ -8,6 +8,7 @@
  * @module svelte-adapter-uws-extensions/redis/presence/lua
  */
 
+import { JSON_PARTS } from '../../shared/json-parts.js';
 import { DEPARTURE_HELPER, LEASE_HELPERS } from './lease.js';
 
 const DECODE_HELPER = `
@@ -28,11 +29,52 @@ local function nextStamp(now, joined, erased)
 end
 `;
 
+// Public data and durable values stay in their original JSON representation.
+// The private hash holds a quoted copy of the identity. Its known length
+// lets the normal path skip over all nested data without parsing it.
+const ROW_HELPERS = `
+${JSON_PARTS}
+${DECODE_HELPER}
+local function privateRow(raw)
+  local meta = decode(raw)
+  if meta and meta.data ~= nil then
+    -- A retained private row predates the text identity.
+    local parts = jsonParts(raw)
+    meta.identity = parts and parts['"data"'] or cjson.encode(meta.data)
+    meta.data = nil
+  end
+  return meta
+end
+local function publicRow(raw, known)
+  if not raw then return nil end
+  if known and string.sub(raw, 1, #known + 14) == '{"data":' .. known .. ',"ts":' then
+    local start = #known + 15
+    local sep = string.find(raw, ',', start, true)
+    if not sep or string.sub(raw, sep, sep + 9) == ',"fields":' then
+      return {data=known, ts=tonumber(string.sub(raw, start, sep and sep - 1 or -2)),
+        fields=sep and string.sub(raw, sep + 10, -2)}
+    end
+  end
+  -- Older writers can order the members differently.
+  local parts = jsonParts(raw)
+  if not parts or not parts['"data"'] then return nil end
+  return {data=parts['"data"'], ts=tonumber(parts['"ts"']), fields=parts['"fields"']}
+end
+local function encodeRow(data, ts, fields)
+  local head = '{"data":' .. data .. ',"ts":' .. string.format('%.0f', ts)
+  if fields then return head .. ',"fields":' .. fields .. '}' end
+  return head .. '}'
+end
+`;
+
 // Cold-path identity comparison ignores object insertion order. Durable fields
 // and timestamps deliberately do not participate in the legacy-writer fence.
 const IDENTITY_HELPERS = `
-${DECODE_HELPER}
+${ROW_HELPERS}
 local function sameIdentity(a, b)
+  if a == b then return true end
+  a, b = decode(a), decode(b)
+  if not a or not b then return false end
   local stack = {{a, b}}
   while #stack > 0 do
     local pair = table.remove(stack)
@@ -74,13 +116,13 @@ local first = #redis.call('HKEYS', userKey) == 0
 redis.call('HSET', userKey, instance, token or ts)
 redis.call('HPEXPIRE', userKey, ttl, 'FIELDS', 1, instance)
 local raw = redis.call('HGET', topicKey, user)
-local value = decode(raw)
+local metadata = token and privateRow(redis.call('HGET', pendingKey, user))
+local value = publicRow(raw, metadata and metadata.identity)
 if not token then
   local wrote = not value or ts >= (tonumber(value.ts) or 0)
   if wrote then
-    local incoming = cjson.decode(ARGV[3])
-    if value and type(value.fields) == 'table' then incoming.fields = value.fields end
-    redis.call('HSET', topicKey, user, cjson.encode(incoming))
+    local incoming = publicRow(ARGV[3])
+    redis.call('HSET', topicKey, user, encodeRow(incoming.data, ts, value and value.fields or incoming.fields))
     if pendingKey then redis.call('HDEL', pendingKey, user) end
   end
   redis.call('HPEXPIRE', topicKey, ttl, 'FIELDS', 1, user)
@@ -95,15 +137,15 @@ local after = (erased and erased ~= '') and erased or (not first and metadata an
 -- Every owner and tab of one incarnation uses the same stamp, including
 -- the last one to leave. A different owner may have reserved it first.
 local joined = metadata and tonumber(metadata.joined)
-if first or not metadata or (not value and metadata.data) then
+if first or not metadata or (not value and metadata.identity) then
   joined = nextStamp(ts, math.max(tonumber(left) or 0, joined or 0), after)
-  metadata = {epoch=token, version=0, committedVersion=0, ts=value and value.ts or 0, data=value and value.data}
-elseif not sameIdentity(metadata.data, value and value.data) then
+  metadata = {epoch=token, version=0, committedVersion=0, ts=value and value.ts or 0, identity=value and value.data}
+elseif not sameIdentity(metadata.identity, value and value.data) then
   -- A legacy writer replaced the public identity while members were still live.
   -- Fence older reservations without invalidating those members' durable writes.
   metadata.committedVersion = tonumber(metadata.version) or 0
   metadata.committedToken, metadata.createdToken = nil, nil
-  metadata.data, metadata.ts = value.data, value.ts
+  metadata.identity, metadata.ts = value.data, value.ts
   metadata.revision = (tonumber(metadata.revision) or 0) + 1
 end
 local reserved = ts >= math.max(tonumber(metadata.ts) or 0, value and tonumber(value.ts) or 0)
@@ -153,19 +195,17 @@ local user, token, epoch = ARGV[2], ARGV[3], ARGV[4]
 local version, ts, ttl = tonumber(ARGV[5]), tonumber(ARGV[7]), tonumber(ARGV[8])
 if not redis.call('HGET', userKey, ARGV[1]) then return false end
 local raw = redis.call('HGET', topicKey, user)
-local value = decode(raw)
-local metadata = decode(redis.call('HGET', pendingKey, user))
+local metadata = privateRow(redis.call('HGET', pendingKey, user))
 if not metadata then return false end
 if metadata.epoch ~= epoch or (tonumber(metadata.version) or 0) < version then return false end
-if not sameIdentity(metadata.data, value and value.data) then return raw and {raw, 0, ''} or false end
+local value = publicRow(raw, metadata.identity)
+if not sameIdentity(metadata.identity, value and value.data) then return raw and {raw, 0, ''} or false end
 local fallback = version == 0 and not value
 if fallback or version > (tonumber(metadata.committedVersion) or 0) then
   metadata.revision = (tonumber(metadata.revision) or 0) + 1
-  local incoming = {data=cjson.decode(ARGV[6]), ts=math.max(value and tonumber(value.ts) or 0, ts)}
-  if value and type(value.fields) == 'table' then incoming.fields = value.fields end
   if not value then metadata.createdToken = token end
-  metadata.data, metadata.committedVersion, metadata.committedToken = incoming.data, version, token
-  raw = cjson.encode(incoming)
+  metadata.identity, metadata.committedVersion, metadata.committedToken = ARGV[6], version, token
+  raw = encodeRow(ARGV[6], math.max(value and value.ts or 0, ts), value and value.fields)
   local topicTTL = ARGV[9] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, user)[1] or 0
   local pendingTTL = ARGV[9] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
   redis.call('HSET', topicKey, user, raw)
@@ -223,20 +263,17 @@ ${IDENTITY_HELPERS}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local user, ttl = ARGV[2], tonumber(ARGV[6])
 if not redis.call('HGET', userKey, ARGV[1]) then return false end
-local value = decode(redis.call('HGET', topicKey, user))
-if not value or not sameIdentity(value.data, cjson.decode(ARGV[3])) then return false end
-local metadata = decode(redis.call('HGET', pendingKey, user))
+local metadata = privateRow(redis.call('HGET', pendingKey, user))
 if not metadata or not ARGV[7] or ARGV[7] == '' or metadata.committedToken ~= ARGV[7] then return false end
-if not sameIdentity(metadata.data, value.data) then return false end
-value.data = cjson.decode(ARGV[4])
+local value = publicRow(redis.call('HGET', topicKey, user), metadata.identity)
+if not value or not sameIdentity(value.data, ARGV[3]) or not sameIdentity(metadata.identity, value.data) then return false end
 metadata.revision = (tonumber(metadata.revision) or 0) + 1
-value.ts = math.max(tonumber(value.ts) or 0, tonumber(ARGV[5]))
-local raw = cjson.encode(value)
+local raw = encodeRow(ARGV[4], math.max(value.ts or 0, tonumber(ARGV[5])), value.fields)
 local topicTTL = ARGV[9] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, user)[1] or 0
 local pendingTTL = ARGV[9] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
 redis.call('HSET', topicKey, user, raw)
 redis.call('HPEXPIRE', topicKey, math.max(ttl, topicTTL), 'FIELDS', 1, user)
-metadata.data, metadata.committedToken = value.data, ARGV[8]
+metadata.identity, metadata.committedToken = ARGV[4], ARGV[8]
 redis.call('HSET', pendingKey, user, cjson.encode(metadata))
 redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
 return {raw, ARGV[8], metadata.epoch, metadata.revision}
@@ -317,56 +354,75 @@ return 0
  * they are relay-only and must never persist, so a (re)joining client never
  * inherits a stale transient value.
  *
- * KEYS[1] = topicHashKey (presence:topic:{topic})
- * ARGV[1] = userKey (the field on the topic hash)
- * ARGV[2] = durableFieldsJson (a non-empty JSON object of changed durable fields)
- * ARGV[3] = ts (numeric, refreshes the stored timestamp so a stale concurrent
- *           join cannot overwrite the merged value)
- * ARGV[4] = ttlMs (numeric, for HPEXPIRE - HSET clears the field TTL so it is
- *           re-armed in the same atomic block, matching JOIN_SCRIPT)
- * ARGV[5] = optional preserveLease ('1' to preserve a longer held roster TTL)
- *
- * ARGV[6] = optional active incarnation, checked against KEYS[2], the private
- * pending hash in the same slot. A fenced update returns its shared revision
- * on success, or -1 if that membership has ended. Legacy single-key callers
- * receive 1 for an applied write and 0 for an absent user.
+ * KEYS: topic hash and, for fenced updates, the private pending hash.
+ * ARGV: user, timestamp, field TTL, preserveLease, incarnation ('' if
+ * unfenced), followed by JSON name/value pairs for changed fields only.
+ * Returns the shared revision, or -1 if that membership has ended.
+ * Single-key callers receive 1 for an applied write and 0 for an absent user.
  */
-export const UPDATE_SCRIPT = `
-local topicKey = KEYS[1]
-local userKey = ARGV[1]
-local newTs = tonumber(ARGV[3])
-local ttlMs = tonumber(ARGV[4])
-if newTs == nil or ttlMs == nil then
+export const UPDATE_SCRIPT = String.raw`
+${ROW_HELPERS}
+-- A retained cjson key can spell "/" as "\/". Normalize escaped keys
+-- only, keeping undecodable names in their original JSON representation.
+local function fieldKey(key)
+  if string.find(key, '\\', 1, true) or string.find(key, '/', 1, true) then
+    local ok, name = pcall(cjson.decode, key)
+    if ok then return cjson.encode(name) end
+  end
+  return key
+end
+local function merge(fields)
+  if #ARGV == 7 then
+    local key, value = ARGV[6], ARGV[7]
+    if not fields or fields == '{}' then return '{' .. key .. ':' .. value .. '}' end
+    -- For a flat member, replace just its value. Between fields the quote
+    -- must follow a comma and start a string: a closing quote can also
+    -- follow a comma in the text, but cannot precede a word character.
+    local first, colon = string.find(fields, key .. ':', 2, true)
+    if first == 2 or (first and string.byte(fields, first - 1) == 44 and string.find(key, '^"[%w_]')) then
+      local nested = string.find(fields, '{', 2, true)
+      if not nested or nested > first then
+        local last = valueEnd(fields, colon + 1)
+        if last then return string.sub(fields, 1, colon) .. value .. string.sub(fields, last + 1) end
+      end
+    end
+  end
+  local parts = jsonParts(fields or '{}')
+  if not parts then return nil end
+  local changed, result = {}, {}
+  for i = 6, #ARGV, 2 do
+    changed[fieldKey(ARGV[i])] = true
+    result[#result + 1] = ARGV[i] .. ':' .. ARGV[i + 1]
+  end
+  for key, value in pairs(parts) do
+    if not changed[fieldKey(key)] then result[#result + 1] = key .. ':' .. value end
+  end
+  return '{' .. table.concat(result, ',') .. '}'
+end
+local topicKey, userKey = KEYS[1], ARGV[1]
+local newTs, ttlMs, preserve = tonumber(ARGV[2]), tonumber(ARGV[3]), ARGV[4] == '1'
+if not newTs or not ttlMs then
   return redis.error_reply('PRESENCE_UPDATE: newTs/ttlMs must be numeric')
 end
 local existing = redis.call('HGET', topicKey, userKey)
-if not existing then return ARGV[6] and -1 or 0 end
-local ok, parsed = pcall(cjson.decode, existing)
-if not ok or type(parsed) ~= 'table' then return 0 end
-local okd, durable = pcall(cjson.decode, ARGV[2])
-if not okd or type(durable) ~= 'table' then return 0 end
-local revision = 0
-if ARGV[6] then
-  -- The public roster remains compatible with writers that replace it in full.
-  -- Membership and its shared revision live together on the private field.
-  local raw = redis.call('HGET', KEYS[2], userKey)
-  if not raw then return -1 end
-  local known, metadata = pcall(cjson.decode, raw)
-  if not known or type(metadata) ~= 'table' or metadata.epoch ~= ARGV[6] then return -1 end
-  revision = (tonumber(metadata.revision) or 0) + 1
-  metadata.revision = revision
-  local remaining = ARGV[5] == '1' and redis.call('HPTTL', KEYS[2], 'FIELDS', 1, userKey)[1] or 0
+if not existing then return KEYS[2] and -1 or 0 end
+local metadata = KEYS[2] and privateRow(redis.call('HGET', KEYS[2], userKey))
+if KEYS[2] and (not metadata or metadata.epoch ~= ARGV[5]) then return -1 end
+local row = publicRow(existing, metadata and metadata.identity)
+if not row then return 0 end
+local fields = merge(row.fields)
+if not fields then return 0 end
+local raw = encodeRow(row.data, newTs, fields)
+if metadata then
+  metadata.revision = (tonumber(metadata.revision) or 0) + 1
+  local remaining = preserve and redis.call('HPTTL', KEYS[2], 'FIELDS', 1, userKey)[1] or 0
   redis.call('HSET', KEYS[2], userKey, cjson.encode(metadata))
   redis.call('HPEXPIRE', KEYS[2], math.max(ttlMs, remaining), 'FIELDS', 1, userKey)
 end
-if type(parsed.fields) ~= 'table' then parsed.fields = {} end
-for k, v in pairs(durable) do parsed.fields[k] = v end
-parsed.ts = newTs
-local topicTTL = ARGV[5] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, userKey)[1] or 0
-redis.call('HSET', topicKey, userKey, cjson.encode(parsed))
+local topicTTL = preserve and redis.call('HPTTL', topicKey, 'FIELDS', 1, userKey)[1] or 0
+redis.call('HSET', topicKey, userKey, raw)
 redis.call('HPEXPIRE', topicKey, math.max(ttlMs, topicTTL), 'FIELDS', 1, userKey)
-if ARGV[6] then return revision end
-return 1
+return metadata and metadata.revision or 1
 `;
 
 /**
@@ -435,7 +491,7 @@ return {stamp, present and 1 or 0, refused or ''}
  */
 export const CONFIRM_MEMBER_SCRIPT = `
 -- PRESENCE_CONFIRM
-${DECODE_HELPER}
+${ROW_HELPERS}
 ${LEASE_HELPERS}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local owner, user, joined = ARGV[1], ARGV[2], tonumber(ARGV[4]) or 0
@@ -445,7 +501,7 @@ local erasedNum = tonumber(erased)
 if erasedNum and erasedNum >= joined then return {-1, erased, raw and 1 or 0} end
 if not redis.call('HGET', userKey, owner) then redis.call('HSET', userKey, owner, ARGV[5]) end
 redis.call('HPEXPIRE', userKey, ARGV[11], 'FIELDS', 1, owner)
-local metadata = decode(redis.call('HGET', pendingKey, user))
+local metadata = privateRow(redis.call('HGET', pendingKey, user))
 local complete = raw and metadata
 if not metadata then metadata = {epoch=ARGV[7], version=0, committedVersion=0, ts=tonumber(ARGV[10])} end
 if not raw then
@@ -454,7 +510,7 @@ if not raw then
   if ARGV[9] ~= '' then metadata.committedToken = ARGV[9] end
 end
 if not complete then
-  metadata.data = (decode(raw) or {}).data
+  metadata.identity = (publicRow(raw, metadata.identity) or {}).data
   metadata.revision = math.max(tonumber(metadata.revision) or 0, tonumber(ARGV[8])) + 1
 end
 local after = math.max(tonumber(ARGV[12]) or 0, erasedNum or 0)

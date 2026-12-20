@@ -1,3 +1,5 @@
+import { JSON_PARTS } from './json-parts.js';
+
 // Read the clock of the primary owning the script's declared key.
 export const REDIS_NOW = `local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000.0 + math.floor(tonumber(t[2]) / 1000)`;
@@ -24,6 +26,7 @@ end`;
  * Returns number of removed fields.
  */
 export const CLEANUP_SCRIPT = `-- CLEANUP_STALE
+${JSON_PARTS}
 local key = KEYS[1]
 pcall(redis.replicate_commands)
 ${REDIS_NOW}
@@ -37,6 +40,11 @@ for i = 1, #all, 2 do
   local ok, parsed = pcall(cjson.decode, all[i+1])
   local ts = ok and type(parsed) == 'table' and tonumber(parsed.ts or parsed[4]) or nil
   local deadline = ts and parsed.state and tonumber(parsed.deadline)
+  if not ok then
+    -- A valid cursor can contain a lone surrogate in its projection.
+    local parts = jsonParts(all[i+1])
+    ts = parts and tonumber(parts['"ts"'] or parts[4])
+  end
   if not ts or (deadline and now >= deadline) or (not deadline and (now - ts) > ttlMs) then
     stale[#stale + 1] = all[i]
   end

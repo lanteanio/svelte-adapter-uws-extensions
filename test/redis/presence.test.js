@@ -62,6 +62,59 @@ describe('redis presence', () => {
 		vi.useRealTimers();
 	});
 
+	it('keeps JSON identity, field names and values through a tab restore', async () => {
+		const data = { id: 'alice', name: 'A\ud83d', items: [[], {}, null], n: Number.MAX_SAFE_INTEGER, d: 0.1234567890123456 };
+		const options = { key: 'id', binary: false, select: u => u.profile };
+		const tracker = createPresence(client, options), memory = createMemoryPresence(options);
+		const first = mockWs({ profile: data }), second = mockWs({ profile: { ...data, name: 'B\ude00' } });
+		const key = '"\\\0\n,}]:\ud83d';
+		const fields = { [key]: ['a"b', '\\', {}, [], null], status: 'ok', nested: data };
+		try {
+			const control = mockWs({ profile: data }), local = mockPlatform();
+			memory.join(control, 'room', local);
+			memory.update(control, 'room', fields, local);
+			await tracker.join(first, 'room', platform);
+			await tracker.update(first, 'room', fields, platform);
+			expect(await tracker.list('room')).toEqual(memory.list('room'));
+			await tracker.join(second, 'room', platform);
+			expect(await tracker.list('room')).toEqual([{ ...data, name: 'B\ude00', ...fields }]);
+			await tracker.update(second, 'room', { [key]: { [key]: [[], null] }, status: undefined }, platform);
+			await tracker.leave(second, platform, 'room');
+			expect(await tracker.list('room')).toEqual([{ ...data, ...fields, [key]: { [key]: [[], null] } }]);
+		} finally { tracker.destroy(); memory.clear(); }
+	});
+
+	it('does not match a field name across the end of one string and the start of another', async () => {
+		const ws = mockWs({ id: 'alice', name: 'Alice' });
+		await presence.join(ws, 'room', platform);
+		const topic = client.key('presence:topic:{room}');
+		const row = JSON.parse(await client.redis.hget(topic, 'alice'));
+		row.fields = { a: 'ends,', ':b': 'second', 'c,': ':third', ',': 1, ':': 2 };
+		await client.redis.hset(topic, 'alice', JSON.stringify(row));
+		for (const name of [',', ':']) {
+			await presence.update(ws, 'room', { [name]: true }, platform);
+			row.fields[name] = true;
+			expect(JSON.parse(await client.redis.hget(topic, 'alice')).fields).toEqual(row.fields);
+		}
+	});
+
+	it('keeps empty arrays and precise numbers and skips an identical tab write', async () => {
+		const tracker = createPresence(client, { key: 'id', binary: false, select: u => u.profile });
+		const profile = { id: 'alice', tags: [], nested: [[], {}], n: Number.MAX_SAFE_INTEGER, d: 0.1234567890123456 };
+		try {
+			await tracker.join(mockWs({ profile }), 'room', platform);
+			tracker.flushDiffs();
+			platform.reset();
+			const pending = client.key('presence:pending:{room}');
+			const before = await client.redis.hget(pending, 'alice');
+			await tracker.join(mockWs({ profile }), 'room', platform);
+			tracker.flushDiffs();
+			expect(await tracker.list('room')).toEqual([profile]);
+			expect(await client.redis.hget(pending, 'alice')).toBe(before);
+			expect(diffsOf(platform)).toEqual([]);
+		} finally { tracker.destroy(); }
+	});
+
 	describe('createPresence', () => {
 		it('returns a tracker with the expected API', () => {
 			expect(typeof presence.join).toBe('function');

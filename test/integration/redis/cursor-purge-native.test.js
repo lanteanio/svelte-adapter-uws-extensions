@@ -1,9 +1,9 @@
 import { snapshotRows, storageKey } from '../../helpers/cursor-erasure.js';
 import { afterEach, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
-import { ERASE_FIELD, ERASE_SCRIPT, PREPARE_SNAPSHOT, SNAPSHOT_SCRIPT, erasureStateKey } from '../../../src/redis/cursor/erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, PREPARE_SNAPSHOT, SNAPSHOT_SCRIPT, erasureStateKey } from '../../../src/redis/cursor/erase.js';
 import { WebSocket } from 'ws';
-import { READ_REDIS_NOW } from '../../../src/shared/scripts.js';
+import { CLEANUP_SCRIPT, READ_REDIS_NOW } from '../../../src/shared/scripts.js';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createCursor } from '../../../src/redis/cursor.js';
@@ -67,7 +67,14 @@ async function cursorServer(tracker, topic) {
 it('removes an erased cursor from real local and remote WebSocket observers', async () => {
 	const id = randomUUID(), topic = 'erase-' + id, prefix = 'cursor-erase:' + id + ':';
 	const localClient = createBackendClient({ keyPrefix: prefix }), peerClient = createBackendClient({ keyPrefix: prefix }); clients.push(localClient, peerClient);
-	const make = client => { const t = createCursor(client, { binary: false, throttle: 0, topicThrottle: 16, snapshotIntervalMs: 0 }); trackers.push(t); return t; };
+	const make = client => {
+		const t = createCursor(client, {
+			binary: false, throttle: 0, topicThrottle: 16, snapshotIntervalMs: 0,
+			select: ({ id }) => ({ id, name: 'Ann\ud83d' })
+		});
+		trackers.push(t);
+		return t;
+	};
 	const local = make(localClient), peer = make(peerClient);
 	const a = await cursorServer(local, topic), b = await cursorServer(peer, topic);
 	const observer = await connect(a, 'observer'), remote = await connect(b, 'remote'), victim = await connect(a, 'erased');
@@ -77,12 +84,53 @@ it('removes an erased cursor from real local and remote WebSocket observers', as
 	const key = await (async () => { let key; await waitFor(async () => { key = (await local.list(topic)).find(entry => entry.user.id === 'erased')?.key; return !!key; }, 'persisted cursor'); return key; })();
 	const moved = client => client.frames.some(frame => frame.topic === '__cursor:' + topic && ((frame.event === 'update' && frame.data.key === key) || (frame.event === 'bulk' && frame.data.some(entry => entry.key === key))));
 	await waitFor(() => moved(observer) && moved(remote), 'local and peer cursor delivery');
+	expect(await peer.list(topic)).toContainEqual(expect.objectContaining({ key, user: { id: 'erased', name: 'Ann\ud83d' } }));
 	expect(await local.purgeUser(null, 'erased')).toBe(1);
 	const removed = client => client.frames.filter(frame => frame.topic === '__cursor:' + topic && frame.event === 'remove' && frame.data.key === key);
 	await waitFor(() => removed(observer).length && removed(remote).length, 'erasure on both native observers');
 	expect(removed(observer)).toHaveLength(1); expect(removed(remote)).toHaveLength(1);
 	expect(await localClient.redis.hget(localClient.key('cursor:{' + topic + '}'), key)).toBeNull();
 	expect(await localClient.redis.get(erasureStateKey(localClient.key('cursor:{' + topic + '}')))).toBe('1');
+});
+
+it('erases an exact cursor snapshot with an unpaired surrogate and fences stale removals', async () => {
+	const client = createBackendClient({ keyPrefix: 'cursor-json:' + randomUUID() + ':' }); clients.push(client);
+	const tracker = createCursor(client); trackers.push(tracker);
+	const hash = client.key('cursor:{room}'), user = { id: 'alice', name: 'Ann\ud83d' };
+	const ts = await client.redis.eval(READ_REDIS_NOW, 1, hash), data = { x: 1, label: '\ude00', activation: 100, ts: 1 };
+	const first = JSON.stringify({ user, data, activation: 1, ts });
+	const second = JSON.stringify([user, data, 2, ts, true]);
+	const other = JSON.stringify({ user: 'bob', data, activation: 1, ts });
+	const stale = JSON.stringify([user, data, 1, ts - 120000, false]);
+	await client.redis.hset(hash, 'a', first, 'b', second, 'c', other, 'expired', stale);
+	expect(await client.redis.eval(CLEANUP_SCRIPT, 1, hash, 60000)).toBe(1);
+	expect(await client.redis.hget(hash, 'expired')).toBeNull();
+	expect(await tracker.purgeUser(null, 'alice')).toBe(2);
+	expect(await client.redis.hmget(hash, 'a', 'b', 'c')).toEqual([null, null, other]);
+	expect(await tracker.purgeUser(null, 'alice')).toBe(0);
+	const write = activation => client.redis.eval(SNAPSHOT_SCRIPT, 1, hash, ERASE_FIELD, 60, 'a', JSON.stringify({ user, data, activation }));
+	expect(await write(1)).toBe(0);
+	expect(await write(2)).toBe(1);
+	expect(await client.redis.eval(REMOVE_SNAPSHOT_SCRIPT, 1, hash, 'a', 1)).toBe(-1);
+	expect(JSON.parse(await client.redis.hget(hash, 'a'))).toMatchObject({ user, data, activation: 2 });
+});
+
+it('rechecks the activation and user of an unseen cursor before erasing it', async () => {
+	const client = createBackendClient({ keyPrefix: 'cursor-race:' + randomUUID() + ':' }); clients.push(client);
+	const hash = client.key('cursor:{race}'), id = 'a\ud83d';
+	const user = { userId: id, name: '\ude00', nested: { id: 'bob' } };
+	const raw = JSON.stringify([user, { id: 'bob', activation: 1 }, 2, Date.now(), true]);
+	await client.redis.hset(hash, 'field', raw);
+	const erase = (target, activation, observed = '') => client.redis.eval(ERASE_SCRIPT, 1, hash,
+		'field', ERASE_FIELD + 'field', 'subject', observed, '', JSON.stringify(target), '1', 60,
+		client.key('cursor:events'), '{}', randomUUID(), activation);
+	expect(await erase(id, 1)).toBe(0);
+	expect(await erase('bob', 2)).toBe(0);
+	expect(await erase('a\ufffd', 2)).toBe(0);
+	expect(await erase(id, 2, JSON.stringify({ user, activation: 2 }))).toBe(-1);
+	expect(await client.redis.hget(hash, 'field')).toBe(raw);
+	expect(await erase(id, 2)).toEqual([1, '2']);
+	expect(await client.redis.hget(hash, 'field')).toBeNull();
 });
 
 it('does not share a pre-erasure read after a peer withdrawal', async () => {
@@ -412,7 +460,7 @@ it.each(['no replacement', 'same user', 'different user'])('settles an interrupt
 	const interrupted = ERASE_SCRIPT.replace("redis.call('PUBLISH', ARGV[9], cjson.encode(frame))", "error('injected publish refusal')");
 	expect(interrupted).not.toBe(ERASE_SCRIPT);
 	await expect(client.redis.eval(interrupted, 1, key, field, ERASE_FIELD + field, subject,
-		value, '', user, '0', 60, client.key('cursor:events'), '{}', randomUUID(), '1')
+		value, '', JSON.stringify(user), '0', 60, client.key('cursor:events'), '{}', randomUUID(), '1')
 	).rejects.toThrow();
 	expect(JSON.parse(await client.redis.hget(key, ERASE_FIELD + field))).toMatchObject({ state: 'deleted', activation: '1' });
 	expect(await client.redis.hget(key, field)).toBeNull();

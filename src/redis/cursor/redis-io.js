@@ -884,7 +884,7 @@ export function createRedisIo({
 				const keys = stateKey ? lane ? [3, hash, stateKey, lane] : [2, hash, stateKey] : [1, hash];
 				reply = await evalCached(redis, ERASE_SCRIPT, ...keys,
 					key, ERASE_FIELD + key, subject, selected.observed ?? '', selected.receipt ?? '',
-					userId, selected.local ? '1' : '0', cursorTtl, channel, message, eraseId, String(selected.activation ?? ''));
+					JSON.stringify(userId), selected.local ? '1' : '0', cursorTtl, channel, message, eraseId, String(selected.activation ?? ''));
 				if (!Array.isArray(reply) || reply[0] !== -2) break;
 				lane = generationKey(hash, reply[1]);
 			}

@@ -132,6 +132,24 @@ function collectOnlineMetric(gauge, mapTopic, counts) {
 
 const EMPTY_FIELDS = Object.freeze(Object.create(null));
 
+// Encode each name as JSON too. A raw string argument would turn a lone
+// surrogate into U+FFFD on the way to Redis. Give toJSON its property name.
+function encodeDurableFields(fields) {
+	const args = [];
+	for (const name of Object.keys(fields)) {
+		const value = fields[name];
+		if (typeof value !== 'object' || value === null) {
+			const json = JSON.stringify(value);
+			if (json !== undefined) args.push(JSON.stringify(name), json);
+			continue;
+		}
+		const key = JSON.stringify(name);
+		const member = JSON.stringify({ [name]: value });
+		if (member !== '{}') args.push(key, member.slice(key.length + 2, -1));
+	}
+	return args;
+}
+
 function fieldValueBytes(value) {
 	if (value === null) return 4;
 	if (typeof value === 'boolean') return value ? 4 : 5;
@@ -2545,14 +2563,15 @@ export function createPresence(client, options = {}) {
 				try { release = guardBreaker(b); } catch { /* breaker open */ }
 				if (release !== null) {
 					let encoded;
-					try { encoded = JSON.stringify(changedDurable); } catch { release(); encoded = null; }
-					if (encoded !== null) {
+					try { encoded = encodeDurableFields(changedDurable); } catch { encoded = null; }
+					if (!encoded?.length) release();
+					else {
 						try {
 							const ts = wallEpoch();
 							const keys = clock ? [topicHashKey(topic), pendingHashKey(topic)] : [topicHashKey(topic)];
 							const result = await evalCached(redis,
 								UPDATE_SCRIPT, keys.length, ...keys,
-								key, encoded, ts, presenceTtlMs, preserveLease, ...(clock ? [clock.incarnation] : [])
+								key, ts, presenceTtlMs, preserveLease, clock?.incarnation ?? '', ...encoded
 							);
 							admittedBreaker(b, release)?.success();
 							if (result === -1) {

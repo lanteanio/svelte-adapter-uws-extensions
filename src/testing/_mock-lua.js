@@ -112,8 +112,16 @@ export function createMockLua(command) {
 		}
 		push(command(args.shift().toLowerCase(), args));
 	});
-	expose('_decode', () => push(JSON.parse(lua.lua_tojsstring(L, 1)), true));
-	expose('_encode', () => push(JSON.stringify(read(1, true))));
+	// Redis cjson rejects lone surrogate escapes (including in object keys)
+	// and writes doubles with 14 significant digits. Decoding keeps all digits.
+	expose('_decode', () => push(JSON.parse(lua.lua_tojsstring(L, 1), (key, value) => {
+		if (!key.isWellFormed() || (typeof value === 'string' && !value.isWellFormed())) {
+			throw new Error('Expected value but found invalid unicode escape code');
+		}
+		return value;
+	}), true));
+	expose('_encode', () => push(JSON.stringify(read(1, true), (_, value) =>
+		typeof value === 'number' ? Number(value.toPrecision(14)) : value)));
 	lua.lua_pushlightuserdata(L, jsonNull);
 	lua.lua_setglobal(L, bytes('_null'));
 

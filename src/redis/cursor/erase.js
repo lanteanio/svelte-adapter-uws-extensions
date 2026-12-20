@@ -1,4 +1,5 @@
 import { REDIS_NOW, STAMP_JSON } from '../../shared/scripts.js';
+import { JSON_PARTS } from '../../shared/json-parts.js';
 import { usesReplicaReads } from '../../shared/cluster.js';
 import { evalCached } from '../../shared/eval-cached.js';
 
@@ -99,11 +100,27 @@ end
 return {0, token or '', now, nonce}
 `;
 
+// Only the outer activation belongs to the receipt. The user and position
+// can contain their own activation fields and arbitrary JSON strings.
+const SNAPSHOT_FIELDS = `
+${JSON_PARTS}
+local function snapshot(raw)
+  local parts = jsonParts(raw)
+  if not parts then return nil end
+  if string.byte(raw) == 91 then
+    if #parts ~= 5 then return nil end
+    return {user=parts[1], activation=tonumber(parts[3])}
+  end
+  return {user=parts['"user"'], activation=tonumber(parts['"activation"'])}
+end
+`;
+
 // Match the activation written by the erasure in the same Redis operation
 // that stores the snapshot. A peer can erase after this worker submits a
 // write but before Redis executes it or before the relay reaches this worker.
 export const SNAPSHOT_SCRIPT = `
 -- CURSOR_SNAPSHOT_V1
+${SNAPSHOT_FIELDS}
 pcall(redis.replicate_commands)
 ${REDIS_NOW}
 local issued = string.match(ARGV[1], '(%d+)$')
@@ -169,8 +186,8 @@ for first = 3, #ARGV, 256 do
         local ok, receipt = pcall(cjson.decode, marker)
         local erased = ok and type(receipt) == 'table' and tonumber(receipt.activation)
         if erased then
-          local valid, entry = pcall(cjson.decode, ARGV[i + 1])
-          local activation = valid and type(entry) == 'table' and tonumber(entry.activation)
+          local entry = snapshot(ARGV[i + 1])
+          local activation = entry and entry.activation
           accept = activation and activation > erased
         end
       end
@@ -201,6 +218,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[1])
 // Skip deletion when its new activation already owns the stored snapshot.
 export const REMOVE_SNAPSHOT_SCRIPT = `
 -- CURSOR_REMOVE_SNAPSHOT
+${SNAPSHOT_FIELDS}
 local field, activation = ARGV[1], tonumber(ARGV[2])
 local hash = KEYS[1]
 local token = redis.call('HGET', hash, '\\0cursor.active')
@@ -210,9 +228,8 @@ if token then
 end
 local value = redis.call('HGET', hash, field)
 if activation and value then
-  local ok, entry = pcall(cjson.decode, value)
-  local current = ok and type(entry) == 'table' and tonumber(entry.activation or entry[3])
-  if current and current > activation then return -1 end
+  local entry = snapshot(value)
+  if entry and entry.activation and entry.activation > activation then return -1 end
 end
 return redis.call('HDEL', hash, field)
 `;
@@ -222,6 +239,7 @@ return redis.call('HDEL', hash, field)
 // the numeric timestamp and removes it at the ordinary cursor TTL.
 export const ERASE_SCRIPT = `
 -- CURSOR_ERASE_V1
+${SNAPSHOT_FIELDS}
 pcall(redis.replicate_commands)
 ${REDIS_NOW}
 local field, marker, subject = ARGV[1], ARGV[2], ARGV[3]
@@ -247,13 +265,8 @@ end
 local value = redis.call('HGET', KEYS[1], field)
 local prior = redis.call('HGET', KEYS[1], marker)
 local receipt = prior and cjson.decode(prior)
-local entry
-if value then
-  local ok
-  ok, entry = pcall(cjson.decode, value)
-  if not ok or type(entry) ~= 'table' then return -1 end
-  if #entry == 5 then entry = {user=entry[1], activation=entry[3]} end
-end
+local entry = value and snapshot(value)
+if value and not entry then return -1 end
 -- Redis may receive the selected JOIN's first snapshot after the hash scan.
 local selected = value and ((ARGV[4] ~= '' and value == ARGV[4]) or
   (ARGV[7] == '1' and activation ~= '' and entry.activation == tonumber(activation)))
@@ -287,8 +300,16 @@ if value then
     if activation == '' then activation = string.format('%.0f', entry.activation) end
   end
   if ARGV[4] ~= '' and value ~= ARGV[4] then return -1 end
+  -- The scan already checked an exact match with JSON.parse. A local
+  -- selection or a retry can also encounter a previously unseen row.
+  -- Compare JSON strings so even a split surrogate in the id survives.
   local user = entry.user
-  if user ~= ARGV[6] and not (type(user) == 'table' and (user.id == ARGV[6] or user.userId == ARGV[6])) then
+  local matched = value == ARGV[4] or user == ARGV[6]
+  if not matched and user and string.byte(user) == 123 then
+    local ids = jsonParts(user)
+    matched = ids and (ids['"id"'] == ARGV[6] or ids['"userId"'] == ARGV[6])
+  end
+  if not matched then
     if retry then redis.call('HDEL', KEYS[1], marker) end
     return 0
   end

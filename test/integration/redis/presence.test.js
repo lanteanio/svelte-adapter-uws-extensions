@@ -27,7 +27,10 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createBackendClient, resetBackendKeys, setBackendConfig } from '../helpers/backend.js';
 import { waitRedisMs } from '../helpers/backend-clock.js';
 import { createPresence } from '../../../src/redis/presence.js';
-import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
+import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT } from '../../../src/redis/presence/lua.js';
+import * as next66 from '../helpers/presence-next66.js';
+import { createCircuitBreaker } from '../../../src/shared/breaker.js';
+import { createReplay } from '../../../src/redis/replay.js';
 import { evalCached, evalCachedName } from '../../../src/shared/eval-cached.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { mockWs } from '../../helpers/mock-ws.js';
@@ -776,6 +779,47 @@ ${LEAVE_SCRIPT}`;
 			expect(typeof parsed.ts).toBe('number');
 		});
 
+		it('keeps arrays and full precision across tab changes and repairs a lost roster', async () => {
+			const tracker = makeTracker({ heartbeat: 100, select: u => u.profile, binary: false });
+			const data = { id: 'alice', roles: [], account: Number.MAX_SAFE_INTEGER, d: 0.1234567890123456 };
+			const first = mockWs({ profile: data });
+			const topic = topicHashKey('room'), pending = client.key('presence:pending:{room}');
+			await tracker.join(first, 'room', platform);
+			expect(await tracker.list('room')).toEqual([data]);
+			const before = await client.redis.hget(pending, 'alice');
+			await tracker.join(mockWs({ profile: data }), 'room', platform);
+			expect(await client.redis.hget(pending, 'alice')).toBe(before);
+
+			const fields = { badge: ['\ud83d', [], {}], details: { score: data.d, label: '"q"\\' } };
+			await tracker.update(first, 'room', fields, platform);
+			const newer = mockWs({ profile: { ...data, name: 'New\ud83d' } });
+			await tracker.join(newer, 'room', platform);
+			expect(await tracker.list('room')).toEqual([{ ...data, name: 'New\ud83d', ...fields }]);
+			await tracker.leave(newer, platform, 'room');
+			expect(await tracker.list('room')).toEqual([{ ...data, ...fields }]);
+			await client.redis.del(topic, pending, userHashKey('room', 'alice'));
+			await expect.poll(() => tracker.list('room'), { timeout: 5000 }).toEqual([{ ...data, ...fields }]);
+			expect(JSON.parse(await client.redis.hget(pending, 'alice')).identity).toBe(JSON.stringify(data));
+			await tracker.update(first, 'room', { badge: [], note: '\ude00' }, platform);
+			expect(await tracker.list('room')).toEqual([{ ...data, ...fields, badge: [], note: '\ude00' }]);
+		});
+
+		it('merges escaped legacy field names and ignores nested names when replacing a field', async () => {
+			const tracker = makeTracker(), ws = mockWs({ id: 'alice', name: 'Alice' });
+			const topic = topicHashKey('room');
+			await tracker.join(ws, 'room', platform);
+			const legacy = { 'a/b': 'old', keep: { x: '"a/b":1' } };
+			await evalCached(client.redis, next66.UPDATE_SCRIPT, 1, topic, 'alice', JSON.stringify(legacy), Date.now(), 60000, '0');
+			const key = 'x"\\\0\ud83d';
+			const nested = [{ 'a/b': [[], '\ud83d'], [key]: true }, '},"]\\'];
+			await tracker.update(ws, 'room', { nested, 'a/b': [], [key]: { x: 1 } }, platform);
+			await tracker.update(ws, 'room', { [key]: false }, platform);
+			await tracker.update(ws, 'room', { 'a/b': 0.1234567890123456, omitted: undefined }, platform);
+			const raw = await client.redis.hget(topic, 'alice');
+			expect(JSON.parse(raw).fields).toEqual({ nested, 'a/b': 0.1234567890123456, [key]: false, keep: legacy.keep });
+			expect(raw).not.toContain('"a\\/b":');
+		});
+
 		it('a transient-only update is never persisted to Redis', async () => {
 			const presence = makeTracker({ transient: ['typing'] });
 			const ws = mockWs({ id: 'alice', name: 'Alice' });
@@ -923,7 +967,7 @@ ${LEAVE_SCRIPT}`;
 
 			const redis = client.redis, hgetall = redis.hgetall.bind(redis);
 			const command = evalCachedName(redis, ROLLBACK_JOIN_SCRIPT), rollback = redis[command].bind(redis);
-			const writeLegacyBadge = badge => evalCached(redis, UPDATE_SCRIPT, 1, topicHashKey('room'), 'alice', JSON.stringify({ badge }), Date.now(), 180000, '0');
+			const writeLegacyBadge = badge => evalCached(redis, next66.UPDATE_SCRIPT, 1, topicHashKey('room'), 'alice', JSON.stringify({ badge }), Date.now(), 180000, '0');
 			// Commit the peer's identity between reservation and the failure to read a snapshot.
 			redis.hgetall = async key => {
 				redis.hgetall = hgetall;
@@ -1107,14 +1151,51 @@ ${LEAVE_SCRIPT}`;
 			expect(await tracker.list(topic)).toEqual([]);
 		});
 
+		it('upgrades a next.66 reservation and keeps its fields across reordered identity keys', async () => {
+			const user = userHashKey('room', 'alice'), topic = topicHashKey('room'), pending = client.key('presence:pending:{room}');
+			const keys = [3, user, topic, pending], ts = Date.now(), ttl = 60000;
+			const data = { id: 'alice', name: 'Old', profile: { a: 1, b: 2 } };
+			const reserve = (script, token, time) => evalCached(client.redis, script, ...keys, token, 'alice', JSON.stringify({ data, ts: time }), time, ttl, token);
+			const old = await reserve(next66.JOIN_SCRIPT, 'old', ts);
+			await evalCached(client.redis, next66.FINALIZE_JOIN_SCRIPT, ...keys, 'old', 'alice', 'old', old[4], old[3], JSON.stringify(data), ts, ttl);
+			const metadata = async () => JSON.parse(await client.redis.hget(pending, 'alice'));
+			expect((await metadata()).data).toEqual(data);
+			const reservation = await reserve(JOIN_SCRIPT, 'new', ts + 1);
+			expect(reservation[4]).toBe(old[4]);
+			const upgraded = await metadata();
+			expect(upgraded).not.toHaveProperty('data');
+			expect(JSON.parse(upgraded.identity)).toEqual(data);
+			const reordered = { profile: { b: 2, a: 1 }, name: 'Old', id: 'alice' };
+			await client.redis.hset(topic, 'alice', JSON.stringify({ ts, fields: { badge: 'silver' }, data: reordered }));
+			const next = { ...data, name: 'New\ud83d', tags: [] };
+			const result = await evalCached(client.redis, FINALIZE_JOIN_SCRIPT, ...keys, 'new', 'alice', 'new', reservation[4], reservation[3], JSON.stringify(next), ts + 1, ttl);
+			expect(JSON.parse(result[0])).toEqual({ data: next, fields: { badge: 'silver' }, ts: ts + 1 });
+			expect((await metadata()).identity).toBe(JSON.stringify(next));
+		});
+
 		it('keeps a later legacy writer authoritative during modern finalization', async () => {
 			const user = userHashKey('room', 'alice'), topic = topicHashKey('room'), pending = client.key('presence:pending:{room}');
 			const ts = Date.now(), ttl = 60000;
 			const result = await evalCached(client.redis, JOIN_SCRIPT, 3, user, topic, pending, 'modern', 'alice', JSON.stringify({ data: { id: 'alice', name: 'Modern' }, ts, identityToken: 'modern' }), ts, ttl, 'modern');
-			await evalCached(client.redis, JOIN_SCRIPT, 2, user, topic, 'legacy', 'alice', JSON.stringify({ data: { id: 'alice', name: 'Legacy' }, ts: ts + 1 }), ts + 1, ttl);
+			await evalCached(client.redis, next66.JOIN_SCRIPT, 2, user, topic, 'legacy', 'alice', JSON.stringify({ data: { id: 'alice', name: 'Legacy' }, ts: ts + 1 }), ts + 1, ttl);
 			await evalCached(client.redis, FINALIZE_JOIN_SCRIPT, 3, user, topic, pending, 'modern', 'alice', 'modern', result[4], result[3], JSON.stringify({ id: 'alice', name: 'Modern' }), ts, ttl);
 			expect(await makeTracker().list('room')).toEqual([{ id: 'alice', name: 'Legacy' }]);
 			expect(JSON.parse(await client.redis.hget(topic, 'alice')).identityEpoch).toBeUndefined();
+		});
+
+		it('fences a pending commit when another identity contains a different lone surrogate', async () => {
+			const topic = topicHashKey('room'), pending = client.key('presence:pending:{room}');
+			const keys = [3, userHashKey('room', 'alice'), topic, pending];
+			const first = { id: 'alice', name: 'A\ud83d' }, replacement = { ...first, name: 'A\ude00' };
+			const tracker = makeTracker();
+			await tracker.join(mockWs(first), 'room', platform);
+			const ts = Date.now() + 1;
+			const op = await evalCached(client.redis, JOIN_SCRIPT, ...keys, 'other', 'alice', JSON.stringify({ data: first, ts }), ts, 60000, 'ticket');
+			const raw = JSON.stringify({ data: replacement, ts: ts + 1 });
+			await client.redis.hset(topic, 'alice', raw);
+			const result = await evalCached(client.redis, FINALIZE_JOIN_SCRIPT, ...keys, 'other', 'alice', 'ticket', op[4], op[3], JSON.stringify(first), ts, 60000);
+			expect(result).toEqual([raw, 0, '']);
+			expect(await tracker.list('room')).toEqual([replacement]);
 		});
 
 		it.each(['Stable', 'Changed'])('broadcasts the last visible leave after a pending %s join fails', async selected => {
@@ -1615,6 +1696,54 @@ ${LEAVE_SCRIPT}`;
 				{ timeout: 5000 }
 			);
 		}
+
+		it('delivers exact member JSON in state, diff, heartbeat and concurrent field writes', async ({ onTestFinished }) => {
+			const room = 'json-' + randomUUID();
+			const values = { empty: [], object: {}, nested: [[], { names: ['\ud83d', '"}],"', '\0'] }], n: Number.MAX_SAFE_INTEGER, d: 0.1234567890123456 };
+			const alice = { id: 'alice', name: 'Ann\ud83d', ...values };
+			const settings = { select: u => u.id === 'alice' ? alice : { id: u.id }, binary: false, topicThrottle: 0, heartbeat: 100 };
+			const peer = createBackendClient({ keyPrefix: 'inttest-presence:' });
+			const a = makeTracker(settings), b = makeTracker(settings, peer);
+			onTestFinished(() => peer.quit());
+			const sa = await openPresenceServer(a), sb = await openPresenceServer(b);
+			const viewer = await connectWs(sb, 'viewer');
+			await subscribeWs(viewer, room);
+			const first = await connectWs(sa, 'alice');
+			await subscribeWs(first, room);
+			// Each replica sends a separate heartbeat for the members it hosts.
+			const member = (client, event) => client.frames.findLast(f => f.event === event && f.data?.alice)?.data.alice;
+			await expect.poll(() => member(first, 'state')).toEqual(alice);
+			await expect.poll(() => viewer.frames.find(f => f.event === 'diff' && f.data?.joins?.alice)?.data.joins.alice).toEqual(alice);
+			await expect.poll(() => member(viewer, 'heartbeat')).toEqual(alice);
+			const second = await connectWs(sb, 'alice');
+			await subscribeWs(second, room);
+			const socket = server => [...server.wsConnections].find(ws => ws.getUserData().id === 'alice');
+			const patch = { details: values, status: 'here\ude00' }, other = { color: 'blue' };
+			await Promise.all([a.update(socket(sa), room, patch, sa.platform), b.update(socket(sb), room, other, sb.platform)]);
+			const expected = { ...alice, ...patch, ...other };
+			expect(await b.list(room)).toContainEqual(expected);
+			await expect.poll(() => member(first, 'heartbeat'), { timeout: 5000 }).toEqual(expected);
+			await expect.poll(() => viewer.frames.find(f => f.event === 'diff' && f.data?.updates?.alice?.details)?.data.updates.alice.details).toEqual(values);
+			const later = await connectWs(sa, 'later');
+			await subscribeWs(later, room);
+			await expect.poll(() => member(later, 'state')).toEqual(expected);
+		});
+
+		it('admits five truncated names without opening a breaker shared with replay', async () => {
+			const breaker = createCircuitBreaker(), replay = createReplay(client, { breaker, ttlSeconds: 60 });
+			const tracker = makeTracker({ breaker, binary: false, select: u => ({ id: u.id, name: 'Ann\ud83d\ude00'.slice(0, 4) }) });
+			const failure = vi.spyOn(breaker, 'failure');
+			try {
+				const server = await openPresenceServer(tracker);
+				const member = await connectWs(server, 'alice');
+				for (let i = 0; i < 5; i++) await subscribeWs(member, 'json-' + i);
+				expect(failure).not.toHaveBeenCalled();
+				expect(breaker.state).toBe('healthy');
+				await replay.publish(platform, 'chat', 'change', { n: 1 });
+				expect(platform.published.at(-1)?.data).toEqual({ n: 1 });
+				expect(await replay.seq('chat')).toBe(1);
+			} finally { replay.destroy(); breaker.destroy(); }
+		});
 
 		it('holds across an abrupt drop, silently re-binds on another node, and leaves immediately on 4410', async () => {
 			const room = 'grace-ws-' + randomUUID();
