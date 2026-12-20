@@ -320,9 +320,9 @@ change their bridge subnets; when a subnet overlaps another network, set
 /24 prefix such as `10.250.0`. The setup files under `test/integration/`
 and their Compose files are the source of truth. Every image there is pinned by
 digest, with the exact release in the tag beside it; move a pin in every Compose
-file and in `scripts/smoke.js` together, then run the whole matrix. If a run is
-interrupted, remove only its named Compose project, using that setup's exact
-Compose file.
+file together, then run the whole matrix. `npm run smoke` starts the Redis image
+of `test/integration/docker-compose.yml`. If a run is interrupted, remove only
+its named Compose project, using that setup's exact Compose file.
 
 The Redis and Valkey Cluster mirror suites run with zero retries. A failed CI
 run retains its JSON result as a Cluster mirror artifact. To save a comparable

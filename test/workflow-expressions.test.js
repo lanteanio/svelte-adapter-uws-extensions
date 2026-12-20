@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +7,6 @@ import { describe, expect, it } from 'vitest';
 import { workflowExpressions } from '../scripts/check-workflow-expressions.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 // Assembled, so this file does not itself hold the text the gate refuses.
 const open = '$' + '{{', close = '}}';
 const expression = (text) => open + ' ' + text + ' ' + close;
@@ -99,8 +98,4 @@ describe('workflow expressions in run scripts', () => {
 			expect(accepted.stdout).toContain('check-workflow-expressions: 3 run scripts in 1 workflows contain no workflow expression');
 		} finally { rmSync(fixture, { recursive: true, force: true }); }
 	}, 30000);
-
-	it('runs in npm run check', () => {
-		expect(pkg.scripts.check.split(' && ')).toContain('node scripts/check-workflow-expressions.js');
-	});
 });

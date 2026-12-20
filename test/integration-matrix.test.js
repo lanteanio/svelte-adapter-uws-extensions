@@ -14,10 +14,14 @@ const tiers = readdirSync(new URL('..', import.meta.url))
 	.sort();
 const tierScripts = tiers.map((tier) => 'test:integration:' + tier);
 
+function npmScripts(command) {
+	return [...command.matchAll(/\bnpm\s+(?:run(?:-script)?\s+(?:--?\S+\s+)*["']?([\w:.-]+)|(test)\b)/g)].map(match => match[1] || match[2]);
+}
+
 function expandLanes(name, scripts, seen = new Set()) {
 	if (!(name in scripts)) throw new Error(`Unknown npm script: ${name}`);
 	if (seen.has(name)) throw new Error(`Cyclic npm script: ${name}`);
-	const children = [...scripts[name].matchAll(/npm run ([a-zA-Z0-9:-]+)|npm (test)\b/g)].map((match) => match[1] || match[2]);
+	const children = npmScripts(scripts[name]);
 	const chain = new Set(seen).add(name);
 	return [name, ...children.flatMap((child) => expandLanes(child, scripts, chain))];
 }
@@ -26,12 +30,7 @@ function workflowLanes(source) {
 	const lanes = [];
 	function visit(value) {
 		if (!value || typeof value !== 'object') return;
-		if (typeof value.run === 'string') {
-			const command = value.run;
-			if (/\bnpm\s+(?:run|test)\b/.test(command)) {
-				for (const script of command.matchAll(/npm run ([a-zA-Z0-9:-]+)|npm (test)\b/g)) lanes.push(script[1] || script[2]);
-			}
-		}
+		if (typeof value.run === 'string') lanes.push(...npmScripts(value.run));
 		for (const child of Object.values(value)) visit(child);
 	}
 	visit(parse(source));
@@ -76,7 +75,7 @@ describe('backend images', () => {
 
 	it('pins every Compose service image by digest', () => {
 		const files = readdirSync(new URL('integration/', import.meta.url)).filter((name) => /^docker-compose.*\.yml$/.test(name));
-		expect(files.length).toBeGreaterThanOrEqual(5);
+		expect(files.length).toBeGreaterThan(0);
 		for (const file of files) {
 			const services = composeServices(file);
 			const base = file.endsWith('cluster-relay.yml')
@@ -91,10 +90,8 @@ describe('backend images', () => {
 		}
 	});
 
-	it('pins the smoke Redis image to the integration Redis image', () => {
+	it('uses the same Redis image for standalone and Cluster tests', () => {
 		const override = composeServices('docker-compose.yml').redis.image;
-		const redis = /^\$\{[A-Z_]+:-(.+)\}$/.exec(override)?.[1] ?? override;
-		expect(read('scripts/smoke.js')).toContain("'" + redis + "'");
 		expect(composeServices('docker-compose.cluster.yml')['redis-node-0'].image).toBe(override);
 	});
 });

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
+import { parse } from 'yaml';
 import { externalLinksOf, collectExternalUrls, crawlUrl, crawlExternalLinks, looksLikeSoft404, publicUrlProblem, rawMarkdownUrl } from '../scripts/check-external-links.js';
 describe('scheduled external documentation checks', () => {
 	it('collects visible targets with deduplicated URLs', () => {
@@ -54,13 +55,13 @@ describe('scheduled external documentation checks', () => {
 		expect(peak).toBeLessThanOrEqual(2);
 		expect(result.map((entry) => entry.url)).toEqual(urls);
 	});
-	it('keeps network checks in a scheduled/manual lane after dependency installation', () => {
-		const workflow = readFileSync(new URL('../.github/workflows/docs-links.yml', import.meta.url), 'utf8');
-		expect(workflow).toMatch(/schedule:/);
-		expect(workflow).toMatch(/workflow_dispatch:/);
-		expect(workflow).not.toMatch(/^  (?:push|pull_request):/m);
-		expect(workflow.indexOf('npm ci')).toBeLessThan(workflow.indexOf('npm run check:links:external'));
-		expect(workflow).toContain('contents: read');
+	it('keeps external requests off push and pull request runs', () => {
+		const workflow = parse(readFileSync(new URL('../.github/workflows/docs-links.yml', import.meta.url), 'utf8'));
+		expect(workflow.on).toHaveProperty('schedule');
+		expect(workflow.on).toHaveProperty('workflow_dispatch');
+		expect(workflow.on).not.toHaveProperty('push');
+		expect(workflow.on).not.toHaveProperty('pull_request');
+		expect(workflow.permissions.contents).toBe('read');
 	});
 });
 

@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { parse } from 'yaml';
 import { createRedisClient } from '../src/redis/index.js';
 import { createCursor } from '../src/redis/cursor.js';
 import { mockRedisClient } from '../src/testing/mock-redis.js';
@@ -29,6 +30,14 @@ function cleanupContainer() {
 	docker(['rm', '--force', name]);
 }
 
+function redisImage() {
+	const compose = parse(readFileSync(resolve(root, 'test/integration/docker-compose.yml'), 'utf8'), { merge: true });
+	const configured = compose.services.redis.image;
+	const image = /^\$\{[A-Z_]+:-(.+)\}$/.exec(configured)?.[1] ?? configured;
+	if (!/^[\w][^\s@]*@sha256:[a-f0-9]{64}$/.test(image)) throw new Error('Expected a digest-pinned Redis image');
+	return image;
+}
+
 function smokeRedisUrl() {
 	const configured = process.env.SMOKE_REDIS_URL;
 	if (configured !== undefined) {
@@ -40,8 +49,9 @@ function smokeRedisUrl() {
 		return configured;
 	}
 	docker(['info', '--format', '{{.ServerVersion}}']);
+	const image = redisImage();
 	container = 'extensions-smoke-' + randomUUID();
-	docker(['run', '--detach', '--rm', '--name', container, '--publish', '127.0.0.1::6379', 'redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe', 'redis-server', '--save', '', '--appendonly', 'no']);
+	docker(['run', '--detach', '--rm', '--name', container, '--publish', '127.0.0.1::6379', image, 'redis-server', '--save', '', '--appendonly', 'no']);
 	const port = docker(['port', container, '6379/tcp']).split(':').at(-1);
 	return 'redis://127.0.0.1:' + port;
 }

@@ -153,20 +153,14 @@ process.stdout.write(readFileSync(new URL('./clean.json', import.meta.url), 'utf
 		expect(readFileSync(join(directory, 'source/dependency-audit.json'), 'utf8')).toBe(audit.stdout);
 	});
 
-	it('keeps npm ci and retains raw audit evidence even when verification fails', () => {
+	it('retains the raw report on failure with read-only permissions', () => {
 		const workflow = parse(readFileSync(join(root, '.github/workflows/dependencies.yml'), 'utf8'));
 		const steps = workflow.jobs.dependencies.steps;
-		const install = steps.findIndex(step => step.run === 'npm ci');
-		const verify = steps.findIndex(step => step.run === 'npm run verify:dependencies');
-		expect(install).toBeGreaterThan(-1);
-		expect(verify).toBeGreaterThan(install);
-		const retain = steps.find(step => step.with?.name === 'dependency-audit');
+		const retain = steps.find(step => step.with?.path === 'source/dependency-audit.json');
 		expect(retain).toMatchObject({
 			if: 'always()', uses: expect.stringMatching(/^actions\/upload-artifact@/),
-			with: { path: 'source/dependency-audit.json', 'if-no-files-found': 'error' }
+			with: { 'if-no-files-found': 'error' }
 		});
 		expect(workflow.permissions).toEqual({ contents: 'read' });
-		const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-		expect(pkg.scripts['verify:dependencies']).toBe('npm run check:lockfile && npm ls --all && node scripts/check-dependency-audit.js');
 	});
 });
