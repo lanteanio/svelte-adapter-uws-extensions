@@ -13,7 +13,7 @@ describe('documentation examples', () => {
 			language: 'js',
 			content: "import { migrate } from 'svelte-adapter-uws-extensions/postgres';"
 		})).toEqual([]);
-	}, 30000);
+	}, 90_000);
 
 	it('refuses a missing import even when the example still parses', () => {
 		const body = '```js\nconst breaker = createCircuitBreaker();\n```';
@@ -118,6 +118,9 @@ describe('documentation examples', () => {
 		const tsBlocks = checkExamples({ 'README.md': browserTs });
 		expect(tsBlocks[0]).toMatchObject({ classification: 'syntax', reason: 'not runnable: requires-browser' });
 
+		expect(() => checkExamples({ 'README.md': browserTs.replace('MessageEvent', 'number') }))
+			.toThrow(/not assignable|does not exist/);
+
 		const broken = [
 			'```js',
 			"const chat = new WebSocket('ws://' + location.host + '/ws');",
@@ -125,5 +128,5 @@ describe('documentation examples', () => {
 			'```'
 		].join('\n');
 		expect(() => checkExamples({ 'README.md': broken })).toThrow('missing import or declaration for missingHelper');
-	});
+	}, 90_000);
 });

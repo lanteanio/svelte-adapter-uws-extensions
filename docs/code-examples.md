@@ -2,6 +2,8 @@
 
 The documentation check reads fenced examples directly from the [README](../README.md), migration guide, contributing guide, changelog and Markdown files in this directory. The packed runner executes standalone README examples and runs Vitest examples in a separate consumer project.
 
+Run `npm run check:links` to validate local links and headings in every tracked or packaged Markdown file. Links to this repository's `main` branch are checked against the local `origin/main` reference; the command says so when it has to skip them.
+
 | Class | Validation |
 | --- | --- |
 | `executed` | The complete module runs in a fresh Node process against the extracted `npm pack` tarball. Exported handlers are defined, not automatically invoked. |

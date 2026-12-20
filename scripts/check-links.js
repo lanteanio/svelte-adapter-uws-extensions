@@ -39,12 +39,9 @@ function gitPaths(args) {
 }
 
 /**
- * Whether this checkout has a usable git context: the binary exists AND the
- * repository it answers for is THIS one - the same guard trackedMarkdown
- * applies, because a ZIP-extracted copy nested inside some other repository
- * gets confident answers about the wrong tree. Without a usable context the
- * same-repo route validation is skipped (and said so in the summary) rather
- * than crashing or answering from a foreign repo.
+ * A ZIP extracted inside another repository must not use that repository's
+ * index. Without a usable git context, skip same-repo source routes and
+ * report the omission in the summary.
  */
 let gitUsableCache = null;
 export function gitUsable() {
@@ -147,24 +144,6 @@ function addFilesBeneath(relative, files) {
 	for (const entry of readdirSync(absolute)) addFilesBeneath(join(relative, entry), files);
 }
 
-function trackedMarkdown() {
-	try {
-		const repositoryRoot = execFileSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], {
-			encoding: 'utf8',
-			windowsHide: true,
-			stdio: ['ignore', 'pipe', 'ignore']
-		}).trim();
-		if (resolve(repositoryRoot).toLowerCase() !== root.toLowerCase()) return [];
-		return execFileSync('git', ['-C', root, 'ls-files', '-z', '--', '*.md'], {
-			encoding: 'utf8',
-			windowsHide: true,
-			stdio: ['ignore', 'pipe', 'ignore']
-		}).split('\0').filter(Boolean);
-	} catch {
-		return [];
-	}
-}
-
 /**
  * Every Markdown document owned by this checkout or included in the package.
  * The package-file walk is also the fallback when the checker runs without a
@@ -172,14 +151,17 @@ function trackedMarkdown() {
  *
  * @returns {string[]}
  */
-export function documentationFiles() {
-	const files = new Set(trackedMarkdown());
+export function documentationFiles(packagedFiles = packageFiles()) {
+	const files = new Set();
+	for (const path of stagedTree() ?? []) {
+		if (path.toLowerCase().endsWith('.md')) files.add(path);
+	}
 	const beneath = new Set();
 	for (const relative of REPOSITORY_DOCS) addFilesBeneath(relative, beneath);
 	for (const relative of beneath) {
 		if (relative.toLowerCase().endsWith('.md')) files.add(relative);
 	}
-	for (const relative of packageFiles()) {
+	for (const relative of packagedFiles) {
 		if (relative.toLowerCase().endsWith('.md')) files.add(relative);
 	}
 	return [...files].sort();
@@ -406,10 +388,10 @@ export function linksOf(text) {
 }
 
 /** Documents that exist, read once. */
-function loadDocs() {
+function loadDocs(packagedFiles) {
 	/** @type {Map<string, { text: string, anchors: Set<string> }>} */
 	const docs = new Map();
-	for (const rel of documentationFiles()) {
+	for (const rel of documentationFiles(packagedFiles)) {
 		const abs = join(root, rel);
 		if (!existsSync(abs)) continue;
 		const text = readFileSync(abs, 'utf8');
@@ -582,13 +564,10 @@ export function readmeNames(names) {
 
 function main() {
 	const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-	const docs = loadDocs();
 	const packagedFiles = new Set(packageFiles());
+	const docs = loadDocs(packagedFiles);
 	const packagedDocs = new Set([...packagedFiles].filter((relative) => relative.toLowerCase().endsWith('.md')));
 	console.log(`check-links: ${pkg.name}@${pkg.version}`);
-
-	if (!gitUsable()) console.log('  no git context, same-repo source routes unchecked');
-	else if (!onMainLine() && !publishedTree()) console.log('  origin/main unavailable, blob/main source routes unchecked');
 
 	let total = 0;
 	const broken = [];
@@ -600,6 +579,9 @@ function main() {
 			else if (verbose) console.log(`  ok ${rel}:${line} -> ${target}`);
 		}
 	}
+
+	if (!gitUsable()) console.log('  no git context, same-repo source routes unchecked');
+	else if (mainTreeCache === null) console.log('  origin/main unavailable, blob/main source routes unchecked');
 
 	const headings = [...docs.values()].reduce((n, d) => n + d.anchors.size, 0);
 	console.log(`  ${docs.size} document(s), ${packagedDocs.size} packaged, ${headings} anchor(s), ${total} internal link(s) checked.`);

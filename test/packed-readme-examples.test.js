@@ -40,6 +40,8 @@ describe('packed README examples', () => {
 			cwd: temp, encoding: 'utf8', timeout: 120_000, windowsHide: true
 		});
 		writeFileSync(join(consumer, 'package.json'), JSON.stringify({ name: 'readme-consumer', private: true, type: 'module' }));
+		// A temporary directory inside the checkout would inherit its test/ filter.
+		writeFileSync(join(consumer, 'vitest.config.js'), 'export default { test: { include: ["readme-*.test.*"] } };\n');
 		// Supply the lockfile-resolved dependency tree while the package itself
 		// always resolves to the extracted tarball, never the source checkout.
 		for (const entry of readdirSync(join(root, 'node_modules'))) {

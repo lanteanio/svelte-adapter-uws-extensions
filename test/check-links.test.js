@@ -13,14 +13,13 @@ import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'nod
 import { join, dirname } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { describe, it, expect } from 'vitest';
+import { beforeAll, describe, it, expect } from 'vitest';
 import {
 	slugify,
 	anchorsOf,
 	linksOf,
 	checkLink,
-	documentationFiles,
-	packageFiles,
+	stagedTree,
 	resolveDocumentPath,
 	readmeNames
 } from '../scripts/check-links.js';
@@ -136,6 +135,8 @@ describe('choosing a directory README', () => {
 });
 
 describe('resolving one link', () => {
+	// Start Git once outside the individual link assertions.
+	beforeAll(() => { stagedTree(); }, 30_000);
 	const docs = new Map([
 		['README.md', { anchors: new Set(['cross-origin-and-native-app-usage']) }],
 		['MIGRATION.md', { anchors: new Set(['upgrading']) }]
@@ -208,6 +209,10 @@ describe('resolving one link', () => {
 	});
 });
 
+// Each fixture starts a real Git repository and runs the CLI in a child
+// process. Process startup can dominate the checks on busy Windows hosts.
+const fixtureTimeout = 90_000;
+
 function linkFixture() {
 	const root = fileURLToPath(new URL('..', import.meta.url));
 	const workRoot = join(root, '.cross-repo-gate');
@@ -220,6 +225,21 @@ function linkFixture() {
 	};
 	const git = (...args) => execFileSync('git', ['-C', work, ...args], { stdio: 'pipe', windowsHide: true });
 	const run = () => spawnSync(process.execPath, ['scripts/check-links.js'], { cwd: work, encoding: 'utf8', windowsHide: true });
+	function expectBrokenLinks(path, links) {
+		put(path, [
+			'# Guide',
+			'[Overview](../README.md)',
+			...links.map(([target]) => `[Probe](${target})`),
+			''
+		].join('\n'));
+		const result = run();
+		expect(result.status).toBe(1);
+		const diagnostics = result.stderr.split(/\r?\n/).filter(line => line.startsWith('  x '));
+		expect(diagnostics).toHaveLength(links.length);
+		for (const [index, [target, failure]] of links.entries()) {
+			expect(diagnostics[index], target).toContain(`  x ${path}:${index + 3}  ${target}  - ${failure}`);
+		}
+	}
 	put('package.json', JSON.stringify({ name: 'fixture', version: '1.0.0', type: 'module', files: ['README.md', 'MIGRATION.md', 'CHANGELOG.md', 'docs'] }));
 	put('README.md', '# Fixture\n[Migration](MIGRATION.md)\n[History](CHANGELOG.md)\n[Entries](docs/public-entries.md)\n[Guide](docs/guide.md)\n');
 	put('MIGRATION.md', '# Migration\n[Overview](README.md)\n[History](CHANGELOG.md)\n');
@@ -228,48 +248,37 @@ function linkFixture() {
 	put('docs/guide.md', '# Guide\n[Overview](../README.md)\n');
 	put('scripts/is-main.js', readFileSync(join(root, 'scripts/is-main.js'), 'utf8'));
 	put('scripts/check-links.js', readFileSync(join(root, 'scripts/check-links.js'), 'utf8'));
-	return { put, git, run, cleanup: () => rmSync(work, { recursive: true, force: true }) };
+	return { put, git, run, expectBrokenLinks, cleanup: () => rmSync(work, { recursive: true, force: true }) };
 }
 
 it('runs the CLI against tracked and packaged documentation inventories', () => {
-	const { put, git, run, cleanup } = linkFixture();
+	const { put, git, run, expectBrokenLinks, cleanup } = linkFixture();
 	try {
-		put('docs/guide.md', '# Guide\n[Overview](../README.md)\n[Local](../private.md)\n');
+		put('docs/guide.md', '# Guide\n[Overview](../README.md)\n[Folder](./)\n[Entries folder](../docs/)\n');
 		put('.gitignore', 'ignored.md\n');
 		put('private.md', '# Local scratch\n');
 		put('ignored.md', '# Ignored scratch\n');
 		git('init', '--initial-branch=docs-fixture');
 		git('add', '--', 'package.json', 'README.md', 'MIGRATION.md', 'CHANGELOG.md', 'docs', '.gitignore', 'scripts');
 		let result = run();
-		expect(result.status).toBe(1);
-		expect(result.stderr).toContain('docs/guide.md:3');
-		expect(result.stderr).toContain('relative target absent from the staged tree');
-		put('docs/guide.md', '# Guide\n[Overview](../README.md)\n[Local](../ignored.md)\n');
-		result = run();
-		expect(result.status).toBe(1);
-		expect(result.stderr).toContain('relative target absent from the staged tree');
-		put('docs/guide.md', '# Guide\n[Overview](../README.md)\n[Folder](./)\n[Entries folder](../docs/)\n');
-		result = run();
 		expect(result.stderr).toBe('');
 		expect(result.status).toBe(0);
-		put('docs/guide.md', '# Guide\n[Overview](../README.md/)\n');
-		result = run();
-		expect(result.status).toBe(1);
-		expect(result.stderr).toContain('relative target absent from the staged tree (the git index): README.md/');
+		expectBrokenLinks('docs/guide.md', ['private.md', 'ignored.md', 'README.md/'].map(name =>
+			['../' + name, 'relative target absent from the staged tree (the git index): ' + name]
+		));
 		put('docs/guide.md', '# Guide\n[Overview](../README.md)\n');
-		expect(run().status).toBe(0);
 		put('package.json', JSON.stringify({ name: 'fixture', version: '1.0.0', type: 'module', files: ['README.md', 'docs'] }));
 		result = run();
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain('target omitted from package: MIGRATION.md');
 	} finally { cleanup(); }
-}, 30_000);
+}, fixtureTimeout);
 
 // GitHub resolves a link that starts with a slash from the repository root,
 // not from the directory of the document holding it. The probe document is
 // tracked but not packaged, the only place such a link is allowed.
 it('resolves a leading slash from the repository root in a nested document', () => {
-	const { put, git, run, cleanup } = linkFixture();
+	const { put, git, run, expectBrokenLinks, cleanup } = linkFixture();
 	try {
 		put('README.md', '# Fixture\n[Migration](MIGRATION.md)\n[History](CHANGELOG.md)\n[Entries](docs/public-entries.md)\n[Guide](docs/guide.md)\n[Start](docs/getting-started.md)\n');
 		put('docs/getting-started.md', '# Start here\n## First steps\n[Overview](../README.md)\n');
@@ -292,7 +301,7 @@ it('resolves a leading slash from the repository root in a nested document', () 
 		const result = run();
 		expect(result.stderr).toBe('');
 		expect(result.status).toBe(0);
-		const invalidLinks = [
+		expectBrokenLinks('notes/guide.md', [
 			['/getting-started.md', 'no such file with exact case: getting-started.md'],
 			['/docs/getting-started.md#missing-steps', 'no heading in docs/getting-started.md produces #missing-steps'],
 			['/README.md#missing', 'no heading in README.md produces #missing'],
@@ -312,27 +321,14 @@ it('resolves a leading slash from the repository root in a nested document', () 
 			['..//README.md', 'path has an empty segment (a doubled slash)'],
 			['../docs/a/..//getting-started.md', 'path has an empty segment (a doubled slash)'],
 			['/docs//getting-started.md', 'path has an empty segment (a doubled slash)']
-		];
-		put('notes/guide.md', [
-			'# Notes',
-			'[Overview](../README.md)',
-			...invalidLinks.map(([target]) => `[Probe](${target})`),
-			''
-		].join('\n'));
-		const refused = run();
-		expect(refused.status).toBe(1);
-		const diagnostics = refused.stderr.split(/\r?\n/).filter(line => line.startsWith('  x '));
-		expect(diagnostics).toHaveLength(invalidLinks.length);
-		for (const [index, [target, failure]] of invalidLinks.entries()) {
-			expect(diagnostics[index], target).toContain(`  x notes/guide.md:${index + 3}  ${target}  - ${failure}`);
-		}
+		]);
 	} finally { cleanup(); }
-}, 30_000);
+}, fixtureTimeout);
 
 // An anchor on a directory link is a heading of the README GitHub renders
 // below that directory's listing, whatever the README name's case.
 it('checks a directory anchor against the README of that directory', () => {
-	const { put, git, run, cleanup } = linkFixture();
+	const { put, git, run, expectBrokenLinks, cleanup } = linkFixture();
 	try {
 		put('README.md', '# Fixture\n[Migration](MIGRATION.md)\n[History](CHANGELOG.md)\n[Entries](docs/public-entries.md)\n[Guide](docs/guide.md)\n[Docs home](docs/README.md)\n');
 		put('docs/README.md', '# Docs home\n## Usage\n[Overview](../README.md)\n');
@@ -352,22 +348,16 @@ it('checks a directory anchor against the README of that directory', () => {
 			'[Unparsed README](../other/#anything)',
 			''
 		].join('\n'));
-		let result = run();
+		const result = run();
 		expect(result.stderr).toBe('');
 		expect(result.status).toBe(0);
-		for (const [target, failure] of [
+		expectBrokenLinks('notes/guide.md', [
 			['/docs/#missing', 'no heading in docs/README.md produces #missing'],
 			['../examples/#missing', 'no heading in examples/readme.md produces #missing'],
 			['../notes/#setup', 'directory notes/ has no README to hold #setup']
-		]) {
-			put('notes/guide.md', '# Notes\n[Overview](../README.md)\n[Probe](' + target + ')\n');
-			result = run();
-			expect(result.status, target).toBe(1);
-			expect(result.stderr, target).toContain('notes/guide.md:3');
-			expect(result.stderr, target).toContain(failure);
-		}
+		]);
 	} finally { cleanup(); }
-}, 30_000);
+}, fixtureTimeout);
 
 // Git C-quotes a non-ASCII path unless it lists NUL-separated, and a quoted
 // name matches no link to the real file.
@@ -396,7 +386,7 @@ it('finds tracked files and READMEs whose names are not ASCII', () => {
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain('no heading in notes/ä/README.md produces #missing');
 	} finally { cleanup(); }
-}, 30_000);
+}, fixtureTimeout);
 
 // A packaged document is also read from node_modules and the registry page,
 // where a leading slash does not name the repository root.
@@ -411,7 +401,7 @@ it('rejects a root-relative link in a packaged document', () => {
 		expect(result.stderr).toContain('docs/guide.md:3');
 		expect(result.stderr).toContain('root-relative link in a packaged document (write it relative to docs/guide.md)');
 	} finally { cleanup(); }
-}, 30_000);
+}, fixtureTimeout);
 
 // Only Markdown is a document; scripts beneath a documentation directory are
 // not parsed as Markdown, so text in them cannot pass or fail as a link.
@@ -420,14 +410,18 @@ it('reads only Markdown beneath the repository documentation directories', () =>
 	try {
 		put('bench/run.mjs', '// [not a link](./missing.md)\n');
 		put('bench/README.md', '# Bench\n[Gone](./missing.md)\n');
+		put('notes/guide.MD', '[Gone](../missing.md)\n');
 		git('init', '--initial-branch=docs-fixture');
-		git('add', '--', 'package.json', 'README.md', 'MIGRATION.md', 'CHANGELOG.md', 'docs', 'scripts', 'bench');
+		git('config', 'core.ignoreCase', 'false');
+		git('add', '--', 'package.json', 'README.md', 'MIGRATION.md', 'CHANGELOG.md', 'docs', 'scripts', 'bench', 'notes');
 		const result = run();
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain('bench/README.md:2');
+		expect(result.stderr).toContain('notes/guide.MD:1');
+		expect(result.stdout).not.toContain('origin/main unavailable');
 		expect(result.stderr).not.toContain('bench/run.mjs');
 	} finally { cleanup(); }
-}, 30_000);
+}, fixtureTimeout);
 
 it('checks published source links against origin/main even when staged headings differ', () => {
 	const { put, git, run, cleanup } = linkFixture();
@@ -442,12 +436,15 @@ it('checks published source links against origin/main even when staged headings 
 		put('README.md', '[Published](' + url + '#guide)\n[Unpublished](' + url + '#new-heading)\n[Staged](' + dev + '#new-heading)\n[Missing](' + dev + '#missing)\n');
 		git('add', '.');
 		const shallow = run();
+		expect(shallow.status).toBe(1);
+		expect(shallow.stdout).toContain('origin/main unavailable');
 		expect(shallow.stderr).toContain('No source heading produces #missing in dev/');
 		expect(shallow.stderr).not.toContain('No source heading produces #new-heading');
 		git('update-ref', 'refs/remotes/origin/main', 'HEAD');
 		const result = run();
+		expect(result.stdout).not.toContain('origin/main unavailable');
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain('No source heading produces #new-heading in main/');
 		expect(result.stderr).not.toContain('No source heading produces #guide');
 	} finally { cleanup(); }
-}, 30_000);
+}, fixtureTimeout);
