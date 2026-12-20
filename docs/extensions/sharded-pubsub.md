@@ -55,6 +55,33 @@ replay store, so replay-store outages do not reject subscriptions; `activate()`
 coordinates subscribe-ack generations when `platform.replay` is attached (see
 [Session resumption](redis-replay.md#session-resumption-resumehook)).
 
+**Redis outages after activation.** A resolved `follow(topic)` means the bus
+counted the topic locally. If Redis is unreachable, a command times out,
+the slot owner is unavailable, or the breaker is open, local delivery
+continues. The bus keeps the channel wanted. Further followers of that
+channel are admitted immediately. A known disconnect or an open breaker
+skips the command. An admitted follow that cannot reach Redis counts as a
+breaker failure. A call the breaker refused does not.
+
+The bus tries missing channels again when the subscriber or breaker recovers
+and on a timer starting at one second, doubling up to 30 seconds. An open
+breaker does not hold this up. Its probe publishes on the `__realtime` shard
+channel, and rooms return even if Redis refuses that channel. On Cluster the
+bus checks the slot owner and restores only the affected channels. A channel
+Redis refuses during repair is reported once per failure streak and retried.
+The last `unfollow` or socket departure cancels the demand. Do not retry a
+resolved follow. Each call adds a count.
+
+Peers' messages during the gap are not replayed. After repair, the bus
+sends [gap notices](../redis-outages.md#gap-notices-after-lost-pubsub-delivery)
+on affected topics so viewers can reload current state. A standalone
+reconnect covers all followed topics as their channels return. A channel
+that remains unavailable does not delay notices for restored channels.
+A Redis refusal such as `NOPERM` during initial admission still rejects
+and rolls back that call's counts.
+An inactive bus, the topic limit, a throwing `shardKey` and deactivation
+during the command still reject.
+
 **Slot moves.** If the first follow of a channel reaches its old master,
 the bus refreshes the slot map and retries on the new owner. Other slots
 on the old connection stay subscribed. When a client `commandTimeout`
@@ -64,8 +91,8 @@ master answers. A command still hanging on the confirmed owner after
 five seconds with no bytes arriving on that socket causes the bus to
 replace that connection and restore its subscriptions. If the slot map
 cannot be read, the bus keeps existing subscriptions live and checks the
-timed-out slots before sending more subscribe commands. A failed follow
-can be retried once the slot map is available.
+timed-out slots before sending more subscribe commands. A temporary reply
+such as `CLUSTERDOWN` leaves the follow counted for automatic repair.
 
 **Authorization.** The exported `subscribe` and `subscribeBatch` follow
 channels as plugin side effects. An armed `authorizeWireSubscribe` gate
@@ -99,9 +126,20 @@ const subscribeIndividually = async (ws, topics) => {
 export const { subscribeBatch } = bus.hooks;
 ```
 
-Single `follow` / `unfollow` keep their existing semantics; `followBatch` is purely additive. Refcount semantics for individual topics match `follow`: each call to `followBatch` bumps every input topic's refcount by 1, and only channel transitions trigger Redis traffic. Empty arrays no-op; duplicate topics in the input collapse to one refcount bump. A batch that would take the instance past `MAX_SHARDED_BUS_TOPICS` distinct topics is refused whole with `SHARDED_TOPIC_CAPACITY_EXCEEDED` and counts none of its topics; topics the instance already follows never count against the cap.
+Each `followBatch` adds one count per distinct input topic. Only channel
+transitions trigger Redis traffic. An empty array changes nothing. A batch
+that would exceed `MAX_SHARDED_BUS_TOPICS` distinct topics on this instance
+rejects with `SHARDED_TOPIC_CAPACITY_EXCEEDED` and adds no counts. Existing
+topics consume no additional capacity.
 
-`bus.hooks.subscribeBatch` skips `__`-prefixed topics like the per-topic `subscribe` hook does, and skips topics this `ws` is already following so a duplicate batch from a flaky reconnect doesn't leak refcount. While the call that first counted such a topic is still waiting for Redis, a later `subscribe` or `subscribeBatch` on the same `ws` that skips it waits for that call and fails if it fails. A refused batch rejects the hook and records nothing on the socket, so the adapter denies the batch the way it denies a single subscribe whose hook throws. Both hooks do nothing for a socket whose `close` hook already ran.
+A partial outage keeps the channels Redis acknowledged and schedules the
+rest for repair. If Redis refuses any channel during admission, the batch
+rejects as a whole. Each caller releases only its own counts.
+
+`bus.hooks.subscribeBatch` skips `__`-prefixed topics and topics already
+counted for that socket. Both subscribe hooks share the result of a pending
+subscription on the same channel. A rejected batch leaves no new topics on
+the socket. Both hooks ignore a socket whose `close` hook already ran.
 
 ### Wire-batched publish (`publishBatched`)
 

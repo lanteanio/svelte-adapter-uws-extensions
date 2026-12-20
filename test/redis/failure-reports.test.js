@@ -524,7 +524,7 @@ function fakeCluster() {
 				c.attempts++;
 				if (c.gate) await c.gate;
 				if (c.hang) return new Promise(() => {});
-				if (c.refuse) throw noperm('channel');
+				if (c.refuse) throw Object.assign(noperm('channel'), { name: 'ReplyError' });
 				c.subscribed.add(channel);
 			},
 			async sunsubscribe(channel) { c.subscribed.delete(channel); },
@@ -669,6 +669,132 @@ function moveSlot(cluster, slot, owner = 'node-b') {
 }
 
 describe('cluster-only failure paths', () => {
+	it('admits new followers without waiting for a lost owner to answer MYID', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => vi.useRealTimers());
+		const { cluster, bus } = await followedCluster();
+		const command = cluster.masters[0].cluster;
+		const paused = Promise.withResolvers();
+		cluster.masters[0].cluster = sub => sub === 'MYID' ? paused.promise : command(sub);
+		try {
+			cluster.conns.get('node-a').emit('end');
+			const topics = Array.from({ length: 40 }, (_, i) => 'room' + i);
+			let admitted = 0;
+			const calls = topics.map((topic, i) => (i % 2
+				? bus.hooks.subscribe({}, topic)
+				: bus.hooks.subscribeBatch({}, [topic])).then(() => admitted++));
+			await vi.advanceTimersByTimeAsync(999);
+			expect(admitted).toBe(40);
+			paused.resolve('node-a');
+			await vi.advanceTimersByTimeAsync(1001);
+			await Promise.all(calls);
+			expect(cluster.conns.get('node-a').subscribed.size).toBe(41);
+		} finally {
+			paused.resolve('node-a');
+			await bus.deactivate();
+		}
+	});
+
+	it('notifies a missing slot after repair even when activation already scheduled a sweep', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => vi.useRealTimers());
+		const cluster = fakeCluster();
+		const bus = createShardedBus({ redis: cluster.redis, key: k => k, keyPrefix: '' });
+		const platform = mockPlatform();
+		platform.subscribers = () => 1;
+		try {
+			cluster.setSlotsDown(true);
+			await expect(bus.activate(platform)).rejects.toThrow('CLUSTERDOWN');
+			cluster.setSlotsDown(false);
+			await bus.activate(platform);
+			const owner = cluster.conns.get('node-a');
+			const subscribe = vi.spyOn(owner, 'ssubscribe').mockRejectedValue(Object.assign(new Error('CLUSTERDOWN'), { name: 'ReplyError' }));
+			await bus.follow('room');
+			await vi.advanceTimersByTimeAsync(1100);
+			expect(platform.published).toEqual([]);
+			expect(owner.subscribed.size).toBe(0);
+			subscribe.mockRestore();
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(owner.subscribed.size).toBe(1);
+			expect(platform.published.map(f => f.topic)).toEqual(['room']);
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it('repairs channels while the health publish holds the probe', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => vi.useRealTimers());
+		const cluster = fakeCluster();
+		const probe = Promise.withResolvers();
+		cluster.redis.spublish = vi.fn(() => probe.promise);
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100, probeConcurrency: 1 });
+		const bus = createShardedBus({ redis: cluster.redis, key: k => k, keyPrefix: '' }, { breaker });
+		try {
+			await bus.activate(mockPlatform());
+			await bus.follow('warm');
+			const owner = cluster.conns.get('node-a');
+			const before = owner.attempts;
+			breaker.failure(new Error('offline'));
+			await bus.followBatch(['room', 'news']);
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(owner.attempts).toBe(before + 2);
+			expect(breaker.state).toBe('probing');
+			expect(() => breaker.guard()).toThrow();
+			probe.resolve(1);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(breaker.state).toBe('healthy');
+			expect(owner.attempts).toBe(before + 2);
+		} finally {
+			await bus.deactivate();
+			breaker.destroy();
+		}
+	});
+
+	it.for([true, false])('keeps a partial admission unless another slot refused it (refused: %s)', async (refused, { onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const cluster = fakeCluster();
+		const platform = mockPlatform();
+		platform.subscribers = () => 1;
+		const bus = createShardedBus({ redis: cluster.redis, key: k => k, keyPrefix: '' });
+		try {
+			await bus.activate(platform);
+			const owner = cluster.conns.get('node-a');
+			const send = owner.ssubscribe.bind(owner);
+			const gate = Promise.withResolvers();
+			const subscribe = vi.spyOn(owner, 'ssubscribe').mockImplementation(async channel => {
+				if (channel.endsWith(':away')) throw Object.assign(new Error('CLUSTERDOWN'), { name: 'ReplyError' });
+				if (channel.endsWith(':private')) {
+					await gate.promise;
+					if (refused) throw Object.assign(new Error('NOPERM'), { name: 'ReplyError' });
+				}
+				return send(channel);
+			});
+			const admission = bus.followBatch(['live', 'away', 'private']);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(owner.subscribed).toEqual(new Set(['uws:sharded:live']));
+			gate.resolve();
+			if (refused) {
+				await expect(admission).rejects.toThrow('NOPERM');
+				expect(bus.localSubjects(platform)).toEqual([]);
+				expect(owner.subscribed.size).toBe(0);
+				expect(subscribe.mock.calls.filter(([ch]) => ch.endsWith(':private'))).toHaveLength(1);
+			} else {
+				await admission;
+				expect(owner.subscribed.size).toBe(2);
+				await bus.follow('away');
+				await bus.unfollow('away');
+			}
+			subscribe.mockClear().mockImplementation(send);
+			await vi.advanceTimersByTimeAsync(2100);
+			expect(subscribe.mock.calls).toEqual(refused ? [] : [['uws:sharded:away']]);
+			expect(platform.published.filter(f => f.event === '__realtime.gap').map(f => f.topic)).toEqual(refused ? [] : ['away']);
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
 	it('shares the physical subscriber limit across batches and recovery, including retries', async () => {
 		const { cluster, bus } = await followedCluster();
 		const gate = Promise.withResolvers();
@@ -822,9 +948,9 @@ describe('cluster-only failure paths', () => {
 			moveSlot(cluster, keySlot(moved));
 			redirected();
 			await vi.advanceTimersByTimeAsync(1);
-			// Both tries met the stale owner. The next follow uses the fresh map.
-			expect((await done).code).toBe('SHARDED_OWNER_UNAVAILABLE');
-			await bus.follow('moved');
+			// Both tries met the stale owner. Reconciliation uses the fresh map.
+			await expect(done).resolves.toBeUndefined();
+			await vi.advanceTimersByTimeAsync(1000);
 			expect(cluster.conns.get('node-b').subscribed).toEqual(new Set([moved]));
 			expect(old.closes).toBe(0);
 		} finally {
@@ -844,13 +970,11 @@ describe('cluster-only failure paths', () => {
 			cluster.setSlotsDown(true);
 			const done = bus.follow('room').catch(error => error);
 			await vi.advanceTimersByTimeAsync(5000);
-			expect((await done).message).toContain('CLUSTERDOWN');
+			await expect(done).resolves.toBeUndefined();
 			if (answered) receive();
 			owner.hang = false;
 			cluster.setSlotsDown(false);
-			const again = bus.follow('room');
-			await vi.advanceTimersByTimeAsync(1);
-			await again;
+			await vi.advanceTimersByTimeAsync(1001);
 			expect(owner.closes).toBe(answered ? 0 : 1);
 			expect(cluster.conns.get('node-a').subscribed).toEqual(new Set([CHANNEL, 'uws:sharded:room']));
 		} finally {
@@ -945,8 +1069,7 @@ describe('cluster-only failure paths', () => {
 			await vi.advanceTimersByTimeAsync(5000);
 			receive();
 			await vi.advanceTimersByTimeAsync(5000);
-			const err = await done;
-			expect(err.code).toBe('SHARDED_OPERATION_TIMEOUT');
+			await expect(done).resolves.toBeUndefined();
 			expect(owner.closes).toBe(0);
 			expect(unsubs).toContain('uws:sharded:ephemeral');
 			expect(owner.subscribed.has('uws:sharded:ephemeral')).toBe(false);
@@ -998,7 +1121,7 @@ describe('cluster-only failure paths', () => {
 		expect(sink.records[1].attributes).toEqual({
 			slot: keySlot(CHANNEL),
 			failed: 1,
-			error: { name: 'Error', code: null, message: 'NOPERM No permissions to access a channel' }
+			error: { name: 'ReplyError', code: null, message: 'NOPERM No permissions to access a channel' }
 		});
 		expect(JSON.stringify(sink.records)).not.toContain('user:42');
 
@@ -1098,12 +1221,13 @@ describe('cluster-only failure paths', () => {
 			await vi.advanceTimersByTimeAsync(0);
 			if (signal) old.emit('moved');
 			await vi.advanceTimersByTimeAsync(5000);
-			expect((await done).message).toContain('CLUSTERDOWN');
+			await expect(done).resolves.toBeUndefined();
 			expect(old.closes).toBe(0);
 			old.hang = false;
 			cluster.setSlotsDown(false);
 			moveSlot(cluster, keySlot(moved));
 			await bus.followBatch(['moved', 'stay']);
+			await vi.advanceTimersByTimeAsync(1);
 			expect(old.closes).toBe(0);
 			expect(old.subscribed).toEqual(new Set([CHANNEL, 'uws:sharded:stay']));
 			expect(cluster.conns.get('node-b').subscribed).toEqual(new Set([moved]));
@@ -1131,26 +1255,24 @@ describe('cluster-only failure paths', () => {
 			expect(old.attempts - baseline).toBe(64);
 			await vi.advanceTimersByTimeAsync(1);
 			expect(old.attempts - baseline).toBe(64);
-			expect((await done).message).toContain(reason);
-			expect((await waiting).message).toContain(reason);
+			await expect(done).resolves.toBeUndefined();
+			await expect(waiting).resolves.toBeUndefined();
 			const again = bus.followBatch(topics).catch(error => error);
 			await vi.advanceTimersByTimeAsync(0);
 			expect(old.attempts - baseline).toBe(64);
-			expect((await again).message).toContain(reason);
+			await expect(again).resolves.toBeUndefined();
 			expect(old.closes).toBe(0);
 
 			// Only a successful refresh distinguishes the stalled owner
 			// from a healthy subscriber that redirected those commands.
 			cluster.setSlotsDown(false);
 			cluster.setOwner('node-a');
-			const retry = bus.followBatch(topics);
-			await vi.advanceTimersByTimeAsync(1);
+			await vi.advanceTimersByTimeAsync(1001);
 			expect(old.closes).toBe(1);
 			expect(old.attempts - baseline).toBe(64);
-			await retry;
 			const replacement = cluster.conns.get('node-a');
 			expect(replacement.subscribed.has(CHANNEL)).toBe(true);
-			expect(replacement.subscribed.size).toBe(141);
+			expect(replacement.subscribed.size).toBe(142);
 		} finally {
 			await bus.deactivate();
 		}
@@ -1174,11 +1296,11 @@ describe('cluster-only failure paths', () => {
 			expect(owner.attempts - attempts).toBe(1);
 			cluster.setSlotsDown(true);
 			release();
-			expect((await done).message).toContain('CLUSTERDOWN');
-			expect((await another).message).toContain('CLUSTERDOWN');
+			await expect(done).resolves.toBeUndefined();
+			await expect(another).resolves.toBeUndefined();
 			cluster.setSlotsDown(false);
 			moveSlot(cluster, missing, null);
-			await expect(bus.follow('other')).rejects.toMatchObject({ code: 'SHARDED_OWNER_UNAVAILABLE' });
+			await bus.follow('other');
 			expect(owner.attempts - attempts).toBe(1);
 			expect(owner.closes).toBe(0);
 		} finally {
@@ -1200,12 +1322,12 @@ describe('cluster-only failure paths', () => {
 			const done = bus.follow('room').catch(error => error);
 			await vi.advanceTimersByTimeAsync(0);
 			await vi.advanceTimersByTimeAsync(5000);
-			expect((await done).message).toContain('CLUSTERDOWN');
+			await expect(done).resolves.toBeUndefined();
 			gate.resolve();
 			await vi.advanceTimersByTimeAsync(0);
 			expect(owner.subscribed).toEqual(new Set([CHANNEL]));
 			cluster.setSlotsDown(false);
-			await bus.follow('room');
+			await vi.advanceTimersByTimeAsync(1001);
 			expect(owner.closes).toBe(0);
 			expect(owner.subscribed).toEqual(new Set([CHANNEL, 'uws:sharded:room']));
 		} finally {
@@ -1546,7 +1668,7 @@ describe('cluster-only failure paths', () => {
 		expect(fresh.quits).toBe(0);
 	});
 
-	it('a master connection that ends while holding nothing is replaced on the next follow', async () => {
+	it('a master connection that ends while holding nothing is replaced after the next follow', async () => {
 		const cluster = fakeCluster();
 		const bus = createShardedBus({ redis: cluster.redis, key: (k) => k, keyPrefix: '' });
 		await bus.activate(mockPlatform());
@@ -1555,6 +1677,7 @@ describe('cluster-only failure paths', () => {
 		await settle();
 		expect(cluster.conns.get('node-a')).toBe(first);
 		await bus.follow('user:42:inbox');
+		await vi.waitFor(() => expect(cluster.conns.get('node-a').subscribed.has(CHANNEL)).toBe(true), { timeout: 2500 });
 		const fresh = cluster.conns.get('node-a');
 		expect(fresh).not.toBe(first);
 		expect(fresh.subscribed.has(CHANNEL)).toBe(true);
@@ -1562,7 +1685,7 @@ describe('cluster-only failure paths', () => {
 		await bus.deactivate();
 	});
 
-	it('a master connection that ends during a topology refresh is replaced before the next follow uses it', async () => {
+	it('a master connection that ends during a topology refresh is replaced for the next follow', async () => {
 		const cluster = fakeCluster();
 		const bus = createShardedBus({ redis: cluster.redis, key: (k) => k, keyPrefix: '' });
 		await bus.activate(mockPlatform());
@@ -1576,6 +1699,7 @@ describe('cluster-only failure paths', () => {
 		release();
 		await settle();
 		await bus.follow('user:42:inbox');
+		await vi.waitFor(() => expect(cluster.conns.get('node-a').subscribed.has(CHANNEL)).toBe(true), { timeout: 2500 });
 		const fresh = cluster.conns.get('node-a');
 		expect(fresh).not.toBe(first);
 		expect(fresh.subscribed.has(CHANNEL)).toBe(true);
@@ -2242,21 +2366,21 @@ describe('cluster-only failure paths', () => {
 		}
 	});
 
-	it('a slot owner ioredis does not list as a master fails its channel and has the slot map read', async () => {
+	it('a slot owner ioredis does not list as a master keeps its channel wanted and has the slot map read', async () => {
 		const cluster = fakeCluster();
 		cluster.redis.refreshSlotsCache = vi.fn();
 		const bus = createShardedBus({ redis: cluster.redis, key: (k) => k, keyPrefix: '' });
 		cluster.setOwner('node-x');
 		try {
 			await bus.activate(mockPlatform());
-			await expect(bus.follow('user:42:inbox')).rejects.toThrow(/^sharded bus: no owning node for slot \d+$/);
+			await bus.follow('user:42:inbox');
 			expect(cluster.redis.refreshSlotsCache).toHaveBeenCalledTimes(1);
 		} finally {
 			await bus.deactivate();
 		}
 	});
 
-	it('a channel whose slot owner has no connection fails its follow, which counts against the breaker, its probe included', async () => {
+	it('a channel whose slot owner has no connection keeps its follow, which counts against the breaker, its probe included', async () => {
 		const clock = captureClock();
 		const cluster = fakeCluster();
 		cluster.masters[1].cluster = async () => { throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }); };
@@ -2266,18 +2390,18 @@ describe('cluster-only failure paths', () => {
 		try {
 			await bus.activate(mockPlatform());
 			breaker.reset();
-			for (let i = 0; i < 2; i++) await expect(bus.follow('room-' + i)).rejects.toThrow(/no owning node/);
+			for (let i = 0; i < 2; i++) await bus.follow('room-' + i);
 			expect(breaker.state).toBe('broken');
 			await clock.fire();
 			expect(breaker.state).toBe('probing');
 			// The probe it lets through fails the same way: broken again with the
 			// next probe scheduled, not probing with no probe left.
-			await expect(bus.follow('room-2')).rejects.toThrow(/no owning node/);
+			await bus.follow('room-2');
 			expect(breaker.state).toBe('broken');
 			await clock.fire();
 			expect(breaker.state).toBe('probing');
 			// A batch follow the same.
-			await expect(bus.followBatch(['room-3', 'room-4'])).rejects.toThrow(/no owning node/);
+			await bus.followBatch(['room-3', 'room-4']);
 			expect(breaker.state).toBe('broken');
 		} finally {
 			await bus.deactivate();

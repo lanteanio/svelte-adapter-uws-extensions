@@ -135,11 +135,11 @@ describe.each(['close', 'unsubscribe'])('sharded subscribeBatch admission rollba
 			let reject;
 			sub.ssubscribe = () => new Promise((_, no) => { reject = no; });
 			const pending = bus.hooks.subscribeBatch(a, ['held', 'new']);
-			const failed = expect(pending).rejects.toThrow('offline');
+			const failed = expect(pending).rejects.toThrow('NOPERM');
 			await settle();
 			if (action === 'close') await bus.hooks.close(a);
 			else await bus.hooks.unsubscribe(a, 'held');
-			reject(new Error('offline'));
+			reject(Object.assign(new Error('NOPERM'), { name: 'ReplyError' }));
 			await failed;
 			sub.ssubscribe = realSubscribe;
 			expect(sub._shardedChannels.has('uws:sharded:held')).toBe(true);

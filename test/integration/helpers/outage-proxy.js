@@ -9,12 +9,15 @@ const pgIdle = Buffer.from([0x5a, 0, 0, 0, 5, 0x49]);
  * from a client without touching it for the other suites.
  *
  * @param {{ host: string, port: number, postgres?: boolean }} target
+ * @param {number} [listenPort]
  */
-export async function outageProxy(target) {
+export async function outageProxy(target, listenPort = 0) {
+	let cut = false;
 	const sockets = new Set();
 	let marker = null;
 	let seen = 0;
 	const server = createServer(inbound => {
+		if (cut) return inbound.destroy();
 		const outbound = connect(target.port, target.host);
 		let silent = false;
 		let tail = Buffer.alloc(0);
@@ -40,7 +43,7 @@ export async function outageProxy(target) {
 			}
 		});
 	});
-	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+	await new Promise(resolve => server.listen(listenPort, '127.0.0.1', resolve));
 	const { port } = server.address();
 	return {
 		host: '127.0.0.1',
@@ -49,6 +52,12 @@ export async function outageProxy(target) {
 		get lost() { return seen; },
 		/** Forward a request containing `text`, then drop its connection instead of answering. */
 		loseRepliesTo(text) { marker = text; },
+		/** Drop all open connections and reject new ones until restored. */
+		cut() {
+			cut = true;
+			for (const socket of sockets) socket.destroy();
+		},
+		restore() { cut = false; marker = null; },
 		/** Refuse every connection from now on. */
 		async down() {
 			if (!server.listening) return;

@@ -101,6 +101,9 @@ const CLUSTER_ALL_FAILED = 'Failed to refresh slots cache.';
 export const SUBSCRIBER_FAILED = Symbol.for('uws.extensions.subscriber.failed');
 export const SUBSCRIBER_RESTORING = Symbol.for('uws.extensions.subscriber.restoring');
 export const SUBSCRIBER_RESTORED = Symbol.for('uws.extensions.subscriber.restored');
+// The sharded bus can notify the viewers of restored channels while the
+// remaining ones still need a retry.
+export const SUBSCRIBER_PARTIAL = Symbol.for('uws.extensions.subscriber.partial');
 
 /**
  * Per-instance subscriber recovery tracker for components that tear down and
@@ -233,6 +236,12 @@ export function watchLiveness(owner, list, onSilent, { onRound, identify } = {})
  */
 export function isReplyError(err) {
 	return err instanceof ReplyError || /** @type {any} */ (err)?.name === 'ReplyError';
+}
+
+// Redirects and temporary unavailability leave a shard channel wanted.
+// Only a definitive refusal warrants splitting a multi-channel command.
+export function refusedShardSubscription(err) {
+	return isReplyError(err) && !/^(?:CLUSTERDOWN|MASTERDOWN|LOADING|TRYAGAIN|READONLY|MOVED|ASK|BUSY)\b/.test(err.message);
 }
 
 /**
@@ -733,8 +742,12 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 		}
 		try {
 			await restore(kind.name, active);
-		} catch {
+		} catch (err) {
 			if (id !== round || ended || !isUp()) return;
+			if (kind.name === 'ssubscribe' && !refusedShardSubscription(err)) {
+				for (const channel of active) out.push({ kind, channel, err });
+				return;
+			}
 			const mid = active.length >> 1;
 			await restoreSlice(kind, active.slice(0, mid), set, id, out);
 			if (id !== round || ended || !isUp()) return;
@@ -779,6 +792,7 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 			target.emit?.(SUBSCRIBER_RESTORED);
 			return;
 		}
+		if (owner === 'sharded-pubsub') target.emit?.(SUBSCRIBER_PARTIAL, refused);
 		if (!refusedReported) {
 			refusedReported = true;
 			const first = refused[0];

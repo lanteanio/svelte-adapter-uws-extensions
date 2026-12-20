@@ -130,6 +130,14 @@ stored is lost.
     - Test helpers: `_resetCountersForTesting` was removed from `/assert`, and
       calling `mockWs.close()` twice now throws like a real socket. See
       [Test-only](#5-test-only).
+13. **Sharded follows during Redis outages.** On an active `createShardedBus`,
+    `follow()`, `followBatch()` and both subscribe hooks now resolve during an
+    outage or open circuit. Resolution means the local count was retained.
+    For manual follows, remove retries of successful calls and call
+    `unfollow()` once per counted topic. The hooks track socket departures.
+    Redis refusals such as `NOPERM` during admission still reject. Reload
+    current state on `__realtime.gap` after automatic repair. This change
+    adds no option or wire format. See [sharded subscriptions](docs/extensions/sharded-pubsub.md).
 
 ### PostgreSQL JSON values
 

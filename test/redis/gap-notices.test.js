@@ -74,6 +74,18 @@ describe('gap notices', () => {
 		return { notices, platform, published, relayed, listings, offered, refuse, topics };
 	}
 
+	it('spreads small topics over the worker connection count, up to two seconds', async () => {
+		const r = rig(new Map([['small', 1], ['large', 1500]]));
+		r.platform.connections = 1000;
+		r.notices.lostInbound();
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		expect(r.published.map(f => f.options.jitterMs)).toEqual([1000, 1500]);
+		r.platform.connections = 3000;
+		r.notices.peerLost('small');
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(r.published.at(-1).options.jitterMs).toBe(GAP_MAX_JITTER_MS);
+	});
+
 	it('notifies each local topic once delivery is back, on this instance only', async () => {
 		const r = rig(new Map([['room', 3], ['board', 5000]]));
 		r.notices.lostInbound();
@@ -973,7 +985,7 @@ describeUWS('gap notices on the adapter test server', () => {
 		// Activated without bus.hooks.open: no connection is on the system channel.
 		await bus.activate(server.platform);
 		const room = await connect(server.wsUrl, 'room');
-		const board = await connect(server.wsUrl, 'board');
+		const chat = await connect(server.wsUrl, 'chat');
 		const idle = await connect(server.wsUrl, null);
 
 		subs.at(-1)._listeners.get(SUBSCRIBER_RESTORING)();
@@ -981,10 +993,10 @@ describeUWS('gap notices on the adapter test server', () => {
 
 		const notice = (frames) => frames.find((m) => m.event === '__realtime.gap');
 		await expect.poll(() => notice(room), { timeout: 5000 }).toBeDefined();
-		await expect.poll(() => notice(board), { timeout: 5000 }).toBeDefined();
+		await expect.poll(() => notice(chat), { timeout: 5000 }).toBeDefined();
 		// An application event on the topic: no type, no seq, no id, and a de-herd window.
-		expect(notice(room)).toEqual({ topic: 'room', event: '__realtime.gap', data: { source: 'redis-pubsub', reason: 'reconnected' }, j: 1 });
-		expect(notice(board)).toEqual({ topic: 'board', event: '__realtime.gap', data: { source: 'redis-pubsub', reason: 'reconnected' }, j: 1 });
+		expect(notice(room)).toEqual({ topic: 'room', event: '__realtime.gap', data: { source: 'redis-pubsub', reason: 'reconnected' }, j: 3 });
+		expect(notice(chat)).toEqual({ topic: 'chat', event: '__realtime.gap', data: { source: 'redis-pubsub', reason: 'reconnected' }, j: 3 });
 		expect(room.filter((m) => m.event === '__realtime.gap')).toHaveLength(1);
 		expect(idle.filter((m) => m.event === '__realtime.gap')).toHaveLength(0);
 	});

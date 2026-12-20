@@ -163,7 +163,7 @@ describe('subscribe resilience under replay outages, scale storms, and concurren
 					interceptNext = false;
 					gateA = Promise.withResolvers();
 					await gateA.promise;
-					throw new Error('ssubscribe failed');
+					throw Object.assign(new Error('NOPERM'), { name: 'ReplyError' });
 				}
 				return origSsub(...chs);
 			};
@@ -194,9 +194,9 @@ describe('subscribe resilience under replay outages, scale storms, and concurren
 			await bus.hooks.close(wsA);
 			await bus.hooks.unsubscribe(wsB, 'shared-room');
 			gateA.resolve();
-			await expect(subA).rejects.toThrow('ssubscribe failed');
-			await expect(subB).rejects.toThrow('ssubscribe failed');
-			await expect(subC).rejects.toThrow('ssubscribe failed');
+			await expect(subA).rejects.toThrow('NOPERM');
+			await expect(subB).rejects.toThrow('NOPERM');
+			await expect(subC).rejects.toThrow('NOPERM');
 			expect(subChannels.size).toBe(0);
 
 			// Now wsD subscribes and succeeds; cross-instance publish reaches platform.
@@ -213,7 +213,7 @@ describe('subscribe resilience under replay outages, scale storms, and concurren
 			const batchE = bus.hooks.subscribeBatch(wsE, ['batch-room'], { platform });
 			await bus.hooks.close(wsE);
 			gateA.resolve();
-			await expect(batchE).rejects.toThrow('ssubscribe failed');
+			await expect(batchE).rejects.toThrow('NOPERM');
 			await bus.hooks.subscribe(wsF, 'batch-room', { platform });
 			expect(subChannels.has('uws:sharded:batch-room')).toBe(true);
 

@@ -288,6 +288,7 @@ describe('sharded bus subscriber that ends for good', () => {
 		}
 		await vi.advanceTimersByTimeAsync(1000);
 		await vi.advanceTimersByTimeAsync(2000);
+		if (failure === 'ssubscribe') await vi.advanceTimersByTimeAsync(4000);
 		await client.redis.spublish('uws:sharded:chat', remote('chat'));
 		expect(delivered(platform)).toHaveLength(1);
 		expect(ended(EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER_ENDED)).toHaveLength(1);
@@ -307,7 +308,7 @@ describe('sharded bus subscriber that ends for good', () => {
 		end(subscribers[0]);
 		const duplicate = subscribers.push.bind(subscribers);
 		subscribers.push = (sub) => {
-			sub.ssubscribe = () => Promise.reject(new Error('NOPERM'));
+			sub.ssubscribe = () => Promise.reject(Object.assign(new Error('NOPERM'), { name: 'ReplyError' }));
 			sub.disconnect = () => end(sub);
 			return duplicate(sub);
 		};
@@ -348,13 +349,13 @@ describe('sharded bus subscriber that ends for good', () => {
 		expect(refetches(platform, '__realtime')).toHaveLength(1);
 	});
 
-	it('rejects a new follow during the outage and admits its retry on the replacement', async () => {
+	it('accepts a new follow without sending to the ended connection and restores it', async () => {
 		const { client, subscribers, bus, platform } = await activeBus();
 		end(subscribers[0]);
-		subscribers[0].ssubscribe = () => Promise.reject(new Error('Connection is closed.'));
-		await expect(bus.follow('news')).rejects.toThrow('Connection is closed.');
-		await vi.advanceTimersByTimeAsync(1000);
+		subscribers[0].ssubscribe = vi.fn();
 		await bus.follow('news');
+		expect(subscribers[0].ssubscribe).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1000);
 		expect(subscribers[1]._shardedChannels.has('uws:sharded:news')).toBe(true);
 		await client.redis.spublish('uws:sharded:news', remote('news'));
 		expect(delivered(platform)).toHaveLength(1);
@@ -369,7 +370,7 @@ describe('sharded bus subscriber that ends for good', () => {
 		subscribers.push = (sub) => {
 			const subscribe = sub.ssubscribe.bind(sub);
 			sub.ssubscribe = (...channels) => denied && channels.includes('uws:sharded:private')
-				? Promise.reject(new Error('NOPERM')) : subscribe(...channels);
+				? Promise.reject(Object.assign(new Error('NOPERM'), { name: 'ReplyError' })) : subscribe(...channels);
 			return push(sub);
 		};
 		await vi.advanceTimersByTimeAsync(1000);

@@ -125,6 +125,7 @@ export function announcersOf(platform) {
  *   probe?: () => unknown,
  *   probeCancelled?: (error: unknown) => boolean,
  *   gone?: () => boolean,
+ *   healthy?: () => void,
  *   detached?: () => void,
  *   counters?: { degraded?: { inc(): void }, recovered?: { inc(): void } }
  * }} HealthSource
@@ -340,7 +341,11 @@ function createAnnouncer(platform, topic, forget) {
 			platform.publish(topic, 'degraded', out && out.mitigation ? { at: now(), mitigation: out.mitigation } : { at: now() }, frameOptions(out));
 			count('degraded');
 		} else if (from !== 'healthy' && to === 'healthy') {
-			for (const h of handles) if (h.source.breaker === b && h.outboundLost) h.relayRequest();
+			for (const h of handles) {
+				if (h.source.breaker !== b) continue;
+				h.source.healthy?.();
+				if (h.outboundLost) h.relayRequest();
+			}
 			if (!degraded || !allHealthy()) return;
 			degraded = false;
 			const out = policyOut('recovered', { from, to });

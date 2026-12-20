@@ -125,7 +125,10 @@ export interface ShardedBus {
 	/**
 	 * Increment the follower count for `topic` and SSUBSCRIBE the
 	 * underlying channel if this is the first follower for that
-	 * channel. Must be called after `activate()`.
+	 * channel. Must be called after `activate()`. Resolves with the local
+	 * count retained during an outage or open circuit. The bus repairs
+	 * missing subscriptions and signals gaps to local viewers. A confirmed
+	 * Redis refusal such as NOPERM rejects and rolls back this call.
 	 */
 	follow(topic: string): Promise<void>;
 
@@ -136,7 +139,9 @@ export interface ShardedBus {
 	 * Refcount semantics for individual topics match `follow`: each call bumps
 	 * every input topic's refcount by 1, and only channel transitions trigger
 	 * Redis traffic. Empty arrays no-op; duplicate topics in the input collapse
-	 * to one refcount bump.
+	 * to one refcount bump. During an outage, acknowledged channels stay
+	 * live and the bus retries missing channels. A Redis refusal during
+	 * admission rejects the entire batch and releases its counts.
 	 *
 	 * Pairs with the adapter's `subscribeBatch` hook on initial mount
 	 * and reconnect.
@@ -180,6 +185,9 @@ export interface ShardedBus {
 	 * `subscribeBatch` calls `followBatch` (skipping `__`-prefixed
 	 * topics like `subscribe` does), `unsubscribe` calls `unfollow`,
 	 * `close` unfollows every topic the connection had subscribed to.
+	 * Both subscribe hooks keep local follows during an outage or open
+	 * circuit and share the outcome of a pending channel subscription.
+	 * A confirmed Redis refusal during admission rejects the hook.
 	 * When a prefix gate rewrites a topic, the bus follows the original
 	 * wire topic carried in the subscribe context. Subscribe hooks never read
 	 * a replay store, so replay-store outages do not reject subscriptions;

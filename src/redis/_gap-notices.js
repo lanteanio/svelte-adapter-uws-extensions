@@ -11,8 +11,8 @@ export { GAP_EVENT };
 // delivery came back.
 export const GAP_HOLD_MS = 1000;
 export const GAP_MIN_SPACING_MS = 10000;
-// The de-herd window a notice carries: 1 ms per local subscriber of the topic
-// up to this, the adapter's own rule for its relay gap marker.
+// A round can reach many small topics together. Allow 1 ms per open
+// connection on the worker or per topic subscriber, whichever is larger.
 export const GAP_MAX_JITTER_MS = 2000;
 // Most topics remembered between two relay attempts, and most topics peers
 // can name for one round. A relay queue holds as many envelopes, so one full
@@ -177,7 +177,7 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 				round.started = true;
 				lastRoundAt = monotonicNow();
 			}
-			const jitterMs = subscribers === null ? GAP_MAX_JITTER_MS : Math.min(GAP_MAX_JITTER_MS, subscribers);
+			const jitterMs = subscribers === null ? GAP_MAX_JITTER_MS : Math.min(GAP_MAX_JITTER_MS, Math.max(subscribers, round.target.connections || 0));
 			// This worker's own fan-out, like every frame the bus delivers.
 			const delivered = round.target.publish(entry.topic, GAP_EVENT, entry.data, { relay: false, seq: false, jitterMs });
 			// A refused publish reached nobody.

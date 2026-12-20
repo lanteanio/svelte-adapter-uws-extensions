@@ -1048,13 +1048,13 @@ describe('redis sharded bus', () => {
 			client.redis.duplicate = (opts) => {
 				const dup = originalDuplicate.call(client.redis, opts);
 				dupRef = dup;
-				dup.ssubscribe = async () => { throw new Error('subscribe failed'); };
+				dup.ssubscribe = async () => { throw Object.assign(new Error('NOPERM'), { name: 'ReplyError' }); };
 				return dup;
 			};
 			const bus = createShardedBus(client);
 			await bus.activate(platform);
 
-			await expect(bus.followBatch(['chat', 'audit'])).rejects.toThrow('subscribe failed');
+			await expect(bus.followBatch(['chat', 'audit'])).rejects.toThrow('NOPERM');
 
 			// After rollback, follow() of either topic should still trigger a
 			// fresh SSUBSCRIBE (i.e., the refcount got fully unwound to zero).
@@ -1261,8 +1261,8 @@ describe.each(['subscribe', 'subscribeBatch'])('failed sharded %s ownership', (h
 		const a = {}, b = {};
 		const follow = (ws) => bus.hooks[hook](ws, hook === 'subscribe' ? 'chat' : ['chat']);
 		try {
-			subscriber.ssubscribe = async () => { throw new Error('offline'); };
-			await expect(follow(a)).rejects.toThrow('offline');
+			subscriber.ssubscribe = async () => { throw Object.assign(new Error('NOPERM'), { name: 'ReplyError' }); };
+			await expect(follow(a)).rejects.toThrow('NOPERM');
 			subscriber.ssubscribe = subscribe;
 			await follow(b);
 			await bus.hooks.close(a);
@@ -1280,7 +1280,7 @@ describe.each(['subscribe', 'subscribeBatch'])('failed sharded %s ownership', (h
 });
 
 describe.each(['follow', 'followBatch'])('sharded %s breaker admission', (method) => {
-	it('rolls back a denied guard without recording another failure', async () => {
+	it('repairs a denied guard without recording another failure', async () => {
 		const client = mockRedisClient();
 		const breaker = createCircuitBreaker({ failureThreshold: 1 });
 		const bus = createShardedBus(client, { breaker });
@@ -1290,10 +1290,10 @@ describe.each(['follow', 'followBatch'])('sharded %s breaker admission', (method
 		try {
 			breaker.failure(new Error('offline'));
 			const failure = vi.spyOn(breaker, 'failure');
-			await expect(follow()).rejects.toThrow();
+			await follow();
 			expect(failure).not.toHaveBeenCalled();
 			breaker.reset();
-			await follow();
+			await settle();
 			// The breaker's degraded / recovered frames go to __realtime.
 			const chat = () => platform.published.filter((f) => f.topic === 'chat');
 			await client.redis.spublish('uws:sharded:chat', JSON.stringify({ instanceId: 'peer', topic: 'chat', event: 'msg', data: 1 }));
@@ -1368,7 +1368,7 @@ describe.each([['subscribe', 'subscribe'], ['subscribe', 'subscribeBatch'], ['su
 				await settle();
 				expect(secondSettled).toBe(false);
 				expect(subscriber.ssubscribe).toHaveBeenCalledTimes(1);
-				reject(new Error('offline'));
+				reject(Object.assign(new Error('NOPERM'), { name: 'ReplyError' }));
 				expect((await outcomes).map((result) => result.status)).toEqual(['rejected', 'rejected']);
 				subscriber.ssubscribe = realSubscribe;
 				await follow('subscribe', c, 'chat');
@@ -1424,10 +1424,10 @@ it('clears successful admission flags when a released channel cleanup fails', as
 	const unsubscribe = subscriber.sunsubscribe.bind(subscriber);
 	let release;
 	subscriber.ssubscribe = (...channels) => new Promise((resolve) => { release = () => resolve(subscribe(...channels)); });
-	subscriber.sunsubscribe = vi.fn().mockRejectedValueOnce(new Error('unsubscribe failed')).mockImplementation(unsubscribe);
+	subscriber.sunsubscribe = vi.fn().mockRejectedValueOnce(Object.assign(new Error('NOPERM'), { name: 'ReplyError' })).mockImplementation(unsubscribe);
 	try {
 		const batch = bus.followBatch(['chat', 'audit']);
-		const failed = expect(batch).rejects.toThrow('unsubscribe failed');
+		const failed = expect(batch).rejects.toThrow('NOPERM');
 		await bus.unfollow('audit');
 		release();
 		await failed;
@@ -1556,11 +1556,11 @@ describe('sharded per-socket topic ownership', () => {
 			await bus.hooks.subscribe(b, 'held');
 			hold();
 			const batch = bus.hooks.subscribeBatch(a, ['held', 'new']);
-			const failed = expect(batch).rejects.toThrow('offline');
+			const failed = expect(batch).rejects.toThrow('NOPERM');
 			await settle();
 			await bus.hooks.unsubscribe(a, 'held');
 			await bus.hooks.subscribe(a, 'held');
-			calls[0].fail(new Error('offline'));
+			calls[0].fail(Object.assign(new Error('NOPERM'), { name: 'ReplyError' }));
 			await failed;
 			restore();
 			// The later subscribe still counts 'held' for a, so b leaving keeps it.
@@ -1591,7 +1591,7 @@ describe('sharded per-socket topic ownership', () => {
 				const outcomes = Promise.allSettled([first, later]);
 				await settle();
 				expect(secondSettled).toBe(false);
-				calls[0].fail(new Error('offline'));
+				calls[0].fail(Object.assign(new Error('NOPERM'), { name: 'ReplyError' }));
 				for (const call of calls.slice(1)) call.pass();
 				expect((await outcomes).map((result) => result.status)).toEqual(['rejected', 'rejected']);
 				restore();

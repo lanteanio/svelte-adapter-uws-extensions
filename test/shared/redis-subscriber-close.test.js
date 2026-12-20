@@ -159,7 +159,7 @@ describe('bus deactivate() while the subscriber waits to reconnect', () => {
 		expect(await within(settled(client.quit()))).toBe('resolved');
 	});
 
-	it('sharded bus: a follow waiting for the subscriber rejects and redis.quit() settles', async () => {
+	it('sharded bus admits a disconnected follow without queuing work before deactivate and quit', async () => {
 		const server = await fakeRedis();
 		cleanup.push(() => server.down());
 		const { client, dups } = trackedClient(server.port);
@@ -169,12 +169,12 @@ describe('bus deactivate() while the subscriber waits to reconnect', () => {
 		await until(() => dups.length === 1 && dups[0].status === 'ready');
 		await server.down();
 		await until(() => dups[0].status === 'reconnecting');
-		const follow = settled(bus.follow('room'));
-		await until(() => dups[0].offlineQueue.length > 0);
+		expect(await within(settled(bus.follow('room')))).toBe('resolved');
+		expect(dups[0].offlineQueue.length).toBe(0);
 
 		await bus.deactivate();
 
-		expect(await within(follow)).toMatch(/^rejected: /);
+		expect(dups[0].offlineQueue.length).toBe(0);
 		expect(dups[0].status).toBe('end');
 		expect(await within(settled(client.quit()))).toBe('resolved');
 	});
@@ -291,7 +291,7 @@ describe('client quit with queued reconnecting connections', () => {
 		expect(dups).toHaveLength(1);
 	});
 
-	it('rejects a sharded follow queued after a connected subscriber loses its socket', async () => {
+	it('admits a disconnected sharded follow without queuing work before client quit', async () => {
 		const server = await fakeRedis();
 		cleanup.push(() => server.down());
 		const { client, dups } = trackedClient(server.port, options);
@@ -301,12 +301,12 @@ describe('client quit with queued reconnecting connections', () => {
 		await until(() => dups.length === 1 && dups[0].status === 'ready');
 		await server.down();
 		await until(() => dups[0].status === 'reconnecting');
-		const follow = settled(bus.follow('room'));
-		await until(() => dups[0].offlineQueue.length > 0);
+		expect(await within(settled(bus.follow('room')))).toBe('resolved');
+		expect(dups[0].offlineQueue.length).toBe(0);
 
 		expect(await within(settled(client.quit()))).toBe('resolved');
 
-		expect(await within(follow)).toMatch(/^rejected: /);
+		expect(dups[0].offlineQueue.length).toBe(0);
 		expect(dups[0].status).toBe('end');
 	});
 });

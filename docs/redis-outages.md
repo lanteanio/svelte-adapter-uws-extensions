@@ -323,15 +323,23 @@ client that does not implement the event ignores it. `source` is
   connections through `platform.sendTo` with a filter that matches none, and
   on a platform without `sendTo` it raises no notice.
 
-  The sharded bus notifies
-  the topics it follows that have local subscribers: all of them after its
-  standalone subscriber reconnected, and on a Cluster the ones on the shard
-  channels it had to subscribe again. It reads local subscriber counts through
-  `platform.subscribers`, so on a platform without `subscribers()` it raises no
-  reconnect notices.
+  On an active [sharded bus](extensions/sharded-pubsub.md), new follows
+  and both subscribe hooks keep their counts during an outage or an open
+  circuit. Local delivery continues. The bus retries missing channels when
+  the subscriber is ready, when the breaker recovers and on a timer that
+  doubles from 1 to 30 seconds. A confirmed refusal such as `NOPERM` during
+  admission still rejects the call. A refusal during repair is reported
+  once per failure streak and retried while the channel is wanted.
 
-  The `j` window is 1 ms per local
-  subscriber of the topic, up to 2 seconds. Losses that arrive during the
+  Once delivery resumes, the sharded bus notifies local viewers on the
+  repaired channels. A standalone reconnect covers all followed topics.
+  The bus counts viewers with `platform.subscribers(topic)`. Without that
+  method it raises no reconnect notices.
+
+  For both buses the `j` window is 1 ms times the larger of the topic's local
+  subscriber count and the worker's open connection count
+  (`platform.connections`), capped at 2 seconds. This spreads reloads even
+  when a round covers many small topics. Losses during the first
   second merge into the same round, and two rounds are at least ten seconds
   apart, so a subscriber that keeps reconnecting, or any number of instances
   reporting one topic, makes each client reload it at most once in ten
