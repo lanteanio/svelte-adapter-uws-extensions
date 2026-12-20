@@ -27,6 +27,7 @@ describe('postgres replay (integration)', () => {
 	replayGenerationCases(() => ({ replay, platform }));
 	replayReconnectIntegrationCases(() => ({
 		replay,
+		postgres: client,
 		peer: createReplay(client, { table: TABLE, size: 5, cleanupInterval: 0 }),
 		createWithBreaker: (breaker) => createReplay(client, { table: TABLE, size: 5, cleanupInterval: 0, breaker, localFanoutOnStorageFailure: true })
 	}));

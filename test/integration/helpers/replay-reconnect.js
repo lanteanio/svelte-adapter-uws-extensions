@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
@@ -26,10 +27,60 @@ const REPLAY = '__replay:';
  * - `createWithBreaker` (optional): factory `(breaker) => store` for testing
  *   subscriptions while the replay store circuit breaker is open
  *
- * @param {() => { replay: any, peer: any, redis?: any, createWithBreaker?: (breaker: any) => any }} fixture
+ * @param {() => { replay: any, peer: any, redis?: any, postgres?: any, createWithBreaker?: (breaker: any) => any }} fixture
  */
 export function replayReconnectIntegrationCases(fixture) {
 	const busNames = shardedPubsub ? ['pub/sub', 'sharded'] : ['pub/sub'];
+
+	it.runIf(nativeTestServer).each(['unsubscribe', 'close'])('withholds history after %s during a backend read', async action => {
+		const { replay, peer, redis, postgres } = fixture();
+		const topic = 'int-read';
+		const opened = Promise.withResolvers();
+		const server = await createTestServer({ handler: {
+			open(ws, { platform }) {
+				platform.subscribe(ws, topic);
+				opened.resolve(ws);
+			}
+		} });
+		let socket, read, send;
+		try {
+			await expect(replay.publish(server.platform, topic, 'change', 1)).resolves.toMatchObject({ outcome: 'committed' });
+			socket = new WebSocket(server.wsUrl);
+			const frames = [];
+			socket.on('message', (raw, binary) => {
+				if (!binary) frames.push(JSON.parse(raw.toString()));
+			});
+			await once(socket, 'open');
+			const ws = await opened.promise;
+			// End membership after the driver accepts the read, before its reply.
+			const driver = redis?.redis ?? postgres;
+			const method = redis ? 'sendCommand' : 'query';
+			const dispatch = driver[method].bind(driver);
+			read = vi.spyOn(driver, method).mockImplementationOnce((...args) => {
+				const reply = dispatch(...args);
+				if (action === 'close') ws.end();
+				else server.platform.unsubscribe(ws, topic);
+				return reply;
+			});
+			send = vi.spyOn(server.platform, 'send');
+			await replay.replay(ws, topic, 0, server.platform, 'history');
+			expect(read).toHaveBeenCalled();
+			expect(send).toHaveBeenCalledExactlyOnceWith(ws, REPLAY + topic, 'denied', { code: 'FORBIDDEN', reqId: 'history' });
+			if (socket.readyState !== WebSocket.CLOSED) {
+				const closed = once(socket, 'close');
+				socket.close();
+				await closed;
+			}
+			expect(frames.filter(frame => frame.topic === REPLAY + topic).map(frame => frame.event))
+				.toEqual(action === 'close' ? [] : ['denied']);
+		} finally {
+			send?.mockRestore();
+			read?.mockRestore();
+			socket?.terminate();
+			await server.close();
+			peer.destroy?.();
+		}
+	});
 
 	describe.runIf(nativeTestServer).each(busNames)('real-client reconnect (%s bus)', { timeout: 30000 }, (busName) => {
 		const createBus = busName === 'sharded' ? createShardedBus : createPubSubBus;
