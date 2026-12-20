@@ -36,10 +36,12 @@ export async function shutdown() {
 
 ### How it works
 
-1. **Acquire.** `SET <fullKey> <instanceId> NX PX <leaseMs>` on construction. If the key was free, this worker holds the lease and `_isLeader` flips true.
-2. **Renew.** Every `renewMs` (default `leaseMs / 3`), Lua-atomic `if get == instanceId then pexpire end`. Returns 1 -> still ours, refreshed; returns 0 -> we lost it (force-takeover or TTL elapsed before renewal could land), `_isLeader` flips false.
+Each worker writes its own owner value into the lease. A generated `instanceId` is already unique. When you pass one, the value is `<instanceId>:<random token>`, so workers that share a host or service name still elect one leader, and a restarted worker with the same name waits for the old lease to end. `currentLeader()` cuts the token off again. During an upgrade, workers on an earlier version show the full value.
+
+1. **Acquire.** A generated id starts with `SET <fullKey> <owner> NX PX <leaseMs>`. For a supplied id or an unanswered attempt, a Lua script claims a free key or extends the exact owner value. This also handles a Redis client resending the first command after a lost reply.
+2. **Renew.** Every `renewMs` (default `leaseMs / 3`), a Lua script extends the TTL only if the stored owner matches. A mismatch ends leadership.
 3. **Re-acquire.** For up to `leaseMs` after a failed or late renewal the worker first tries to extend its own key. If the key vanished it can claim it on the same tick. Once another worker holds the key or the window ends, normal acquisition resumes.
-4. **Release.** `stop()` runs Lua-atomic `if get == instanceId then del end`. Skipped if we already lost ownership; the compare guard means we never accidentally delete a sibling's lease.
+4. **Release.** When this elector might still hold the lease, `stop()` runs a Lua script that deletes the key only if the owner matches.
 
 The compare-on-mutate guard on both renew and release means a stale tick from a worker that already lost leadership cannot extend or release somebody else's lease. Same shape and the same shared Lua scripts as `redis/lock`'s heartbeat - intentionally identical so the two primitives can't drift on lease semantics.
 

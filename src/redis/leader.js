@@ -7,7 +7,7 @@
  * health probes that should run from one place) where firing N times
  * across N workers would be wrong.
  *
- * Backing primitive: `SET <key> <instanceId> NX PX <leaseMs>` to acquire,
+ * Backing primitive: SET NX or an owner-aware script to acquire,
  * Lua-atomic compare-and-pexpire to renew, Lua-atomic compare-and-delete
  * to release. The compare-on-mutate guard means a stale renewal from a
  * worker that already lost leadership cannot extend somebody else's
@@ -45,6 +45,10 @@ import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/opti
 
 const DEFAULT_KEY = 'leader';
 const DEFAULT_LEASE_MS = 30_000;
+// Random bytes and a sequence, appended to a supplied instanceId in the lease
+// value. The sequence keeps electors apart under a repeated random source.
+const OWNER_TOKEN = /:[0-9a-f]{32}-[1-9][0-9]*$/;
+let ownerSequence = 0;
 
 /**
  * @typedef {Object} LeaderOptions
@@ -118,10 +122,15 @@ export function createLeader(client, options = {}) {
 	}
 	const instanceId = options.instanceId !== undefined
 		? options.instanceId
-		: randomBytes(8).toString('hex');
+		: Buffer.from(randomBytes(8)).toString('hex');
 	if (instanceId.length === 0) {
 		throw new Error('leader: instanceId must be a non-empty string');
 	}
+	// A diagnostic id can be shared by every worker on a host. Only this
+	// elector may reclaim an unanswered acquire, renew or release its key.
+	const owner = options.instanceId === undefined
+		? instanceId
+		: instanceId + ':' + Buffer.from(randomBytes(16)).toString('hex') + '-' + ++ownerSequence;
 	const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
 	if (!Number.isFinite(leaseMs) || leaseMs < 1) {
 		throw new Error('leader: leaseMs must be a positive number (ms)');
@@ -193,16 +202,18 @@ export function createLeader(client, options = {}) {
 	// while this lease is healthy, so it takes no admission and settles nobody
 	// else's probe.
 	async function extendOwnLease() {
-		return Number(await evalCached(redis, LEASE_RENEW_SCRIPT, 1, fullKey, instanceId, leaseMs)) === 1;
+		return Number(await evalCached(redis, LEASE_RENEW_SCRIPT, 1, fullKey, owner, leaseMs)) === 1;
 	}
 
 	async function acquireLease(reclaiming) {
+		// A client can replay the very first command after a lost reply.
+		// Compare the unique owner, never the diagnostic label.
 		const ownerAware = mayHoldLease || options.instanceId !== undefined;
 		const acquire = () => {
 			mayHoldLease = true;
 			return ownerAware
-				? evalCached(redis, LEASE_ACQUIRE_SCRIPT, 1, fullKey, instanceId, leaseMs)
-				: redis.set(fullKey, instanceId, 'NX', 'PX', leaseMs);
+				? evalCached(redis, LEASE_ACQUIRE_SCRIPT, 1, fullKey, owner, leaseMs)
+				: redis.set(fullKey, owner, 'NX', 'PX', leaseMs);
 		};
 		const reply = reclaiming ? await acquire() : await sendRegardless(breaker, acquire);
 		return ownerAware ? Number(reply) === 1 : reply === 'OK';
@@ -294,7 +305,7 @@ export function createLeader(client, options = {}) {
 	async function currentLeader() {
 		try {
 			const v = await sendRegardless(breaker, () => redis.get(fullKey));
-			return v;
+			return v && v.replace(OWNER_TOKEN, '');
 		} catch (err) {
 			if (onError) {
 				try { onError(withoutCommandData(err)); } catch { /* swallow */ }
@@ -323,7 +334,7 @@ export function createLeader(client, options = {}) {
 				try {
 					// A final compare-and-delete must still free an owned lease
 					// during an outage. It reports no shared breaker verdict.
-					await evalCached(redis, LEASE_RELEASE_SCRIPT, 1, fullKey, instanceId);
+					await evalCached(redis, LEASE_RELEASE_SCRIPT, 1, fullKey, owner);
 				} catch (err) {
 					// Best-effort: a release failure leaves the key in place
 					// until its TTL elapses. The compare-and-delete shape means

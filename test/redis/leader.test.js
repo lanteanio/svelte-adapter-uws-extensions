@@ -144,8 +144,7 @@ describe('redis leader', () => {
 				await sleep(20);
 			}
 
-			const owner = await client.redis.get('app:leader');
-			expect(['a', 'b']).toContain(owner);
+			expect(await a.currentLeader()).toBe(a.isLeader() ? 'a' : 'b');
 		});
 
 		it('the loser becomes leader after the winner stops', async () => {
@@ -288,6 +287,15 @@ describe('redis leader', () => {
 	});
 
 	describe('currentLeader()', () => {
+		it.each(['rack:1:abcdef0123456789', 'rack:0123456789abcdef0123456789abcdef'])(
+			'keeps the original id %s when a replacement starts before the old lease expires', async instanceId => {
+			await client.redis.set('app:leader', instanceId, 'PX', 30000);
+			const next = track(createLeader(client, { instanceId, leaseMs: 600, renewMs: 60 }));
+			expect(await next.currentLeader()).toBe(instanceId);
+			await next.stop();
+			expect(await client.redis.get('app:leader')).toBe(instanceId);
+		});
+
 		it('returns the owner instanceId when held', async () => {
 			const l = track(createLeader(client, { instanceId: 'owner-1', leaseMs: 600, renewMs: 60 }));
 			await waitFor(() => l.isLeader());
