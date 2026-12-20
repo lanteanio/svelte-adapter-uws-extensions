@@ -81,7 +81,7 @@ distributed.topic('todos').created(todo, { seq: false });
 
 ### Wire-batched publish (`publishBatched`)
 
-When a single request publishes many events at once - bulk imports, room state resets, audit fanouts - use `publishBatched` instead of a `publish` loop. It ships **one** Redis envelope for the whole batch, and receivers fan out via `platform.deliverReceivedBatch`, or `platform.publishBatched` on an adapter without it, so each subscriber sees **one** WebSocket frame per call.
+When a single request publishes many events at once - bulk imports, room state resets, audit fanouts - use `publishBatched` instead of a `publish` loop. It ships **one** Redis envelope for the whole batch. A receiver delivers multiple events together through `platform.deliverReceivedBatch`, falling back to `platform.publishBatched`. An adapter with neither method delivers each event separately.
 
 <!-- doc-code: ambient names="a,b,c,distributed" -->
 ```js

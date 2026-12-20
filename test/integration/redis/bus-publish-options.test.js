@@ -1,18 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import { shardedPubsub } from '../helpers/capabilities.js';
 import { it, expect } from 'vitest';
-import { PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { definePlatformContract, PLATFORM_CONTRACT, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
-import { mockPlatform } from '../../helpers/mock-platform.js';
+import { mockPlatform, mockPlatformContractWithout } from '../../helpers/mock-platform.js';
 
-const FALLBACK_CONTRACT = {
-	...PLATFORM_CONTRACT,
-	adapter: 'custom-fallback-adapter',
-	members: Object.fromEntries(
-		Object.entries(PLATFORM_CONTRACT.members).filter(([name]) => name !== 'publishBatched')
-	)
+const receivers = {
+	default: undefined,
+	deliverReceivedBatch: definePlatformContract({
+		schemaVersion: 1,
+		adapter: 'extensions-test-alternate',
+		members: { ...TEST_PLATFORM_CONTRACT.members, deliverReceivedBatch: { kind: 'function', context: 'worker' } }
+	}),
+	publishBatched: mockPlatformContractWithout('deliverReceivedBatch'),
+	deliverReceived: mockPlatformContractWithout('deliverReceivedBatch', 'publishBatched')
 };
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -24,18 +27,30 @@ async function until(check) {
 	}
 }
 
-const cases = ['pubsub', 'sharded'].filter(kind => kind !== 'sharded' || shardedPubsub).flatMap(kind => [false, true].flatMap(traced => [false, true].map(fallback => [kind, traced, fallback])));
-it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=%s)', async (kind, traced, fallback) => {
+const cases = ['pubsub', 'sharded'].filter(kind => kind !== 'sharded' || shardedPubsub)
+	.flatMap(kind => [false, true].flatMap(traced => Object.keys(receivers).map(method => [kind, traced, method])));
+it.each(cases)('%s relays compression and coalesced values (traced=%s, receiver=%s)', async (kind, traced, receiver) => {
 	const client = createBackendClient({ keyPrefix: 'inttest-bus-options:' + randomUUID() + ':' });
 	const topics = ['chat', 'other'];
 	const create = (extra = {}) => (kind === 'pubsub'
 		? createPubSubBus(client, { channel: client.key('bus:'), ...extra })
 		: createShardedBus(client, { channelPrefix: client.key('sharded:'), ...extra }));
-	const a = create(), b = create(fallback ? { platformContract: FALLBACK_CONTRACT } : {});
+	const a = create(), b = receiver === 'default' ? create() : create({ platformContract: receivers[receiver] });
+	const method = receiver === 'default'
+		? (PLATFORM_CONTRACT.members.deliverReceivedBatch ? 'deliverReceivedBatch' : 'publishBatched')
+		: receiver;
 	const local = mockPlatform(), remote = mockPlatform();
+	if (traced) local.traceContext = { traceparent: '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01' };
 	local.trace.enabled = traced;
 	remote.trace.enabled = traced;
-	if (fallback) remote.publishBatched = undefined;
+	if (receiver === 'publishBatched' || receiver === 'deliverReceived') delete remote.deliverReceivedBatch;
+	if (method === 'deliverReceived') delete remote.publishBatched;
+	const calls = [];
+	const receive = remote[method];
+	remote[method] = function (...args) {
+		calls.push(args[0]);
+		return receive.apply(this, args);
+	};
 	try {
 		// Activation readies the subscriber. This test also needs a ready command connection.
 		await client.redis.ping();
@@ -57,18 +72,32 @@ it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=
 			{ topic: 'other', event: 'msg', data: 5, coalesceKey: 'cross-topic' },
 			{ topic: 'chat', event: 'msg', data: 6, coalesceKey: 'cross-topic' }
 		]);
+		wrapped.publishBatched([
+			{ topic: 'chat', event: 'msg', data: 7 },
+			{ topic: 'chat', event: 'msg', data: 8 }
+		], { compress: true });
 		// In sharded mode the two topics may arrive through different masters.
 		// Observe a final publication on each before checking the coalesced result.
 		for (const topic of topics) wrapped.publish(topic, 'options-complete', null);
 		await until(() => topics.every(topic => remote.published.some(frame =>
 			frame.topic === topic && frame.event === 'options-complete')));
 		const data = remote.published.filter(frame => frame.event === 'msg');
-		expect(remote.published).toHaveLength(6 + topics.length);
-		expect(data.map(frame => [frame.topic, frame.data])).toEqual([101, 102, 103, 1, 2, 6].map(value => ['chat', value]));
-		expect(data.map(frame => frame.options.epoch)).toEqual([0, 4294967295, undefined, undefined, 31, undefined]);
+		expect(remote.traceOperations.some(op => op.options.kind === 'consumer')).toBe(traced);
+		expect(remote.published).toHaveLength(8 + topics.length);
+		expect(data.map(frame => [frame.topic, frame.data])).toEqual([101, 102, 103, 1, 2, 6, 7, 8].map(value => ['chat', value]));
+		expect(data.map(frame => frame.options.seq)).toEqual([10, 11, undefined, undefined, 12, undefined, undefined, undefined]);
+		expect(data.map(frame => frame.options.epoch)).toEqual([0, 4294967295, undefined, undefined, 31, undefined, undefined, undefined]);
 		expect(data.slice(0, 3).map(frame => frame.options.compress)).toEqual([false, true, false]);
-		if (fallback) expect(data.slice(3).map(frame => frame.options.compress)).toEqual([false, false, false]);
-		else expect(remote.publishedBatches[0].options).toBeUndefined();
+		expect(data.slice(6).map(frame => frame.options.compress)).toEqual([true, true]);
+		if (method === 'deliverReceived') {
+			expect(calls).toHaveLength(remote.published.length);
+			expect(remote.publishedBatches).toHaveLength(0);
+			expect(data.slice(3, 6).map(frame => frame.options.compress)).toEqual([false, false, false]);
+		} else {
+			expect(calls.map(group => group.map(frame => frame.data))).toEqual([[1, 2, 6], [7, 8]]);
+			expect(remote.publishedBatches.map(group => group.options)).toEqual([undefined, { compress: true }]);
+			expect(data.slice(3, 6).map(frame => frame.options.compress)).toEqual([undefined, undefined, undefined]);
+		}
 	} finally {
 		await a.deactivate();
 		await b.deactivate();
