@@ -1637,29 +1637,25 @@ describe('redis connection registry', () => {
 			}
 		});
 
-		it('setEntry uses MULTI/EXEC so HSET + (optional HDEL) + EXPIRE land atomically', async () => {
-			// Spy on redis.multi() to verify setEntry uses the transactional
-			// path. Three serial awaited round-trips would leave a
-			// half-applied state observable to other readers
-			// if the process died between HSET and EXPIRE (key present
-			// without a TTL).
-			let multiCalls = 0;
-			let hsetQueued = 0;
-			let expireQueued = 0;
+		it('sets the registration and its expiry in the same MULTI/EXEC', async () => {
+			// A crash between separate writes would leave a row without a TTL.
+			const transactions = [];
 			const origMulti = client.redis.multi.bind(client.redis);
 			client.redis.multi = () => {
-				multiCalls++;
 				const tx = origMulti();
+				const commands = [];
+				transactions.push(commands);
 				return new Proxy(tx, {
 					get(target, prop) {
-						if (prop === 'hset') return (...args) => { hsetQueued++; return target.hset(...args); };
-						if (prop === 'expire') return (...args) => { expireQueued++; return target.expire(...args); };
+						if (prop === 'eval') return (...args) => { commands.push(['write', args[2]]); return target.eval(...args); };
+						if (prop === 'expire') return (...args) => { commands.push(['expire', args[0], args[1]]); return target.expire(...args); };
 						return target[prop];
 					}
 				});
 			};
 
 			const local = createConnectionRegistry(client, {
+				ttlSeconds: 120,
 				identify: (ws) => ws.getUserData()?.userId,
 				attributes: (ws) => ({ tenantId: ws.getUserData()?.tenantId })
 			});
@@ -1667,9 +1663,9 @@ describe('redis connection registry', () => {
 				const ws = wsWithSession({ userId: 'multi-user', tenantId: 't1' }, 's-1');
 				await local.hooks.open(ws, { platform });
 
-				expect(multiCalls).toBeGreaterThanOrEqual(1);
-				expect(hsetQueued).toBeGreaterThanOrEqual(1);
-				expect(expireQueued).toBeGreaterThanOrEqual(1);
+				const key = client.key('conns:multi-user');
+				expect(transactions).toEqual([[['write', key], ['expire', key, 120]]]);
+				expect(await client.redis.hgetall(key)).toMatchObject({ instanceId: local.instanceId, sessionId: 's-1' });
 			} finally {
 				client.redis.multi = origMulti;
 				await local.destroy();

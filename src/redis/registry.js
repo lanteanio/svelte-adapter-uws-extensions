@@ -118,14 +118,20 @@ return existed
 // A fresh open inherits the last erasure stamp in the same transaction
 // as its registration. Keep it through changes of owner so an older socket
 // that missed the erasure cannot recover when the new owner closes.
-const OPEN_GENERATION = `
+const OPEN_REGISTRATION = `
 local key = KEYS[1]
-if ARGV[1] == '' then redis.call('hdel', key, 'attrs') end
 local erased = redis.call('hget', key, '__erased__')
-if not erased then return redis.call('hget', key, '__after__') or '' end
-redis.call('hset', key, '__after__', erased)
-redis.call('hdel', key, '__erased__')
-return erased
+if erased then
+  redis.call('hset', key, '__after__', erased)
+  redis.call('hdel', key, '__erased__')
+end
+if ARGV[4] == '' then
+  redis.call('hdel', key, 'attrs')
+  redis.call('hset', key, 'instanceId', ARGV[1], 'sessionId', ARGV[2], 'ts', ARGV[3])
+else
+  redis.call('hset', key, 'instanceId', ARGV[1], 'sessionId', ARGV[2], 'ts', ARGV[3], 'attrs', ARGV[4])
+end
+return erased or redis.call('hget', key, '__after__') or ''
 `;
 
 // Restore only an absent registration. A surviving older socket must never
@@ -833,12 +839,7 @@ export function createConnectionRegistry(client, options) {
 		try {
 			const tx = redis.multi();
 			// A script cache miss cannot be replayed inside MULTI.
-			tx.eval(OPEN_GENERATION, 1, key, rawAttrs ? '1' : '');
-			if (rawAttrs) {
-				tx.hset(key, 'instanceId', instanceId, 'sessionId', sessionId, 'ts', now, 'attrs', rawAttrs);
-			} else {
-				tx.hset(key, 'instanceId', instanceId, 'sessionId', sessionId, 'ts', now);
-			}
+			tx.eval(OPEN_REGISTRATION, 1, key, instanceId, sessionId, now, rawAttrs);
 			tx.expire(key, ttl);
 			// The announcement travels with the row to its owner before any close.
 			if (openEnvelope) tx.publish(eventsChannel, openEnvelope);
