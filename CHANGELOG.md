@@ -66,6 +66,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The cluster delivery check reports the native Valkey version even when Redis compatibility information comes first.
 - TypeScript now finds the installed adapter when only ws or Bunserve is present. With several installed, use the same [adapter selection](docs/setup.md#multiple-adapters) for TypeScript and the server.
 - The [task usage example](docs/extensions/tasks.md#usage) keys a payment by its order. The previous key read an `idempotency-key` header that a form post never sends, so with an idempotency store every later payment of a user returned the first one's result without charging. Check your code if you copied it.
 - The `upgrade` hook examples for [upgrade admission](docs/extensions/upgrade-admission.md) and the [cluster clock](docs/extensions/clock.md#admission-trip) keep the `platform` that `init` receives. They read it from the hook argument, which does not carry it, so every upgrade answered 500. Check your code if you copied them.

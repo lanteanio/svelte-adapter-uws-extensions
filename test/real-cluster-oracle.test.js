@@ -68,12 +68,56 @@ function stub(nodeModules, name) {
 }
 
 function scenarioIn(consumer) {
+	// A temporary directory inside the checkout needs its own package scope.
+	writeFileSync(join(consumer, 'package.json'), '{"private":true,"type":"module"}');
 	copyFileSync(SCENARIO, join(consumer, 'real-cluster-oracle.mjs'));
 	const r = run(join(consumer, 'real-cluster-oracle.mjs'), [], { ORACLE_CLUSTER_NODES: '[{"host":"127.0.0.1","port":7000}]' }, consumer);
 	return { ...r, report: JSON.parse(r.stdout.trim()) };
 }
 
 describe('real-cluster oracle scenario', () => {
+	it.skipIf(!hasHooks)('reports the native version of each master regardless of INFO field order', () => {
+		const consumer = workDir();
+		const modules = join(consumer, 'node_modules');
+		for (const name of Object.keys(STUBS)) stub(modules, name);
+		const replies = [
+			'# Server\r\nredis_version:7.2.4\r\nserver_name:valkey\r\nvalkey_version:9.1.4\r\n',
+			'valkey_version:9.0.2\nredis_version:7.2.4\n',
+			'redis_version:7.4.8\r\n',
+			'server_name:valkey\nredis_version:7.2.4\n',
+			'# Server\r\n'
+		];
+		// Exercise the confined scenario through topology, stopping at the first fan-out.
+		const install = (file, source) => writeFileSync(join(modules, file), source);
+		install('ioredis/index.js', `export default { Cluster: class {
+			on() {} connect() {} disconnect() {}
+			cluster() { return 'cluster_state:ok\\r\\ncluster_slots_ok:16384'; }
+			nodes(role) { return role === 'master' ? ${JSON.stringify(replies)}.map(text => ({ info: () => text })) : []; }
+		} };`);
+		install('svelte-adapter-uws/testing.js', 'export function createTestServer() { return { platform: { subscribers: () => 1 }, close() {} }; }');
+		install('svelte-adapter-uws-extensions/pubsub.js', 'export function createPubSubBus() { return { activate() {}, deactivate() {} }; }');
+		install('ws/index.js', `export class WebSocket {
+			static OPEN = 1; readyState = 1;
+			terminate() {}
+			on(event, fn) { if (event === 'message') this.receive = fn; }
+			send(raw) {
+				const message = JSON.parse(raw);
+				if (message.type === 'subscribe') this.receive(JSON.stringify({ type: 'subscribed', ref: message.ref }), false);
+				if (message.type === 'oracle-single') throw new Error('stopped after topology');
+			}
+		}`);
+		const { report, code } = scenarioIn(consumer);
+		expect(code).toBe(1);
+		expect(report.cases[1], report.cases[0].error?.message).toMatchObject({ name: 'cluster-topology', status: 'passed' });
+		expect(report.backend.servers).toEqual([
+			{ engine: 'valkey', version: '9.1.4' },
+			{ engine: 'valkey', version: '9.0.2' },
+			{ engine: 'redis', version: '7.4.8' },
+			{ engine: 'valkey', version: null },
+			{ engine: 'redis', version: null }
+		]);
+	});
+
 	it.each(['null', '[]', '[{"host":"127.0.0.1","port":0}]', '[{"port":7000}]'])(
 		'refuses seed configuration %s as a failed setup, never as a pass',
 		(nodes) => {

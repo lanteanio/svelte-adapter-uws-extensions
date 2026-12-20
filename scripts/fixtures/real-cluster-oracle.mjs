@@ -313,10 +313,12 @@ try {
 		assert.match(info, /cluster_slots_ok:16384/, 'every slot must be served');
 		const servers = await Promise.all(masters.map(async (node) => {
 			const text = await node.info('server');
-			return {
-				engine: /valkey_version:/.test(text) ? 'valkey' : 'redis',
-				version: /(?:valkey_version|redis_version):([^\r\n]+)/.exec(text)?.[1] || null
-			};
+			// Valkey also advertises a Redis compatibility version, often first.
+			const valkey = /^valkey_version:(.*)$/m.exec(text);
+			if (valkey || /^server_name:valkey$/m.test(text)) {
+				return { engine: 'valkey', version: valkey?.[1] || null };
+			}
+			return { engine: 'redis', version: /^redis_version:(.+)$/m.exec(text)?.[1] || null };
 		}));
 		report.backend = { kind: 'real-cluster', masters: masters.length, replicas: sourceClient.redis.nodes('slave').length, slots: 16384, servers };
 	});

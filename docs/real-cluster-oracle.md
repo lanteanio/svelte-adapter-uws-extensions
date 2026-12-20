@@ -79,6 +79,11 @@ to compare a published combination. The scenario runs from this checkout.
 The result lists its source revision and the packages installed in the
 consumer separately.
 
+`scenario.backend.servers` records each master's native version from
+`INFO server`. For Valkey the version is `valkey_version`, even when the
+Redis compatibility version appears first. A missing native version is
+reported as `null`. Older reports may show the compatibility version.
+
 ## Scenario
 
 The source server's message hook is realtime's `createMessage`, with
