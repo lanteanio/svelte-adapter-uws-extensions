@@ -241,7 +241,7 @@ export function createIdempotencyStore(client, options = {}) {
 				        WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending'`,
 				values: [idempotencyKey, payload, resultTtl, ownerToken]
 			};
-			const res = await withBreaker(b, () => owner.lease?.publish ? owner.lease.publish(statement) : client.query(statement));
+			const res = await withBreaker(b, () => owner.lease?.commitResult ? owner.lease.commitResult(statement) : client.query(statement));
 			if (!res || res.rowCount === 0) {
 				throw new IdempotencyLeaseLostError(idempotencyKey);
 			}

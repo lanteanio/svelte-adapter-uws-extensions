@@ -1385,7 +1385,7 @@ export function createTaskRunner(client, options = {}) {
 					const legacy = versions.map(v => digest([name, idempotencyKey, v, stamp.tenantId, stamp.userId]));
 					const receipt = { scope, legacy, taskId: randomUuid(), lease };
 					try {
-						if (lease?.table) lease.publish = statement => sql.publishRun(statement, receipt);
+						if (lease?.table) lease.commitResult = statement => sql.publishRun(statement, receipt);
 						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, receipt);
 					} catch (err) {
 						// A lost commit reply is not a confirmed failure. Only
