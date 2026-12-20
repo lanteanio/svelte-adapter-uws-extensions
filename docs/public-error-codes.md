@@ -21,7 +21,7 @@ Values in angle brackets vary at runtime. A remote handler can supply any messag
 | `REPLAY_SERIALIZATION_FAILED` | `ReplaySerializationError: replay payload could not be serialized during` | Redis and PostgreSQL replay | The supplied data could not be serialized. Correct the input before retrying. |
 | `LOCK_ACQUIRE_TIMEOUT` | `LockAcquireTimeoutError: lock: failed to acquire` | Redis locks | The lock was not acquired before the wait deadline. |
 | `LOCK_LOST` | `LockLostError: lock: lost ownership of` | Redis locks | The lease is no longer owned; stop work that requires ownership. |
-| `TASK_IN_FLIGHT` | `TaskInFlightError: task in flight for idempotency key` | PostgreSQL tasks | Another call holds the idempotency slot for this task. |
+| `TASK_IN_FLIGHT` | `TaskInFlightError: task in flight for idempotency key` | PostgreSQL tasks | Another call holds the idempotency slot, ownership was superseded, or a live or uncertain retry receipt blocks a cache miss. |
 | `UNKNOWN_TASK` | `UnknownTaskError: no handler registered for task` | PostgreSQL task execution | This runner has no registered handler for the task name. |
 | `TASK_NOT_FOUND` | `postgres tasks: task "<id>" not found` | PostgreSQL task `await()` | No row exists for the requested task ID. |
 | `TASK_AWAIT_TIMEOUT` | `postgres tasks: await timeout for task` | PostgreSQL task `await()` | The row exists but did not become terminal within the wait deadline. |
