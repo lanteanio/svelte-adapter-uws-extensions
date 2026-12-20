@@ -10,7 +10,28 @@ Listens on a Postgres channel for notifications and forwards them to `platform.p
 
 Uses a dedicated session outside the pool. Await initialization and shutdown; use a direct or session-pooled DSN. Startup confirms the session with a probe notification sent through the client's query route, and rejects with code `PG_NOTIFY_SESSION_UNSTABLE` behind transaction or statement pooling, or when the query route reaches a different database or a read-only standby. See [notification lifecycle and session budgets](../postgres-support.md#notification-sessions-and-shutdown).
 
-> **Authorization:** the bridge forwards every NOTIFY payload from Postgres straight to `platform.publish()`. The trigger that emits the NOTIFY is the trust boundary - if your trigger fires on every row mutation regardless of tenant, the published topic must encode the tenant so subscribers see only their own data, AND your subscribe gate must enforce that tenants only subscribe to their own topics. Treating a NOTIFY payload as "already authenticated because it came from the DB" is incorrect; the DB does not know who is subscribing. See [Authorize every extension call](../operations/authorization.md).
+> **Authorization** still belongs to the application. Put the tenant in the topic
+> and restrict subscriptions to that tenant. A database trigger cannot tell who
+> is subscribed. See [Authorize every extension call](../operations/authorization.md).
+
+### Stream projections
+
+When the active platform supplies the `svelte-realtime.project-notify.v1`
+hook, the bridge applies the stream's transform and redaction once after
+`parse`. In `all` mode this happens on each listener before local delivery.
+In `advisory` mode it happens on the leader before Redis sees the row.
+Effects, derived streams and aggregates receive the projected value too.
+Load the stream declaration on each listener, including potential leaders.
+A policy failure drops the notification and increments
+`notify_projection_dropped_total` when metrics are enabled.
+
+Upgrade both packages together for this protection. Extensions through
+`0.6.0-next.66`, svelte-realtime through `0.6.0-next.93`, and standalone
+platforms without the hook pass the parsed data through unchanged. Keep
+sensitive columns out of notifications until every listener uses the new
+pair. When switching, pass the original stream input from the trigger and
+`parse`. Remove duplicate projections such as field renames or hashing
+before enabling the same operation on the stream.
 
 ### Setup
 

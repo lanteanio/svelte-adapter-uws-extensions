@@ -12,6 +12,11 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createNotifyBridge } from '../../../src/postgres/notify.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+import { createMetrics } from '../../../src/prometheus/index.js';
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { WebSocket } from 'ws';
+import { once } from 'node:events';
 
 function wait(ms) {
 	return new Promise((r) => setTimeout(r, ms));
@@ -73,6 +78,52 @@ describe('postgres notify bridge (integration)', () => {
 		expect(platform.published).toEqual(topics.map(topic => ({ topic, event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnect' }, options: { seq: false, relay: false, jitterMs: 1000 } })));
 		await client.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({ topic: topics[0], event: 'restored' })]);
 		await waitFor(() => platform.published.some(item => item.event === 'restored'));
+	});
+
+	it.each(['all', 'advisory'])('projects once before native %s delivery and counts withheld rows', async multiListener => {
+		const channel = 'project_' + multiListener;
+		const metrics = createMetrics();
+		const server = await createTestServer({ handler: { subscribe: () => null } });
+		const socket = server.track(new WebSocket(server.wsUrl));
+		const frames = [], seen = [];
+		socket.on('message', raw => frames.push(JSON.parse(raw.toString())));
+		try {
+			await once(socket, 'open');
+			socket.send(JSON.stringify({ type: 'subscribe', topic: 'orders', ref: channel }));
+			await waitFor(() => frames.some(frame => frame.type === 'subscribed'));
+			bridge = createNotifyBridge(client, {
+				channel, metrics, multiListener, gapTopics: [], platformContract: TEST_PLATFORM_CONTRACT,
+				...(multiListener === 'advisory' && { lockId: 870442 })
+			});
+			await bridge.activate(server.platform);
+			// A stream can register after the listener started.
+			const project = Symbol.for('svelte-realtime.project-notify.v1');
+			const send = id => client.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({
+				topic: 'orders', event: 'changed', data: { id, email: 'test@example.com' }
+			})]);
+			server.platform[project] = { call: () => ({ data: 'invalid' }) };
+			await send(0);
+			await waitFor(() => metrics.serialize().includes(`notify_received_total{channel="${channel}"} 1`));
+			server.platform[project] = (topic, row) => {
+				seen.push([topic, row.id]);
+				if (row.id === 1) throw new Error('redaction failed');
+				if (row.id === 2) return null;
+				if (row.id === 3) return {};
+				if (row.id === 4) return { data: Promise.reject(new Error('async data')) };
+				return { data: { order: row.id, email: '***' } };
+			};
+			server.platform[project].call = () => ({ data: 'invalid' });
+			for (const id of [1, 2, 3, 4, 5]) await send(id);
+			const rows = () => frames.filter(frame => frame.event === 'changed').map(frame => frame.data);
+			await waitFor(() => rows().some(row => row.order === 5 || row.id === 5));
+			expect(rows()).toEqual([{ order: 5, email: '***' }]);
+			expect(seen).toEqual([1, 2, 3, 4, 5].map(id => ['orders', id]));
+			expect(metrics.serialize()).toContain(`notify_projection_dropped_total{channel="${channel}"} 5`);
+		} finally {
+			await bridge?.deactivate();
+			socket.terminate();
+			await server.close();
+		}
 	});
 
 	it('forwards a NOTIFY from a separate connection to platform.publish()', async () => {

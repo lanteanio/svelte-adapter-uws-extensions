@@ -18,6 +18,7 @@ import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { pgFailure } from './_breaker.js';
 import { createNotifyGaps } from './_notify-gaps.js';
 import { GAP_EVENT } from '../shared/source-gap.js';
+import { WRAPPED_PLATFORM } from '../shared/topic-generation.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, randomFloat, randomUuid, monotonicNow } from '../shared/runtime.js';
 import { ConnectionError } from '../shared/errors.js';
@@ -32,6 +33,29 @@ import {
 	traceEnabled
 } from '../shared/trace-context.js';
 import { defineOptions, option } from '../shared/options.js';
+
+// The stream owner returns { data } for an accepted row, including null
+// values. A missing hook keeps the standalone bridge's delivery contract.
+const PROJECT_NOTIFY = Symbol.for('svelte-realtime.project-notify.v1');
+
+function asynchronous(value) {
+	if (typeof value?.then !== 'function') return false;
+	// A deferred policy cannot preserve notification order.
+	Promise.resolve(value).catch(() => {});
+	return true;
+}
+
+function projectRow(platform, topic, data) {
+	let owner = platform;
+	let project = owner[PROJECT_NOTIFY];
+	if (project === undefined && (owner = platform[WRAPPED_PLATFORM])) project = owner[PROJECT_NOTIFY];
+	if (project === undefined) return { data };
+	if (typeof project !== 'function') return null;
+	const row = Reflect.apply(project, owner, [topic, data]);
+	if (!row || asynchronous(row) || !Object.hasOwn(row, 'data')) return null;
+	const value = row.data;
+	return asynchronous(value) ? null : { data: value };
+}
 
 /**
  * @typedef {Object} NotifyBridgeOptions
@@ -210,6 +234,7 @@ export function createNotifyBridge(client, options) {
 	const channelLabels = m && Object.freeze({ channel });
 	const mReceived = m?.counter('notify_received_total', 'Notifications received', ['channel']);
 	const mParseErrors = m?.counter('notify_parse_errors_total', 'Notification parse failures', ['channel']);
+	const mProjectionDrops = m?.counter('notify_projection_dropped_total', 'Notifications withheld by stream projection', ['channel']);
 	const mReconnects = m?.counter('notify_reconnects_total', 'Connection reconnect attempts');
 
 	let conn = null;
@@ -288,11 +313,25 @@ export function createNotifyBridge(client, options) {
 			const result = parse(msg.payload, msg.channel);
 			parsed = true;
 			if (result && activePlatform) {
-				if (result.event === GAP_EVENT || !validator.acceptEnvelope(result.topic, result.event)) {
+				const { topic, event } = result;
+				if (event === GAP_EVENT || !validator.acceptEnvelope(topic, event)) {
 					mParseErrors?.inc(channelLabels);
 					return;
 				}
-				gaps.observe(result.topic);
+				const platform = activePlatform;
+				let row;
+				try {
+					row = projectRow(platform, topic, result.data);
+				} catch {
+					// A transform error can include the original row.
+				}
+				if (!row) {
+					mProjectionDrops?.inc(channelLabels);
+					return;
+				}
+				const { data } = row;
+				if (activePlatform !== platform) return;
+				gaps.observe(topic);
 				// In advisory mode, only the leader receives notifications;
 				// it must publish *with* relay so the bus fans out to
 				// non-leader replicas. In 'all' mode every instance has
@@ -309,11 +348,11 @@ export function createNotifyBridge(client, options) {
 				if (activeTracing) {
 					const hasExplicitTrace = Object.prototype.hasOwnProperty.call(result, 'traceContext');
 					const incomingTrace = normalizeTraceContext(hasExplicitTrace ? result.traceContext : result);
-					const deliver = () => activePlatform[method](result.topic, result.event, result.data, publishOpts);
+					const deliver = () => platform[method](topic, event, data, publishOpts);
 					if (incomingTrace === null) withTraceContext(activePlatform, null, deliver);
 					else runTraceOperation(activePlatform, 'postgres.notify.receive', 'consumer', incomingTrace, POSTGRES_TRACE_ATTRIBUTES, deliver);
 				} else {
-					activePlatform[method](result.topic, result.event, result.data, publishOpts);
+					platform[method](topic, event, data, publishOpts);
 				}
 			} else if (!result && isDefaultParser) {
 				mParseErrors?.inc(channelLabels);

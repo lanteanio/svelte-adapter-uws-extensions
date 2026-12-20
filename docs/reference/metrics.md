@@ -263,6 +263,7 @@ The adapter provides `topPublishers` on the pressure snapshot and duration, mess
 |---|---|---|---|
 | `notify_received_total` | counter | `channel` | Notifications received |
 | `notify_parse_errors_total` | counter | `channel` | Parse failures |
+| `notify_projection_dropped_total` | counter | `channel` | Notifications withheld by stream projection or redaction |
 | `notify_reconnects_total` | counter | | Reconnect attempts |
 
 **Admission control**

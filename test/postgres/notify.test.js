@@ -202,6 +202,45 @@ describe('postgres notify bridge', () => {
 		if (bridge) await bridge.deactivate();
 	});
 
+	it.each([['ordinary', createPubSubBus], ['sharded', createShardedBus]])('projects before the %s advisory relay and never again on receipt', async (label, createBus) => {
+		const redis = mockRedisClient('notify-stream:');
+		const sender = createBus(redis), receiver = createBus(redis);
+		const remote = mockPlatform();
+		const project = Symbol.for('svelte-realtime.project-notify.v1');
+		const topic = '@t/a/items';
+		const calls = [];
+		platform[project] = (name, data) => {
+			calls.push([name, data.id]);
+			return data.id === 1 ? Promise.reject(new Error('async policy')) : { data: { item: data.id } };
+		};
+		remote[project] = () => { throw new Error('already projected'); };
+		platform.trace.enabled = true;
+		const replica = mockCluster().createReplica();
+		try {
+			await sender.activate(platform);
+			await receiver.activate(remote);
+			if (label === 'sharded') await receiver.follow(topic);
+			bridge = createNotifyBridge(replica, {
+				channel: 'changes', multiListener: 'advisory', lockId: 321, gapTopics: []
+			});
+			const wrapped = sender.wrap(platform);
+			await bridge.activate(wrapped);
+			wrapped[project] = () => null;
+			replica._simulate('changes', JSON.stringify({ topic, event: 'changed', data: { id: 0 } }));
+			delete wrapped[project];
+			for (const id of [1, 2]) replica._simulate('changes', JSON.stringify({
+				topic, event: 'changed', traceparent: TRACE_A, data: { id, private: 'omit' }
+			}));
+			await vi.waitFor(() => expect(remote.published).toHaveLength(1));
+			expect(remote.published[0]).toMatchObject({ topic, event: 'changed' });
+			expect(remote.published[0].data).toEqual({ item: 2 });
+			expect(calls).toEqual([[topic, 1], [topic, 2]]);
+		} finally {
+			await bridge?.deactivate();
+			await Promise.all([sender.deactivate(), receiver.deactivate()]);
+		}
+	});
+
 	describe('source gap recovery', () => {
 		for (const [label, createBus] of [['ordinary', createPubSubBus], ['sharded', createShardedBus]]) {
 			for (const traced of [false, true]) {
