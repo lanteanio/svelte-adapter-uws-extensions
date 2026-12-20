@@ -67,7 +67,7 @@ export const announcesErasure = frame => frame.event === 'leave' && frame.payloa
 export function clientRoster(frames) {
 	const roster = {};
 	for (const { event, data } of frames) {
-		if (event === 'heartbeat') Object.assign(roster, data);
+		if (event === 'heartbeat' && !Array.isArray(data)) Object.assign(roster, data);
 		if (event !== 'diff') continue;
 		Object.assign(roster, data.joins);
 		for (const key of Object.keys(data.leaves)) delete roster[key];

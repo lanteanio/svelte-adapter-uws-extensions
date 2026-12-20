@@ -181,6 +181,13 @@ membership cannot replace the new one or bring back a departed member.
 Each worker remembers up to one million member fingerprints and their
 latest stamps for one roster TTL. These stamps stay off the client connection.
 
+Frames without stamps remain valid for an active, first-known legacy
+membership. After a departure or replacement, unstamped data events are
+rejected. An unstamped heartbeat then refreshes only an existing client key,
+without replacing its data or adding a member that is absent. A wholly
+unstamped rejoin after a known departure waits for the retained fingerprint
+to expire or be evicted.
+
 **Lost rows.** Missing rows without a receipt are not a departure. After a
 Redis restart without persistence, an outage longer than `ttlSeconds` or
 another instance's `clear()`, connected members keep their place and their

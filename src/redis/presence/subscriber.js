@@ -755,12 +755,16 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 						// using this worker's codec, without adopting peer entries
 						// into the next outbound heartbeat or replacing a local tab.
 						const local = localData.get(topic);
-						const roster = Object.create(null);
+						const roster = Object.create(null), refresh = [];
 						for (const key of Object.keys(payload)) {
 							const joined = parsed.joined && Object.hasOwn(parsed.joined, key) ? parsed.joined[key] : undefined;
-							if (!local?.has(key) && acceptMembership(topic, key, joined)) roster[key] = mergeFields(newFieldMap(), payload[key]);
+							if (local?.has(key)) continue;
+							const accepted = acceptMembership(topic, key, joined, false, true);
+							if (accepted === 'refresh') refresh.push(key);
+							else if (accepted) roster[key] = mergeFields(newFieldMap(), payload[key]);
 						}
 						if (Object.keys(roster).length) emit('__presence:' + topic, 'heartbeat', roster, activePlatform, { relay: false });
+						if (refresh.length) emit('__presence:' + topic, 'heartbeat', refresh, activePlatform, { relay: false });
 						return;
 					}
 					if (ev === INTERNAL_EVENTS.LEAVE && payload.data === null) {

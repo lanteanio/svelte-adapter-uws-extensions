@@ -366,22 +366,48 @@ export function createPresence(client, options = {}) {
 	// that stamp even when neither the join nor its issuer was seen here.
 	// Keep only the newest stamp per member, including for observer-only rooms.
 	const recentMemberships = new Map();
-	function acceptMembership(topic, key, joined, leaving = false) {
-		const stamped = Number.isSafeInteger(joined);
-		if (!stamped && !erasureCounts.has(topic)) return true;
-		const id = fingerprint(topic, key);
-		const now = monotonicNow();
-		const erasure = erasures.get(id);
-		if (erasure && erasure.until > now && (!stamped || joined <= erasure.stamp)) return false;
-		if (!stamped) return true;
-		const prior = recentMemberships.get(id);
-		if (prior && prior.until > now) {
-			if (joined < prior.joined || (joined === prior.joined && prior.ended)) return false;
-			if (joined === prior.joined && !leaving) return true;
-		}
+	function storeMembership(id, record) {
 		recentMemberships.delete(id);
 		if (recentMemberships.size >= MAX_PRESENCE_RECENT_ERASURES) recentMemberships.delete(recentMemberships.keys().next().value);
-		recentMemberships.set(id, { joined, ended: leaving, until: now + presenceTtlMs });
+		recentMemberships.set(id, record);
+	}
+	/** @returns {boolean | 'refresh'} whether to apply an event, or refresh only its existing heartbeat key */
+	function acceptMembership(topic, key, joined, leaving = false, heartbeat = false) {
+		const stamped = Number.isSafeInteger(joined);
+		const id = fingerprint(topic, key);
+		const now = monotonicNow();
+		const erasure = erasureCounts.has(topic) ? erasures.get(id) : undefined;
+		const erased = erasure?.until > now;
+		let prior = recentMemberships.get(id);
+		if (prior && prior.until <= now) {
+			recentMemberships.delete(id);
+			prior = undefined;
+		}
+		if (erased && (!stamped || joined <= erasure.stamp)) {
+			// A known active post-erasure generation may still prove liveness
+			// without accepting an unstamped data write.
+			if (!heartbeat || stamped || !prior || prior.ended || prior.joined === null || prior.joined <= erasure.stamp) return false;
+		}
+		const until = now + presenceTtlMs;
+		if (!prior) {
+			storeMembership(id, { joined: stamped ? joined : null, ended: leaving, legacyClosed: leaving || erased, until });
+			return true;
+		}
+		if (!stamped) {
+			if (prior.ended) return false;
+			if (heartbeat) return prior.legacyClosed ? 'refresh' : true;
+			if (prior.legacyClosed) return false;
+			if (leaving) storeMembership(id, { joined: prior.joined, ended: true, legacyClosed: true, until });
+			return true;
+		}
+		// A stamped event after an unknown or older generation is authoritative,
+		// but closes full-data writes from the ambiguous legacy generation.
+		if (prior.joined === null || joined > prior.joined) {
+			storeMembership(id, { joined, ended: leaving, legacyClosed: true, until });
+			return true;
+		}
+		if (joined < prior.joined || prior.ended) return false;
+		if (leaving) storeMembership(id, { joined, ended: true, legacyClosed: true, until });
 		return true;
 	}
 
