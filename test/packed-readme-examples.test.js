@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import MarkdownIt from 'markdown-it';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { analyzeModule, checkExamples, inventoryMarkdown } from '../scripts/check-doc-code.js';
 import { npmCli } from './helpers/npm-cli.js';
@@ -58,15 +59,21 @@ describe('packed README examples', () => {
 	it('routes adapter migrations to HTTP first and optional shared services in the package', () => {
 		const installed = join(consumer, 'node_modules', packageName);
 		const page = path => readFileSync(join(installed, path), 'utf8');
+		const markdown = new MarkdownIt({ html: true });
+		const links = text => markdown.parse(text, {}).flatMap(token => token.children ?? [])
+			.filter(token => token.type === 'link_open').map(token => token.attrGet('href'));
 		for (const intro of ['README.md', 'docs/README.md', 'docs/public-entries.md']) {
-			const link = /\]\(([^()]*setup\.md)#replace-adapter-node\)/.exec(page(intro));
-			expect(link, intro).not.toBeNull();
-			expect(new URL(link[1], 'https://package.invalid/' + intro).pathname).toBe('/docs/setup.md');
+			const prefix = intro === 'README.md' ? 'docs/' : '';
+			expect(links(page(intro)), intro).toContain(prefix + 'setup.md#replace-adapter-node');
 		}
 		const migration = page('docs/setup.md').split('## Replace adapter-node')[1]?.split('\n## ')[0];
-		expect(migration).toContain('https://svelte-realtime.dev/docs/ecosystem/adapter#http');
+		expect(migration).toContain('npm install svelte-adapter-uws@next');
+		expect(migration).toContain('sveltekit({ adapter: adapter() })');
+		const destinations = links(migration);
+		expect(destinations).toContain('https://svelte-realtime.dev/docs/ecosystem/adapter#http');
+		expect(destinations).not.toContain('https://svelte-realtime.dev/docs/ecosystem/adapter#replace-adapter-node');
 		for (const file of ['pubsub', 'notify']) {
-			expect(migration).toContain('](extensions/' + file + '.md)');
+			expect(destinations).toContain('extensions/' + file + '.md');
 			expect(page('docs/extensions/' + file + '.md')).toContain(file === 'pubsub' ? 'createPubSubBus' : 'createNotifyBridge');
 		}
 	});
