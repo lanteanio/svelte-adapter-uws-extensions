@@ -237,6 +237,11 @@ development, peer and optional packages for all platforms. The hosted dependency
 job retains that CycloneDX file for 30 days and can be called by a release workflow
 through `workflow_call`. CI workflow presence does not configure branch protection.
 
+For a transitive update, check the dependency ranges of the selected release
+before comparing lockfiles. Vite can require newer PostCSS and Rolldown
+versions, including Rolldown's platform bindings. Keep Vite transitive and
+check the resolved versions with `npm ls vite postcss rolldown semver`.
+
 ### Testing against the adapter's local head
 
 `npm run siblings` packs the committed heads of the svelte-adapter-uws and
