@@ -56,11 +56,13 @@ links to individual options and examples.
 - PostgreSQL `createForgetClusterStore` on `/postgres/forget-jobs` persists per-worker erasure requests and confirmations. The [worker setup guide](docs/extensions/erasure.md#confirm-erasure-on-every-worker) also covers Realtime's Redis store with the Redis or Valkey client. Both require a Realtime build with `startForgetCluster`.
 - Redis `createRateLimit` now offers [`consumeKey()` and `peekKey()`](docs/extensions/ratelimit.md#share-a-bucket-with-http) so HTTP handlers can share a bucket with WebSocket clients.
 
-### Fixed
+### Security
 
 - PostgreSQL task dispatch and recovery report tracing-provider failures as sweep errors and retry on the next tick instead of escaping the timer.
 - Updated the development toolchain to Vite 8.3.7 and semver 7.8.6. Runtime dependencies are unchanged.
 - The PostgreSQL notification bridge honors stream projection and redaction when the platform provides the hook. Subscribers, effects, derived streams and aggregates receive projected rows. See [the upgrade instructions](docs/extensions/notify.md#stream-projections) before switching a trigger that already transforms data.
+
+### Fixed
 
 - Redis and PostgreSQL idempotency stores hand the committed result to concurrent `acquire(key, 0)` calls on the same store instance instead of reporting them pending, so `live.idempotent` with `ttlSeconds: 0` no longer runs the handler twice for duplicates that reach the same worker. Such a call now waits for the running owner, at most `acquireTtl`, where it used to return `pending` at once; if the owner's own acquire fails, one waiter retries for the rest, and a waiter rejects with the error of the second failed acquire it waits through. Nothing is cached for later calls, and callers on other instances or workers still see `pending` and can run again after the owner releases the slot.
 - PostgreSQL idempotency records a non-string `meta.tenant` as its string form, as Redis does, so `purgeUser(tenant, user)` erases those rows and `purgeUser(null, user)` no longer does. Rows written before this change with a non-string tenant are stored without a tenant: until they expire, `purgeUser(null, user)` erases them and an erasure for the tenant does not.
