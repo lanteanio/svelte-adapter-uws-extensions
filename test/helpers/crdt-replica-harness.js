@@ -1,9 +1,8 @@
 // One server instance's document layer over the CRDT cluster coordinator:
-// the adapter's real document authority, wired to the coordinator exactly as
-// svelte-realtime wires `platform.crdt` (inbound handlers that apply and
-// answer only for held topics, a relay per client update, a sync request per
-// cold join, and a persist hook gated by acquirePersist). Instances share one
-// `backend` object standing in for the app's persistence store.
+// the adapter's real document authority, wired to the coordinator with
+// inbound handlers that apply and answer only for held topics, a relay per
+// client update, a sync request per cold join, and a persist hook gated by
+// acquirePersistDetailed. The instances share the same persistence store.
 
 import * as Y from 'yjs'; // vocabulary-allow: a declared devDependency, imported by its package name
 import { createCrdtAuthority } from 'svelte-adapter-uws/plugins/crdt/replica';
@@ -43,14 +42,20 @@ export function createDocInstance(client, backend, options = {}, schedule = {}) 
 		return sub;
 	};
 	const crdt = createCrdtCluster(recording, options);
+	const leases = [];
 	const authority = createCrdtAuthority({
 		persist: {
 			load: () => (backend.blob ? Uint8Array.from(backend.blob) : null),
 			store: async (topic, bytes) => {
-				const mayWrite = await crdt.acquirePersist(topic);
-				if (!mayWrite) return false;
-				backend.blob = Uint8Array.from(bytes);
-				backend.writes.push({ by: crdt.instanceId, items: itemsOf(bytes) });
+				const lease = await crdt.acquirePersistDetailed(topic);
+				leases.push(lease);
+				if (!lease.acquired) throw new Error('Waiting for the document lease');
+				// The prior holder may have unloaded before this replica
+				// received its last edit. Preserve that durable copy too.
+				backend.blob = lease.fresh && backend.blob
+					? Y.mergeUpdates([backend.blob, bytes])
+					: Uint8Array.from(bytes);
+				backend.writes.push({ by: crdt.instanceId, items: itemsOf(backend.blob) });
 			}
 		},
 		debounceWait: schedule.debounceWait ?? 20,
@@ -75,6 +80,7 @@ export function createDocInstance(client, backend, options = {}, schedule = {}) 
 	let clientId = 1;
 	return {
 		crdt,
+		leases,
 		authority,
 		subscribers,
 		/** Cold-join a topic: load the snapshot and ask the peers for anything newer. */

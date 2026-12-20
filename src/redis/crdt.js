@@ -2109,8 +2109,9 @@ export function createCrdtCluster(client, options = {}) {
 		/**
 		 * Acquire or renew the topic's snapshot lease. Returns
 		 * true when this instance holds the per-topic persist lease and may
-		 * write; false when another instance holds it (skip - that instance
-		 * persists). Uses the same convergence and error barrier as
+		 * write. On false, reject the replica's store hook and retry unless
+		 * the edits are already durable. A peer can hold the lease after
+		 * unloading the document. Uses the same convergence and error barrier as
 		 * `acquirePersistDetailed` and leaves its fresh flag pending.
 		 * @param {string} topic
 		 * @returns {Promise<boolean>}

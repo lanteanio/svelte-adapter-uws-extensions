@@ -144,6 +144,17 @@ replacing it.
 Returning that result clears the flag. If the write can still fail or be
 cancelled, track the pending merge until a store succeeds.
 
+When `acquirePersist()` returns `false` or `acquirePersistDetailed()` reports
+`acquired: false`, reject the replica's store hook so the replica retains
+its edits and retries. The lease holder may have already unloaded the
+document or missed an update while disconnected. Returning `false` from
+the **store hook** lets the adapter unload the last copy. Use that result
+only when you know the edits are durable elsewhere.
+
+Keep a waiting replica available for merges and returning visitors. If the
+document is erased, drop the replica and cancel its retries on every worker
+so a delayed write cannot recreate it.
+
 ### Redis outages
 
 Even after all subscribers leave, the worker retains the replica and its

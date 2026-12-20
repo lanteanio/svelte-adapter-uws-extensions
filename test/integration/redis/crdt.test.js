@@ -225,6 +225,37 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			} finally { receiver.off('message', onMessage); }
 		}
 
+		it.each(['cold join', 'missed relay'])('keeps the last edit after the previous writer unloads with its lease still held (%s)', async mode => {
+			const backend = createBackend();
+			const a = doc(backend);
+			const b = doc(backend);
+			const channel = client.key('crdt:events');
+			if (mode === 'missed relay') {
+				await joinReplicas(a, b);
+				await b.subscribers[0].unsubscribe(channel);
+			} else await a.join(topic);
+			a.edit(topic, 'first', 1);
+			a.authority.release(topic);
+			await waitFor(() => !a.authority.has(topic), 5000);
+			expect(itemsOf(backend.blob)).toEqual({ first: 1 });
+			if (mode === 'missed relay') {
+				await b.subscribers[0].subscribe(channel);
+				expect(b.items(topic)).toEqual({});
+			} else await b.join(topic);
+			b.edit(topic, 'last', 2);
+			b.authority.release(topic);
+			const result = await b.authority.persistNow(topic);
+			expect(b.leases[0]).toEqual({ acquired: false, fresh: false });
+			expect(result.failed).toEqual([topic]);
+			expect(result.declined).toEqual([]);
+			expect(b.authority.has(topic)).toBe(true);
+			expect(itemsOf(backend.blob)).toEqual({ first: 1 });
+			await waitFor(() => !b.authority.has(topic), 5000);
+			expect(b.leases.at(-1)).toEqual({ acquired: true, fresh: true });
+			expect(itemsOf(backend.blob)).toEqual({ first: 1, last: 2 });
+			expect(backend.writes.map(w => w.by)).toEqual([a.crdt.instanceId, b.crdt.instanceId]);
+		});
+
 		it('delivers an edit the open breaker refused once it closes, so the persister stores both edits', async () => {
 			const backend = createBackend();
 			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });

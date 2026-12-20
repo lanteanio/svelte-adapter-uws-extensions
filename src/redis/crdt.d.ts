@@ -66,7 +66,7 @@ export interface CrdtClusterHandlers {
 }
 
 export interface CrdtPersistLease {
-	/** Whether this instance holds the lease and may persist the topic. */
+	/** Whether this instance may persist the topic. On denial retain unsaved edits and retry. */
 	acquired: boolean;
 	/**
 	 * True when this instance newly acquired the lease and no earlier
@@ -168,8 +168,10 @@ export interface CrdtCluster {
 	sendSyncReply(declKey: string, topic: string, bytes: Uint8Array | number[], toInstance: string): void;
 	/**
 	 * Acquire or renew the topic's snapshot lease. Resolves
-	 * true when this instance holds the per-topic persist lease and may write;
-	 * false when another instance holds it (skip). A newly acquired lease, and
+	 * true when this instance holds the per-topic persist lease and may write.
+	 * On false, reject the replica's store hook to retain unsaved edits and
+	 * retry. Return false from that hook only if the edits are already durable
+	 * elsewhere. A newly acquired lease, and
 	 * one renewed while a resync of the topic runs, first waits for a sync
 	 * round with the peers (at most a third of `persistLeaseMs`). Rejects on a
 	 * Redis error, and with code `CRDT_RELAY_PENDING` while local edits to the
