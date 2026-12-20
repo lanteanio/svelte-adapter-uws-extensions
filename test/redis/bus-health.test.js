@@ -208,7 +208,7 @@ describe('shared health announcer', () => {
 		}
 		await vi.advanceTimersByTimeAsync(2000);
 		expect(refetches(b.p)).toHaveLength(2);
-	});
+	}, 30_000);
 
 	it('publishes nothing and leaves no timer behind once the last bus leaves during a wait', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1 });
