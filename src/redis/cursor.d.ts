@@ -274,7 +274,9 @@ export interface RedisCursorTracker {
 
 	/**
 	 * Remove a connection's cursor state from a specific topic, or all topics if omitted.
-	 * Call this from your `close` hook.
+	 * Call this from your `close` hook, and with a topic when a user leaves one
+	 * room and stays connected. The departure stands even if Redis refuses the
+	 * deletion; a later call or the close retries it.
 	 */
 	remove(ws: WebSocket<any>, platform: Platform, topic?: string): Promise<void>;
 

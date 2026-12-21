@@ -176,6 +176,7 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 		}
 		confirmLater();
 		for (const [key, entry] of topics.get(topic) || []) {
+			if (entry.removing) continue;
 			result.set(key, { key, user: entry.user, data: entry.data, renew: entry.renew });
 		}
 		return [...result.values()];

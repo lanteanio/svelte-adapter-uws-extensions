@@ -67,6 +67,14 @@ alone leaves the user's last cursor on the board for everybody else. Check
 the topic before calling `remove`: without one it clears every room of the
 connection.
 
+`remove` announces the departure and stops renewing the cursor even if Redis
+refuses the deletion. It still resolves, and the refusal is reported once per
+tracker as `redis.cursor.input-dropped` at stage `remove`. The row stays
+behind until it expires after `ttlSeconds`. Until then `list()` returns the
+cursor on every instance, and an instance that missed the departure can show
+it to a new viewer. Calling `remove` again deletes the row, and so does
+closing the connection. A new move in the room replaces it.
+
 ```js
 // src/hooks.ws.js
 import { cursors } from '#lib/server/cursors.js';

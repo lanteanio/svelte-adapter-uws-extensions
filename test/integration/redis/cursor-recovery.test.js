@@ -2,6 +2,7 @@ import { snapshotRows } from '../../helpers/cursor-erasure.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createCursor } from '../../../src/redis/cursor.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 
@@ -9,7 +10,11 @@ const clients = [];
 const trackers = [];
 let admin;
 const makeClient = () => { const client = createBackendClient({ keyPrefix: 'inttest-cursor-recovery:' }); clients.push(client); return client; };
-const track = client => { const cursor = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 20 }); trackers.push(cursor); return cursor; };
+const track = (client, options) => {
+	const cursor = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 20, ...options });
+	trackers.push(cursor);
+	return cursor;
+};
 const servers = () => isClusterBackend() ? admin.redis.nodes('all') : [admin.redis];
 async function subscriberIds() {
 	const result = [];
@@ -77,11 +82,7 @@ describe('cursor recovery over Redis connections', () => {
 		await expect.poll(async () => Object.values(await snapshotRows(admin.redis, hash)).map(value => JSON.parse(value).data)).toEqual([{ x: 11 }]);
 	});
 
-	it('never delivers parked moves after a close removal or erasure while the relay subscriber connects', async () => {
-		const watcher = track(admin);
-		const watcherPlatform = mockPlatform();
-		await watcher.attach(mockWs({ id: 'watcher' }), 'board', watcherPlatform);
-		const moverClient = makeClient();
+	function delaySubscription(moverClient) {
 		const subscribeGate = Promise.withResolvers();
 		const gatedNodes = new WeakSet();
 		const gateSubscribe = conn => {
@@ -109,6 +110,15 @@ describe('cursor recovery over Redis connections', () => {
 			}
 			return dup;
 		};
+		return subscribeGate;
+	}
+
+	it('never delivers parked moves after a close removal or erasure while the relay subscriber connects', async () => {
+		const watcher = track(admin);
+		const watcherPlatform = mockPlatform();
+		await watcher.attach(mockWs({ id: 'watcher' }), 'board', watcherPlatform);
+		const moverClient = makeClient();
+		const subscribeGate = delaySubscription(moverClient);
 		const mover = track(moverClient);
 		const moverPlatform = mockPlatform();
 		const closedWs = mockWs({ id: 'closed-user' });
@@ -145,6 +155,47 @@ describe('cursor recovery over Redis connections', () => {
 			expect(await watcher.list('board')).toEqual([expect.objectContaining({ key: keptKey })]);
 		} finally {
 			subscribeGate.resolve();
+		}
+	});
+
+	it('drops parked renewals for a refused removal and keeps other members after the hash expires', async () => {
+		const watcher = track(admin), peer = mockPlatform();
+		await watcher.attach(mockWs({ id: 'watcher' }), 'room', peer);
+		const client = makeClient(), gate = delaySubscription(client);
+		const mover = track(client, { ttlSeconds: 1, snapshotIntervalMs: 0 }), platform = mockPlatform();
+		const gone = mockWs({ id: 'gone' }), kept = mockWs({ id: 'kept' });
+		const hash = client.key('cursor:{room}');
+		const rosters = target => target.published.filter(f => f.event === 'roster').map(f => f.data);
+		setRuntimeEnv({ timers: { set: (fn, ms, ...args) => setTimeout(fn, ms === 30_000 ? 25 : ms, ...args) } });
+		try {
+			// Queue both a whole frame to drop and mixed frames to trim.
+			mover.update(gone, 'room', { x: 1 }, platform);
+			await expect.poll(() => rosters(platform).length).toBeGreaterThanOrEqual(2);
+			mover.update(kept, 'room', { x: 2 }, platform);
+			const mixed = () => rosters(platform).filter(rows => rows.length === 2);
+			await expect.poll(() => mixed().length).toBeGreaterThanOrEqual(2);
+			await expect.poll(async () => Object.keys(await snapshotRows(client.redis, hash))).toHaveLength(2);
+			expect(rosters(peer)).toEqual([]);
+			resetRuntimeEnv();
+			await client.redis.rename(hash, hash + ':saved');
+			try {
+				await client.redis.set(hash, 'wrongtype');
+				await mover.remove(gone, platform, 'room');
+			} finally {
+				await client.redis.rename(hash + ':saved', hash);
+			}
+			expect(Object.keys(await snapshotRows(client.redis, hash))).toHaveLength(2);
+			await expect.poll(() => client.redis.exists(hash), { timeout: 5000 }).toBe(0);
+			mover.update(kept, 'room', { x: 42 }, platform);
+			gate.resolve();
+			await expect.poll(() => peer.published.some(f => f.event === 'update' && f.data.data.x === 42)).toBe(true);
+			await watcher.attach(mockWs({ id: 'late' }), 'room', peer);
+			expect(peer.sent.find(f => f.event === 'catalog').data).toMatchObject([{ user: { id: 'kept' }, renew: true }]);
+			const expected = rosters(platform).map(rows => rows.filter(row => row.user.id === 'kept')).filter(rows => rows.length);
+			expect(rosters(peer)).toEqual(expected);
+		} finally {
+			gate.resolve();
+			resetRuntimeEnv();
 		}
 	});
 });

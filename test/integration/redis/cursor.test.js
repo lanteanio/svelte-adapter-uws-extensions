@@ -21,6 +21,7 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createHash } from 'node:crypto';
 import { createBackendClient, resetBackendKeys, isClusterBackend, countBackendKeys } from '../helpers/backend.js';
+import { createMetrics } from '../../../src/prometheus/index.js';
 import { createCursor } from '../../../src/redis/cursor.js';
 import { READ_REDIS_NOW } from '../../../src/shared/scripts.js';
 import { REMOVE_SNAPSHOT_SCRIPT } from '../../../src/redis/cursor/erase.js';
@@ -108,6 +109,109 @@ describeIntegration('redis cursor (integration)', () => {
 			observer.destroy();
 			resetRuntimeEnv();
 		}
+	});
+
+	const departures = (target, key) => target.published.filter(f => f.event === 'remove' && f.data.key === key).length;
+	const immediate = { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 };
+
+	// Redis rejects the real removal script with WRONGTYPE. The row and its
+	// TTL come back untouched, so a later reader finds the stale snapshot.
+	async function refusedRemoval(mover, socket, topic, meanwhile) {
+		const hash = client.key('cursor:{' + topic + '}');
+		await waitFor(async () => Object.keys(await snapshotRows(client.redis, hash)).length);
+		const target = await storageKey(client.redis, hash);
+		mover.detach(socket, topic, platform);
+		await client.redis.rename(target, target + ':saved');
+		try {
+			await client.redis.set(target, 'unavailable');
+			const pending = [mover.remove(socket, platform, topic), mover.remove(socket, platform, topic)];
+			await meanwhile?.();
+			await Promise.all(pending);
+		} finally {
+			await client.redis.rename(target + ':saved', target);
+		}
+		return hash;
+	}
+
+	it('takes a cursor off the board although Redis refuses its removal', async () => {
+		setRuntimeEnv({ timers: { set: (fn, delay, ...args) => setTimeout(fn, delay === 30_000 ? 25 : delay, ...args) } });
+		const metrics = createMetrics(), options = { ...immediate, ttlSeconds: 1 };
+		const observer = track(createCursor(client, options)), mover = track(createCursor(client, { ...options, metrics }));
+		const peer = mockPlatform(), socket = mockWs({ id: 'mover' }), watcher = mockWs({ id: 'watcher' });
+		const rosters = room => peer.published.filter(f => f.event === 'roster' && f.topic === '__cursor:' + room);
+		try {
+			for (const room of ['board', 'other']) {
+				await observer.attach(watcher, room, peer);
+				await mover.attach(socket, room, platform);
+				mover.update(socket, room, { x: 1 }, platform);
+			}
+			const { key } = platform.sent.find(f => f.event === 'you').data;
+			await waitFor(() => rosters('board').length && rosters('other').length);
+			const hash = await refusedRemoval(mover, socket, 'board');
+			expect(metrics.serialize()).toContain('cursor_input_dropped_total{reason="redis_failure",stage="remove"} 1');
+			await waitFor(() => departures(platform, key) && departures(peer, key));
+			expect([departures(platform, key), departures(peer, key)]).toEqual([1, 1]);
+			expect((await snapshotRows(client.redis, hash))[key]).toBeDefined();
+			// Neither the worker the mover left nor its peer hands out the stale row.
+			for (const [tracker, target] of [[mover, platform], [observer, peer]]) {
+				target.reset();
+				await tracker.attach(mockWs({ id: 'next' }), 'board', target);
+				expect(target.sent.filter(f => f.event === 'catalog').flatMap(f => f.data)).toEqual([]);
+			}
+			await waitFor(() => rosters('other').length >= 2);
+			expect(rosters('board')).toHaveLength(0);
+			await waitFor(async () => !await client.redis.exists(hash), 5000);
+			expect(await observer.list('board')).toEqual([]);
+			await mover.hooks.close(socket, { platform });
+			expect(mover.stats().activeTopicsTotal).toBe(0);
+		} finally {
+			mover.destroy();
+			observer.destroy();
+			resetRuntimeEnv();
+		}
+	});
+
+	it.each(['remove', 'close', 'evict', 'purge', 'rejoin'])('deletes the row of a refused removal on the next %s', async action => {
+		const mover = track(createCursor(client, { ...immediate, maxConnections: 1 }));
+		const socket = mockWs({ id: 'mover' });
+		await mover.attach(socket, 'room', platform);
+		mover.update(socket, 'room', { x: 1 }, platform);
+		const { key } = platform.sent.find(f => f.event === 'you').data;
+		const hash = await refusedRemoval(mover, socket, 'room');
+		const rows = async () => Object.entries(await snapshotRows(client.redis, hash)).map(([field, raw]) => [field, parseSnapshot(raw)?.data?.x]);
+		expect(await rows()).toEqual([[key, 1]]);
+		if (action === 'rejoin') {
+			await mover.attach(socket, 'room', platform);
+			mover.update(socket, 'room', { x: 2 }, platform);
+			await waitFor(async () => (await rows())[0][1] === 2);
+			expect(await rows()).toEqual([[key, 2]]);
+			expect(mover.stats().activeTopicsTotal).toBe(1);
+			return;
+		}
+		if (action === 'remove') await mover.remove(socket, platform, 'room');
+		if (action === 'close') await mover.hooks.close(socket, { platform });
+		if (action === 'evict') await mover.attach(mockWs({ id: 'next' }), 'other', platform);
+		if (action === 'purge') expect(await mover.purgeUser(null, 'mover')).toBe(1);
+		await waitFor(async () => !(await snapshotRows(client.redis, hash))[key]);
+		expect(mover.stats().activeTopicsTotal).toBe(0);
+	});
+
+	it.each([['close', false], ['close', true], ['evict', false]])('announces one departure when a %s overlaps a pending removal (refused: %s)', async (action, refused) => {
+		const mover = track(createCursor(client, { ...immediate, maxConnections: 1 })), observer = track(createCursor(client, immediate));
+		const peer = mockPlatform(), socket = mockWs({ id: 'mover' }), marker = mockWs({ id: 'marker' });
+		await observer.attach(mockWs({ id: 'watcher' }), 'room', peer);
+		await mover.attach(socket, 'room', platform);
+		mover.update(socket, 'room', { x: 1 }, platform);
+		const { key } = platform.sent.find(f => f.event === 'you').data;
+		const overlap = () => action === 'close' ? mover.hooks.close(socket, { platform }) : mover.attach(marker, 'room', platform);
+		if (refused) await refusedRemoval(mover, socket, 'room', overlap);
+		else await Promise.all([mover.remove(socket, platform, 'room'), overlap()]);
+		// The marker's own departure follows everything sent for the mover.
+		mover.update(marker, 'room', { x: 2 }, platform);
+		const last = platform.sent.filter(f => f.event === 'you').at(-1).data.key;
+		await mover.remove(marker, platform, 'room');
+		await waitFor(() => departures(platform, last) && departures(peer, last));
+		expect([departures(platform, key), departures(peer, key)]).toEqual([1, 1]);
 	});
 
 	it('keeps a fresh cursor after a delayed single-topic removal on the same connection', async () => {

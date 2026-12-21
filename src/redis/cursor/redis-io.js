@@ -731,14 +731,19 @@ export function createRedisIo({
 		const parked = parkedByTopic.get(topic);
 		if (!parked) return;
 		for (const entry of parked) {
-			if (entry.event === EVENTS.BULK) {
+			if (entry.event === EVENTS.BULK || entry.event === EVENTS.ROSTER) {
 				const message = JSON.parse(entry.message);
 				if (!Array.isArray(message.payload)) continue;
-				const remaining = message.payload.filter(move => move?.key !== key);
-				if (remaining.length === message.payload.length) continue;
-				if (remaining.length) {
-					message.payload = remaining;
+				const { payload } = message;
+				message.payload = payload.filter(item => item?.key !== key);
+				if (message.payload.length === payload.length) continue;
+				if (message.payload.length) {
+					// A roster names the activation of each member by its index.
+					if (entry.event === EVENTS.ROSTER) message.activation = message.activation.filter((_, i) => payload[i]?.key !== key);
 					entry.message = JSON.stringify(message);
+					const bytes = Buffer.byteLength(entry.message);
+					entry.queue.bytes += bytes - entry.bytes;
+					entry.bytes = bytes;
 					continue;
 				}
 			} else if (entry.key !== key) continue;
@@ -794,34 +799,45 @@ export function createRedisIo({
 		else send(msg);
 	}
 
-	async function broadcastRemove(topic, key, platform, activation = undefined) {
+	/**
+	 * Delete one cursor and announce the departure, which stands even if Redis
+	 * refuses the deletion. A close, eviction, erasure or rejoin during the
+	 * command has settled it already: `current` answers false and nothing is
+	 * sent. Resolves whether the row is gone.
+	 */
+	async function broadcastRemove(topic, key, platform, activation, current) {
 		dropKeyPending(topic, key);
-		let release;
-		try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); return false; }
+		const removed = await deleteCursor(topic, key, activation);
+		if (!disposed && removed !== -1 && current()) {
+			queueRemove(topic, key, platform);
+			relay(topic, EVENTS.REMOVE, { key }, activation);
+		}
+		return removed !== null;
+	}
 
-		let removed;
+	/** Resolves the script's answer, -1 for a newer activation, or null when Redis did not take the deletion. */
+	async function deleteCursor(topic, key, activation) {
+		let release;
+		try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); return null; }
 		try {
+			let removed;
 			const hash = hashKey(topic);
 			let lane = generations.get(topic)?.key;
 			for (let attempt = 0; attempt < 3; attempt++) {
 				const keys = lane ? [2, hash, lane] : [1, hash];
-				removed = await evalCached(redis, REMOVE_SNAPSHOT_SCRIPT, ...keys, key, activation ?? '');
+				removed = await evalCached(redis, REMOVE_SNAPSHOT_SCRIPT, ...keys, key, activation);
 				if (typeof removed !== 'string') break;
 				lane = generationKey(hash, removed);
 			}
 			if (typeof removed === 'string') throw new Error('Cursor generation changed during removal');
 			invalidateRead?.(topic);
 			admittedBreaker(b, release)?.success();
+			return Number(removed);
 		} catch (err) {
 			inputDropped('redis_failure', 'remove');
 			admittedBreaker(b, release)?.failure(err);
-			return false;
+			return null;
 		}
-
-		if (disposed || Number(removed) === -1 || activationOf?.(topic, key) > activation) return true;
-		queueRemove(topic, key, platform);
-		relay(topic, EVENTS.REMOVE, { key }, activation);
-		return true;
 	}
 
 	/** The pending-snapshot map for a topic, or undefined. Read by list(). */

@@ -360,7 +360,7 @@ it('discards parked standalone moves when broadcastRemove runs while subscribe i
 	io.relay('room', 'update', { key: 'gone', data: 1 });
 	io.relay('room', 'update', { key: 'stay', data: 2 });
 	await redis.hset(io.hashKey('room'), 'gone', 'stored');
-	expect(await io.broadcastRemove('room', 'gone', {})).toBe(true);
+	expect(await io.broadcastRemove('room', 'gone', {}, '', () => true)).toBe(true);
 	subscription.resolve(1);
 	await ready;
 	await flush();

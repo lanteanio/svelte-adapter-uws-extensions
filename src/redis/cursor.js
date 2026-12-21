@@ -1542,25 +1542,20 @@ export function createCursor(client, options = {}) {
 					return;
 				}
 
-				if (entry.removing) return;
-				// Withhold this activation's pending work while Redis confirms the
-				// deletion. A new move can start a fresh activation on the same key.
-				entry.removing = true;
+				if (entry.deleting) return;
+				// This activation is over whatever Redis answers. A refused deletion
+				// leaves the entry behind only so that another remove() or the close
+				// can retry it, and a new move replaces it on the same key.
+				entry.removing = entry.deleting = true;
 				if (entry.timer) { clearTimer(entry.timer); entry.timer = null; }
 				if (entry.settleTimer) { clearTimer(entry.settleTimer); entry.settleTimer = null; }
 				const flushState = topicFlush.get(topic);
-				const queued = flushState?.dirty.get(state.key);
-				const snapshot = getTopicPending(topic)?.get(state.key);
-				flushState?.order.delete(queued);
+				flushState?.order.delete(flushState.dirty.get(state.key));
 				flushState?.dirty.delete(state.key);
-				const removed = await broadcastRemove(topic, state.key, platform, entry.activation);
-				if (topics.get(topic)?.get(state.key) !== entry) return;
-				if (!removed) {
-					entry.removing = false;
-					if (snapshot) queueSnapshot(topic, state.key, snapshot.user, snapshot.data);
-					if (queued) broadcast(topic, state.key, queued.user, queued.data, queued.platform);
-					return;
-				}
+				const current = () => topics.get(topic)?.get(state.key) === entry;
+				const removed = await broadcastRemove(topic, state.key, platform, entry.activation, current);
+				entry.deleting = false;
+				if (!removed || !current()) return;
 
 				topicMap.delete(state.key);
 				state.topics.delete(topic);
