@@ -55,14 +55,26 @@ export async function joinBoard(ws, { topic, platform }) {
   }
 }
 
-export function leaveBoard(ws, { topic, platform }) {
-  cursors.detach(ws, topic, platform);          // unsubscribes (only needed if the user stays connected)
+export async function leaveBoard(ws, { topic, platform }) {
+  if (typeof topic !== 'string') return { error: 'INVALID_TOPIC' };
+  cursors.detach(ws, topic, platform);          // stops delivery and further moves
+  await cursors.remove(ws, platform, topic);    // takes the user's own cursor off the board
 }
 ```
+
+Call `leaveBoard` when the user leaves a board and stays connected. `detach`
+alone leaves the user's last cursor on the board for everybody else. Check
+the topic before calling `remove`: without one it clears every room of the
+connection.
 
 ```js
 // src/hooks.ws.js
 import { cursors } from '#lib/server/cursors.js';
+import { leaveBoard } from '#lib/server/rpc.js';
+
+export async function unsubscribe(ws, topic, { platform }) {
+  await leaveBoard(ws, { topic, platform });
+}
 
 export function message(ws, { data, platform }) {
   const msg = JSON.parse(Buffer.from(data).toString());
@@ -75,8 +87,8 @@ export function message(ws, { data, platform }) {
   cursors.hooks.message(ws, { data: msg, platform });
 }
 
-export function close(ws, { platform }) {
-  cursors.remove(ws, platform); // uWS releases every subscription on disconnect; no per-topic detach
+export async function close(ws, { platform }) {
+  await cursors.remove(ws, platform); // every room; uWS releases the subscriptions itself
 }
 ```
 
@@ -104,11 +116,11 @@ export function close(ws, { platform }) {
 | Method | Description |
 |---|---|
 | `attach(ws, topic, platform)` | Opt the connection into receiving cursor updates for `topic` (subscribes to `__cursor:{topic}` server-side and sends a snapshot). Required for any client to see cursor frames. |
-| `detach(ws, topic, platform)` | Stop the connection from receiving updates for `topic`. Only needed for explicit leave; uWS handles disconnect cleanup. |
+| `detach(ws, topic, platform)` | Stop delivery to the connection and further moves from it for `topic`. Follow with `remove` to take its cursor off the board. Not needed on disconnect. |
 | `update(ws, topic, data, platform)` | Broadcast cursor position (throttled per user per topic). Throws `TypeError`, before retaining state, for a topic containing double quotes, backslashes or control characters; `snapshot()` ignores such a topic before authorization or reads. |
 | `viewport(ws, topic, rect)` | Record a subscriber's viewport rect `{ x, y, w, h, zoom }` so viewport culling delivers only the cursors inside it. Auto-handled when you route a `{ type: 'cursor-viewport', topic, rect }` frame through `cursor.hooks.message`, or call it directly. |
 | `viewportFor(ws, topic)` | The subscriber's last reported viewport rect for a topic, or `null`. |
-| `remove(ws, platform, topic?)` | Remove from a specific topic, or all topics if omitted |
+| `remove(ws, platform, topic?)` | Take the connection's cursor off one topic, or off all topics if omitted, which is meant for the `close` hook. |
 | `list(topic)` | Get current positions across all instances |
 | `clear()` | Reset all local and Redis state |
 | `destroy()` | Stop the Redis subscriber and clear timers |

@@ -2840,7 +2840,7 @@ export async function open(ws, ctx) {
 
 **What changed.** Same regression class as the pubsub `systemChannel` issue above. `svelte-adapter-uws@0.5.0-next.21` closed the wire-level path that put connections into `__`-prefixed subscriber sets; pre-next.21, the client store's wire subscribe to `__cursor:{topic}` populated the subscriber set as a side effect. After next.21, the wire frame is denied; after next.23, the client does not send it. The cursor extension publishes to `__cursor:{topic}` from `update` / the bulk-flush tick / `remove`, but nothing else subscribed connections to that channel server-side, so every cursor frame fanned out into an empty subscriber set and cross-tab / cross-user cursors were silently dropped. `tracker.attach(ws, topic, platform)` (new in this release) owns membership via the platform-trust path (`platform.subscribe`), which intentionally bypasses the wire-level gate, and folds the snapshot send into the same call.
 
-**How to migrate.** Call `cursors.attach(ws, topic, platform)` from your "join room" RPC (the same place you call `presence.join`), and `cursors.detach` from your "leave room" RPC if the user stays connected:
+**How to migrate.** Call `cursors.attach(ws, topic, platform)` from your "join room" RPC (the same place you call `presence.join`), and `cursors.detach` with `cursors.remove` from your "leave room" RPC if the user stays connected:
 
 ```js
 export async function joinBoard(ws, { topic, platform }) {
@@ -2848,9 +2848,10 @@ export async function joinBoard(ws, { topic, platform }) {
   await cursors.attach(ws, topic, platform);
 }
 
-export function leaveBoard(ws, { topic, platform }) {
-  presence.leave(ws, topic, platform);
+export async function leaveBoard(ws, { topic, platform }) {
   cursors.detach(ws, topic, platform);
+  await presence.leave(ws, platform, topic);
+  await cursors.remove(ws, platform, topic);
 }
 ```
 

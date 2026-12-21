@@ -27,14 +27,27 @@ Note: the API signature is `createGroup(client, name, options)` instead of `crea
 // src/hooks.ws.js
 import { lobby } from '#lib/server/lobby.js';
 
-export async function subscribe(ws, topic, { platform }) {
-  if (topic === 'lobby') await lobby.join(ws, platform);
+export async function subscribe(ws, topic, { platform, authorizationOnly }) {
+  // Put your own access checks above this line and return a reason to deny.
+  if (topic !== 'lobby' || authorizationOnly) return;
+  if (!(await lobby.join(ws, platform))) return 'LOBBY_UNAVAILABLE';
+}
+
+export async function unsubscribe(ws, topic, { platform }) {
+  if (topic === 'lobby') await lobby.leave(ws, platform);
 }
 
 export async function close(ws, { platform }) {
   await lobby.leave(ws, platform);
 }
 ```
+
+`join` returns `false` when the group is full or closed, or when `onJoin`
+refuses. Return a reason then: the adapter reads `undefined` as allowed and
+would acknowledge the subscription. An `authorizationOnly` call only asks
+whether the socket may see the room, so it must not take a seat. Leaving in
+`unsubscribe` frees the seat while the socket stays connected; a second
+`leave` on close does nothing.
 
 ### Options
 
