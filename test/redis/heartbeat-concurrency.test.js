@@ -285,11 +285,13 @@ it.each([['presence', false], ['registry', false], ['presence', true], ['registr
 			else await tracker.hooks.close(slowWs, { platform });
 		}
 		await pending.shift()(); await flush();
-		expect(slow).toBe(departure ? 1 : 2);
+		// An already scheduled presence watermark refresh may complete after
+		// the departure, alongside the stalled owner renewal.
+		expect(slow).toBe(departure ? (kind === 'presence' ? 2 : 1) : 2);
 		await tracker.destroy();
 		if (pending.length) await pending.shift()();
 		await flush();
-		expect(slow).toBe(departure ? 1 : 2);
+		expect(slow).toBe(departure ? (kind === 'presence' ? 2 : 1) : 2);
 	} finally { await tracker.destroy(); }
 });
 

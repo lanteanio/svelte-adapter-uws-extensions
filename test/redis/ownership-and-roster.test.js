@@ -60,8 +60,10 @@ it('renews shared roster hashes in batches alongside individual ownership fields
 		for (const suffix of ['topic', 'pending']) {
 			const key = client.key('presence:' + suffix + ':{board}');
 			const calls = renew.mock.calls.filter(([target]) => target === key);
-			expect(calls).toHaveLength(1);
-			expect(calls[0].slice(-5)).toEqual(['FIELDS', 3, ...members]);
+			const owners = calls.filter(call => call.at(-1) !== '__conn:left');
+			expect(owners).toHaveLength(1);
+			expect(owners[0].slice(-5)).toEqual(['FIELDS', 3, ...members]);
+			expect(calls.filter(call => call.at(-1) === '__conn:left')).toHaveLength(suffix === 'pending' ? 1 : 0);
 		}
 		expect(renew.mock.calls.filter(([key]) => key.includes('presence:user:'))).toHaveLength(3);
 	} finally { tracker.destroy(); }
