@@ -38,6 +38,7 @@ async function connect(server) {
 		} catch (error) { failure = error; }
 	});
 	await waitFor(() => { if (failure) throw failure; return socket.readyState === WebSocket.OPEN; }, 'WebSocket connection');
+	await waitFor(() => server.platform.subscribers(topic) === 1, 'the server grant for ' + topic);
 	return {
 		send(message) { if (failure) throw failure; socket.send(JSON.stringify(message)); },
 		messages() { if (failure) throw failure; return messages; }
@@ -53,14 +54,20 @@ async function main() {
 	const senderBus = createPubSubBus(redis, { platformContract: TEST_PLATFORM_CONTRACT }), receiverBus = createPubSubBus(redis, { platformContract: TEST_PLATFORM_CONTRACT });
 	buses.push(senderBus, receiverBus);
 	setBus(senderBus);
+	// The realtime message hook arms strict authorization, which needs a server
+	// grant beside the subscribe hook. A wire subscription alone is revoked.
+	const hooks = {
+		async open(ws, { platform }) { await platform.subscribe(ws, topic); },
+		subscribe(_ws, name) { return name === topic ? null : 'FORBIDDEN'; }
+	};
 	const source = await createTestServer({ handler: {
-		subscribe(_ws, name) { return name === topic ? null : 'FORBIDDEN'; },
+		...hooks,
 		message: createMessage({ onJsonMessage(_ws, message, platform) {
 			if (message.type === 'contract-publish') platform.publish(topic, 'changed', message.data);
 		} })
 	} });
 	servers.push(source);
-	const target = await createTestServer({ handler: { subscribe(_ws, name) { return name === topic ? null : 'FORBIDDEN'; } } });
+	const target = await createTestServer({ handler: hooks });
 	servers.push(target);
 	await senderBus.activate(source.platform);
 	await receiverBus.activate(target.platform);

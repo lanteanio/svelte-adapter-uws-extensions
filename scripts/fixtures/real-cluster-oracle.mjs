@@ -237,9 +237,15 @@ try {
 		setBus(sender);
 
 		const topics = new Set(PAIRS.map((pair) => pair.topic));
-		const subscribe = (_ws, name) => (topics.has(name) ? null : 'FORBIDDEN');
+		// The realtime message hook arms strict authorization, which needs a server
+		// grant beside the subscribe hook. Each socket names its topic in the URL.
+		const hooks = {
+			upgrade: ({ url }) => ({ topic: new URL(url, 'ws://server').searchParams.get('topic') }),
+			async open(ws, { platform }) { await platform.subscribe(ws, ws.getUserData().topic); },
+			subscribe: (_ws, name) => (topics.has(name) ? null : 'FORBIDDEN')
+		};
 		const source = await createTestServer({ handler: {
-			subscribe,
+			...hooks,
 			message: realtime.createMessage({ onJsonMessage(_ws, message, platform) {
 				if (!topics.has(message.topic)) return;
 				if (message.type === 'oracle-single') platform.publish(message.topic, 'changed', message.data);
@@ -247,13 +253,13 @@ try {
 			} })
 		} });
 		servers.push(source);
-		const target = await createTestServer({ handler: { subscribe } });
+		const target = await createTestServer({ handler: hooks });
 		servers.push(target);
 		await sender.activate(source.platform);
 		await receiver.activate(target.platform);
 
 		async function connect(server, pair, side) {
-			const socket = new WebSocket(server.wsUrl);
+			const socket = new WebSocket(server.wsUrl + '?topic=' + encodeURIComponent(pair.topic));
 			sockets.push(socket);
 			// Control frames (acknowledgements and the like) and deliveries, which
 			// are the frames that carry an event.
@@ -274,6 +280,7 @@ try {
 			});
 			const check = () => { if (failure) throw failure; };
 			await waitFor(() => { check(); return socket.readyState === WebSocket.OPEN; }, 'the WebSocket to open');
+			await waitFor(() => server.platform.subscribers(pair.topic) === 1, 'the server grant');
 			if (pair.caps) socket.send(JSON.stringify({ type: 'hello', caps: pair.caps }));
 			socket.send(JSON.stringify({ type: 'subscribe', topic: pair.topic, ref: 'ready' }));
 			await waitFor(() => { check(); return messages.some((m) => m.type === 'subscribed' && m.ref === 'ready'); }, 'the subscription acknowledgement');
