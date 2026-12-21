@@ -27,7 +27,7 @@ import { evalCached } from '../shared/eval-cached.js';
 import { ScriptWrite, evalWrite } from '../shared/script-write.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
-import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
+import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, SERVER_NOW, STAMP_REPLAY } from './_replay-sequence.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
@@ -103,7 +103,7 @@ local seqKey = KEYS[2]
 local bufKey = KEYS[3]
 local epochKey = KEYS[4]
 local usedKey = KEYS[5]
-local vacantKey = KEYS[6]
+local stateKey = KEYS[6]
 local requestId = ARGV[1]
 local maxSize = tonumber(ARGV[2])
 local ttl = tonumber(ARGV[3])
@@ -119,7 +119,7 @@ end
 
 ${CALLER_FLOOR}
 local live = redis.call('exists', seqKey) == 1
-local state = redis.call('get', vacantKey)
+local state = redis.call('get', stateKey)
 if live and callerFloor(state) then return {'mode', redis.call('get', seqKey)} end
 -- The epoch stays text for the dedup value: number formatting of a large
 -- epoch is not something the stored value should depend on.
@@ -146,8 +146,7 @@ if cached and live then
   end
 end
 
-local serverTime = redis.call('time')
-local now = tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]) / 1000)
+${SERVER_NOW}
 -- Check the absolute field expiry before any write, including XADD.
 if hexpire and idmpTtl * 1000 + now > 70368744177663 then
   return redis.error_reply('REPLAY_IDMP_PUBLISH: idempotencyTtl exceeds the hash field expiry range')
@@ -159,7 +158,7 @@ if not live then
   epochText = (tonumber(state) and state) or createdEpoch(epochKey, ARGV[8])
   redis.call('set', epochKey, epochText)
 end
-if state ~= 'c' then redis.call('set', vacantKey, 'c') end
+if state ~= 'c' then redis.call('set', stateKey, 'c') end
 local seq = redis.call('incr', seqKey)
 local id = seq .. '-0'
 redis.call('xadd', bufKey, 'MAXLEN', '~', maxSize, id, 'v', '1', 'event', event, 'data', data)
@@ -173,15 +172,7 @@ if idmpTtl > 0 then
   end
 end
 
-redis.call('set', usedKey, now)
-if ttl > 0 then
-  redis.call('expire', seqKey, ttl)
-  redis.call('expire', bufKey, ttl)
-  redis.call('expire', epochKey, ttl)
-  redis.call('expire', usedKey, ttl)
-  redis.call('expire', vacantKey, ttl)
-end
-
+${STAMP_REPLAY}
 return {0, seq, epochText, not live and 'created' or nil}
 `;
 
@@ -256,22 +247,13 @@ else
     local removedId = old[#old][1]
     local removed = string.sub(removedId, 1, string.find(removedId, '-', 1, true) - 1)
     local currentFloor = floor and tonumber(floor) or (seqNum - 1)
-    if tonumber(removed) > currentFloor then redis.call('set', stateKey, 'f:' .. removed) end
+    if tonumber(removed) > currentFloor then redis.call('set', stateKey, 'f:' .. removed, 'KEEPTTL') end
   end
   redis.call('xadd', bufKey, 'MAXLEN', '=', maxSize, id, 'v', '1', 'event', event, 'data', data)
 end
 
 `;
-const RETAIN_EVENT = `local serverTime = redis.call('time')
-redis.call('set', usedKey, tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]) / 1000))
-if ttl > 0 then
-  redis.call('expire', seqKey, ttl)
-  redis.call('expire', bufKey, ttl)
-  redis.call('expire', epochKey, ttl)
-  redis.call('expire', usedKey, ttl)
-  redis.call('expire', stateKey, ttl)
-end
-
+const RETAIN_EVENT = `${SERVER_NOW}${STAMP_REPLAY}
 return {seqNum, redis.call('get', epochKey) or '0', not current and 'created' or nil}
 `;
 const PUBLISH_SCRIPT = `${WRITE_EVENT}

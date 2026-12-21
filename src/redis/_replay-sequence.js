@@ -28,11 +28,52 @@ if given ~= '' then
   seqText = given
   seqNum = tonumber(given)
   if not floor then redis.call('set', stateKey, 'f:' .. string.format('%.0f', seqNum - 1)) end
-  redis.call('set', seqKey, given)
+  redis.call('set', seqKey, given, 'KEEPTTL')
 else
   if state ~= 'c' then redis.call('set', stateKey, 'c') end
   seqNum = redis.call('incr', seqKey)
   seqText = seqNum < 9007199254740992 and string.format('%.0f', seqNum) or redis.call('get', seqKey)
+end
+`;
+
+/** Server time in ms, as `now`. */
+export const SERVER_NOW = `
+local serverTime = redis.call('time')
+local now = tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]) / 1000)
+`;
+
+// Keep one absolute deadline for the whole topic. A rewrite or eviction
+// can remove just one TTL, so checking the counter alone is insufficient.
+// Needs SERVER_NOW in the same script.
+export const STAMP_REPLAY = `
+if ttl > 0 then
+  redis.call('set', usedKey, now, 'KEEPTTL')
+  local lifetime = ttl * 1000
+  local target = lifetime + math.min(250, ttl * 50)
+  local left = redis.call('pttl', seqKey)
+  if left < lifetime or left > target
+      or redis.call('pttl', bufKey) ~= left
+      or redis.call('pttl', epochKey) ~= left
+      or redis.call('pttl', usedKey) ~= left
+      or redis.call('pttl', stateKey) ~= left then
+    local deadline = now + target
+    redis.call('pexpireat', seqKey, deadline)
+    redis.call('pexpireat', bufKey, deadline)
+    redis.call('pexpireat', epochKey, deadline)
+    redis.call('pexpireat', usedKey, deadline)
+    redis.call('pexpireat', stateKey, deadline)
+  end
+else
+  -- A previous writer may have enabled expiry. INCR and SET KEEPTTL
+  -- both preserve it, so remove it from the entire sequence space.
+  redis.call('set', usedKey, now)
+  if redis.call('pttl', seqKey) >= 0 or redis.call('pttl', bufKey) >= 0
+      or redis.call('pttl', epochKey) >= 0 or redis.call('pttl', stateKey) >= 0 then
+    redis.call('persist', seqKey)
+    redis.call('persist', bufKey)
+    redis.call('persist', epochKey)
+    redis.call('persist', stateKey)
+  end
 end
 `;
 

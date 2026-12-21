@@ -155,7 +155,7 @@ The same `resumeHook()` and the same reset-detection are available on the Postgr
 |---|---|---|
 | `storage` | `'sortedset'` | Backend: `'sortedset'` (default) uses ZADD; `'stream'` uses XADD. See [Stream backend](#stream-backend). |
 | `size` | `1000` | Max messages per topic |
-| `ttlSeconds` | `0` | Key expiry in seconds (0 = never). Every per-topic key, the epoch included, expires together after `ttlSeconds` seconds without a publish. |
+| `ttlSeconds` | `0` | Key expiry in seconds (0 = never). All per-topic keys, including the epoch, share a deadline. Idle expiry follows the last publish by `ttlSeconds` plus up to 5%, capped at 250 ms extra. Fresh writes reuse a deadline only if every key has the full TTL left. Duplicate idempotent retries leave the deadline alone. |
 | `maxTopics` | `100` | Max topics holding replay state, as in the core plugin; the least recently used topic (publishes and reads count) is evicted past it. One cap for every instance sharing the key prefix, the store being the one buffer. See [topic limits, epochs and caller numbering](../replay-topics.md). |
 | `maxDataBytes` | `262144` | Per-message payload cap, applied by every replay backend (Redis sorted-set, Redis stream, Postgres) so the contract does not differ by which one a deployment runs. Rejects with `ReplaySerializationError`; on the Postgres store `publishBatch` enforces it too. Must be a positive integer - `NaN` and `0` are refused rather than silently disabling the cap. |
 | `durability` | - | Set to `'replicated'` for per-publish replication signalling. See [Replicated durability](#replicated-durability). |

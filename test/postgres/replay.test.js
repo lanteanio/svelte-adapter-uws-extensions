@@ -981,7 +981,7 @@ describe('postgres replay', () => {
 	});
 
 	describe('oversize buffer after trim failure', () => {
-		it('since() returns more than maxSize entries when trim fails and cleanup is disabled', async () => {
+		it('since() hides stale rows when trim fails and cleanup is disabled', async () => {
 			const r = createReplay(client, { size: 2, cleanupInterval: 0 });
 
 			await r.publish(platform, 'chat', 'msg', { id: 1 });
@@ -1001,9 +1001,9 @@ describe('postgres replay', () => {
 			await r.publish(platform, 'chat', 'msg', { id: 3 });
 			await r.publish(platform, 'chat', 'msg', { id: 4 });
 
-			// Buffer is now oversized: 4 entries with maxSize=2
+			// Four rows remain stored, but only the last two are readable.
 			const all = await r.since('chat', 0);
-			expect(all).toHaveLength(4);
+			expect(all.map(row => row.seq)).toEqual([3, 4]);
 
 			client.query = origQuery;
 

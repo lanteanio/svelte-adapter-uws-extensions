@@ -24,7 +24,7 @@ export interface RedisReplayOptions {
 	storage?: 'sortedset' | 'stream';
 	/** Max messages per topic. @default 1000 */
 	size?: number;
-	/** TTL in seconds for replay keys (0 = no expiry). Every key of a topic, its epoch included, expires after `ttlSeconds` seconds without a publish. @default 0 */
+	/** TTL in seconds for replay keys (0 = no expiry). Idle expiry can exceed `ttlSeconds` by up to 5% (at most 250 ms) across all keys of a topic. @default 0 */
 	ttlSeconds?: number;
 	/**
 	 * Opt into per-publish replication signalling. Each write goes out with

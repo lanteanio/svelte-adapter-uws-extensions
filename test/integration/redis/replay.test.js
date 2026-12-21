@@ -44,6 +44,78 @@ describeIntegration('redis replay (integration)', () => {
 		} finally { store.destroy?.(); }
 	});
 
+	it.each(['sorted', 'stream'])('removes all previous deadlines when %s replay expiry is disabled', async mode => {
+		const stream = mode === 'stream';
+		const options = { size: 1, ...(stream && { storage: 'stream' }) };
+		const expiring = createReplay(client, { ...options, ttlSeconds: 30 });
+		const permanent = createReplay(client, { ...options, ttlSeconds: 0 });
+		try {
+			await expiring.publish(platform, 'chat', 'msg', 1, { seq: 10 });
+			await permanent.publish(platform, 'chat', 'msg', 2, { seq: 20 });
+			for (const kind of ['seq', stream ? 'streambuf' : 'buf', 'epoch', 'used', 'vacant']) {
+				expect(await client.redis.pttl(client.key('replay:' + kind + ':{chat}')), kind).toBe(-1);
+			}
+			expect(await permanent.seq('chat')).toBe(20);
+			await expect(permanent.publish(platform, 'chat', 'msg', 3, { seq: 20 })).rejects.toMatchObject({ code: 'REPLAY_SEQ_NOT_INCREASING' });
+		} finally { expiring.destroy?.(); permanent.destroy?.(); }
+	});
+
+	it.each(['sorted', 'stream', 'idempotent', 'caller-sorted', 'caller-stream'])(
+		'keeps one expiry across deferred refreshes for %s writes', async mode => {
+			const stream = mode.endsWith('stream') || mode === 'idempotent';
+			const store = createReplay(client, { size: 2, ttlSeconds: 60, ...(stream && { storage: 'stream' }) });
+			const keys = ['seq', stream ? 'streambuf' : 'buf', 'epoch', 'used', 'vacant']
+				.map(kind => client.key('replay:' + kind + ':{chat}'));
+			const publish = n => mode === 'idempotent'
+				? store.publishIdempotent(platform, 'chat', 'msg', n, { producerId: 'p', requestId: String(n) })
+				: store.publish(platform, 'chat', 'msg', n, mode.startsWith('caller') ? { seq: n * 10 } : {});
+			const deadlines = () => client.redis.eval(`
+				local t = redis.call('time')
+				local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+				local result = {now}
+				for i,k in ipairs(KEYS) do result[i+1] = now + redis.call('pttl', k) end
+				return result`, keys.length, ...keys);
+			try {
+				let n = 1;
+				const expireAll = ms => client.redis.eval("for i,k in ipairs(KEYS) do redis.call('pexpire', k, ARGV[1]) end", keys.length, ...keys, ms);
+				const renews = async () => {
+					const [start] = await deadlines();
+					await publish(n++);
+					const [end, ...expiry] = await deadlines();
+					expect(Math.min(...expiry)).toBeGreaterThanOrEqual(start + 60249);
+					expect(Math.max(...expiry)).toBeLessThanOrEqual(end + 60251);
+					expect(Math.max(...expiry) - Math.min(...expiry)).toBeLessThanOrEqual(1);
+				};
+				await renews();
+				// Damage one deadline at a time, including the state key.
+				for (const key of keys) {
+					await client.redis.pexpire(key, 30000);
+					await renews();
+				}
+				// Less than the TTL is left, or a longer TTL was configured before.
+				for (const left of [59900, 120000]) {
+					await expireAll(left);
+					await renews();
+				}
+				// A synchronized deadline inside the allowance must survive a
+				// fresh write, including a caller's SET and retention-floor update.
+				await expect.poll(async () => {
+					await expireAll(60180);
+					const [, deadline] = await deadlines();
+					await publish(n++);
+					const [now, ...kept] = await deadlines();
+					if (deadline < now + 60000) return false;
+					return kept.every(t => Math.abs(t - deadline) <= 1);
+				}).toBe(true);
+				if (mode === 'idempotent') {
+					await client.redis.pexpire(keys[0], 30000);
+					expect((await publish(n - 1)).isDuplicate).toBe(true);
+					expect(await client.redis.pttl(keys[0])).toBeLessThanOrEqual(30000);
+				}
+			} finally { store.destroy?.(); }
+		}
+	);
+
 	beforeAll(() => {
 		client = createBackendClient({
 			keyPrefix: 'inttest-replay:'

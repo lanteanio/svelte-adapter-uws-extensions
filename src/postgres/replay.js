@@ -216,6 +216,14 @@ export function createReplay(client, options = {}) {
 	const seqTable = table + '_seq';
 	const pkCol = table + '_id';
 	const maxSize = options.size || 1000;
+	// Trim on the first overflow and every stride thereafter. Derive the
+	// boundary from the committed range so concurrent writers agree and a
+	// multi-topic batch cannot step over a boundary unnoticed.
+	const trimStride = Math.min(maxSize, 64);
+	function needsTrim(high, count) {
+		const excess = high - maxSize;
+		return excess > 0 && (excess - 1) % trimStride < count;
+	}
 	const ttl = options.ttlSeconds || 0;
 	if (ttl === 0 && !forgetUserId && firstReportInProcess(EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_RETENTION_UNBOUNDED)) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_RETENTION_UNBOUNDED);
@@ -560,10 +568,11 @@ export function createReplay(client, options = {}) {
 					       WHERE topic = $1 AND (vacant_until IS NULL OR vacant_until > now())) c
 					LEFT JOIN LATERAL (
 						SELECT seq, topic, event, data FROM ${table}
-						 WHERE topic = $1 AND seq > $2 AND c.vacant_until IS NULL
+						 WHERE topic = $1 AND c.vacant_until IS NULL
+						   AND seq > $2 AND seq > CASE WHEN c.caller_floor IS NULL THEN c.current_seq - $6::bigint ELSE 0 END
 						   AND ($3::bigint IS NULL OR c.epoch = $3 OR ($4::boolean AND c.caller_floor IS NOT NULL)) ORDER BY seq LIMIT $5
 					) r ON true`),
-				values: [topic, Number.isSafeInteger(sinceSeq) ? sinceSeq : Number.MAX_SAFE_INTEGER, presented, callerCursor, firstOnly ? 1 : null]
+				values: [topic, Number.isSafeInteger(sinceSeq) ? sinceSeq : Number.MAX_SAFE_INTEGER, presented, callerCursor, firstOnly ? 1 : null, maxSize]
 			});
 			const head = res.rows[0];
 			let current = head ? Number(head.epoch) : null;
@@ -624,7 +633,7 @@ export function createReplay(client, options = {}) {
 				values: [topics, cutoffs, epochs]
 			});
 		} catch (error) {
-			// Non-fatal: the next successful publish re-trims with a
+			// Non-fatal: the next scheduled trim retries with a
 			// higher cutoff. With cleanupInterval: 0, persistent trim
 			// failures cause unbounded growth.
 			return { error };
@@ -808,7 +817,7 @@ export function createReplay(client, options = {}) {
 							  JOIN counts c ON c.topic = n.topic
 							RETURNING topic, seq
 						)
-						SELECT b.topic, b.new_high, b.epoch, (b.new_high = c.n) AS created
+						SELECT b.topic, b.new_high, b.epoch, c.n, (b.new_high = c.n) AS created
 						  FROM bumped b JOIN counts c ON c.topic = b.topic`;
 
 	function groupValues(entries) {
@@ -856,9 +865,9 @@ export function createReplay(client, options = {}) {
 		}
 		if (row.epoch != null) epochCacheSet(first.topic, parseInt(row.epoch, 10));
 		let trim;
-		function trimRun() {
-			return trim ??= trimTopicsTo([first.topic], [high - maxSize], [row.epoch]);
-		}
+		const trimRun = needsTrim(high, entries.length)
+			? () => trim ??= trimTopicsTo([first.topic], [high - maxSize], [row.epoch])
+			: null;
 		for (let i = 0; i < entries.length; i++) {
 			const seq = high - entries.length + 1 + i;
 			const entry = entries[i];
@@ -900,7 +909,7 @@ export function createReplay(client, options = {}) {
 		let eviction, trim;
 		if (created) eviction = await enforceMaxTopics();
 		if (given !== undefined) trim = await trimCallerTopic(topic);
-		else if (seq > maxSize) trim = await trimRun();
+		else if (trimRun && seq > maxSize) trim = await trimRun();
 		if (trim || eviction) {
 			const errors = [result, eviction, trim].filter(value => value && 'error' in value).map(value => value.error);
 			const error = errors.length === 1 ? errors[0] : new AggregateError(errors, 'Replay fan-out or retention failed');
@@ -953,9 +962,9 @@ export function createReplay(client, options = {}) {
 		} finally {
 			if (created) await enforceMaxTopics();
 			const trimTopics = [], cutoffs = [], trimEpochs = [];
-			for (const { topic, epoch } of res.rows) {
+			for (const { topic, epoch, n } of res.rows) {
 				const high = highs.get(topic);
-				if (high > maxSize) {
+				if (needsTrim(high, Number(n))) {
 					trimTopics.push(topic);
 					cutoffs.push(high - maxSize);
 					trimEpochs.push(epoch);
@@ -1080,13 +1089,15 @@ export function createReplay(client, options = {}) {
 			}
 			const res = await withBreaker(b, async () => {
 				await ensureTable();
+				// Rows below the window can still wait for a grouped trim.
 				return client.query({
 					...readStatement(topic, 'replay_since_' + table, `SELECT seq, topic, event, data
 					   FROM ${table}
 					  WHERE topic = $1
-					    AND seq > $2
+					    AND seq > GREATEST($2, (SELECT seq - $3::bigint FROM ${seqTable}
+					                             WHERE topic = $1 AND caller_floor IS NULL))
 					  ORDER BY seq ASC`),
-					values: [topic, since]
+					values: [topic, since, maxSize]
 				});
 			});
 			return res.rows.map((row) => ({

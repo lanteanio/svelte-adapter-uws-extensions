@@ -1678,7 +1678,7 @@ export function mockPgClient(options = {}) {
 						created_at: new Date(now()) // determinism-allow: created_at is the seam clock (now()) as a Date
 					});
 				}
-				out.push({ topic, new_high: String(high), epoch: String(epoch), created: !hadRow });
+				out.push({ topic, new_high: String(high), n: String(indexes.length), epoch: String(epoch), created: !hadRow });
 			}
 			return { rows: out, rowCount: out.length };
 		}
@@ -1754,7 +1754,9 @@ export function mockPgClient(options = {}) {
 			if (!seqCounters.has(topic) || vacantUntil.get(topic) <= now()) return { rows: [], rowCount: 0 };
 			const head = { caller_floor: callerFloors.get(topic) ?? null, current_seq: String(seqCounters.get(topic)), epoch: String(epochCounters.get(topic) ?? 0), vacant_until: vacantUntil.get(topic) ?? null };
 			const result = rows
-				.filter((r) => r.topic === topic && r.seq > since && (values[2] == null || values[2] === Number(head.epoch) || (values[3] && head.caller_floor != null)))
+				.filter((r) => r.topic === topic && r.seq > since &&
+					(head.caller_floor != null || r.seq > head.current_seq - values[5]) &&
+					(values[2] == null || values[2] === Number(head.epoch) || (values[3] && head.caller_floor != null)))
 				.sort((a, b) => a.seq - b.seq)
 				.map((r) => ({ ...head, seq: String(r.seq), topic: r.topic, event: r.event, data: r.data }));
 			if (values[4] != null) result.splice(Number(values[4]));
@@ -1800,10 +1802,12 @@ export function mockPgClient(options = {}) {
 			return { rows: [], rowCount: 0 };
 		}
 
-		// SELECT seq, topic, event, data ... WHERE topic = $1 AND seq > $2
+		// SELECT seq, topic, event, data ... WHERE topic = $1 AND seq > the
+		// later of $2 and the counter's window start
 		if (sql.includes('SELECT seq, topic, event, data')) {
 			const topic = values[0];
-			const since = parseInt(values[1], 10);
+			let since = parseInt(values[1], 10);
+			if (!callerFloors.has(topic)) since = Math.max(since, (seqCounters.get(topic) ?? 0) - values[2]);
 			const result = rows
 				.filter((r) => r.topic === topic && r.seq > since)
 				.sort((a, b) => a.seq - b.seq)

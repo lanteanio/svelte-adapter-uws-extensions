@@ -343,6 +343,56 @@ describe('postgres replay (integration)', () => {
 	});
 
 	describe('seq-based trim', () => {
+		it('uses the committed count when the driver normalizes a batch topic', async () => {
+			const batch = Array.from({ length: 4 }, (_, data) => ({ topic: 'name\uD800', event: 'msg', data }));
+			// The transport rejects the ill-formed name after the database
+			// committed it. Retention must still follow the committed range.
+			for (let n = 0; n < 10; n++) {
+				await expect(replay.publishBatch(platform, batch)).rejects.toThrow(/unpaired surrogate/);
+			}
+			const result = await client.query(`SELECT count(*)::int AS n FROM ${TABLE} WHERE topic = $1`, ['name\uFFFD']);
+			expect(result.rows[0].n).toBe(9); // Last trim ran at 36.
+		});
+
+		it('keeps a strict window across deferred single and mixed batch trims', async () => {
+			const stored = async topic => (await client.query(
+				`SELECT seq::int AS seq FROM ${TABLE} WHERE topic = $1 ORDER BY seq`, [topic]
+			)).rows.map(row => row.seq);
+			const add = (topic, data) => ({ topic, event: 'msg', data });
+			for (let n = 1; n <= 7; n++) await replay.publish(platform, 'chat', 'msg', n);
+			expect(await stored('chat')).toEqual([2, 3, 4, 5, 6, 7]);
+			await replay.publishBatch(platform, [add('chat', 8), add('news', 1), add('chat', 9)]);
+			expect(await stored('chat')).toEqual([2, 3, 4, 5, 6, 7, 8, 9]);
+			const epoch = await replay.currentEpoch('chat');
+			for (const version of [undefined, epoch]) {
+				expect((await replay.since('chat', 0, version)).map(r => r.seq)).toEqual([5, 6, 7, 8, 9]);
+			}
+			for (const position of [3, 4]) {
+				const truncated = position === 3;
+				const read = await replay.read('chat', position, epoch);
+				expect(read.complete).toBe(!truncated);
+				expect(read.events.map(r => r.seq)).toEqual([5, 6, 7, 8, 9]);
+				expect(await replay.gap('chat', position)).toEqual({ truncated, missingFrom: truncated ? 4 : null });
+				platform.reset();
+				await replay.replay(subscribedWs('chat'), 'chat', position, platform);
+				expect(platform.sent.some(s => s.event === 'truncated')).toBe(truncated);
+				expect(platform.sent.filter(s => s.event === 'msg').map(s => s.data.seq)).toEqual([5, 6, 7, 8, 9]);
+			}
+			// Cross the next boundary (11) without landing on it.
+			await replay.publishBatch(platform, [add('chat', 10), add('chat', 11), add('news', 2), add('chat', 12)]);
+			expect(await stored('chat')).toEqual([8, 9, 10, 11, 12]);
+			expect(await stored('news')).toEqual([1, 2]);
+			await replay.publish(platform, 'chat', 'msg', 13);
+			expect(await stored('chat')).toEqual([8, 9, 10, 11, 12, 13]);
+			await client.query(`DELETE FROM ${TABLE} r USING ${TABLE}_seq s
+				WHERE r.topic = s.topic AND s.caller_floor IS NULL AND r.seq <= s.seq - 5`);
+			const wider = createReplay(client, { table: TABLE, size: 10, cleanupInterval: 0 });
+			try {
+				expect((await wider.read('chat', 7, epoch)).complete).toBe(false);
+				expect((await wider.read('chat', 8, epoch)).complete).toBe(true);
+			} finally { wider.destroy(); }
+		});
+
 		it('uses the old event snapshot when the replacement commits during the trim statement', async () => {
 			const gate = await client.connect();
 			const lock = 91827360;

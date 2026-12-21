@@ -36,7 +36,7 @@ import { escapeScanLiteral, scanUnlinkExcept } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, CREATED_EPOCH } from './_replay-topics.js';
 import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
-import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
+import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, SERVER_NOW, STAMP_REPLAY } from './_replay-sequence.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
@@ -113,7 +113,7 @@ export { migrateReplayToStream } from './replay-migrate.js';
  * trusting an offset into the restarted numbering. A stale buffer left in the slot is
  * dropped so its entries cannot pass for the new numbering. The use stamp read
  * by `maxTopics` eviction is the server's time, so instance clocks do not
- * matter. With `ttlSeconds > 0`, all four keys share it, so a topic's metadata expires
+ * matter. With `ttlSeconds > 0`, all five keys share a deadline, so a topic's metadata expires
  * with its entries.
  */
 const WRITE_EVENT = `
@@ -157,21 +157,12 @@ if count > maxSize then
   if given ~= '' then
     local removed = redis.call('zrange', bufKey, last, last, 'WITHSCORES')[2]
     local currentFloor = floor and tonumber(floor) or (seqNum - 1)
-    if tonumber(removed) > currentFloor then redis.call('set', stateKey, 'f:' .. removed) end
+    if tonumber(removed) > currentFloor then redis.call('set', stateKey, 'f:' .. removed, 'KEEPTTL') end
   end
   redis.call('zremrangebyrank', bufKey, 0, last)
 end
 
-local serverTime = redis.call('time')
-redis.call('set', usedKey, tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]) / 1000))
-if ttl > 0 then
-  redis.call('expire', seqKey, ttl)
-  redis.call('expire', bufKey, ttl)
-  redis.call('expire', epochKey, ttl)
-  redis.call('expire', usedKey, ttl)
-  redis.call('expire', stateKey, ttl)
-end
-
+${SERVER_NOW}${STAMP_REPLAY}
 return {seqNum, redis.call('get', epochKey) or '0', not current and 'created' or nil}
 `;
 const PUBLISH_SCRIPT = `${WRITE_EVENT}

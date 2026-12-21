@@ -1011,6 +1011,25 @@ Back up and restore a topic's epoch with its sequence and buffer.
 
 ### Replay publish validation and caller numbering
 
+**Retention on upgrade.** Upgrade all PostgreSQL replay readers before
+starting the new writers. Older readers can see rows awaiting a grouped
+delete. Keep `size` identical across the deployment. Before widening the
+window or reverting readers, stop writers and remove rows beyond the old
+window to avoid making truncated events readable again. For the default
+tables and previous size 1000, run the following with your previous size
+and table names. Caller-numbered topics keep their own floor.
+
+```sql
+DELETE FROM svti_replay r USING svti_replay_seq s
+WHERE r.topic = s.topic AND s.caller_floor IS NULL
+  AND r.seq <= s.seq - 1000;
+```
+
+Redis replay needs `PTTL` and `PEXPIREAT` for shared topic deadlines.
+When switching an expiring topic to unlimited retention, allow `PERSIST`
+as well. The first new publish with `ttlSeconds: 0` removes the old deadline.
+Idle expiry can now run up to 5% late, with a maximum of 250 ms extra.
+
 **Symptom.** Redis and PostgreSQL `publish(platform, topic, event, data, options)`
 reject with `TypeError` for a non-string topic or event, or when the fifth argument
 is anything other than `undefined`, `null`, or a plain object with no own keys
