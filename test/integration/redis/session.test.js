@@ -11,9 +11,12 @@ import { hashFieldTtl } from '../helpers/capabilities.js';
  * read-after-write across two physically separate ioredis connections,
  * and last-writer-wins on concurrent `set` calls.
  */
-import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
+import { WebSocket } from 'ws';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { waitRedisMs } from '../helpers/backend-clock.js';
+import { nativeTestServer } from '../helpers/capabilities.js';
 import { createDistributedSession } from '../../../src/redis/session.js';
 
 describe('redis distributed session (integration)', () => {
@@ -304,6 +307,196 @@ describe('redis distributed session (integration)', () => {
 
 			expect(await sessions.purgeUser(null, 'u-idx')).toBe(1);
 			expect(await sessions.get('tok-idx')).toBe(null);
+		});
+	});
+
+	it('saves what the tabs changed when the client quits right after they close', async () => {
+		const leaving = createBackendClient({ keyPrefix: 'inttest-session:' });
+		const store = createDistributedSession(leaving, { identify: ctx => ctx.token });
+		const reader = createDistributedSession(client, { identify: ctx => ctx.token });
+		const token = await store.create({});
+		const { upgrade, close } = store.withHooks();
+		const open = async () => { const userData = await upgrade({ token }); return { getUserData: () => userData }; };
+		const early = await open();
+		store.of(early).early = true;
+		await close(early, {});
+		const tabs = [await open(), await open(), await open()];
+		tabs.forEach((ws, i) => { store.of(ws)['k' + i] = i; });
+		// A server that restarted since the last write no longer has the script.
+		for (const node of client.redis.nodes?.('master') ?? [client.redis]) await node.script('FLUSH');
+
+		const closing = tabs.map(ws => close(ws, {}));
+		// No reply can arrive in between.
+		await new Promise(resolve => process.nextTick(resolve));
+		await leaving.quit();
+		await Promise.all(closing);
+		const userData = await reader.withHooks().upgrade({ token });
+		expect(reader.of({ getUserData: () => userData })).toEqual({ early: true, k0: 0, k1: 1, k2: 2 });
+	});
+
+	it.each([
+		['a plain store', {}],
+		['forgetUserId', { forgetUserId: data => data.userId }]
+	])('keeps every change of 300 tabs on two instances without a command storm (%s)', async (_, extractor) => {
+		const clients = [client, createBackendClient({ keyPrefix: 'inttest-session:' })];
+		const stores = clients.map(c => createDistributedSession(c, { identify: ctx => ctx.token, ...extractor }));
+		try {
+			const token = await stores[0].create({ userId: 'carol' });
+			const open = async store => {
+				const userData = await store.withHooks().upgrade({ token });
+				return { store, ws: { getUserData: () => userData } };
+			};
+			const tabs = await Promise.all(Array.from({ length: 300 }, (_, i) => open(stores[i % 2])));
+			tabs.forEach(({ store, ws }, i) => { store.of(ws)['k' + i] = i; });
+			const evals = vi.spyOn(client.redis, 'sendCommand');
+			await Promise.all(tabs.map(({ store, ws }) => store.withHooks().close(ws, {})));
+			expect(evals.mock.calls.length).toBeLessThan(100);
+			evals.mockRestore();
+			const { ws } = await open(stores[0]);
+			expect(Object.keys(stores[0].of(ws))).toHaveLength(301);
+		} finally { await clients[1].quit(); }
+	});
+
+	describe.runIf(nativeTestServer)('multi-connection lifecycle merge across two real servers', () => {
+		async function startSessionServer(sessions, onMessage) {
+			return createTestServer({
+				handler: {
+					...sessions.withHooks(),
+					message(ws, ctx) {
+						onMessage(ws, ctx, sessions);
+					}
+				}
+			});
+		}
+
+		async function openSocket(server, cookie) {
+			const ws = server.track(new WebSocket(server.wsUrl, { headers: { cookie } }));
+			await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.OPEN), { timeout: 5000 });
+			return ws;
+		}
+
+		async function closeSocket(ws) {
+			if (ws.readyState === WebSocket.CLOSED) return;
+			const closed = new Promise((resolve) => ws.once('close', resolve));
+			ws.close();
+			await closed;
+		}
+
+		it('preserves disjoint key changes from two sockets on two servers in both close orders and under simultaneous close', async () => {
+			const clientA = createBackendClient({ keyPrefix: 'inttest-session:' });
+			const clientB = createBackendClient({ keyPrefix: 'inttest-session:' });
+			const opts = { identify: (ctx) => ctx.cookies?.sid, ttlMs: 30_000 };
+			const sessionsA = createDistributedSession(clientA, opts);
+			const sessionsB = createDistributedSession(clientB, opts);
+			let doneA, doneB;
+			const srvA = await startSessionServer(sessionsA, (ws, { msg }, s) => {
+				const sess = s.of(ws);
+				if (sess && msg?.key) sess[msg.key] = msg.value;
+				doneA?.();
+			});
+			const srvB = await startSessionServer(sessionsB, (ws, { msg }, s) => {
+				const sess = s.of(ws);
+				if (sess && msg?.key) sess[msg.key] = msg.value;
+				doneB?.();
+			});
+			try {
+				for (const order of ['ab', 'ba', 'parallel']) {
+					const token = await sessionsA.create({ userId: 'u1', base: true });
+					const cookie = 'sid=' + token;
+					const wsA = await openSocket(srvA, cookie);
+					const wsB = await openSocket(srvB, cookie);
+
+					const pA = new Promise((r) => { doneA = r; });
+					const pB = new Promise((r) => { doneB = r; });
+					wsA.send(JSON.stringify({ type: 'set', key: 'cart', value: ['book'] }));
+					wsB.send(JSON.stringify({ type: 'set', key: 'theme', value: 'dark' }));
+					await Promise.all([pA, pB]);
+
+					if (order === 'ab') {
+						await closeSocket(wsA);
+						await vi.waitFor(async () => expect(JSON.parse(await clientA.redis.get(clientA.key('sess:' + token))).d.cart).toEqual(['book']), { timeout: 5000 });
+						await closeSocket(wsB);
+					} else if (order === 'ba') {
+						await closeSocket(wsB);
+						await vi.waitFor(async () => expect(JSON.parse(await clientA.redis.get(clientA.key('sess:' + token))).d.theme).toBe('dark'), { timeout: 5000 });
+						await closeSocket(wsA);
+					} else {
+						await Promise.all([closeSocket(wsA), closeSocket(wsB)]);
+					}
+
+					await vi.waitFor(async () => {
+						const stored = JSON.parse(await clientA.redis.get(clientA.key('sess:' + token)));
+						expect(stored.d).toEqual({ userId: 'u1', base: true, cart: ['book'], theme: 'dark' });
+					}, { timeout: 5000 });
+				}
+			} finally {
+				await srvA.close();
+				await srvB.close();
+				await Promise.all([clientA.quit(), clientB.quit()]);
+			}
+		});
+
+		it('keeps changes when an untouched second socket closes last and still refreshes TTL, and never recreates deleted or erased sessions', async () => {
+			const clientA = createBackendClient({ keyPrefix: 'inttest-session:' });
+			const clientB = createBackendClient({ keyPrefix: 'inttest-session:' });
+			const opts = {
+				identify: (ctx) => ctx.cookies?.sid,
+				ttlMs: 30_000,
+				forgetIdentity: (d) => d?.userId ? { tenantId: 't1', userId: d.userId } : null
+			};
+			const sessionsA = createDistributedSession(clientA, opts);
+			const sessionsB = createDistributedSession(clientB, opts);
+			let mutated;
+			const srvA = await startSessionServer(sessionsA, (ws, { msg }, s) => {
+				const sess = s.of(ws);
+				if (sess && msg?.key) sess[msg.key] = msg.value;
+				mutated?.();
+			});
+			const srvB = await startSessionServer(sessionsB, () => {});
+			try {
+				// Untouched socket H closing after mutating socket G preserves G's change and slides TTL.
+				const token = await sessionsA.create({ userId: 'u1', cart: [] });
+				const cookie = 'sid=' + token;
+				const wsG = await openSocket(srvA, cookie);
+				const wsH = await openSocket(srvB, cookie);
+				const doneG = new Promise((r) => { mutated = r; });
+				wsG.send(JSON.stringify({ type: 'set', key: 'cart', value: ['shoes'] }));
+				await doneG;
+				await closeSocket(wsG);
+
+				const key = clientA.key('sess:' + token);
+				await vi.waitFor(async () => {
+					expect(JSON.parse(await clientA.redis.get(key)).r.d.cart).toEqual(['shoes']);
+				}, { timeout: 5000 });
+
+				// Decay TTL on Redis clock, then close untouched socket H.
+				expect(await clientA.redis.pexpire(key, 10_000)).toBe(1);
+				await closeSocket(wsH);
+				await vi.waitFor(async () => {
+					expect(await clientA.redis.pttl(key)).toBeGreaterThan(10_000);
+				}, { timeout: 5000 });
+				expect(JSON.parse(await clientA.redis.get(key)).r.d).toEqual({ userId: 'u1', cart: ['shoes'] });
+
+				// Deleting or erasing a session while two sockets are open prevents either close from recreating it.
+				for (const revoke of ['delete', 'purgeUser']) {
+					const tok2 = await sessionsA.create({ userId: 'u-del', count: 0 });
+					const c2 = 'sid=' + tok2;
+					const s1 = await openSocket(srvA, c2);
+					const s2 = await openSocket(srvB, c2);
+					const done1 = new Promise((r) => { mutated = r; });
+					s1.send(JSON.stringify({ type: 'set', key: 'count', value: 9 }));
+					await done1;
+					if (revoke === 'delete') expect(await sessionsA.delete(tok2)).toBe(true);
+					else expect(await sessionsA.purgeUser('t1', 'u-del')).toBe(1);
+					await Promise.all([closeSocket(s1), closeSocket(s2)]);
+					await waitRedisMs(clientA, 150);
+					expect(await clientA.redis.get(clientA.key('sess:' + tok2))).toBeNull();
+				}
+			} finally {
+				await srvA.close();
+				await srvB.close();
+				await Promise.all([clientA.quit(), clientB.quit()]);
+			}
 		});
 	});
 });

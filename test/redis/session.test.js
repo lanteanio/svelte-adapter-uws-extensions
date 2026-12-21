@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { upgradeResponse } from 'svelte-adapter-uws/upgrade-response';
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createDistributedSession } from '../../src/redis/session.js';
 import { createMetrics } from '../../src/prometheus/index.js';
@@ -366,19 +366,25 @@ describe('redis distributed session', () => {
 			expect(client._store.has(client.key('sess:' + token))).toBe(false);
 		});
 
-		it('removes the index field again when the record vanishes during the close write', async () => {
+		it.each([false, true])('removes the index field again when the record vanishes during the close write (mutated: %s)', async (mutated) => {
 			const s = createDistributedSession(client, { ...idOpts, forgetUserId: (data) => data?.userId });
-			const token = await s.create({ userId: 'u-race' });
+			const token = await s.create({ userId: 'u-race', count: 0 });
 			const { upgrade, close } = s.withHooks();
 			const ud = await upgrade(ctxWith(token));
+			if (mutated) s.of(wsWith(ud)).count = 1;
 			await s.purgeUser(null, 'u-race');
-			const realExists = client.redis.exists.bind(client.redis);
-			// The record is present at the check and erased before the write.
-			await client.redis.set(client.key('sess:' + token), '{"d":{"userId":"u-race"},"c":1}');
-			client.redis.exists = async (...keys) => { const n = await realExists(...keys); await client.redis.del(...keys); return n; };
-			await close(wsWith(ud), {});
-			client.redis.exists = realExists;
-			expect(client._store.has(client.key('sess:' + token))).toBe(false);
+			const key = client.key('sess:' + token);
+			const realGet = client.redis.get.bind(client.redis);
+			// The record is present at the close read and erased before the write/slide.
+			await client.redis.set(key, '{"d":{"userId":"u-race","count":0},"c":1}');
+			let dropped = false;
+			client.redis.get = async (k) => {
+				const v = await realGet(k);
+				if (k === key && !dropped) { dropped = true; await client.redis.del(k); }
+				return v;
+			};
+			try { await close(wsWith(ud), {}); } finally { client.redis.get = realGet; }
+			expect(client._store.has(key)).toBe(false);
 			expect(await client.redis.hkeys(client.key('sess:byuser:u-race'))).toEqual([]);
 		});
 
@@ -390,6 +396,318 @@ describe('redis distributed session', () => {
 			s.of(wsWith(ud)).count = 3;
 			await close(wsWith(ud), {});
 			expect(await s.purgeUser(null, 'u-live')).toBe(1);
+		});
+
+		it('merges disjoint top-level edits and deletions across two closing tabs in either order and concurrently', async () => {
+			for (const order of ['ab', 'ba', 'parallel']) {
+				const s = createDistributedSession(client, idOpts);
+				const token = await s.create({ userId: 'u1', cart: ['pen'], theme: 'light', temp: 'drop-me', keep: 1 });
+				const { upgrade, close } = s.withHooks();
+				const wsA = wsWith(await upgrade(ctxWith(token)));
+				const wsB = wsWith(await upgrade(ctxWith(token)));
+
+				s.of(wsA).cart.push('book');
+				delete s.of(wsA).temp;
+				s.of(wsB).theme = 'dark';
+
+				if (order === 'ab') {
+					await close(wsA, {});
+					await close(wsB, {});
+				} else if (order === 'ba') {
+					await close(wsB, {});
+					await close(wsA, {});
+				} else {
+					await Promise.all([close(wsA, {}), close(wsB, {})]);
+				}
+
+				const wsC = wsWith(await upgrade(ctxWith(token)));
+				expect(s.of(wsC)).toEqual({ userId: 'u1', cart: ['pen', 'book'], theme: 'dark', keep: 1 });
+			}
+		});
+
+		it.each([
+			['a plain store', {}],
+			['forgetUserId', { forgetUserId: data => data.userId }],
+			['forgetIdentity', { forgetIdentity: data => ({ tenantId: null, userId: data.userId }) }]
+		])('keeps what every tab changed when 200 close at once, in a few writes (%s)', async (_, extractor) => {
+			const s = createDistributedSession(client, { ...idOpts, ...extractor });
+			const token = await s.create({ userId: 'u1' });
+			const { upgrade, close } = s.withHooks();
+			const tabs = [];
+			for (let i = 0; i < 200; i++) tabs.push(wsWith(await upgrade(ctxWith(token))));
+			tabs.forEach((ws, i) => { s.of(ws)['k' + i] = i; });
+			// One tab whose data names no valid owner loses only its own change.
+			if ('forgetUserId' in extractor) s.of(tabs[7]).userId = 7;
+			const evals = vi.spyOn(client.redis, 'eval');
+			await Promise.all(tabs.map(ws => close(ws, {})));
+			expect(evals.mock.calls.filter(([script]) => script.includes('SESSION_SWAP_RECORD')).length).toBeLessThan(5);
+			evals.mockRestore();
+			const kept = s.of(wsWith(await upgrade(ctxWith(token))));
+			const lost = 'forgetUserId' in extractor ? 1 : 0;
+			expect(kept.userId).toBe('u1');
+			expect(Object.keys(kept)).toHaveLength(201 - lost);
+		});
+
+		it.each([
+			['lands', { a: 1, b: 2 }, 2],
+			['fails', { b: 2 }, 2]
+		])('writes once more for a tab that closes while a write is under way that %s', async (outcome, kept, writes) => {
+			const s = createDistributedSession(client, idOpts);
+			const token = await s.create({});
+			const { upgrade, close } = s.withHooks();
+			const [a, b] = [wsWith(await upgrade(ctxWith(token))), wsWith(await upgrade(ctxWith(token)))];
+			const swap = client.redis.eval.bind(client.redis);
+			let second, sent = 0;
+			client.redis.eval = async (...args) => {
+				if (!String(args[0]).includes('SESSION_SWAP_RECORD')) return swap(...args);
+				if (++sent === 1) {
+					second = close(b, {});
+					await new Promise(resolve => setImmediate(resolve));
+					if (outcome === 'fails') throw new Error('gone');
+				}
+				return swap(...args);
+			};
+			s.of(a).a = 1;
+			s.of(b).b = 2;
+			await close(a, {});
+			await second;
+			client.redis.eval = swap;
+			expect(sent).toBe(writes);
+			expect(s.of(wsWith(await upgrade(ctxWith(token))))).toEqual(kept);
+		});
+
+		it('sends the changes of every tab at once when the client quits right after the sockets end', async () => {
+			const s = createDistributedSession(client, idOpts);
+			const token = await s.create({});
+			const { upgrade, close } = s.withHooks();
+			const open = async () => wsWith(await upgrade(ctxWith(token)));
+			const early = await open();
+			const tabs = [await open()];
+			s.of(early).early = true;
+			await close(early, {});
+			tabs.push(await open(), await open());
+			tabs.forEach((ws, i) => { s.of(ws)['k' + i] = i; s.of(ws).last = i; });
+
+			// Whatever would need a reply first comes after QUIT.
+			const get = client.redis.get;
+			client.redis.get = () => Promise.reject(new Error('Connection is closed.'));
+			await Promise.all(tabs.map(ws => close(ws, {})));
+			client.redis.get = get;
+			expect(s.of(await open())).toEqual({ early: true, k0: 0, k1: 1, k2: 2, last: 2 });
+		});
+
+		it.each([
+			['a plain store', {}],
+			['forgetUserId', { forgetUserId: data => data.userId }]
+		])('keeps the data of a session that a forgetIdentity store adopted while the tab was open (%s)', async (_, extractor) => {
+			const before = createDistributedSession(client, { ...idOpts, ...extractor });
+			const after = createDistributedSession(client, { ...idOpts, forgetIdentity: data => ({ tenantId: data.tenant, userId: data.userId }) });
+			const token = await before.create({ tenant: 't1', userId: 'alice', cart: [1] });
+			const old = wsWith(await before.withHooks().upgrade(ctxWith(token)));
+			await after.withHooks().upgrade(ctxWith(token));
+			before.of(old).theme = 'dark';
+			await before.withHooks().close(old, {});
+			const next = await after.withHooks().upgrade(ctxWith(token));
+			expect(after.of(wsWith(next))).toEqual({ tenant: 't1', userId: 'alice', cart: [1], theme: 'dark' });
+		});
+
+		it.each([
+			['no creation time', { d: { x: 1 } }],
+			['another field', { d: { x: 1 }, c: 5, v: 2 }]
+		])('keeps a loaded record with %s in its layout on close', async (_, record) => {
+			const s = createDistributedSession(client, idOpts);
+			await client.redis.set(client.key('sess:shape'), JSON.stringify(record), 'PX', 60_000);
+			const { upgrade, close } = s.withHooks();
+			const ws = wsWith(await upgrade(ctxWith('shape')));
+			s.of(ws).y = 2;
+			await close(ws, {});
+			expect(JSON.parse(await client.redis.get(client.key('sess:shape')))).toEqual({ d: { x: 1, y: 2 }, c: record.c ?? 0 });
+		});
+
+		it('does not write data when an untouched tab closes last and still refreshes TTL', async () => {
+			const s = createDistributedSession(client, { ...idOpts, ttlMs: 30_000 });
+			const token = await s.create({ userId: 'u1', cart: [] });
+			const { upgrade, close } = s.withHooks();
+			const wsA = wsWith(await upgrade(ctxWith(token)));
+			const wsB = wsWith(await upgrade(ctxWith(token)));
+
+			s.of(wsA).cart = ['hat'];
+			await close(wsA, {});
+
+			const key = client.key('sess:' + token);
+			await client.redis.pexpire(key, 5_000);
+			const evalSpy = vi.spyOn(client.redis, 'eval');
+			const setSpy = vi.spyOn(client.redis, 'set');
+			await close(wsB, {});
+			// No record write on unchanged close (only PEXPIRE; set may only be called for coverage key, never sess key).
+			expect(evalSpy).not.toHaveBeenCalled();
+			expect(setSpy.mock.calls.filter(([k]) => k === key)).toEqual([]);
+			evalSpy.mockRestore();
+			setSpy.mockRestore();
+
+			expect(await client.redis.pttl(key)).toBeGreaterThan(5_000);
+			const wsC = wsWith(await upgrade(ctxWith(token)));
+			expect(s.of(wsC)).toEqual({ userId: 'u1', cart: ['hat'] });
+		});
+
+		it('derives forgetIdentity and forgetUserId owner index from merged data on close', async () => {
+			for (const mode of ['forgetUserId', 'forgetIdentity']) {
+				const isolated = mockRedisClient(`app-${mode}:`);
+				const opts = mode === 'forgetIdentity'
+					? { ...idOpts, forgetIdentity: (d) => d?.userId ? { tenantId: d.tenantId ?? null, userId: d.userId } : null }
+					: { ...idOpts, forgetUserId: (d) => d?.userId };
+				const s = createDistributedSession(isolated, opts);
+				const token = await s.create({ tenantId: 't1', userId: 'u1', theme: 'light' });
+				const { upgrade, close } = s.withHooks();
+				const wsA = wsWith(await upgrade(ctxWith(token)));
+				const wsB = wsWith(await upgrade(ctxWith(token)));
+				const wsC = wsWith(await upgrade(ctxWith(token)));
+
+				// Tab A re-assigns ownership to u2 and closes first.
+				s.of(wsA).userId = 'u2';
+				await close(wsA, {});
+				// Tab B modifies only theme (its local copy still has userId u1) and closes second.
+				s.of(wsB).theme = 'dark';
+				await close(wsB, {});
+				// Tab C changed nothing (its local copy still has userId u1) and closes last.
+				await close(wsC, {});
+
+				const wsCheck = wsWith(await upgrade(ctxWith(token)));
+				expect(s.of(wsCheck)).toEqual({ tenantId: 't1', userId: 'u2', theme: 'dark' });
+				// u1 must NOT own the session; u2 MUST own it.
+				expect(await s.purgeUser(mode === 'forgetIdentity' ? 't1' : null, 'u1')).toBe(0);
+				expect(await s.purgeUser(mode === 'forgetIdentity' ? 't1' : null, 'u2')).toBe(1);
+				expect(await upgrade(ctxWith(token))).toEqual({});
+			}
+		});
+
+		it('uses one Redis GET at upgrade and zero Redis calls in of(ws), keeping maxAgeMs stamp and bypassing open breaker', async () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60_000 });
+			const s = createDistributedSession(client, { ...idOpts, breaker, maxAgeMs: 60_000, refreshOnGet: false });
+			const token = await s.create({ count: 0 });
+			const { upgrade, close } = s.withHooks();
+
+			const getSpy = vi.spyOn(client.redis, 'get');
+			const ud = await upgrade(ctxWith(token));
+			expect(getSpy).toHaveBeenCalledTimes(1);
+			const ws = wsWith(ud);
+			const beforeRaw = JSON.parse(await client.redis.get(client.key('sess:' + token)));
+			getSpy.mockClear();
+
+			expect(s.of(ws)).toEqual({ count: 0 });
+			expect(getSpy).not.toHaveBeenCalled();
+
+			// Trip breaker; both unchanged and changed closes must still run without touching breaker.
+			breaker.failure(new Error('down'));
+			expect(breaker.state).toBe('broken');
+			const verdicts = ['guard', 'success', 'failure'].map((m) => vi.spyOn(breaker, m));
+			await close(ws, {});
+			s.of(ws).count = 1;
+			await close(ws, {});
+			for (const spy of verdicts) expect(spy).not.toHaveBeenCalled();
+
+			const afterRaw = JSON.parse(await client.redis.get(client.key('sess:' + token)));
+			expect(afterRaw.d).toEqual({ count: 1 });
+			expect(afterRaw.c).toBe(beforeRaw.c);
+			breaker.destroy();
+		});
+
+		it('writes non-object session data only when changed and lets the later close win on same-key conflicts', async () => {
+			const s = createDistributedSession(client, idOpts);
+			const arrToken = await s.create([1, 2]);
+			const { upgrade, close } = s.withHooks();
+			const a1 = wsWith(await upgrade(ctxWith(arrToken)));
+			const a2 = wsWith(await upgrade(ctxWith(arrToken)));
+			s.of(a1).push(3);
+			await close(a1, {});
+			await close(a2, {}); // unchanged array does not revert [1, 2, 3]
+			expect(s.of(wsWith(await upgrade(ctxWith(arrToken))))).toEqual([1, 2, 3]);
+
+			const conflictToken = await s.create({ theme: 'light', keep: true });
+			const c1 = wsWith(await upgrade(ctxWith(conflictToken)));
+			const c2 = wsWith(await upgrade(ctxWith(conflictToken)));
+			s.of(c1).theme = 'dark';
+			s.of(c2).theme = 'solarized';
+			await close(c1, {});
+			await close(c2, {});
+			expect(s.of(wsWith(await upgrade(ctxWith(conflictToken))))).toEqual({ theme: 'solarized', keep: true });
+		});
+
+		it.each([
+			['forgetUserId', data => data.userId, 'hexists'],
+			['forgetIdentity', data => ({ tenantId: 't1', userId: data.userId }), 'multi']
+		])('removes the record on close when its %s index cannot be confirmed', async (option, extract, method) => {
+			const s = createDistributedSession(client, { ...idOpts, [option]: extract });
+			const token = await s.create({ userId: 'u-rb', count: 0 });
+			const { upgrade, close } = s.withHooks();
+			const ws = wsWith(await upgrade(ctxWith(token)));
+			s.of(ws).count = 1;
+			const swap = client.redis.eval.bind(client.redis);
+			const real = client.redis[method];
+			// The index goes away right after the record was replaced.
+			client.redis.eval = async (script, ...args) => {
+				const reply = await swap(script, ...args);
+				if (script.includes('SESSION_SWAP_RECORD')) client.redis[method] = () => { throw new Error('index gone'); };
+				return reply;
+			};
+			try { await close(ws, {}); } finally { client.redis.eval = swap; client.redis[method] = real; }
+			expect(await client.redis.get(client.key('sess:' + token))).toBeNull();
+		});
+
+		it('saves the change of a single connection without reading the record again', async () => {
+			const s = createDistributedSession(client, idOpts);
+			const token = await s.create({ count: 0 });
+			const { upgrade, close } = s.withHooks();
+			const ws = wsWith(await upgrade(ctxWith(token)));
+			s.of(ws).count = 1;
+			const get = vi.spyOn(client.redis, 'get');
+			await close(ws, {});
+			expect(get).not.toHaveBeenCalled();
+			get.mockRestore();
+			expect(s.of(wsWith(await upgrade(ctxWith(token))))).toEqual({ count: 1 });
+		});
+
+		it('keeps the change of every tab when many close at once', async () => {
+			const s = createDistributedSession(client, idOpts);
+			const token = await s.create({ keep: 1 });
+			const { upgrade, close } = s.withHooks();
+			const tabs = [];
+			for (let i = 0; i < 40; i++) tabs.push(wsWith(await upgrade(ctxWith(token))));
+			tabs.forEach((ws, i) => { s.of(ws)['tab' + i] = i; });
+			await Promise.all(tabs.map(ws => close(ws, {})));
+			const data = s.of(wsWith(await upgrade(ctxWith(token))));
+			expect(Object.keys(data)).toHaveLength(41);
+		});
+
+		it('merges a key named __proto__ as data', async () => {
+			const s = createDistributedSession(client, idOpts);
+			const token = await s.create(JSON.parse('{"__proto__":{"admin":true},"a":1}'));
+			const { upgrade, close } = s.withHooks();
+			const ws = wsWith(await upgrade(ctxWith(token)));
+			s.of(ws).a = 2;
+			await close(ws, {});
+			const raw = await client.redis.get(client.key('sess:' + token));
+			expect(raw).toContain('"d":{"__proto__":{"admin":true},"a":2}');
+		});
+
+		it('handles malformed prior owner on close without skipping new-owner confirmation or extending coverage early', async () => {
+			const isolated = mockRedisClient('malformed-owner:');
+			const s = createDistributedSession(isolated, { ...idOpts, refreshOnGet: false, forgetUserId: (d) => d?.userId });
+			const key = isolated.key('sess:tok-bad');
+			await isolated.redis.set(key, JSON.stringify({ d: { userId: 123, note: 'a' }, c: 100 }), 'PX', 60_000);
+			const { upgrade, close } = s.withHooks();
+			const wBad = wsWith(await upgrade(ctxWith('tok-bad')));
+			// Mutating note while userId stays invalid (123) throws in extractOwner before coverage is extended.
+			s.of(wBad).note = 'b';
+			await close(wBad, {});
+			expect(await isolated.redis.exists(isolated.key('sess:identity:v1:legacy-active'))).toBe(0);
+
+			// Fixing userId to a valid string succeeds and confirms the new owner's index even though prior owner was invalid.
+			const wFix = wsWith(await upgrade(ctxWith('tok-bad')));
+			s.of(wFix).userId = 'u-fixed';
+			await close(wFix, {});
+			expect(await isolated.redis.hkeys(isolated.key('sess:byuser:u-fixed'))).toEqual(['tok-bad']);
+			expect(await s.purgeUser(null, 'u-fixed')).toBe(1);
 		});
 
 		it('LOAD-ONLY: an unknown client token never creates a session (anti-fixation)', async () => {

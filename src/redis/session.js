@@ -77,6 +77,11 @@ const PURGE_CHUNK = MAX_REDIS_PIPELINE_COMMANDS;
 // most this many times before reporting the erasure incomplete.
 const MAX_ERASE_ATTEMPTS = 8;
 
+// Every failed attempt means another write got through. The connections of one
+// process share their writes, so this has to cover the processes that close
+// connections of one session at the same time.
+const MAX_CLOSE_ATTEMPTS = 100;
+
 function incompleteIndex(cause) {
 	const error = new Error('session: erasure index incomplete', { cause });
 	error.code = 'ERASURE_INDEX_INCOMPLETE';
@@ -84,10 +89,10 @@ function incompleteIndex(cause) {
 	return error;
 }
 
-// Replace a legacy-layout record with its qualified form, extending its TTL,
-// only while it still holds the exact bytes read.
-const ADOPT_RECORD = `
--- SESSION_ADOPT_RECORD
+// Replace a record and extend its TTL only while it still holds the exact
+// bytes read.
+const SWAP_RECORD = `
+-- SESSION_SWAP_RECORD
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
   return 1
@@ -186,6 +191,24 @@ function unwrapQualified(value) {
 function isLifecycleRecord(value) {
 	return value !== null && typeof value === 'object' && !Array.isArray(value)
 		&& typeof value.c === 'number' && Object.hasOwn(value, 'd') && Object.keys(value).length === 2;
+}
+
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// The server knows no scripts, or this user may not run them.
+const scriptRefused = (error) => /\bNOPERM\b|unknown command/i.test(String(error?.message));
+
+// Apply to `stored` the top-level keys that `current` sets, changes or no
+// longer has compared with `loaded`. All three come from JSON.parse. Data
+// other than a plain object is replaced as a whole.
+function mergeChanges(stored, loaded, current) {
+	if (![stored, loaded, current].every(isPlainObject)) return current;
+	const merged = new Map(Object.entries(stored));
+	for (const key of Object.keys(loaded)) if (!Object.hasOwn(current, key)) merged.delete(key);
+	for (const [key, value] of Object.entries(current)) {
+		if (!Object.hasOwn(loaded, key) || JSON.stringify(value) !== JSON.stringify(loaded[key])) merged.set(key, value);
+	}
+	return Object.fromEntries(merged);
 }
 
 // Per-connection slot for the loaded session on `ws.getUserData()`. `Symbol.for`
@@ -495,10 +518,10 @@ export function createDistributedSession(client, options = {}) {
 	// reject without sliding when the field cannot be refreshed. The refresh
 	// writes the field rather than only extending it, so a record stored
 	// without one gains it here. Resolves whether the record was still present.
-	async function slide(key, token, value) {
-		const owner = await indexValue(value, token);
-		const refreshed = Number(await legacyCommand(['pexpire', key, ttlMs])) === 1;
-		if (!refreshed && owner !== null) await reconcileOwner(key, token, owner);
+	async function slide(key, token, value, gate = breaker) {
+		const owner = await indexValue(value, token, gate);
+		const refreshed = Number(await legacyCommand(() => redis.pexpire(key, ttlMs), gate)) === 1;
+		if (!refreshed && owner !== null) await reconcileOwner(key, token, owner, gate);
 		return refreshed;
 	}
 
@@ -507,16 +530,16 @@ export function createDistributedSession(client, options = {}) {
 	// races an erasure must not leave a field behind for the erased record. A
 	// record whose field is gone is not extended. A record with an explicit
 	// absent identity has no field.
-	async function slideQualified(key, token, identity) {
-		if (identity !== null && !(await extendIndexField(identity, token))) return false;
-		return Number(await sendRegardless(breaker, () => redis.pexpire(key, ttlMs))) === 1;
+	async function slideQualified(key, token, identity, gate = breaker) {
+		if (identity !== null && !(await extendIndexField(identity, token, gate))) return false;
+		return Number(await sendRegardless(gate, () => redis.pexpire(key, ttlMs))) === 1;
 	}
 
 	// Whether the index field of `token` exists, with its TTL extended.
-	async function extendIndexField(identity, token) {
+	async function extendIndexField(identity, token, gate = breaker) {
 		const idxKey = byIdentityKey(identity);
 		try {
-			const result = await sendRegardless(breaker, async () => {
+			const result = await sendRegardless(gate, async () => {
 				const perField = await fieldExpiryReady();
 				const tx = redis.multi();
 				if (perField) {
@@ -751,7 +774,7 @@ export function createDistributedSession(client, options = {}) {
 		if (!scriptDenied) {
 			try { await evalCached(redis, EXTEND_COVERAGE, 1, key, COVERAGE_VALUE, COVERAGE_TTL); return; }
 			catch (error) {
-				if (!/\bNOPERM\b/i.test(String(error?.message))) throw error;
+				if (!scriptRefused(error)) throw error;
 				scriptDenied = true;
 			}
 		}
@@ -817,13 +840,29 @@ export function createDistributedSession(client, options = {}) {
 
 	// One write or slide of a store without forgetIdentity, sent once the
 	// coverage above holds; rejects with the renewal's error otherwise.
-	async function legacyCommand([method, ...args], gate = breaker) {
+	async function legacyCommand(send, gate = breaker) {
 		const pending = coverLegacyWrites(gate);
 		if (pending) await pending;
 		return sendRegardless(gate, () => {
 			checkCoverage(gate);
-			return redis[method](...args);
+			return send();
 		});
+	}
+
+	// Replace the record while it still holds `expected`. Resolves whether it
+	// did. Without scripting a write between the two commands can
+	// still be lost, but a deleted record stays deleted.
+	async function swapRecord(key, expected, raw) {
+		if (!scriptDenied) {
+			// With the script text, not its digest: a server that restarted would
+			// ask for the text again, which is too late when the client quits.
+			try { return Number(await redis.eval(SWAP_RECORD, 1, key, expected, raw, ttlMs)) === 1; }
+			catch (error) {
+				if (!scriptRefused(error)) throw error;
+				scriptDenied = true;
+			}
+		}
+		return await redis.get(key) === expected && await redis.set(key, raw, 'PX', ttlMs, 'XX') !== null;
 	}
 
 	// Adopt a record in the legacy layout where a legacy store would slide it:
@@ -831,39 +870,38 @@ export function createDistributedSession(client, options = {}) {
 	// qualified layout and a fresh TTL while it still holds `raw`. Resolves
 	// whether it was adopted. A record whose identity cannot be extracted is
 	// left as it is and not extended.
-	async function adoptLegacy(key, token, raw, value) {
+	async function adoptLegacy(key, token, raw, value, gate = breaker) {
 		let identity;
 		try { identity = readIdentity(forgetIdentity(unwrapData(value)), 'session: forgetIdentity'); } catch { return false; }
-		const epoch = identity !== null ? await indexOwner(identity, token) : null;
+		const epoch = identity !== null ? await indexOwner(identity, token, gate) : null;
 		const wrapped = wrapQualified(identity, raw);
-		const swapped = Number(await sendRegardless(breaker, () => evalCached(redis, ADOPT_RECORD, 1, key, raw, wrapped, ttlMs))) === 1;
+		const swapped = Number(await sendRegardless(gate, () => evalCached(redis, SWAP_RECORD, 1, key, raw, wrapped, ttlMs))) === 1;
 		if (!swapped) return false;
-		if (identity !== null) await confirmIndexed(key, token, identity, wrapped, epoch);
+		if (identity !== null) await confirmIndexed(key, token, identity, wrapped, epoch, gate);
 		return true;
 	}
 
 	// Write a qualified record: index the new identity, then replace the record
 	// and read the one it replaced in one transaction, so the previous
 	// identity's index field can be dropped. `record` is what the legacy layout
-	// stores ('' for no data). Resolves whether the record was written.
-	async function writeQualified(key, token, record, onlyExisting, gate = breaker) {
+	// stores ('' for no data). With `expected`, only a record that still holds
+	// it is replaced. Resolves whether the record was written.
+	async function writeQualified(key, token, record, expected, gate = breaker) {
 		const identity = record === '' ? null : extractIdentity(unwrapData(JSON.parse(record)));
 		const epoch = identity !== null ? await indexOwner(identity, token, gate) : null;
 		const raw = record === '' ? '' : wrapQualified(identity, record);
-		const result = await sendRegardless(gate, async () => {
-			const tx = redis.multi();
-			tx.get(key);
-			if (onlyExisting) tx.set(key, raw, 'PX', ttlMs, 'XX');
-			else tx.set(key, raw, 'PX', ttlMs);
-			return checkedTransaction(await tx.exec(), 'write');
-		});
-		if (result[1][1] == null) {
-			// The record vanished before the conditional write: the field just
-			// written must not outlive it.
-			if (identity !== null) await dropIndexField(identity, token, gate);
+		let previous = expected;
+		if (expected === undefined) {
+			const result = await sendRegardless(gate, async () =>
+				checkedTransaction(await redis.multi().get(key).set(key, raw, 'PX', ttlMs).exec(), 'write'));
+			previous = result[0][1];
+		} else if (!(await sendRegardless(gate, () => swapRecord(key, expected, raw)))) {
+			// The record changed or vanished: the field just written must not
+			// outlive it.
+			if (identity !== null) await reconcileOwner(key, token, identity, gate);
 			return false;
 		}
-		await releasePrevious(key, result[0][1], identity, token, gate);
+		await releasePrevious(key, previous, identity, token, gate);
 		if (identity !== null) await confirmIndexed(key, token, identity, raw, epoch, gate);
 		return true;
 	}
@@ -905,7 +943,7 @@ export function createDistributedSession(client, options = {}) {
 	async function reconcileOwner(key, token, owner, gate = breaker) {
 		const index = qualified ? byIdentityKey(owner) : byUserKey(owner);
 		let raw = await sendRegardless(gate, () => redis.get(key));
-		for (let attempt = 0; attempt < MAX_ERASE_ATTEMPTS; attempt++) {
+		for (let attempt = 0; attempt < MAX_CLOSE_ATTEMPTS; attempt++) {
 			const current = storedOwner(raw);
 			if (current !== null && (qualified ? sameIdentity(current, owner) : current === owner)) {
 				await indexOwner(owner, token, gate);
@@ -919,21 +957,24 @@ export function createDistributedSession(client, options = {}) {
 		throw incompleteIndex(new Error('session: the record kept changing during index cleanup'));
 	}
 
-	async function writeLegacy(key, token, raw, onlyExisting = false, gate = breaker) {
+	// The legacy counterpart of writeQualified, with the same `expected`.
+	async function writeLegacy(key, token, raw, expected, gate = breaker) {
 		const owner = await indexStored(raw, token, gate);
-		const flags = onlyExisting ? ['XX'] : [];
-		const result = await legacyCommand(['set', key, raw, 'PX', ttlMs, ...flags], gate);
-		if (owner === null) return;
+		const written = await legacyCommand(async () => expected === undefined
+			? await redis.set(key, raw, 'PX', ttlMs) !== null
+			: await swapRecord(key, expected, raw), gate);
+		if (owner === null) return written;
 		try {
 			// A logout may have removed the prewritten field before SET completed.
-			if (result === null || !Number(await sendRegardless(gate, () => redis.hexists(byUserKey(owner), token)))) {
+			if (!written || !Number(await sendRegardless(gate, () => redis.hexists(byUserKey(owner), token)))) {
 				await reconcileOwner(key, token, owner, gate);
 			}
 		} catch (cause) {
 			// An unindexed record needs the same unconditional rollback as a qualified write.
-			if (result !== null) await evalCached(redis, ERASE_RECORD, 1, key, raw);
+			if (written) await evalCached(redis, ERASE_RECORD, 1, key, raw);
 			throw incompleteIndex(cause);
 		}
+		return written;
 	}
 
 	function validateToken(token) {
@@ -1001,7 +1042,7 @@ export function createDistributedSession(client, options = {}) {
 		// which get reads as a miss, rather than as whatever the client makes of it.
 		const raw = JSON.stringify(data) ?? '';
 		if (qualified) {
-			await writeQualified(key, token, raw, false);
+			await writeQualified(key, token, raw);
 			mSet?.inc();
 			return;
 		}
@@ -1013,29 +1054,27 @@ export function createDistributedSession(client, options = {}) {
 
 	async function touch(token) {
 		validateToken(token);
-		const key = fullKey(token);
-		let refreshed = false;
-		if (!forgetUserId && !qualified) {
-			refreshed = Number(await legacyCommand(['pexpire', key, ttlMs])) === 1;
-		} else {
-			// The owner's index field is refreshed before the record slides, and
-			// touch carries no data, so the owner is read from the record first.
-			const raw = await sendRegardless(breaker, () => redis.get(key));
-			let value;
-			let readable = raw != null;
-			if (readable) {
-				// A corrupt record reads as a miss, as in get(), and is not slid.
-				try { value = JSON.parse(raw); } catch { readable = false; }
-			}
-			if (readable && qualified) {
-				const stored = unwrapQualified(value);
-				refreshed = stored !== null
-					? await slideQualified(key, token, stored.identity)
-					: await adoptLegacy(key, token, raw, value);
-			} else if (readable) refreshed = await slide(key, token, value);
-		}
+		const refreshed = await refresh(token);
 		mTouch?.inc({ result: refreshed ? 'present' : 'absent' });
 		return refreshed;
+	}
+
+	// Extend a session without its data. Resolves whether it was present.
+	async function refresh(token, gate = breaker) {
+		const key = fullKey(token);
+		if (!forgetUserId && !qualified) return Number(await legacyCommand(() => redis.pexpire(key, ttlMs), gate)) === 1;
+		// The owner's index field is refreshed before the record slides, so the
+		// owner is read from the record first.
+		const raw = await sendRegardless(gate, () => redis.get(key));
+		if (raw == null) return false;
+		let value;
+		// A corrupt record reads as a miss, as in get(), and is not slid.
+		try { value = JSON.parse(raw); } catch { return false; }
+		if (!qualified) return slide(key, token, value, gate);
+		const stored = unwrapQualified(value);
+		return stored !== null
+			? slideQualified(key, token, stored.identity, gate)
+			: adoptLegacy(key, token, raw, value, gate);
 	}
 
 	// A logout must reach Redis while the circuit is open: refusing it would
@@ -1120,7 +1159,7 @@ export function createDistributedSession(client, options = {}) {
 				else await slide(key, token, rec);
 			} catch { /* not slid */ }
 		}
-		return { data: rec.d, createdAt };
+		return { data: rec.d, createdAt, raw };
 	}
 
 	async function writeRecord(token, data, createdAt) {
@@ -1129,35 +1168,83 @@ export function createDistributedSession(client, options = {}) {
 		const record = { d: data, c: createdAt };
 		const raw = JSON.stringify(record);
 		if (qualified) {
-			await writeQualified(key, token, raw, false);
+			await writeQualified(key, token, raw);
 			return;
 		}
 		// Index first, as in set().
 		await writeLegacy(key, token, raw);
 	}
 
+	// `{ d, c }` of a stored value, recognized as the load does. A store without
+	// forgetIdentity can meet the identity wrapper here: another process may have
+	// adopted the record after this one loaded it.
+	function unwrapRecord(raw) {
+		const value = JSON.parse(raw);
+		const record = unwrapQualified(value)?.record ?? value;
+		return isPlainObject(record) && 'd' in record ? record : { d: record };
+	}
+
+	// Whether the owner of `data` can be extracted, so that one connection's
+	// data cannot make the write it shares with others fail.
+	function ownerReadable(data) {
+		try {
+			if (qualified) extractIdentity(data);
+			else if (forgetUserId) extractOwner(data);
+			return true;
+		} catch { return false; }
+	}
+
 	// Disconnect is the last chance to persist the socket's data. Pass a null
 	// breaker through both the record write and its indexing work. Neither
 	// should depend on, or settle, a probe owned by another operation.
-	// Update a record only while it still exists, so a session deleted while
-	// its socket was open (logout, or erasure purging the user) is never
-	// recreated by the close that follows. With an owner index, the existence
-	// check keeps an erased user's index from being written again, the index is
-	// still written before the record, and a record that vanishes between the
-	// check and the conditional write has the index field removed again.
-	async function updateRecord(token, data, createdAt) {
-		validateToken(token);
+	// Other connections of the session may have closed since this one loaded
+	// it, so only what this one changed goes into the stored record. A session
+	// deleted while its socket was open (logout, or erasure purging the user)
+	// is never recreated by the close that follows.
+	async function persist({ token, data, createdAt, raw }) {
+		const loaded = unwrapRecord(raw).d;
+		const json = JSON.stringify(data);
+		if (json === JSON.stringify(loaded)) await refresh(token, null);
+		else await shareWrite(token, { loaded, current: JSON.parse(json), createdAt, raw });
+	}
+
+	// The last write per token. Connections that close while one is under way
+	// share the next, so many of them do not compete for the same record.
+	const closing = new Map();
+	function shareWrite(token, change) {
+		const last = closing.get(token);
+		if (last?.waiting) {
+			last.changes.push(change);
+			return last.done;
+		}
+		const write = { changes: [change], waiting: true, done: null };
+		write.done = Promise.resolve(last?.done).catch(() => {}).then(() => {
+			write.waiting = false;
+			return writeChanges(token, write.changes, last === undefined);
+		}).finally(() => { if (closing.get(token) === write) closing.delete(token); });
+		closing.set(token, write);
+		return write.done;
+	}
+
+	async function writeChanges(token, changes, first) {
 		const key = fullKey(token);
-		const raw = JSON.stringify({ d: data, c: createdAt });
-		if (qualified || forgetUserId) {
-			const present = Number(await redis.exists(key)) === 1;
-			if (!present) return;
+		// The record as the last of these connections loaded it is worth the first
+		// attempt: a graceful shutdown ends every socket and quits the client at
+		// once, so only what is sent without waiting for a reply is saved. Not
+		// with an owner index, which would be written again for an erased session.
+		let raw = qualified || forgetUserId || !first ? await redis.get(key) : changes.at(-1).raw;
+		for (let attempt = 0; raw != null && attempt < MAX_CLOSE_ATTEMPTS; attempt++) {
+			const stored = unwrapRecord(raw);
+			let d = stored.d;
+			for (const { loaded, current } of changes) {
+				const merged = mergeChanges(d, loaded, current);
+				if (ownerReadable(merged)) d = merged;
+			}
+			if (d === stored.d) return;
+			const record = JSON.stringify({ d, c: typeof stored.c === 'number' ? stored.c : changes[0].createdAt });
+			if (await (qualified ? writeQualified : writeLegacy)(key, token, record, raw, null)) return;
+			raw = await redis.get(key);
 		}
-		if (qualified) {
-			await writeQualified(key, token, raw, true, null);
-			return;
-		}
-		await writeLegacy(key, token, raw, true, null);
 	}
 
 	/**
@@ -1198,7 +1285,7 @@ export function createDistributedSession(client, options = {}) {
 			return onLoadError === 'anonymous' ? null : REJECT;
 		}
 		if (!rec) return null; // unknown / expired token -> anonymous, never created
-		return { token, data: rec.data, createdAt: rec.createdAt };
+		return { token, ...rec };
 	}
 
 	async function persistFromWs(ws) {
@@ -1208,7 +1295,7 @@ export function createDistributedSession(client, options = {}) {
 		const session = ud && ud[SESSION_SLOT];
 		if (!session || typeof session.token !== 'string') return;
 		// Best-effort: a close hook must never throw.
-		try { await updateRecord(session.token, session.data, session.createdAt); }
+		try { await persist(session); }
 		catch { /* The socket is gone. A Redis failure cannot be retried here. */ }
 	}
 
@@ -1264,7 +1351,7 @@ export function createDistributedSession(client, options = {}) {
 	/**
 	 * The live, mutable session data for a connection wired via `withHooks`, or
 	 * `null` for an anonymous connection (no/unknown token) or a closed socket.
-	 * Mutate the returned object in place; it is persisted once, on disconnect.
+	 * Mutate the returned object in place; its changes are persisted once, on disconnect.
 	 *
 	 * @param {*} ws
 	 * @returns {*}

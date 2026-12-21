@@ -18,7 +18,7 @@ const value = '{"legacyActive":true}';
 // for a role without scripting permission: GT and scripts are refused as such a
 // server and role refuse them. All WATCH, PTTL and MULTI/EXEC commands still
 // execute against the real server.
-function legacyConnections(onOpen = () => {}, target = client) {
+function legacyConnections(onOpen = () => {}, target = client, refusal = "NOPERM User has no permissions to run the 'evalsha' command") {
 	const pexpire = target.redis.pexpire;
 	target.redis.pexpire = function (...args) {
 		if (args[2] === 'GT') return Promise.reject(new Error("ERR wrong number of arguments for 'pexpire' command"));
@@ -29,7 +29,7 @@ function legacyConnections(onOpen = () => {}, target = client) {
 	target.redis.sendCommand = function (command, ...rest) {
 		if (/^eval/i.test(String(command?.name))) {
 			scriptDenials++;
-			return Promise.reject(new Error("NOPERM User has no permissions to run the 'evalsha' command"));
+			return Promise.reject(new Error(refusal));
 		}
 		return send.call(this, command, ...rest);
 	};
@@ -181,4 +181,37 @@ it('renews the exact prefixed coverage key on the pinned connection', async () =
 		await target.redis.del(target.key('sess:covered'));
 		await target.quit();
 	}
+});
+
+it.each([
+	['denied', undefined],
+	['renamed away', "ERR unknown command 'evalsha', with args beginning with: "]
+])('merges on close with scripts %s and never brings a session back', async (_, refusal) => {
+	const opened = legacyConnections(undefined, client, refusal);
+	const sessions = createDistributedSession(client, { identify: (ctx) => ctx.token, ttlMs: 30_000 });
+	const { upgrade, close } = sessions.withHooks();
+	const open = async (token) => {
+		const userData = await upgrade({ token });
+		return { getUserData: () => userData };
+	};
+	try {
+		const token = await sessions.create({ base: true });
+		const a = await open(token), b = await open(token), c = await open(token);
+		sessions.of(a).cart = ['item'];
+		sessions.of(b).theme = 'dark';
+		await close(a, {});
+		await close(b, {});
+		expect(sessions.of(await open(token))).toEqual({ base: true, cart: ['item'], theme: 'dark' });
+		expect(opened.scriptDenials).toBeGreaterThan(0);
+
+		sessions.of(c).late = true;
+		const get = client.redis.get;
+		client.redis.get = async function (...args) {
+			const raw = await get.apply(this, args);
+			await sessions.delete(token);
+			return raw;
+		};
+		try { await close(c, {}); } finally { client.redis.get = get; }
+		expect(await client.redis.exists(client.key('sess:' + token))).toBe(0);
+	} finally { opened.restore(); }
 });

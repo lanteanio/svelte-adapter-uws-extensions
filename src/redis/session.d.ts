@@ -282,10 +282,12 @@ export interface DistributedSession<T = unknown> {
 	 * runs first (a `false` rejection short-circuits with no session load) and
 	 * your `close` runs after the session is persisted. The session is loaded
 	 * LOAD-ONLY (an unknown token never creates one) and attached to the
-	 * connection for `of(ws)`; on close the (mutated) session is persisted once.
-	 * The close-time persist only updates a record that still exists, so a
-	 * session deleted or erased while the socket was open stays gone. It is
-	 * best-effort: when it fails, including an erasure-index failure, the
+	 * connection for `of(ws)`. On close, the top-level keys this connection
+	 * changed are merged into the stored record; when two connections change
+	 * the same key, the later close wins. A connection that changed nothing
+	 * only extends the TTL. The close only updates a record that still exists,
+	 * so a session deleted or erased while the socket was open stays gone. It
+	 * is best-effort: when it fails, including an erasure-index failure, the
 	 * stored session keeps its previous data.
 	 */
 	withHooks(userHooks?: SessionWsHooks): {
@@ -296,7 +298,8 @@ export interface DistributedSession<T = unknown> {
 	/**
 	 * The live, mutable session data for a connection wired via `withHooks`, or
 	 * `null` for an anonymous connection (no/unknown token) or a closed socket.
-	 * Mutate the returned object in place; it is persisted once, on disconnect.
+	 * Mutate the returned object in place; changes are persisted once, on
+	 * disconnect, and other connections see them when they connect after that.
 	 */
 	of(ws: WebSocket<any>): T | null;
 }

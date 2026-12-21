@@ -143,7 +143,7 @@ it('executes the session adoption guard that protects a replacement record', asy
 	await legacy.set('session', { tenantId: 'tenant', userId: 'user' });
 	const qualified = createDistributedSession(client, { forgetIdentity: value => value });
 	await qualified.touch('session');
-	const [adopt] = script('SESSION_ADOPT_RECORD');
+	const [adopt] = script('SESSION_SWAP_RECORD');
 	for (const mutant of [false, true]) {
 		const { redis } = mockRedisClient();
 		await redis.set('record', 'replacement');
