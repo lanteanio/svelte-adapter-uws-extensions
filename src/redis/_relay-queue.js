@@ -1,3 +1,4 @@
+import { collectApplicationTopics } from './_gap-notices.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { clearImmediateTimer, clearTimer, monotonicNow, setImmediateTimer, setTimer } from '../shared/runtime.js';
@@ -33,29 +34,24 @@ export function raceDeadline(promise, ms) {
 }
 
 /**
- * Split stolen relay entries into chunks respecting the same entry and byte
- * bounds as live drains.
- * @template {{ bytes: number }} T
- * @param {T[]} list
- * @returns {T[][]}
+ * Make every `deactivate()` call also wait for the ones before it. The second
+ * call finds nothing left to drain, but its caller may close Redis next.
+ * @param {() => Promise<void>} stop
+ * @returns {() => Promise<void>}
  */
-export function chunkRelayEntries(list) {
-	const chunks = [];
-	let i = 0;
-	while (i < list.length) {
-		const chunk = [];
-		let bytes = 0;
-		while (i < list.length && chunk.length < CHUNK_ENTRIES) {
-			const entry = list[i];
-			if (chunk.length && bytes + entry.bytes > CHUNK_BYTES) break;
-			chunk.push(entry);
-			bytes += entry.bytes;
-			i++;
-		}
-		chunks.push(chunk);
-	}
-	return chunks;
+export function joinDeactivations(stop) {
+	let running = null;
+	return () => {
+		const own = stop();
+		const earlier = running;
+		const all = earlier ? own.finally(() => earlier.catch(() => {})) : own;
+		running = all;
+		const settled = () => { if (running === all) running = null; };
+		all.then(settled, settled);
+		return all;
+	};
 }
+
 // Minimum time between two overload reports from one queue. An episode ends
 // when the queue empties, and a bursty publisher can start a new one every few
 // milliseconds, so re-arming on the empty queue alone still logs a warning per
@@ -79,10 +75,6 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 	let head = 0, normalizationHead = 0, retainedBytes = 0, retained = 0;
 	let timer = null, expiryTimer = null, flight = null, warned = false;
 	let reportedAt = null, suppressedEpisodes = 0, lastExpiryReportAt = null;
-	let drainScheduledAt = 0;
-	// An uninstrumented coalesced burst shares its timer turn's stamp. Once a
-	// submission is pending, stamp each later arrival so fresher work can survive
-	// expiration of the queue prefix while Redis is busy.
 	const state = {
 		snapshot() {
 			normalizeBytes();
@@ -117,7 +109,8 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 		if (timer !== null) return;
 		if (head === entries.length) return;
 		if (flight) { scheduleExpiry(); return; }
-		if (maxPendingMs > 0 && !metrics) drainScheduledAt = monotonicNow();
+		// uWS can run microtasks between socket handlers. Flush after poll
+		// to coalesce their publishes into one pipeline.
 		timer = setImmediateTimer(drain);
 		timer?.unref?.();
 	}
@@ -157,10 +150,13 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 		if (retained === 0) warned = false;
 		dropped('expired', removed.length, messages);
 		expired?.(removed);
+		reportExpiry(cutoff, removed.length, messages);
+	}
+	function reportExpiry(cutoff, envelopes, messages) {
 		if (!metrics && messages && (lastExpiryReportAt === null || cutoff - lastExpiryReportAt >= OVERLOAD_REPORT_INTERVAL_MS)) {
 			lastExpiryReportAt = cutoff;
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.RELAY_EXPIRED, {
-				attributes: { bus: prefix, envelopes: removed.length, messages, maxPendingMs }
+				attributes: { bus: prefix, envelopes, messages, maxPendingMs }
 			});
 		}
 	}
@@ -197,11 +193,11 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 			}
 			compactPending();
 		}
-		const active = { oldest, batch, bytes, normalized: false, done: null, failedTopics: null };
+		const active = { oldest, batch, bytes, deadline: Infinity, normalized: false, done: null, failedTopics: null };
 		flight = active;
 		scheduleExpiry();
 		try {
-			active.done = Promise.resolve(submit(batch)).then(
+			active.done = Promise.resolve(submit(batch, active)).then(
 				(outcome) => settled(active, outcome),
 				() => settled(active, null)
 			);
@@ -220,8 +216,7 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 		overflow({ entries: retained, bytes: retainedBytes, maxEntries: MAX_ENTRIES, maxBytes: MAX_BYTES, suppressedEpisodes });
 		suppressedEpisodes = 0;
 	}
-	function enqueue(msg, count, channel, topics, bytes, exact) {
-		const enqueued = timeEntries && (metrics || timer === null) ? monotonicNow() : drainScheduledAt;
+	function enqueue(msg, count, channel, topics, bytes, exact, enqueued = timeEntries ? monotonicNow() : 0) {
 		const entry = { msg, count, channel, topics, bytes, exact, enqueued };
 		entries.push(entry);
 		retained++; retainedBytes += bytes;
@@ -229,6 +224,7 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 	}
 	return {
 		state,
+		reportExpiry,
 		drainNow() {
 			if (flight || timer === null) return;
 			clearImmediateTimer(timer);
@@ -246,9 +242,7 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 				if (!warned) report();
 				return false;
 			}
-			const enqueued = timeEntries && (metrics || timer === null) ? monotonicNow() : drainScheduledAt;
-			entries.push({ msg, count, channel, topics, bytes, exact, enqueued });
-			retained++; retainedBytes += bytes;
+			enqueue(msg, count, channel, topics, bytes, exact);
 			if (timer === null) schedule();
 			return true;
 		},
@@ -270,9 +264,11 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 				if (bytes > (retained === 0 ? idleBytes : MAX_BYTES - retainedBytes)) return null;
 			}
 			let first = null;
+			// The envelopes of one call are admitted at the same time.
+			const enqueued = timeEntries ? monotonicNow() : 0;
 			for (let i = 0; i < list.length; i += 4) {
 				const msg = list[i];
-				const entry = enqueue(msg, list[i + 1], list[i + 2], list[i + 3], exact ? Buffer.byteLength(msg) : msg.length * 3, exact);
+				const entry = enqueue(msg, list[i + 1], list[i + 2], list[i + 3], exact ? Buffer.byteLength(msg) : msg.length * 3, exact, enqueued);
 				if (first === null) first = entry;
 			}
 			schedule();
@@ -293,11 +289,11 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 		// Take back the `n` entries one admission queued from `first` on. They
 		// are still queued and contiguous: drains run on a timer, entries are
 		// only appended, and a nested call's entries, admitted later, follow
-		// them. After clear() they are gone and this does nothing.
+		// them. If a nested deactivate() stole them, mark the run for its drain.
 		withdraw(first, n) {
 			if (first === null) return;
 			const index = entries[entries.length - n] === first ? entries.length - n : entries.indexOf(first, head);
-			if (index === -1) return;
+			if (index === -1) { first.withdrawn = n; return; }
 			for (let i = index; i < index + n; i++) { retained--; retainedBytes -= entries[i].bytes; }
 			entries.splice(index, n);
 			if (normalizationHead > index) normalizationHead = Math.max(index, normalizationHead - n);
@@ -324,6 +320,63 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 			entries = []; head = 0; normalizationHead = 0;
 			warned = false;
 			return stolen;
+		},
+		// The snapshot belongs to the old activation. Report losses directly
+		// to its final gap flush, never to the live queue's hooks.
+		async drainSnapshot(stolen, inFlight, lostTopics, relayMetrics, send) {
+			const deadline = monotonicNow() + DEACTIVATE_DRAIN_DEADLINE_MS;
+			// A sharded submission can still be waiting for a shared Redis slot.
+			if (inFlight) inFlight.deadline = deadline;
+			// A synchronous publishBatched can deactivate its own bus. Wait for
+			// its return (or withdrawal) before sending any reserved envelopes.
+			await Promise.resolve();
+			if (inFlight) {
+				if (!send || await raceDeadline(inFlight.done, deadline - monotonicNow()) === DEADLINE_EXCEEDED) {
+					inFlight.deadline = -Infinity;
+					send = null;
+					for (const entry of inFlight.batch) collectApplicationTopics(entry.topics, lostTopics);
+				} else if (inFlight.failedTopics) collectApplicationTopics(inFlight.failedTopics, lostTopics);
+			}
+			let length = 0;
+			for (let i = 0; i < stolen.length;) {
+				if (stolen[i].withdrawn) i += stolen[i].withdrawn;
+				else stolen[length++] = stolen[i++];
+			}
+			stolen.length = length;
+			let i = 0;
+			while (i < length) {
+				const now = monotonicNow();
+				const cutoff = now - maxPendingMs;
+				if (maxPendingMs && stolen[i].enqueued <= cutoff) {
+					const start = i;
+					let messages = 0;
+					while (i < length && stolen[i].enqueued <= cutoff) {
+						collectApplicationTopics(stolen[i].topics, lostTopics);
+						messages += stolen[i++].count;
+					}
+					relayMetrics?.dropped('expired', i - start, messages);
+					reportExpiry(cutoff, i - start, messages);
+					continue;
+				}
+				if (!send || now >= deadline) break;
+				let end = i, bytes = 0;
+				while (end < length && end - i < CHUNK_ENTRIES) {
+					if (end > i && bytes + stolen[end].bytes > CHUNK_BYTES) break;
+					bytes += stolen[end++].bytes;
+				}
+				const result = await send(stolen.slice(i, end), deadline, lostTopics);
+				if (result == null) break; // No available publisher.
+				i = end; // The transport counted any failures in this chunk.
+				if (result !== true) send = null;
+			}
+			if (i < length) {
+				let messages = 0;
+				for (let j = i; j < length; j++) {
+					collectApplicationTopics(stolen[j].topics, lostTopics);
+					messages += stolen[j].count;
+				}
+				relayMetrics?.dropped('deactivated', length - i, messages);
+			}
 		},
 		/** Snapshot of the currently in-flight chunk (`{ done, batch, failedTopics }`), or null. */
 		inFlight() {

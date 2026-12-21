@@ -10,17 +10,22 @@ export function createRelayMetrics(metrics, prefix) {
 	const duration = metrics.histogram(prefix + '_relay_duration_seconds', 'Redis relay flush duration in seconds', [], durationBuckets);
 	return {
 		start: monotonicNow,
+		// A registry that throws must not stop a drain or its gap notices.
 		settled(started, envelopes, failed, failedMessages) {
-			if (envelopes > failed) attempts.inc({ outcome: 'success' }, envelopes - failed);
-			if (failed) {
-				attempts.inc({ outcome: 'error' }, failed);
-				localOnly.inc({ reason: 'backend_error' }, failedMessages);
-			}
-			duration.observe(Math.max(0, monotonicNow() - started) / 1000);
+			try {
+				if (envelopes > failed) attempts.inc({ outcome: 'success' }, envelopes - failed);
+				if (failed) {
+					attempts.inc({ outcome: 'error' }, failed);
+					localOnly.inc({ reason: 'backend_error' }, failedMessages);
+				}
+				duration.observe(Math.max(0, monotonicNow() - started) / 1000);
+			} catch { /* counted as far as the registry allowed */ }
 		},
 		dropped(reason, envelopes, messages) {
-			if (reason === 'breaker_open' && envelopes) attempts.inc({ outcome: 'breaker_open' }, envelopes);
-			if (messages) localOnly.inc({ reason }, messages);
+			try {
+				if (reason === 'breaker_open' && envelopes) attempts.inc({ outcome: 'breaker_open' }, envelopes);
+				if (messages) localOnly.inc({ reason }, messages);
+			} catch { /* counted as far as the registry allowed */ }
 		}
 	};
 }

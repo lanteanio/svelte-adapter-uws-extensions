@@ -99,7 +99,21 @@ Trade-offs vs `wrapped.publish` in a tight loop:
 - **Per-message `relay: false` is honored.** Flagged messages still publish locally but are excluded from the Redis envelope.
 - **Egress limits apply on the receiver unless its adapter has `deliverReceivedBatch`.** Without it, a receiver's own topic or tenant egress limit can refuse a relayed batch of two or more messages. Relayed `publish` calls, batches of one, and every relayed batch on an adapter with `platform.deliverReceivedBatch` are exempt. Raise the limit, or use `publish` when every instance must deliver.
 
-`publishBatched(messages, { compress: true })` opts the whole batch into compression locally and on peers; omitted or false stays uncompressed, including individual-publish fallbacks. The last occurrence of each `coalesceKey` survives at its original position before relay filtering or shard splitting. Before any local delivery or Redis publish, the call serializes and size-checks every relay envelope: oversized envelopes throw `RangeError`, and serialization errors propagate. Either rejection leaves the batch undelivered; messages all marked `relay: false` bypass this relay cap. The call then reserves room for its envelope in the relay queue before delivering locally; when queued relays leave too little room it throws `RangeError` and delivers nothing, so a call is either delivered locally and relayed or refused whole, and can be retried once the queue drains. Rejections increment `pubsub_batch_rejected_total{reason="oversized"|"serialize"|"queue_full"}`.
+`publishBatched(messages, { compress: true })` opts the whole batch into
+compression locally and on peers. Omitted or false stays uncompressed,
+including individual-publish fallbacks. The last occurrence of each
+`coalesceKey` survives at its original position before relay filtering or
+shard splitting.
+
+The bus serializes, size-checks and reserves room for the relay envelope
+before any local delivery or Redis publish. Serialization errors propagate.
+Oversized envelopes and a full queue throw `RangeError` without delivering
+anything. Retry a full queue once it drains. Messages all marked
+`relay: false` bypass this relay cap. Rejections increment
+`pubsub_batch_rejected_total{reason="oversized"|"serialize"|"queue_full"}`.
+
+If local delivery throws, the call's relay is withdrawn, also when the bus
+[shuts down](../relay-metrics.md) during that delivery.
 
 `wrapped.batch(messages)` keeps N independent publishes and each entry's compression choice, as ordinary `publish` does. Upgrade all receivers before relying on cross-instance `compress: false`. Use `publishBatched` for wire batching.
 
@@ -124,7 +138,7 @@ See [Notifying clients of degradation](../operations/failure-handling.md#notifyi
 | `bus.wrap(platform)` | Returns a new Platform whose `publish()`, `batch()`, and `publishBatched()` send to Redis + local. Other Platform methods (`send`, `sendCoalesced`, `request`, `pressure`, etc.) pass through unchanged, and a method the platform does not have is `undefined` on the wrapped platform too. App-stashed convention slots (`platform.replay` for svelte-realtime's auto-replay routing) are forwarded as live getters so framework discovery survives the wrap on the cron seam |
 | `bus.hooks` | Ready-made WebSocket hooks. `open(ws, ctx)` activates the Redis subscriber (idempotent) AND subscribes `ws` to the bus's `systemChannel` so `degraded` / `recovered` events are delivered. That server-side tracked subscribe bypasses application authorization and charges the adapter's registry, cap, codec cohort and subscription counter; on a bus with a `breaker` a refusal is reported once as `EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED`. When the bus cannot activate (Redis refuses the SUBSCRIBE, or the breaker is open) the hook still resolves and the connection stays open with local delivery; the failure is reported once per failure streak as `EXTENSIONS-ERR-PUBSUB-SUBSCRIBE`. Destructure for one-line `hooks.ws.js` wiring: `export const { open } = bus.hooks;` |
 | `bus.activate(platform)` | Start the Redis subscriber (idempotent; overlapping calls share one activation). Rejects when the activation fails, which the bus then retries until `deactivate()`: on a timer that backs off from 1 to 30 seconds, on the next call, and as soon as its breaker admits a probe or recovers. Equivalent to the subscriber half of `bus.hooks.open`; prefer `bus.hooks.open` for new code |
-| `bus.deactivate()` | Stop the subscriber. Closes its connection at once, without waiting for Redis, and an activation still in flight rejects instead of activating the bus |
+| `bus.deactivate()` | Cancel any pending activation, [drain queued relays and send final gap notices](../relay-metrics.md) within a deadline, then close the old subscriber |
 
 ## Proactive degradation policy
 

@@ -370,10 +370,9 @@ client that does not implement the event ignores it. `source` is
   the first loss, relays one notice per topic to the other instances and
   workers. Each of them then owes that topic a notice and publishes it in its
   own next round, as above: to its own subscribers of the topic only, once
-  per round however many instances named it, with the `j` window sized to
-  its own subscribers, and it relays nothing in turn. An instance on an
-  earlier release delivers the relayed notice as it arrives, with a 2 second
-  window.
+  per round however many instances named it, with the `j` window described
+  above, and it relays nothing in turn. An instance on an earlier release
+  delivers the relayed notice as it arrives, with a 2 second window.
 
   A notice Redis does not take waits twice as long before the next
   attempt, up to 30 seconds, until it goes out. On a bus with a breaker that

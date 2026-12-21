@@ -135,9 +135,8 @@ export interface PubSubBus {
 	activate(platform: Platform): Promise<void>;
 
 	/**
-	 * Stop the Redis subscriber and clean up. Closes its connection at once,
-	 * without waiting for Redis, and an activation still in flight rejects
-	 * instead of activating the bus.
+	 * Cancel pending activation, drain queued relays and send final gap notices
+	 * within a deadline, then close the old subscriber.
 	 */
 	deactivate(): Promise<void>;
 

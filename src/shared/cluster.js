@@ -385,18 +385,35 @@ export function coalescedByOwner(redis, {
  *
  * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
  * @param {Array<[string, ...any]>} commands
- * @param {((command: [string, ...any]) => boolean) | null} [currentCommand]
+ * @param {((command: [string, ...any], index: number) => boolean) | null} [currentCommand]
  * @returns {Promise<Array<[Error | null, any] | null>>}
  */
 export async function execMultiSlot(redis, commands, currentCommand = null) {
 	if (commands.length === 0) return [];
 	const clustered = isCluster(redis);
-	if (!clustered && currentCommand === null && commands.length <= MAX_REDIS_PIPELINE_COMMANDS) {
-		return withExecutionSlot(redis, () => {
-			const pipe = redis.pipeline();
-			for (const [method, ...args] of commands) pipe[method](...args);
-			return pipe.exec();
-		}).catch(error => commands.map(() => [error, undefined]));
+	if (!clustered && commands.length <= MAX_REDIS_PIPELINE_COMMANDS) {
+		// Commands the caller no longer wants once the execution slot opens.
+		let refused = null, replies;
+		try {
+			replies = await withExecutionSlot(redis, () => {
+				if (currentCommand !== null) for (let i = 0; i < commands.length; i++) {
+					if (!currentCommand(commands[i], i)) (refused ??= new Set()).add(i);
+				}
+				if (refused?.size === commands.length) return [];
+				const pipe = redis.pipeline();
+				for (let i = 0; i < commands.length; i++) {
+					if (refused?.has(i)) continue;
+					const [method, ...args] = commands[i];
+					pipe[method](...args);
+				}
+				return pipe.exec();
+			});
+		} catch (error) {
+			return commands.map((_, i) => refused?.has(i) ? null : [error, undefined]);
+		}
+		if (refused === null) return replies;
+		let next = 0;
+		return commands.map((_, i) => refused.has(i) ? null : replies[next++]);
 	}
 	if (!clustered) return execGroups(redis, commands, [{ group: 'standalone', indexes: null, offset: 0 }], false, currentCommand);
 	const groups = new Map();
@@ -503,7 +520,7 @@ async function execGroups(redis, commands, entries, clustered, currentCommand = 
 	const scheduled = new Map();
 	const results = new Array(commands.length);
 	async function individual(index) {
-		if (currentCommand !== null && !currentCommand(commands[index])) { results[index] = null; return; }
+		if (currentCommand !== null && !currentCommand(commands[index], index)) { results[index] = null; return; }
 		const [method, ...args] = commands[index];
 		try { results[index] = [null, await redis[method](...args)]; }
 		catch (error) { results[index] = [error, undefined]; }
@@ -532,7 +549,7 @@ async function execGroups(redis, commands, entries, clustered, currentCommand = 
 				// Validate immediately before issuing writes, including individually routed retries.
 				if (currentCommand !== null) {
 					batch = batch.filter(index => {
-						if (currentCommand(commands[index])) return true;
+						if (currentCommand(commands[index], index)) return true;
 						results[index] = null;
 						return false;
 					});

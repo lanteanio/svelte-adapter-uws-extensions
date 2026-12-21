@@ -3,17 +3,17 @@ import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
-import { mockPlatform } from '../helpers/mock-platform.js';
+import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 10));
 for (const [name, factory, prefix] of [['standard', createPubSubBus, 'pubsub'], ['sharded', createShardedBus, 'sharded_pubsub']]) {
 	for (const traced of [false, true]) describe(`${name} batch preflight, traced=${traced}`, () => {
-		async function setup(maxEnvelopeBytes = 256) {
+		async function setup(maxEnvelopeBytes = 256, platformContract) {
 			const client = mockRedisClient();
 			const metrics = createMetrics();
 			const options = { maxEnvelopeBytes, shardKey: topic => topic, metrics };
-			const bus = factory(client, options), peer = factory(client, { ...options, metrics: undefined });
+			const bus = factory(client, { ...options, platformContract }), peer = factory(client, { ...options, metrics: undefined });
 			const source = mockPlatform(), remote = mockPlatform();
 			if (traced) { source.trace.enabled = true; source.traceContext = { traceparent: '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01' }; }
 			await bus.activate(source); await peer.activate(remote);
@@ -22,7 +22,7 @@ for (const [name, factory, prefix] of [['standard', createPubSubBus, 'pubsub'], 
 			const method = name === 'sharded' ? 'spublish' : 'publish';
 			const publish = client.redis[method].bind(client.redis);
 			client.redis[method] = (...args) => { sent.push(args); return publish(...args); };
-			return { source, remote, sent, metrics, wrapped: bus.wrap(source), async close() { await bus.deactivate(); await peer.deactivate(); } };
+			return { bus, source, remote, sent, metrics, wrapped: bus.wrap(source), async close() { await bus.deactivate(); await peer.deactivate(); } };
 		}
 		it('rejects an oversized later member before any local or remote batch delivery', async () => {
 			const s = await setup();
@@ -122,6 +122,72 @@ for (const [name, factory, prefix] of [['standard', createPubSubBus, 'pubsub'], 
 				expect(s.metrics.serialize()).toContain(prefix + '_batch_rejected_total{reason="queue_full"} 1');
 			} finally { await s.close(); }
 		});
+		it.each(['returns', 'throws'])('drains a batch whose local delivery stops the bus only if the call returns (%s)', async outcome => {
+			const s = await setup(2048);
+			const deliver = s.source.publishBatched.bind(s.source);
+			const failure = new Error('delivery interrupted');
+			let stopping;
+			try {
+				s.wrapped.publish('a', 'earlier', 0);
+				s.source.publishBatched = (entries, options) => {
+					if (outcome === 'returns') deliver(entries, options);
+					s.wrapped.publish('a', 'nested', 3);
+					stopping = s.bus.deactivate();
+					if (outcome === 'throws') throw failure;
+				};
+				const publish = () => s.wrapped.publishBatched([
+					{ topic: 'a', event: 'first', data: 1 }, { topic: 'b', event: 'second', data: 2 }
+				]);
+				if (outcome === 'throws') expect(publish).toThrow(failure);
+				else publish();
+				await stopping;
+				const expected = outcome === 'returns' ? [0, 1, 2, 3] : [0, 3];
+				expect(s.source.published.map(m => m.data)).toEqual(expected);
+				expect(s.remote.published.map(m => m.data)).toEqual(expected);
+			} finally { await s.close(); }
+		});
+		it('keeps a delivered batch when its commit callback stops the bus and throws', async () => {
+			const s = await setup(2048);
+			let stopping;
+			try {
+				expect(() => s.wrapped.publishBatched([{ topic: 'a', event: 'x', data: 1 }], { onCommit() {
+					stopping = s.bus.deactivate();
+					throw new Error('callback failed');
+				} })).toThrow('callback failed');
+				await stopping;
+				expect(s.remote.published.map(m => m.data)).toEqual([1]);
+			} finally { await s.close(); }
+		});
+
+		it('validates commit callbacks before relaying and keeps a batch whose callbacks fail', async () => {
+			const s = await setup(2048);
+			const message = { topic: 'a', event: 'x', data: 1 };
+			try {
+				expect(() => s.wrapped.publishBatched([{ ...message, options: { onCommit: 1 } }])).toThrow(TypeError);
+				expect(() => s.wrapped.publishBatched([message], { onCommit: null })).toThrow(TypeError);
+				const fail = () => { throw new Error('callback failed'); };
+				expect(() => s.wrapped.publishBatched([{ ...message, options: { onCommit: fail } }], { onCommit: fail }))
+					.toThrow(AggregateError);
+				await s.bus.deactivate();
+				expect(s.remote.published.map(row => row.data)).toEqual([1]);
+			} finally { await s.close(); }
+		});
+
+		it('uses return or throw for an adapter without commit receipts', async () => {
+			const s = await setup(2048, mockPlatformContractWithout());
+			const local = vi.fn().mockImplementationOnce(() => { throw new Error('refused'); });
+			s.source.publishBatched = local;
+			try {
+				const message = { topic: 'a', event: 'x', data: 1 };
+				expect(() => s.wrapped.publishBatched([message])).toThrow('refused');
+				s.wrapped.publishBatched([{ ...message, data: 2 }]);
+				expect(local.mock.calls.map(([entries, opts]) => [entries[0].options, opts]))
+					.toEqual([[undefined, undefined], [undefined, undefined]]);
+				await s.bus.deactivate();
+				expect(s.remote.published.map(row => row.data)).toEqual([2]);
+			} finally { await s.close(); }
+		});
+
 		it('takes the relay back when local delivery throws', async () => {
 			const s = await setup();
 			try {

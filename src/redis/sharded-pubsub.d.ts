@@ -116,9 +116,9 @@ export interface ShardedBus {
 	activate(platform: Platform): Promise<void>;
 
 	/**
-	 * Close the subscriber and release tracked state, including the topics
-	 * `bus.hooks` tracked for each connection. An activation still in flight
-	 * rejects instead of activating the bus.
+	 * Cancel pending activation and release tracked topics immediately. Drain
+	 * queued relays and send final gap notices within a deadline, then close
+	 * the old subscribers.
 	 */
 	deactivate(): Promise<void>;
 

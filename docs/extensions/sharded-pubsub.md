@@ -48,6 +48,9 @@ Activate in `init` so an activation failure stops startup. If you activate
 in the WebSocket `open` hook, the adapter closes each connection with 1011
 while activation fails. The sharded bus does not retry startup on its own.
 
+Call `await bus.deactivate()` to [drain queued relays and send final gap
+notices](../relay-metrics.md) within a deadline before closing the subscribers.
+
 **Subscriptions.** Use `bus.hooks` to track subscriptions per `ws` and
 maintain reference counts. The first follower triggers `SSUBSCRIBE` and
 the last departure triggers `SUNSUBSCRIBE`. The bus remembers the channel
@@ -190,6 +193,8 @@ individual compression choices.
 The bus serializes and checks every shard envelope and reserves room for
 the whole call before local or Redis delivery. Serialization errors
 propagate. A call with only `relay: false` messages bypasses the relay cap.
+If local delivery throws, the call's relays are withdrawn, also when the bus
+[shuts down](../relay-metrics.md) during that delivery.
 
 | Reason for `RangeError` | What to do |
 | --- | --- |

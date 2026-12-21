@@ -22,10 +22,9 @@ import { randomBytes, now, monotonicNow, setTimer, clearTimer } from '../shared/
 import { fallbackRandom, fallbackHlc } from '../shared/platform-fallback.js';
 import {
 	createRelayQueue,
-	chunkRelayEntries,
-	DEACTIVATE_DRAIN_DEADLINE_MS,
 	DEACTIVATE_GAP_DEADLINE_MS,
 	DEADLINE_EXCEEDED,
+	joinDeactivations,
 	raceDeadline
 } from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
@@ -284,6 +283,7 @@ export function createPubSubBus(client, options = {}) {
 		if (healthPlatform !== null && hints !== null && !hints.live) attachTo(healthPlatform);
 	}
 	function relayedOk(submitted) {
+		if (submitted !== gapNotices.generation) return;
 		if (hints !== null && !hints.live) reattach();
 		hints?.relayed();
 		gapNotices.relayed(submitted);
@@ -330,17 +330,6 @@ export function createPubSubBus(client, options = {}) {
 	// event-loop iteration into bounded pipelined round trips. Each envelope
 	// tracks its underlying message count so the relayed-messages counter
 	// stays accurate when batch envelopes carry many messages each.
-	//
-	// Why `setTimeout(0)` and not `queueMicrotask`: uWS dispatches each WS
-	// message as its own JS task, and N-API drains microtasks at the C++/JS
-	// boundary between tasks. A microtask-deferred flush fires BEFORE the
-	// next socket's handler runs, so cross-socket coalescing is impossible
-	// at the microtask level - N publishes from N socket handlers in the
-	// same iteration produce N Redis round-trips instead of one pipelined
-	// call. `setTimeout(0)` lands in libuv's timers phase, which fires only
-	// after the poll phase has dispatched every ready socket message in the
-	// current iteration. Same structural choice the 0.5.7 cursor always-tick
-	// rewrite locked in.
 	const relayQueue = createRelayQueue({
 		submit: flushRelay, metrics: m, prefix: 'pubsub', maxEnvelopeBytes: validator.maxBytes,
 		maxPendingMs: MAX_PENDING_RELAY_MS,
@@ -681,10 +670,7 @@ export function createPubSubBus(client, options = {}) {
 		throw operationError('RELAY_ENVELOPE_TOO_LARGE', 'pubsub bus: batched relay envelope exceeds maxEnvelopeBytes', RangeError);
 	}
 
-	// Charge the relay queue for the call's envelope before any local
-	// delivery, so a publishBatched call is either delivered locally and
-	// relayed or refused outright; a local delivery that throws takes its
-	// relay back.
+	// Refuse a full queue before delivering any part of the call locally.
 	function admitBatch(msg, count, entries) {
 		const entry = relayQueue.admitOne(msg, count, undefined, entries.map(message => message.topic));
 		if (entry === null) {
@@ -865,7 +851,7 @@ export function createPubSubBus(client, options = {}) {
 		for (let i = 0; i < batch.length; i++) totalMessages += batch[i].count;
 		let release;
 		try { release = guardBreaker(b); } catch {
-			hints?.lostOutbound();
+			if (submitted === gapNotices.generation) hints?.lostOutbound();
 			relayMetrics?.dropped('breaker_open', batch.length, totalMessages);
 			lostEntries(batch, submitted);
 			return;
@@ -882,7 +868,7 @@ export function createPubSubBus(client, options = {}) {
 				relayMetrics?.dropped('deactivated', batch.length, totalMessages);
 				return allBatchTopics();
 			}
-			hints?.lostOutbound();
+			if (submitted === gapNotices.generation) hints?.lostOutbound();
 			relayMetrics?.settled(started, batch.length, batch.length, totalMessages);
 			b?.failure(err);
 			lostEntries(batch, submitted);
@@ -919,7 +905,7 @@ export function createPubSubBus(client, options = {}) {
 				if (relayed > 0) mRelayed?.inc(relayed);
 				relayMetrics?.settled(started, batch.length, failedEnvelopes, totalMessages - relayed);
 				if (failedEnvelopes > 0) {
-					hints?.lostOutbound();
+					if (submitted === gapNotices.generation) hints?.lostOutbound();
 					b?.failure(err);
 					return [...failedTopics];
 				}
@@ -1293,8 +1279,8 @@ export function createPubSubBus(client, options = {}) {
 					if (relayable === null) return platform.publishBatched(messages, options);
 					if (relayable.length === 0) return platform.publishBatched(relayedBatchLocally(messages, entryReachesSiblings), options);
 					const msg = prepareBatch(relayable, options, traceContext);
-					const admitted = admitBatch(msg, relayable.length, relayable);
 					const local = relayedBatchLocally(messages, entryReachesSiblings);
+					const admitted = admitBatch(msg, relayable.length, relayable);
 					if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 						return deliverAdmittedBatch(platform, local, options, () => relayQueue.withdraw(admitted, 1));
 					}
@@ -1361,8 +1347,8 @@ export function createPubSubBus(client, options = {}) {
 				const env = batchEnvelope(relayable, options);
 				const msg = encodeBatch(env);
 				if (msg.length > safeEnvelopeChars && !validator.acceptRaw(msg)) oversizedBatch(null);
-				const admitted = admitBatch(msg, relayable.length, relayable);
 				const local = relayedBatchLocally(messages, entryReachesSiblings);
+				const admitted = admitBatch(msg, relayable.length, relayable);
 				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 					return deliverAdmittedBatch(platform, local, options, () => relayQueue.withdraw(admitted, 1));
 				}
@@ -1618,7 +1604,7 @@ export function createPubSubBus(client, options = {}) {
 			return beginActivation();
 		},
 
-		async deactivate() {
+		deactivate: joinDeactivations(async () => {
 			// Synchronously snapshot pending relay work and reset all bus state
 			// before any await, so a back-to-back activate() starts from a clean
 			// slate and new publishes never enter the draining snapshot.
@@ -1669,65 +1655,17 @@ export function createPubSubBus(client, options = {}) {
 				if (stolen.length === 0 && pendingLostTopics.length === 0 && (!inFlight || discoveryCancelled)) return;
 				const lostTopics = new Set();
 				collectApplicationTopics(pendingLostTopics, lostTopics);
-				const recordUnsent = (entries, fromIndex) => {
-					let messages = 0;
-					for (let i = fromIndex; i < entries.length; i++) {
-						messages += entries[i].count;
-						collectApplicationTopics(entries[i].topics, lostTopics);
-					}
-					const envelopes = entries.length - fromIndex;
-					if (envelopes > 0) relayMetrics?.dropped('deactivated', envelopes, messages);
+				const publisher = () => clusterPublisher ? clusterPublisher.readyMaster() : client.redis;
+				const send = discoveryCancelled || (inFlight && !publisher()) ? null : (chunk, deadline, lost) => {
+					const target = publisher();
+					const remaining = deadline - monotonicNow();
+					if (!target || remaining <= 0) return null;
+					return drainPubSubChunk(target, chunk, remaining, lost);
 				};
-
-				const drainDeadline = monotonicNow() + DEACTIVATE_DRAIN_DEADLINE_MS;
-				let canDrain = !discoveryCancelled;
-				if (discoveryCancelled) {
-					recordUnsent(stolen, 0);
-				} else {
-					if (inFlight) {
-						const target = clusterPublisher ? clusterPublisher.readyMaster() : client.redis;
-						if (!target) {
-							canDrain = false;
-							for (let i = 0; i < inFlight.batch.length; i++) collectApplicationTopics(inFlight.batch[i].topics, lostTopics);
-							recordUnsent(stolen, 0);
-						} else {
-							const waited = await raceDeadline(inFlight.done, drainDeadline - monotonicNow());
-							if (waited === DEADLINE_EXCEEDED) {
-								canDrain = false;
-								for (let i = 0; i < inFlight.batch.length; i++) collectApplicationTopics(inFlight.batch[i].topics, lostTopics);
-								recordUnsent(stolen, 0);
-							} else if (inFlight.failedTopics) {
-								collectApplicationTopics(inFlight.failedTopics, lostTopics);
-							}
-						}
-					}
-					if (canDrain && stolen.length > 0) {
-						const chunks = chunkRelayEntries(stolen);
-						let sentEntries = 0;
-						for (let c = 0; c < chunks.length; c++) {
-							const chunk = chunks[c];
-							const remaining = drainDeadline - monotonicNow();
-							if (remaining <= 0) {
-								recordUnsent(stolen, sentEntries);
-								break;
-							}
-							const target = clusterPublisher ? clusterPublisher.readyMaster() : client.redis;
-							if (!target) {
-								recordUnsent(stolen, sentEntries);
-								break;
-							}
-							const outcome = await drainPubSubChunk(target, chunk, remaining, lostTopics);
-							sentEntries += chunk.length;
-							if (outcome === DEADLINE_EXCEEDED || outcome === false) {
-								recordUnsent(stolen, sentEntries);
-								break;
-							}
-						}
-					}
-				}
+				await relayQueue.drainSnapshot(stolen, inFlight, lostTopics, relayMetrics, send);
 
 				if (lostTopics.size > 0 && !discoveryCancelled) {
-					const target = clusterPublisher ? clusterPublisher.readyMaster() : client.redis;
+					const target = publisher();
 					if (target) {
 						await flushFinalGapNotices(target, [...lostTopics], gapData, gapJitterMs, DEACTIVATE_GAP_DEADLINE_MS);
 					}
@@ -1738,7 +1676,7 @@ export function createPubSubBus(client, options = {}) {
 				// connection ends its subscriptions anyway.
 				if (sub) closeConnection(sub);
 			}
-		},
+		}),
 
 		hooks: {
 			async open(ws, ctx) {

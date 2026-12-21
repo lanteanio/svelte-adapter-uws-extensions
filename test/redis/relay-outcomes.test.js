@@ -3,6 +3,8 @@ import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { DEACTIVATE_DRAIN_DEADLINE_MS, DEACTIVATE_GAP_DEADLINE_MS } from '../../src/redis/_relay-queue.js';
 import { createMetrics } from '../../src/prometheus/index.js';
+import { MAX_REDIS_INFLIGHT_BATCHES } from '../../src/shared/caps.js';
+import { execMultiSlot } from '../../src/shared/cluster.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -144,8 +146,55 @@ for (const [name, factory, prefix, method] of [
 		setRuntimeEnv({ clock: { monotonic } });
 		const wrapped = setup({ metrics: undefined });
 		wrapped.publish('a', 'event', 1); await flush();
-		// Expiry stamps the entry and drain turn, then checks the age before
-		// dispatch. Timing the Redis call would read the clock twice more.
-		expect(monotonic).toHaveBeenCalledTimes(3);
+		// Admission, queue drain and, on the sharded bus, execution slot admission.
+		// Timing the Redis call would read the clock twice more.
+		expect(monotonic).toHaveBeenCalledTimes(name === 'sharded' ? 3 : 2);
+		// Ten channels are ten sharded envelopes, still one call and one pipeline.
+		monotonic.mockClear();
+		wrapped.publishBatched(Array.from({ length: 10 }, (_, i) => ({ topic: 'room' + i, event: 'event', data: i }))); await flush();
+		expect(monotonic).toHaveBeenCalledTimes(name === 'sharded' ? 3 : 2);
+	});
+	it.each(['mapTopic', 'every counter'])('gives the breaker a verdict and stops with its gap notices when %s throws', async part => {
+		const refuse = () => { throw new Error('registry failed'); };
+		const breaker = { guard: () => () => {}, success: vi.fn(), failure: vi.fn() };
+		metrics = createMetrics(part === 'mapTopic' ? { mapTopic: refuse } : {});
+		if (part !== 'mapTopic') {
+			for (const [kind, record] of [['counter', 'inc'], ['histogram', 'observe']]) {
+				const create = metrics[kind].bind(metrics);
+				metrics[kind] = (...args) => Object.assign(create(...args), { [record]: refuse });
+			}
+		}
+		const wrapped = setup({ breaker });
+		wrapped.publish('room', 'event', 1);
+		await flush();
+		expect(breaker.success.mock.calls.length + breaker.failure.mock.calls.length).toBe(1);
+
+		const notices = [];
+		const original = client.redis[method].bind(client.redis);
+		client.redis[method] = (channel, raw) => {
+			const { topic, event } = JSON.parse(raw);
+			if (event === '__realtime.gap') notices.push(topic);
+			else if (topic === 'lost') return Promise.reject(new Error('NOPERM'));
+			return original(channel, raw);
+		};
+		wrapped.publish('lost', 'event', 0);
+		for (let i = 0; i < 300; i++) wrapped.publish('room', 'event', i);
+		await expect(bus.deactivate()).resolves.toBeUndefined();
+		expect(notices.sort()).toEqual(['lost', 'room']);
+	});
+	if (name === 'sharded') it('reports all envelopes that expired while waiting for a Redis slot', async () => {
+		const pending = Promise.withResolvers();
+		client.redis.get = () => pending.promise;
+		const slots = Array.from({ length: MAX_REDIS_INFLIGHT_BATCHES }, () => execMultiSlot(client.redis, [['get', 'busy']]));
+		const wrapped = setup({ metrics: undefined });
+		wrapped.publish('a', 'event', 1); wrapped.publish('b', 'event', 2);
+		wrapped.publishBatched([{ topic: 'c', event: 'event', data: 3 }, { topic: 'c', event: 'event', data: 4 }]);
+		await flush();
+		clock += 5000;
+		pending.resolve('done');
+		await Promise.all(slots); await flush();
+		expect(diagnostics.records.map(record => record.attributes)).toEqual([
+			expect.objectContaining({ envelopes: 3, messages: 4 })
+		]);
 	});
 });

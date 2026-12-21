@@ -209,6 +209,20 @@ describe('bounded relay admission and scheduling', () => {
 		await vi.runAllTimersAsync();
 		expect(submit.mock.calls[2][0].map(e => e.msg)).toEqual(['three']);
 	});
+	it('keeps new admissions when older work expires before the first drain', async () => {
+		let clock = 0;
+		setRuntimeEnv({ clock: { monotonic: () => clock } });
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const { queue: q, submit, dropped } = queue(undefined, { maxPendingMs: 5000 });
+		q.push(entry('old'));
+		clock = 5100;
+		q.push(entry('fresh'));
+		q.admitOne('single', 1, 'a', ['a']);
+		q.admit(['batch', 1, 'b', ['b']]);
+		await vi.runAllTimersAsync();
+		expect(dropped.mock.calls).toEqual([['expired', 1, 1]]);
+		expect(submit.mock.calls[0][0].map(e => e.msg)).toEqual(['fresh', 'single', 'batch']);
+	});
 	it('aggregates shared-registry depth, bytes and oldest age without identifying channels', async () => {
 		let clock = 0; setRuntimeEnv({ clock: { monotonic: () => clock } });
 		const metrics = createMetrics();
@@ -228,6 +242,32 @@ describe('bounded relay admission and scheduling', () => {
 });
 
 for (const [name, factory, prefix] of [['standard', createPubSubBus, 'pubsub'], ['sharded', createShardedBus, 'sharded_pubsub']]) {
+	it.each([[false, false], [false, true], [true, true]])(`${name} expires pending work at shutdown (busy=%s, metrics=%s)`, async (busy, instrumented) => {
+		let clock = 0;
+		setRuntimeEnv({ clock: { monotonic: () => clock } });
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const client = mockRedisClient(), metrics = instrumented ? createMetrics() : undefined, pending = Promise.withResolvers();
+		const send = vi.spyOn(client.redis, name === 'standard' ? 'publish' : 'spublish');
+		const bus = factory(client, { metrics }), wrapped = bus.wrap(mockPlatform());
+		if (busy) {
+			send.mockImplementationOnce(() => pending.promise);
+			wrapped.publish('earlier', 'event', 0);
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		wrapped.publish('stale', 'event', 1);
+		clock = busy ? 4900 : 5000;
+		wrapped.publish('fresh', 'event', 2);
+		const stopping = bus.deactivate();
+		await Promise.resolve();
+		clock = 5000;
+		pending.resolve(1);
+		await stopping;
+		expect(send.mock.calls.map(([, raw]) => JSON.parse(raw)).slice(busy ? 1 : 0)).toEqual([
+			expect.objectContaining({ topic: 'fresh', event: 'event', data: 2 }),
+			expect.objectContaining({ topic: 'stale', event: '__realtime.gap' })
+		]);
+		if (metrics) expect(metrics.serialize()).toContain(prefix + '_messages_local_only_total{reason="expired"} 1');
+	});
 	it.each(['publish', 'publishBatched'])(`${name} relays a lone configured envelope above the normal queue budget via %s`, async (method) => {
 		const diagnostics = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		const client = mockRedisClient(), platform = mockPlatform(), metrics = createMetrics();

@@ -60,6 +60,26 @@ describe('isCluster', () => {
 });
 
 describe('execMultiSlot', () => {
+	it('rechecks standalone commands when the slot opens and keeps replies aligned in one pipeline', async () => {
+		let pipelines = 0, fail = false;
+		const redis = { pipeline() {
+			pipelines++;
+			const sent = [];
+			return { get(key) { sent.push(key); return this; }, exec: async () => { if (fail) throw fail; return sent.map(key => [null, key]); } };
+		} };
+		const commands = ['a', 'b', 'c', 'd'].map(key => ['get', key]);
+		const seen = [];
+		const only = (...keys) => (command, index) => { seen.push(index); return keys.includes(command[1]); };
+		expect(await execMultiSlot(redis, commands, only('b', 'd'))).toEqual([null, [null, 'b'], null, [null, 'd']]);
+		expect(seen).toEqual([0, 1, 2, 3]);
+		expect(await execMultiSlot(redis, commands, only('a', 'b', 'c', 'd'))).toEqual(commands.map(([, key]) => [null, key]));
+		expect(pipelines).toBe(2);
+		expect(await execMultiSlot(redis, commands, only())).toEqual([null, null, null, null]);
+		expect(pipelines).toBe(2);
+		fail = new Error('gone');
+		expect(await execMultiSlot(redis, commands, only('c'))).toEqual([null, null, [fail, undefined], null]);
+	});
+
 	it('returns [] for no commands without touching the client', async () => {
 		let touched = false;
 		const redis = { pipeline() { touched = true; return { exec: async () => [] }; } };

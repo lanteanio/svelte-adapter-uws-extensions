@@ -39,16 +39,15 @@ import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
 import {
 	createRelayQueue,
-	chunkRelayEntries,
-	DEACTIVATE_DRAIN_DEADLINE_MS,
 	DEACTIVATE_GAP_DEADLINE_MS,
 	DEADLINE_EXCEEDED,
+	joinDeactivations,
 	raceDeadline
 } from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
 import { resolvePlatformContract } from '../shared/platform-contract.js';
 import { createGapNotices, collectApplicationTopics, GAP_EVENT, GAP_MAX_JITTER_MS, GAP_SLICE } from './_gap-notices.js';
-import { execMultiSlot, firstCommandError, isCluster, keySlot } from '../shared/cluster.js';
+import { execMultiSlot, execMultiSlotNow, firstCommandError, isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
 import {
@@ -221,6 +220,7 @@ export function createShardedBus(client, options = {}) {
 		if (healthPlatform !== null && hints !== null && !hints.live) attachTo(healthPlatform);
 	}
 	function relayedOk(submitted) {
+		if (submitted !== gapNotices.generation) return;
 		if (hints !== null && !hints.live) reattach();
 		hints?.relayed();
 		gapNotices.relayed(submitted);
@@ -418,15 +418,6 @@ export function createShardedBus(client, options = {}) {
 	// within one event-loop iteration into bounded pipelined calls. Each
 	// entry tracks the underlying topic list so the relayed-messages
 	// counter stays accurate when batch envelopes carry many messages.
-	//
-	// Why `setTimeout(0)` and not `queueMicrotask`: uWS dispatches each WS
-	// message as its own JS task, and N-API drains microtasks at the C++/JS
-	// boundary between tasks. A microtask-deferred flush fires BEFORE the
-	// next socket's handler runs, so cross-socket coalescing is impossible
-	// at the microtask level. `setTimeout(0)` lands in libuv's timers
-	// phase, which fires only after the poll phase has dispatched every
-	// ready socket message in the current iteration. Same structural
-	// choice the 0.5.7 cursor always-tick rewrite locked in.
 	const relayQueue = createRelayQueue({
 		submit: flushRelay, metrics: m, prefix: 'sharded_pubsub', maxEnvelopeBytes: validator.maxBytes,
 		maxPendingMs: MAX_PENDING_RELAY_MS,
@@ -728,10 +719,7 @@ export function createShardedBus(client, options = {}) {
 		throw operationError('RELAY_ENVELOPE_TOO_LARGE', 'sharded bus: batched relay envelope exceeds maxEnvelopeBytes', RangeError);
 	}
 
-	// Charge the relay queue for every shard envelope of the call before any
-	// local delivery, so a publishBatched call is either delivered locally and
-	// relayed on every channel or refused outright; a local delivery that
-	// throws takes its relays back.
+	// Reserve every shard envelope before delivering any part of the call locally.
 	function admitBatch(prepared) {
 		// Every entry relay:false: nothing to relay, nothing to charge.
 		if (prepared.length === 0) return null;
@@ -783,65 +771,12 @@ export function createShardedBus(client, options = {}) {
 		return topics;
 	}
 
-	async function drainShardedChunk(chunk, remainingMs, lostTopics) {
-		let totalMessages = 0;
-		for (let i = 0; i < chunk.length; i++) totalMessages += chunk[i].count;
-		let release;
-		try { release = guardBreaker(b); } catch {
-			relayMetrics?.dropped('breaker_open', chunk.length, totalMessages);
-			for (let i = 0; i < chunk.length; i++) collectApplicationTopics(chunk[i].topics, lostTopics);
-			return false;
-		}
-		const commands = new Array(chunk.length);
-		const commandTopics = new Array(chunk.length);
-		for (let i = 0; i < chunk.length; i++) {
-			commands[i] = ['spublish', chunk[i].channel, chunk[i].msg];
-			commandTopics[i] = chunk[i].topics;
-		}
-		const onSuccess = () => { try { b?.success(); } catch { /* best-effort on deactivation */ } };
-		const onFailure = (err) => { try { b?.failure(err); } catch { /* best-effort on deactivation */ } };
-		const started = relayMetrics?.start();
-		let sending;
-		try { sending = execMultiSlot(client.redis, commands); }
-		catch (err) {
-			relayMetrics?.settled(started, commands.length, commands.length, totalMessages);
-			onFailure(err);
-			for (let i = 0; i < commandTopics.length; i++) collectApplicationTopics(commandTopics[i], lostTopics);
-			return false;
-		}
-		try {
-			const results = await raceDeadline(sending, remainingMs);
-			if (results === DEADLINE_EXCEEDED) {
-				release();
-				relayMetrics?.dropped('deactivated', commands.length, totalMessages);
-				for (let i = 0; i < commandTopics.length; i++) collectApplicationTopics(commandTopics[i], lostTopics);
-				return DEADLINE_EXCEEDED;
-			}
-			let failedEnvelopes = 0, failedMessages = 0;
-			let err = null;
-			for (let c = 0; c < commandTopics.length; c++) {
-				const topics = commandTopics[c];
-				const reply = results?.[c];
-				if (!Array.isArray(reply) || reply.length !== 2 || reply[0] !== null) {
-					err ??= reply?.[0] ?? operationError('REDIS_PIPELINE_INCOMPLETE', 'incomplete pipeline reply');
-					failedEnvelopes++; failedMessages += chunk[c].count;
-					collectApplicationTopics(topics, lostTopics);
-					continue;
-				}
-				for (let i = 0; i < topics.length; i++) mRelayed?.inc({ topic: mt(topics[i]) });
-			}
-			relayMetrics?.settled(started, commands.length, failedEnvelopes, failedMessages);
-			if (failedEnvelopes > 0) { onFailure(err); return false; }
-			onSuccess();
-			return true;
-		} catch (err) {
-			relayMetrics?.settled(started, commands.length, commands.length, totalMessages);
-			onFailure(err);
-			for (let i = 0; i < commandTopics.length; i++) collectApplicationTopics(commandTopics[i], lostTopics);
-			return false;
-		}
+	function drainShardedChunk(batch, deadline, lostTopics) {
+		return flushRelay(batch, { deadline }, lostTopics);
 	}
 
+	// Written at once, past any calls waiting for the client's execution slots:
+	// after the deadline nothing is left to send these.
 	async function flushLostOnDeactivate(topics, data, jitterMs, deadlineMs) {
 		const commands = [];
 		for (let i = 0; i < topics.length; i++) {
@@ -856,7 +791,7 @@ export function createShardedBus(client, options = {}) {
 		const onSuccess = () => { try { b?.success(); } catch { /* best-effort on deactivation */ } };
 		const onFailure = (err) => { try { b?.failure(err); } catch { /* best-effort on deactivation */ } };
 		let sending;
-		try { sending = execMultiSlot(client.redis, commands); }
+		try { sending = execMultiSlotNow(client.redis, commands); }
 		catch (err) { onFailure(err); return; }
 		try {
 			const results = await raceDeadline(sending, deadlineMs);
@@ -869,66 +804,85 @@ export function createShardedBus(client, options = {}) {
 		}
 	}
 
-	function flushRelay(batch) {
+	// Both a live submission and a shutdown chunk can wait behind unrelated
+	// work on the same client. Check each command again when it is sent then,
+	// and on redirects. Those sent in this turn share one clock read.
+	async function flushRelay(batch, flight, lostTopics = null) {
 		const submitted = gapNotices.generation;
-		try { guardBreaker(b); } catch {
-			hints?.lostOutbound();
+		const failedTopics = lostTopics ?? new Set();
+		const lost = entry => {
+			collectApplicationTopics(entry.topics, failedTopics);
+			if (!lostTopics) gapNotices.lostOutbound(entry.topics, submitted);
+		};
+		const notifyLoss = () => {
+			if (!lostTopics && submitted === gapNotices.generation) hints?.lostOutbound();
+		};
+		let release;
+		try { release = guardBreaker(b); } catch {
+			notifyLoss();
 			if (relayMetrics) relayMetrics.dropped('breaker_open', batch.length, batch.reduce((sum, entry) => sum + entry.count, 0));
-			for (let i = 0; i < batch.length; i++) gapNotices.lostOutbound(batch[i].topics, submitted);
-			return;
+			for (const entry of batch) lost(entry);
+			return lostTopics ? false : [...failedTopics];
 		}
-		// Submit one bounded FIFO chunk; the next waits for its actual outcome.
-		const commands = new Array(batch.length);
-		const commandTopics = new Array(batch.length);
-		for (let i = 0; i < batch.length; i++) {
-			commands[i] = ['spublish', batch[i].channel, batch[i].msg];
-			commandTopics[i] = batch[i].topics;
-		}
-		const allBatchTopics = () => {
-			const out = new Set();
-			for (let i = 0; i < commandTopics.length; i++) collectApplicationTopics(commandTopics[i], out);
-			return [...out];
-		};
+		const commands = batch.map(entry => ['spublish', entry.channel, entry.msg]);
 		const started = relayMetrics?.start();
-		const failed = (err) => {
-			hints?.lostOutbound();
-			if (relayMetrics) {
-				let messages = 0;
-				for (const topics of commandTopics) messages += topics.length;
-				relayMetrics.settled(started, commands.length, commands.length, messages);
-			}
-			b?.failure(err);
-			for (let i = 0; i < commandTopics.length; i++) gapNotices.lostOutbound(commandTopics[i], submitted);
-			return allBatchTopics();
+		let turn = monotonicNow();
+		const current = (_command, index) => {
+			const entry = batch[index];
+			const now = turn ?? monotonicNow();
+			if (now >= flight.deadline) entry.skipped = 'deactivated';
+			else if (now >= entry.enqueued + MAX_PENDING_RELAY_MS) entry.skipped = 'expired';
+			else return true;
+			return false;
 		};
+		let results;
 		try {
-			return execMultiSlot(client.redis, commands).then((results) => {
-				let failedEnvelopes = 0, failedMessages = 0;
-				let err = null;
-				const failedTopics = new Set();
-				for (let c = 0; c < commandTopics.length; c++) {
-					const topics = commandTopics[c];
-					const reply = results?.[c];
-					if (!Array.isArray(reply) || reply.length !== 2 || reply[0] !== null) {
-						err ??= reply?.[0] ?? operationError('REDIS_PIPELINE_INCOMPLETE', 'incomplete pipeline reply');
-						failedEnvelopes++; failedMessages += topics.length;
-						gapNotices.lostOutbound(topics, submitted);
-						collectApplicationTopics(topics, failedTopics);
-						continue;
-					}
-					for (let i = 0; i < topics.length; i++) mRelayed?.inc({ topic: mt(topics[i]) });
-				}
-				relayMetrics?.settled(started, commands.length, failedEnvelopes, failedMessages);
-				if (failedEnvelopes > 0) {
-					hints?.lostOutbound();
-					b?.failure(err);
-					return [...failedTopics];
-				}
-				b?.success();
-				relayedOk(submitted);
-				return null;
-			}).catch(failed);
-		} catch (err) { return failed(err); }
+			const sending = execMultiSlot(client.redis, commands, current);
+			turn = null;
+			results = lostTopics ? await raceDeadline(sending, flight.deadline - monotonicNow()) : await sending;
+		} catch (error) {
+			results = commands.map(() => [error, undefined]);
+		}
+		if (results === DEADLINE_EXCEEDED) {
+			flight.deadline = -Infinity;
+			release();
+			if (relayMetrics) relayMetrics.dropped('deactivated', batch.length, batch.reduce((sum, entry) => sum + entry.count, 0));
+			for (const entry of batch) lost(entry);
+			return DEADLINE_EXCEEDED;
+		}
+		let skipped = 0, expired = 0, expiredMessages = 0, failed = 0, failedMessages = 0, err = null;
+		const relayed = mRelayed ? [] : null;
+		for (let i = 0; i < batch.length; i++) {
+			const entry = batch[i], reply = results?.[i];
+			if (entry.skipped) {
+				skipped++;
+				lost(entry);
+				relayMetrics?.dropped(entry.skipped, 1, entry.count);
+				if (entry.skipped === 'expired') { expired++; expiredMessages += entry.count; }
+			} else if (!Array.isArray(reply) || reply.length !== 2 || reply[0] !== null) {
+				err ??= reply?.[0] ?? operationError('REDIS_PIPELINE_INCOMPLETE', 'incomplete pipeline reply');
+				failed++; failedMessages += entry.count;
+				lost(entry);
+			} else relayed?.push(entry);
+		}
+		if (expired) relayQueue.reportExpiry(monotonicNow() - MAX_PENDING_RELAY_MS, expired, expiredMessages);
+		if (skipped || failed) notifyLoss();
+		if (skipped === batch.length) release();
+		else {
+			relayMetrics?.settled(started, batch.length - skipped, failed, failedMessages);
+			try {
+				if (failed) b?.failure(err);
+				else b?.success();
+			} catch { /* a breaker observer cannot change delivery */ }
+			// mapTopic belongs to the application and can throw. The breaker has
+			// its verdict by now.
+			if (relayed) for (const { topics } of relayed) for (const topic of topics) {
+				try { mRelayed.inc({ topic: mt(topic) }); } catch { /* the relay itself succeeded */ }
+			}
+			if (!failed && !lostTopics) relayedOk(submitted);
+		}
+		if (lostTopics) return failed === 0;
+		return failedTopics.size ? [...failedTopics] : null;
 	}
 	function handleSMessage(ch, message) {
 			if (!ch.startsWith(channelPrefix) || !validator.acceptRaw(message)) {
@@ -2560,7 +2514,7 @@ export function createShardedBus(client, options = {}) {
 		return operationError('BUS_DEACTIVATED', 'sharded bus: deactivated during activation');
 	}
 
-	async function deactivate() {
+	const deactivate = joinDeactivations(async () => {
 		// Synchronously snapshot pending relay work and reset all bus state
 		// before any await, so an activate() meanwhile starts from a clean
 		// slate and new publishes never enter the draining snapshot.
@@ -2620,46 +2574,7 @@ export function createShardedBus(client, options = {}) {
 			if (stolen.length === 0 && pendingLostTopics.length === 0 && !inFlight) return;
 			const lostTopics = new Set();
 			collectApplicationTopics(pendingLostTopics, lostTopics);
-			const recordUnsent = (entries, fromIndex) => {
-				let messages = 0;
-				for (let i = fromIndex; i < entries.length; i++) {
-					messages += entries[i].count;
-					collectApplicationTopics(entries[i].topics, lostTopics);
-				}
-				const envelopes = entries.length - fromIndex;
-				if (envelopes > 0) relayMetrics?.dropped('deactivated', envelopes, messages);
-			};
-
-			const drainDeadline = monotonicNow() + DEACTIVATE_DRAIN_DEADLINE_MS;
-			let canDrain = true;
-			if (inFlight) {
-				const waited = await raceDeadline(inFlight.done, drainDeadline - monotonicNow());
-				if (waited === DEADLINE_EXCEEDED) {
-					canDrain = false;
-					for (let i = 0; i < inFlight.batch.length; i++) collectApplicationTopics(inFlight.batch[i].topics, lostTopics);
-					recordUnsent(stolen, 0);
-				} else if (inFlight.failedTopics) {
-					collectApplicationTopics(inFlight.failedTopics, lostTopics);
-				}
-			}
-			if (canDrain && stolen.length > 0) {
-				const chunks = chunkRelayEntries(stolen);
-				let sentEntries = 0;
-				for (let c = 0; c < chunks.length; c++) {
-					const chunk = chunks[c];
-					const remaining = drainDeadline - monotonicNow();
-					if (remaining <= 0) {
-						recordUnsent(stolen, sentEntries);
-						break;
-					}
-					const outcome = await drainShardedChunk(chunk, remaining, lostTopics);
-					sentEntries += chunk.length;
-					if (outcome === DEADLINE_EXCEEDED || outcome === false) {
-						recordUnsent(stolen, sentEntries);
-						break;
-					}
-				}
-			}
+			await relayQueue.drainSnapshot(stolen, inFlight, lostTopics, relayMetrics, drainShardedChunk);
 
 			if (lostTopics.size > 0) {
 				await flushLostOnDeactivate([...lostTopics], gapData, gapJitterMs, DEACTIVATE_GAP_DEADLINE_MS);
@@ -2671,7 +2586,7 @@ export function createShardedBus(client, options = {}) {
 				closeConnection(s);
 			}
 		}
-	}
+	});
 
 	// An end before admission finishes cannot have included these channels
 	// in the replacement's snapshot.
@@ -3177,8 +3092,8 @@ export function createShardedBus(client, options = {}) {
 						prepared[index++] = channel;
 						prepared[index++] = topics;
 					}
-					const admitted = admitBatch(prepared);
 					const local = relayedBatchLocally(messages, entryReachesSiblings);
+					const admitted = admitBatch(prepared);
 					if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 						return deliverAdmittedBatch(platform, local, options, () => relayQueue.withdraw(admitted, prepared.length / 4));
 					}
@@ -3248,8 +3163,8 @@ export function createShardedBus(client, options = {}) {
 					prepared[index++] = channel;
 					prepared[index++] = topics;
 				}
-				const admitted = admitBatch(prepared);
 				const local = relayedBatchLocally(messages, entryReachesSiblings);
+				const admitted = admitBatch(prepared);
 				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 					return deliverAdmittedBatch(platform, local, options, () => relayQueue.withdraw(admitted, prepared.length / 4));
 				}

@@ -62,12 +62,16 @@ behind the retained work throws `RangeError` without delivering anything and
 counts `*_batch_rejected_total{reason="queue_full"}`; it can be retried once the
 queue drains. A sharded-bus call whose envelopes together exceed
 `max(8 MiB, maxEnvelopeBytes)`, or that needs more than 8,192 envelopes, is
-refused the same way on every attempt, even on an idle queue: split it. If
-local delivery itself throws, the
-reserved relays are withdrawn, so no peer receives a call this instance did not
-deliver. Queue pressure does not fail the backend
-breaker. There is no retry or replay of refused envelopes: reconcile from durable
+refused the same way on every attempt, even on an idle queue. Split such calls.
+Queue pressure does not fail the backend breaker. Refused envelopes are not
+retried or replayed. Reconcile from durable
 application state when missed events matter.
+
+If local delivery itself throws, the reserved relays are withdrawn, so no peer
+receives a call this instance did not deliver. This includes a call whose
+delivery shuts the bus down before it throws. A call that returns keeps its
+relays. An error thrown by an `onCommit` callback does not withdraw them, since
+delivery is already done.
 
 One FIFO chunk runs at a time, preserving admission order for each channel.
 Every subsequent chunk yields through the timer queue.
@@ -78,7 +82,9 @@ Every subsequent chunk yields through the timer queue.
 | 1 MiB | Conservative UTF-8 accounting may yield smaller chunks. One larger envelope gets its own chunk if it fits the configured envelope cap. |
 
 On both buses, pending envelopes expire after five seconds, even
-while a prior submission is stalled. This drops only their remote copy, counts
+while a prior submission is stalled. The sharded bus checks each envelope
+again when it gets a shared Redis execution slot and before following a
+redirect. Expiry drops only the remote copy, counts
 `expired`, and puts the affected topic on the gap-notice queue. A submission
 already handed to Redis keeps its reservation until the client settles it.
 
@@ -103,9 +109,20 @@ A lost reply leaves delivery uncertain, so the bus
 never retries an envelope it has submitted to Redis.
 There is no latest-value coalescing for ordinary ordered event streams.
 
-`deactivate()` discards unsent entries; it cannot retract an already submitted
-publish. The standard bus sends any final gap notices through the same bounded
-queue. Queue gauges sum live buses sharing a metrics registry and bus prefix.
+`deactivate()` immediately detaches both pending and submitted work so a
+new activation can start. Both buses allow up to two seconds to wait for the
+submitted chunk and drain pending entries in order. The five-second expiry
+still applies before each submission. They then allow up to 500 ms to send
+final `__realtime.gap` notices for affected topics before closing the old
+subscriber connections, so `deactivate()` can take up to 2.5 seconds when
+Redis does not answer. A second call made meanwhile waits for the first.
+Sharded relays still waiting for an execution slot at
+their deadline are skipped. The final notices do not wait for a slot. A
+`mapTopic` or metrics registry that throws stops neither. Replies from the
+old activation cannot trigger a refetch request on the new one. Delivery
+remains uncertain for writes already handed to the Redis client.
+
+Queue gauges sum live buses sharing a metrics registry and bus prefix.
 Oldest age includes in-flight entries. Gauges use no topic or channel labels and
 are collected at scrape time using exact encoded lengths. Both buses read
 the monotonic clock for expiry even with metrics disabled. Normal admission charges a safe UTF-8 upper
