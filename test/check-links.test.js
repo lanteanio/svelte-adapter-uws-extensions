@@ -214,9 +214,9 @@ describe('resolving one link', () => {
 	});
 });
 
-// Each fixture starts a real Git repository and runs the CLI in a child
-// process. Process startup can dominate the checks on busy Windows hosts.
-const fixtureTimeout = 90_000;
+// Each fixture starts Git and the CLI as child processes, and one commits with
+// the machine's own hooks. That took over two minutes on a loaded Windows host.
+const fixtureTimeout = 300_000;
 
 function linkFixture() {
 	const root = fileURLToPath(new URL('..', import.meta.url));
@@ -450,6 +450,7 @@ it('checks published source links against origin/main even when staged headings 
 		const result = run();
 		expect(result.stdout).not.toContain('origin/main unavailable');
 		expect(result.status).toBe(1);
+		expect(result.stderr).toContain('No source heading produces #missing in dev/');
 		expect(result.stderr).toContain('No source heading produces #new-heading in main/');
 		expect(result.stderr).not.toContain('No source heading produces #guide');
 	} finally { cleanup(); }
