@@ -38,14 +38,19 @@ export function normalizePlan(node) {
 		result.children = node.Plans.map(normalizePlan);
 	return result;
 }
-async function seed(client, rows) {
+async function seed(client, rows, checkTime) {
 	await client.query(`INSERT INTO plan_replay(topic,seq,event,data,created_at)
 		SELECT CASE WHEN i % 10 = 0 THEN 'cold-'||(i%100) ELSE 'hot' END,i,'event',jsonb_build_object('value',i),now()-interval '1 second'*(i%7200) FROM generate_series(1,$1::int) i`, [rows]);
 	await client.query('INSERT INTO plan_replay_seq(topic,seq) SELECT topic,max(seq) FROM plan_replay GROUP BY topic ON CONFLICT(topic) DO UPDATE SET seq=excluded.seq');
 	await client.query(`INSERT INTO plan_jobs(queue,payload,claimed_at,claimed_until,claim_token,created_at)
 		SELECT CASE WHEN i%20=0 THEN 'cold' ELSE 'hot' END,jsonb_build_object('value',i),CASE WHEN i%3=0 THEN now()-interval '2 minutes' END,CASE WHEN i%3=0 THEN now()-interval '1 minute' END,CASE WHEN i%3=0 THEN gen_random_uuid() END,now()-interval '1 second'*i FROM generate_series(1,$1::int) i`, [rows]);
-	await client.query(`INSERT INTO plan_tasks(svti_tasks_id,name,input,status,fence,fence_expires_at,updated_at)
-		SELECT md5('task-'||i)::uuid,CASE WHEN i%20=0 THEN 'cold' ELSE 'hot' END,jsonb_build_object('value',i),CASE (i/20)%4 WHEN 0 THEN 'running' WHEN 1 THEN 'pending' WHEN 2 THEN 'committed' ELSE 'failed' END,md5('fence-'||i)::uuid,now()-interval '1 minute',now()-interval '1 hour' FROM generate_series(1,$1::int) i`, [rows]);
+	// Two UUIDs per task make this the slowest insert. Ranges keep each statement
+	// far below its deadline when the host is busy.
+	for (let first = 1; first <= rows; first += 16_384) {
+		checkTime();
+		await client.query(`INSERT INTO plan_tasks(svti_tasks_id,name,input,status,fence,fence_expires_at,updated_at)
+			SELECT md5('task-'||i)::uuid,CASE WHEN i%20=0 THEN 'cold' ELSE 'hot' END,jsonb_build_object('value',i),CASE (i/20)%4 WHEN 0 THEN 'running' WHEN 1 THEN 'pending' WHEN 2 THEN 'committed' ELSE 'failed' END,md5('fence-'||i)::uuid,now()-interval '1 minute',now()-interval '1 hour' FROM generate_series($1::int,$2::int) i`, [first, Math.min(first + 16_383, rows)]);
+	}
 	await client.query(`INSERT INTO plan_idempotency(svti_idempotency_key,status,result,expires_at)
 		SELECT 'key-'||i,'committed',jsonb_build_object('value',i),now()+interval '1 second'*CASE WHEN i%5=0 THEN -3600 ELSE 3600 END FROM generate_series(1,$1::int) i`, [rows]);
 	await client.query(`INSERT INTO plan_alarms(topic,fire_at,meta,generation)
@@ -144,7 +149,7 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 		const dlq = createDeadLetter(observed, { table: 'plan_dead_letter', max: rows + 100, ttlMs: 3600000, cleanupInterval: 0, forgetUserId: record => record.data?.user });
 		stores.push(dlq);
 		await dlq.count();
-		await seed(client, rows);
+		await seed(client, rows, checkTime);
 		const reader = mockWs();
 		trackedSubscribe(reader, 'hot');
 		trackedSubscribe(reader, 'cold-0');
@@ -239,7 +244,7 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 		// Restore the same skew/churn cardinality before EXPLAIN so an earlier
 		// captured cleanup does not shrink the fixture seen by a later plan.
 		await client.query('TRUNCATE ' + tables.join(',') + ' RESTART IDENTITY');
-		await seed(client, rows);
+		await seed(client, rows, checkTime);
 		const plans = [], statementIds = new Map();
 		for (const statement of queries.values()) {
 			checkTime();
