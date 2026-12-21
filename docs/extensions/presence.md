@@ -16,14 +16,17 @@ finite numbers. Display names, avatars, profiles and the client address
 stay on the server unless you include them explicitly.
 
 An explicit `select` receives the connection's userData unchanged. Return
-a JSON-serializable object. If a custom `toJSON` returns a scalar or
-omits the projection, `join()` throws before reserving membership.
-Peers see the selected data and Redis stores it, so use an allowlist such as
-`select: (ud) => ({ id: ud.id, name: ud.name })`.
+a JSON-serializable plain object. Redis `join()` serializes the projection
+before reserving membership and throws a `TypeError` if `select` returns an
+array or if a custom `toJSON` returns a scalar, an array, or omits the
+projection (the in-memory plugin keeps the returned object directly without
+this check). Peers see the selected data and Redis stores it, so use an
+allowlist such as `select: (ud) => ({ id: ud.id, name: ud.name })`.
 
-The in-memory plugins follow the same rule. Presence drops top-level
-`__`-prefixed, `constructor` and `prototype` names from the result at
-local join, across the relay and when reading back from Redis.
+Both the Redis and in-memory presence plugins share the default `select`
+rule above and drop top-level `__`-prefixed, `constructor` and `prototype`
+names from the result at local join, across the relay and when reading back
+from Redis.
 
 Presence resolves the roster key from the selected data. The same key
 names the roster property on the wire and the hash field in Redis. A

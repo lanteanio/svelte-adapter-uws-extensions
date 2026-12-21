@@ -79,31 +79,57 @@ end
 
 // Cold-path identity comparison ignores object insertion order. Durable fields
 // and timestamps deliberately do not participate in the legacy-writer fence.
+// Both sides are parsed once iteratively under fixed depth and node caps so
+// deeply nested input cannot monopolize Redis's command thread.
 const IDENTITY_HELPERS = `
 ${ROW_HELPERS}
 local function sameIdentity(a, b)
   if a == b then return true end
   if not a or not b then return false end
-  -- cjson decodes both [] and {} to an empty table. Compare container
-  -- types before splitting their children, and skip identical subtrees.
-  local stack = {{a, b}}
+  local rootA = parseJson(a, JSON_MAX_DEPTH, JSON_MAX_NODES)
+  if rootA == nil then return false end
+  local rootB = parseJson(b, JSON_MAX_DEPTH, JSON_MAX_NODES)
+  if rootB == nil then return false end
+  local stack = {{rootA, rootB}}
   while #stack > 0 do
     local pair = table.remove(stack)
     local left, right = pair[1], pair[2]
-    local kind = string.byte(left)
-    if kind == 123 or kind == 91 then
-      if kind ~= string.byte(right) then return false end
-      local x, y = jsonParts(left), jsonParts(right)
-      if not x or not y then return false end
-      for key, value in pairs(x) do
-        if not y[key] then return false end
-        if value ~= y[key] then stack[#stack + 1] = {value, y[key]} end
-        y[key] = nil
+    if left ~= right then
+      local tl = type(left)
+      if tl ~= type(right) then return false end
+      if tl == 'string' then
+        if jsonString(left) ~= jsonString(right) then return false end
+      elseif tl == 'table' then
+        local isObj = left[JSON_OBJ]
+        if isObj ~= right[JSON_OBJ] or left[JSON_ARR] ~= right[JSON_ARR] then return false end
+        if isObj then
+          local count = 0
+          for key, value in pairs(left) do
+            if key ~= JSON_OBJ then
+              count = count + 1
+              local other = right[key]
+              if other == nil then return false end
+              if value ~= other then stack[#stack + 1] = {value, other} end
+            end
+          end
+          local rcount = 0
+          for key in pairs(right) do
+            if key ~= JSON_OBJ then rcount = rcount + 1 end
+          end
+          if count ~= rcount then return false end
+        elseif left[JSON_ARR] then
+          local len = #left
+          if len ~= #right then return false end
+          for i = 1, len do
+            if left[i] ~= right[i] then stack[#stack + 1] = {left[i], right[i]} end
+          end
+        else
+          return false
+        end
+      else
+        return false
       end
-      if next(y) then return false end
-    elseif kind == 34 then
-      if string.byte(right) ~= 34 or jsonString(left) ~= jsonString(right) then return false end
-    elseif not tonumber(left) or tonumber(left) ~= tonumber(right) then return false end
+    end
   end
   return true
 end
@@ -377,29 +403,46 @@ return 0
  */
 export const UPDATE_SCRIPT = String.raw`
 ${ROW_HELPERS}
--- Replace a single simple name in place. A comma in the patch takes
--- the general path, even when it belongs to a string. Only the patch is
--- known to come from JSON.stringify without whitespace.
-local function replaceOne(fields, patch)
-  local start = string.match(patch, '^{"[%w_]+":()')
-  if not start then return nil end
-  local first, colon = string.find(fields, string.sub(patch, 2, start - 1), 2, true)
+-- Replace a single simple name in place. Only called after patch has already
+-- been validated as a single-key JSON object with no outer whitespace.
+-- Bails out to jsonParts if fields contains duplicate keys or Unicode escapes.
+local function replaceSimple(fields, patch, start)
+  local token = string.sub(patch, 2, start - 1)
+  local first, colon = string.find(fields, token, 2, true)
   if not first or (first ~= 2 and string.byte(fields, first - 1) ~= 44) then return nil end
   local nested = string.find(fields, '{', 2, true)
   if nested and nested < first then return nil end
   local old = string.find(fields, '%S', colon + 1)
   local last = old and valueEnd(fields, old)
   if not last then return nil end
+  if string.find(fields, string.sub(patch, 2, start - 2), last + 1, true) or string.find(fields, '\\u', 2, true) then return nil end
   return string.sub(fields, 1, colon) .. string.sub(patch, start, -2) .. string.sub(fields, last + 1)
 end
 local function merge(fields, patch)
-  if not fields or fields == '{}' then return patch end
-  if not string.find(patch, ',', 1, true) then
-    local replaced = replaceOne(fields, patch)
+  if type(patch) ~= 'string' then return nil end
+  local simple = string.match(patch, '^{"[%w_]+":()"[^%c"\\]*"}$')
+  if simple then
+    if not fields or fields == '{}' then return patch end
+    local replaced = replaceSimple(fields, patch, simple)
     if replaced then return replaced end
+  else
+    local start, finish = validJsonObject(patch)
+    if not start then return nil end
+    if start ~= 1 or finish ~= #patch then patch = string.sub(patch, start, finish) end
+    if not fields or fields == '{}' then
+      if skipWs(patch, 2) == #patch then return '{}' end
+      return patch
+    end
+    if not string.find(patch, ',', 1, true) then
+      local s = string.match(patch, '^{"[%w_]+":()')
+      local replaced = s and replaceSimple(fields, patch, s)
+      if replaced then return replaced end
+    end
   end
-  local changed, parts = jsonParts(patch), jsonParts(fields)
-  if not changed or not parts then return nil end
+  local changed, isObj = jsonParts(patch)
+  if not changed or not isObj then return nil end
+  local parts, fieldsIsObj = jsonParts(fields)
+  if not parts or not fieldsIsObj then return nil end
   if not next(changed) then return fields end
   local result = {}
   for key, value in pairs(parts) do

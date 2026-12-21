@@ -2010,33 +2010,35 @@ export function createPresence(client, options = {}) {
 			if (connTopics && connTopics.size >= maxTopicsPerConnection) return;
 
 			const selected = select(ws.getUserData());
-			// A roster entry is an object; anything else would be stored as the
+			// A roster entry is a plain object; anything else would be stored as the
 			// user's data and skipped by every read-back. Thrown before any state
 			// is staged and before the breaker guard, as the in-memory plugin does.
-			if (!selected || typeof selected !== 'object') {
-				throw new TypeError(`redis presence: select() must return a plain object, got ${selected === null ? 'null' : typeof selected}`);
+			if (!selected || typeof selected !== 'object' || Array.isArray(selected)) {
+				throw new TypeError(`redis presence: select() must return a plain object, got ${selected === null ? 'null' : Array.isArray(selected) ? 'array' : typeof selected}`);
 			}
-			// The relayed join and the read-back from Redis both drop these
-			// names, so the local join does too: otherwise this instance's peers
-			// would see an entry that every other instance's peers do not.
-			const projection = withoutReservedNames(selected);
-			// The key is part of every roster object's wire shape, so it must be
-			// resolved from the selected data rather than the raw connection data.
-			// A default-dropped email/session/ip therefore falls back to an anonymous connection key
-			// instead of leaking as the roster property name. An explicit select is
-			// the deliberate opt-in path for a non-secret custom key.
-			const selectedKey = resolveSelectedKey(projection);
-			const key = selectedKey ?? (connectionKeyPrefix + (++connCounter));
+			const projection = typeof selected.toJSON === 'function' ? selected : withoutReservedNames(selected);
 			let serializedData;
 			try { serializedData = JSON.stringify(projection); } catch {
 				throw new Error('redis presence: select() must return JSON-serializable data');
 			}
 			// A later tab can leave after the caller has reused the projection.
 			// Keep the same snapshot for restoration and the original join.
-			if (!serializedData || (serializedData[0] !== '{' && serializedData[0] !== '[')) {
-				throw new TypeError('redis presence: select() must serialize to an object');
+			if (!serializedData || serializedData[0] !== '{') {
+				throw new TypeError('redis presence: select() must serialize to a plain object');
 			}
-			const data = JSON.parse(serializedData);
+			// The relayed join and the read-back from Redis both drop reserved
+			// top-level names, so strip them after toJSON() runs: otherwise this
+			// instance's peers would see an entry that every other instance drops.
+			const parsedData = JSON.parse(serializedData);
+			const data = withoutReservedNames(parsedData);
+			if (data !== parsedData) serializedData = JSON.stringify(data);
+			// The key is part of every roster object's wire shape, so it must be
+			// resolved from the selected data rather than the raw connection data.
+			// A default-dropped email/session/ip therefore falls back to an anonymous connection key
+			// instead of leaking as the roster property name. An explicit select is
+			// the deliberate opt-in path for a non-secret custom key.
+			const selectedKey = resolveSelectedKey(data);
+			const key = selectedKey ?? (connectionKeyPrefix + (++connCounter));
 			const presenceTopic = '__presence:' + topic;
 			if (atSubscriptionCap(ws, presenceTopic)) {
 				mJoinsAborted?.inc({ topic: mt(topic), reason: 'rate_limited' });

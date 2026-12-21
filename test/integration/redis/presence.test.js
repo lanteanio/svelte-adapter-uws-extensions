@@ -27,7 +27,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createBackendClient, resetBackendKeys, setBackendConfig } from '../helpers/backend.js';
 import { waitRedisMs } from '../helpers/backend-clock.js';
 import { createPresence } from '../../../src/redis/presence.js';
-import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT } from '../../../src/redis/presence/lua.js';
+import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
 import * as next66 from '../helpers/presence-next66.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 import { createReplay } from '../../../src/redis/replay.js';
@@ -953,6 +953,107 @@ ${LEAVE_SCRIPT}`;
 			const raw = await client.redis.hget(topic, 'alice');
 			expect(JSON.parse(raw).fields).toEqual({ nested, 'a/b': 0.1234567890123456, [key]: false, keep: legacy.keep });
 			expect(raw).not.toContain('"a\\/b":');
+		});
+
+		it('rejects malformed, trailing and non-object patches in UPDATE_SCRIPT without mutating Redis', async () => {
+			const tracker = makeTracker(), ws = mockWs({ id: 'alice', name: 'Alice' });
+			const topic = topicHashKey('room');
+			const pending = client.key('presence:pending:{room}');
+			await tracker.join(ws, 'room', platform);
+			const badPatches = [
+				'{"x":1',
+				'{"x":1} trailing',
+				'[1,2]',
+				'{"x":1,}',
+				'{"x":bad}',
+				'{"x":01}',
+				'{"x":[1,]}',
+				'{"x":"\\z"}',
+				'{"x":"\u0001"}',
+				'"scalar"',
+				'123',
+				'null',
+				''
+			];
+			const checkAllRejected = async () => {
+				const beforeRow = await client.redis.hget(topic, 'alice');
+				const beforeMeta = JSON.parse(await client.redis.hget(pending, 'alice'));
+				for (const patch of badPatches) {
+					expect(await evalCached(client.redis, UPDATE_SCRIPT, 1, topic, 'alice', patch, Date.now(), 60000, '0'), patch).toBe(0);
+					expect(await client.redis.hget(topic, 'alice')).toBe(beforeRow);
+					expect(await evalCached(client.redis, UPDATE_SCRIPT, 2, topic, pending, 'alice', patch, Date.now(), 60000, '0', beforeMeta.epoch), patch).toBe(0);
+					expect(await client.redis.hget(topic, 'alice')).toBe(beforeRow);
+					expect(JSON.parse(await client.redis.hget(pending, 'alice')).revision).toBe(beforeMeta.revision);
+				}
+			};
+			// Both before any fields exist and after durable fields are already present.
+			await checkAllRejected();
+			await tracker.update(ws, 'room', { keep: 'ok' }, platform);
+			await checkAllRejected();
+
+			// Valid patches including lone surrogates, DEL byte, empty containers and outer whitespace still succeed.
+			const meta = JSON.parse(await client.redis.hget(pending, 'alice'));
+			const good = ' {"tag":"a\\ud83d\x7f","arr":[],"obj":{}} ';
+			expect(await evalCached(client.redis, UPDATE_SCRIPT, 2, topic, pending, 'alice', good, Date.now(), 60000, '0', meta.epoch)).toBe(meta.revision + 1);
+			expect(JSON.parse(await client.redis.hget(topic, 'alice')).fields).toEqual({ keep: 'ok', tag: 'a\ud83d\x7f', arr: [], obj: {} });
+
+			// Duplicate keys and \u-escaped keys in existing fields cannot shadow a later single-key update.
+			await client.redis.hset(topic, 'alice', JSON.stringify({ data: { id: 'alice' }, ts: Date.now() }));
+			expect(await evalCached(client.redis, UPDATE_SCRIPT, 1, topic, 'alice', '{"a":1,"a":2}', Date.now(), 60000, '0')).toBe(1);
+			expect(await evalCached(client.redis, UPDATE_SCRIPT, 1, topic, 'alice', '{"a":"updated"}', Date.now(), 60000, '0')).toBe(1);
+			expect(JSON.parse(await client.redis.hget(topic, 'alice')).fields).toEqual({ a: 'updated' });
+
+			// DEL (\x7f) and \u007f canonicalize identically in real Redis lua-cjson for both UPDATE_SCRIPT and sameIdentity.
+			await client.redis.hset(topic, 'alice', '{"data":{"id":"alice"},"ts":10,"fields":{"k\\u007f":1}}');
+			expect(await evalCached(client.redis, UPDATE_SCRIPT, 1, topic, 'alice', '{"k\x7f":2}', Date.now(), 60000, '0')).toBe(1);
+			const rawDel = await client.redis.hget(topic, 'alice');
+			expect(rawDel).not.toContain('k\\u007f');
+			expect(JSON.parse(rawDel).fields).toEqual({ 'k\x7f': 2 });
+
+			const userKey = userHashKey('room', 'alice');
+			await client.redis.hset(userKey, 'inst', 'tok0');
+			await client.redis.hset(topic, 'alice', '{"data":{"id":"a\\u007f"},"ts":10}');
+			await client.redis.hset(pending, 'alice', JSON.stringify({ epoch: 'e-del', version: 1, committedVersion: 1, ts: 10, identity: '{"id":"a\x7f"}', revision: 1 }));
+			const delJoin = await evalCached(client.redis, JOIN_SCRIPT, 3, userKey, topic, pending, 'inst', 'alice', '{"data":{"id":"a\x7f"},"ts":20}', 20, 60000, 'tok1', '0', '');
+			expect(delJoin[6]).toBe(1);
+		});
+
+		it('handles deeply nested legacy-writer identities in bounded single-pass time', async () => {
+			const nest = (depth, leaf) => '{"id":"alice","n":' + '{"a":'.repeat(depth) + leaf + '}'.repeat(depth) + '}';
+			const userKey = userHashKey('room', 'alice');
+			const topic = topicHashKey('room');
+			const pending = client.key('presence:pending:{room}');
+			for (const depth of [250, 500, 750]) {
+				const sameA = nest(depth, '{"x":1,"y":[]}');
+				const sameB = nest(depth, '{"y":[],"x":1}');
+				const diff = nest(depth, '{"x":2,"y":[]}');
+				await client.redis.del(userKey, topic, pending);
+				await client.redis.hset(userKey, 'inst', 'tok0');
+				await client.redis.hset(topic, 'alice', '{"data":' + sameB + ',"ts":10}');
+				await client.redis.hset(pending, 'alice', JSON.stringify({ epoch: 'e1', version: 1, committedVersion: 1, ts: 10, identity: sameA, revision: 1 }));
+				const t0 = performance.now();
+				const sameJoin = await evalCached(client.redis, JOIN_SCRIPT, 3, userKey, topic, pending, 'inst', 'alice', '{"data":' + sameA + ',"ts":20}', 20, 60000, 'tok1', '0', '');
+				const sameFin = await evalCached(client.redis, FINALIZE_JOIN_SCRIPT, 3, userKey, topic, pending, 'inst', 'alice', 'tok1', 'e1', 2, sameA, 20, 60000, '0');
+				await client.redis.hset(topic, 'alice', '{"data":' + diff + ',"ts":20}');
+				const diffJoin = await evalCached(client.redis, JOIN_SCRIPT, 3, userKey, topic, pending, 'inst', 'alice', '{"data":' + sameA + ',"ts":30}', 30, 60000, 'tok2', '0', '');
+				const elapsedMs = performance.now() - t0;
+				expect(sameJoin[6]).toBe(1);
+				expect(sameFin[4]).toBe(2);
+				expect(diffJoin[6]).toBe(3);
+				// Previously O(depth^2) blocked Redis for 13.7 / 46.3 / 110.3 ms per call; single-pass finishes 3 calls in a few ms.
+				expect(elapsedMs).toBeLessThan(200);
+			}
+			// Past the 1000-level cap, comparison bails out cleanly and fences rather than monopolizing Redis.
+			const deepA = nest(1100, '1');
+			const deepB = nest(1100, ' 1 ');
+			await client.redis.del(userKey, topic, pending);
+			await client.redis.hset(userKey, 'inst', 'tok0');
+			await client.redis.hset(topic, 'alice', '{"data":' + deepB + ',"ts":10}');
+			await client.redis.hset(pending, 'alice', JSON.stringify({ epoch: 'e1', version: 1, committedVersion: 1, ts: 10, identity: deepA, revision: 1 }));
+			const t0 = performance.now();
+			const cappedJoin = await evalCached(client.redis, JOIN_SCRIPT, 3, userKey, topic, pending, 'inst', 'alice', '{"data":' + deepA + ',"ts":20}', 20, 60000, 'tok1', '0', '');
+			expect(cappedJoin[6]).toBe(2);
+			expect(performance.now() - t0).toBeLessThan(50);
 		});
 
 		it('a transient-only update is never persisted to Redis', async () => {

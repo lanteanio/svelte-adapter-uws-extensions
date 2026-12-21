@@ -80,16 +80,50 @@ describe('redis presence', () => {
 		expect(diffsOf(platform)).toEqual([]);
 	});
 
-	it('refuses a selection that serializes to null before reserving membership', async () => {
+	it('refuses a selection that serializes to null or an array before reserving membership', async () => {
 		const breaker = createCircuitBreaker();
-		const tracker = createPresence(client, { breaker, select: () => ({ id: 'alice', toJSON: () => null }) });
+		for (const select of [
+			() => ({ id: 'alice', toJSON: () => null }),
+			() => ({ id: 'alice', toJSON: () => ['alice'] }),
+			() => ['alice']
+		]) {
+			const tracker = createPresence(client, { breaker, select });
+			try {
+				const failure = vi.spyOn(breaker, 'failure');
+				await expect(tracker.join(mockWs({}), 'room', platform)).rejects.toThrow(TypeError);
+				expect(failure).not.toHaveBeenCalled();
+				expect(await tracker.count('room')).toBe(0);
+				expect(platform.sent).toEqual([]);
+				failure.mockRestore();
+			} finally { tracker.destroy(); }
+		}
+		breaker.destroy();
+	});
+
+	it('strips reserved top-level names returned by a custom toJSON at local join and in Redis', async () => {
+		const tracker = createPresence(client, {
+			select: () => ({ id: 'ignored', toJSON: () => JSON.parse('{"id":"alice","name":"Ada","__secret":"leak","constructor":"bad","__proto__":{"admin":true}}') })
+		});
 		try {
-			const failure = vi.spyOn(breaker, 'failure');
-			await expect(tracker.join(mockWs({}), 'room', platform)).rejects.toThrow(TypeError);
-			expect(failure).not.toHaveBeenCalled();
-			expect(await tracker.count('room')).toBe(0);
-			expect(platform.sent).toEqual([]);
-		} finally { tracker.destroy(); breaker.destroy(); }
+			await tracker.join(mockWs({}), 'room', platform);
+			tracker.flushDiffs();
+			const stored = client._hashes.get(client.key('presence:topic:{room}')).get('alice');
+			expect(statesOf(platform).at(-1).data.alice).toEqual({ id: 'alice', name: 'Ada' });
+			expect(diffsOf(platform).at(-1).data.joins.alice).toEqual({ id: 'alice', name: 'Ada' });
+			expect(JSON.parse(stored).data).toEqual({ id: 'alice', name: 'Ada' });
+			expect(stored).not.toContain('__secret');
+			expect(stored).not.toContain('constructor');
+			expect(stored).not.toContain('__proto__');
+		} finally { tracker.destroy(); }
+
+		// Plain selections drop non-serializable reserved fields before JSON.stringify.
+		const plain = createPresence(client, {
+			select: () => ({ id: 'bob', __internal: 1n })
+		});
+		try {
+			await plain.join(mockWs({}), 'room', platform);
+			expect(await plain.list('room')).toEqual(expect.arrayContaining([{ id: 'bob' }]));
+		} finally { plain.destroy(); }
 	});
 
 	it('restores the original selection even if its owner mutates it', async () => {
@@ -175,6 +209,36 @@ describe('redis presence', () => {
 			expect(await tracker.list('room')).toEqual([profile]);
 			expect(await client.redis.hget(pending, 'alice')).toBe(before);
 			expect(diffsOf(platform)).toEqual([]);
+		} finally { tracker.destroy(); }
+	});
+
+	it('compares deeply nested legacy-writer identities without rescanning', async () => {
+		const buildNested = (depth, leaf) => {
+			let cur = leaf;
+			for (let i = 0; i < depth; i++) cur = { a: cur };
+			return { id: 'alice', tree: cur };
+		};
+		const tracker = createPresence(client, { key: 'id', binary: false, select: u => u.profile });
+		const topic = client.key('presence:topic:{room}');
+		const pending = client.key('presence:pending:{room}');
+		try {
+			const base = buildNested(250, { x: 1, y: [] });
+			const reordered = buildNested(250, { y: [], x: 1 });
+			const changed = buildNested(250, { x: 2, y: [] });
+			await tracker.join(mockWs({ profile: base }), 'room', platform);
+			const beforeRev = JSON.parse(await client.redis.hget(pending, 'alice')).revision;
+			// Simulate a legacy writer rewriting the same nested identity with different key order.
+			const row = JSON.parse(await client.redis.hget(topic, 'alice'));
+			await client.redis.hset(topic, 'alice', JSON.stringify({ ...row, data: reordered }));
+			await tracker.join(mockWs({ profile: base }), 'room', platform);
+			expect(JSON.parse(await client.redis.hget(pending, 'alice')).revision).toBe(beforeRev);
+
+			// Now simulate a legacy writer changing the leaf at depth 250 -> detected and fenced.
+			await client.redis.hset(topic, 'alice', JSON.stringify({ ...row, data: changed }));
+			const wsChanged = mockWs({ profile: changed });
+			await tracker.join(wsChanged, 'room', platform);
+			expect(await tracker.list('room')).toEqual([changed]);
+			expect(JSON.parse(await client.redis.hget(pending, 'alice')).revision).toBeGreaterThan(beforeRev);
 		} finally { tracker.destroy(); }
 	});
 

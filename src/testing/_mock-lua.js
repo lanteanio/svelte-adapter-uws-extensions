@@ -121,7 +121,7 @@ export function createMockLua(command) {
 		return value;
 	}), true));
 	expose('_encode', () => push(JSON.stringify(read(1, true), (_, value) =>
-		typeof value === 'number' ? Number(value.toPrecision(14)) : value)));
+		typeof value === 'number' ? Number(value.toPrecision(14)) : value).replace(/\x7f/g, '\\u007f')));
 	lua.lua_pushlightuserdata(L, jsonNull);
 	lua.lua_setglobal(L, bytes('_null'));
 

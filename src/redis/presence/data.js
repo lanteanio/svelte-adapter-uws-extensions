@@ -226,7 +226,7 @@ export function parseEntries(all, acceptsField) {
 		// A stored value that is not an entry with object data (`null`, a
 		// number, an object without `data`) is corrupt too: every consumer
 		// reads entry.data as the user's identity.
-		if (entry === null || entry.data === null || typeof entry.data !== 'object') continue;
+		if (entry === null || typeof entry !== 'object' || Array.isArray(entry) || entry.data === null || typeof entry.data !== 'object' || Array.isArray(entry.data)) continue;
 		entry.data = withoutReservedNames(entry.data);
 		entry.fields = acceptedFields(entry.fields, acceptsField);
 		seen.set(userKey, entry);

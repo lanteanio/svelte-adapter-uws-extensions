@@ -3,7 +3,7 @@ import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { createDeadLetter } from '../../src/redis/dead-letter.js';
 import { createDistributedSession } from '../../src/redis/session.js';
 import { createReplayTopics } from '../../src/redis/_replay-topics.js';
-import { COUNT_SCRIPT, LEAVE_SCRIPT } from '../../src/redis/presence/lua.js';
+import { COUNT_SCRIPT, FINALIZE_JOIN_SCRIPT, JOIN_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT } from '../../src/redis/presence/lua.js';
 import { LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../../src/shared/lease-scripts.js';
 import { OWNERSHIP_SCRIPT } from '../../src/redis/_idempotency-ownership.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
@@ -215,4 +215,96 @@ it.each(['eval', 'fcall'])('%s publishes after all its writes, including writes 
 	await invoke('committed', 'ok');
 	await expect(invoke('written before error', 'fail')).rejects.toThrow('script failed');
 	expect(await Promise.all(observations)).toEqual(['committed', 'written before error']);
+});
+
+it('rejects malformed, trailing and non-object patches in UPDATE_SCRIPT without writing', async () => {
+	const { redis } = mockRedisClient();
+	const topic = 'presence:topic:{room}';
+	const pending = 'presence:pending:{room}';
+	const badPatches = [
+		'{"x":1',
+		'{"x":1} trailing',
+		'[1,2]',
+		'{"x":1,}',
+		'{"x":bad}',
+		'{"x":01}',
+		'{"x":[1,]}',
+		'{"x":"\\z"}',
+		'{"x":"\u0001"}',
+		'"scalar"',
+		'123',
+		'null',
+		''
+	];
+	for (const initial of [
+		JSON.stringify({ data: { id: 'alice' }, ts: 10 }),
+		JSON.stringify({ data: { id: 'alice' }, ts: 10, fields: { keep: 'ok' } })
+	]) {
+		await redis.hset(topic, 'alice', initial);
+		await redis.hset(pending, 'alice', JSON.stringify({ epoch: 'e1', version: 1, committedVersion: 1, ts: 10, identity: '{"id":"alice"}', revision: 1 }));
+		for (const patch of badPatches) {
+			expect(await redis.eval(UPDATE_SCRIPT, 1, topic, 'alice', patch, '20', '60000', '0'), patch).toBe(0);
+			expect(await redis.hget(topic, 'alice')).toBe(initial);
+			expect(await redis.eval(UPDATE_SCRIPT, 2, topic, pending, 'alice', patch, '20', '60000', '0', 'e1'), patch).toBe(0);
+			expect(await redis.hget(topic, 'alice')).toBe(initial);
+			expect(JSON.parse(await redis.hget(pending, 'alice')).revision).toBe(1);
+		}
+	}
+	// Valid edge-case patches (lone surrogate, DEL byte, empty array/object, outer whitespace) still merge cleanly.
+	const good = ' {"tag":"a\\ud83d\x7f","arr":[],"obj":{}} ';
+	expect(await redis.eval(UPDATE_SCRIPT, 2, topic, pending, 'alice', good, '30', '60000', '0', 'e1')).toBe(2);
+	expect(JSON.parse(await redis.hget(topic, 'alice')).fields).toEqual({ keep: 'ok', tag: 'a\ud83d\x7f', arr: [], obj: {} });
+
+	// Duplicate keys and escaped keys in existing fields cannot shadow a subsequent single-key update.
+	await redis.hset(topic, 'alice', JSON.stringify({ data: { id: 'alice' }, ts: 30 }));
+	expect(await redis.eval(UPDATE_SCRIPT, 1, topic, 'alice', '{"a":1,"a":2}', '31', '60000', '0')).toBe(1);
+	expect(await redis.eval(UPDATE_SCRIPT, 1, topic, 'alice', '{"a":"updated"}', '32', '60000', '0')).toBe(1);
+	expect(JSON.parse(await redis.hget(topic, 'alice')).fields).toEqual({ a: 'updated' });
+
+	await redis.hset(topic, 'alice', '{"data":{"id":"alice"},"ts":32,"fields":{"a":1,"a" : 2}}');
+	expect(await redis.eval(UPDATE_SCRIPT, 1, topic, 'alice', '{"a":"spaced"}', '33', '60000', '0')).toBe(1);
+	expect(JSON.parse(await redis.hget(topic, 'alice')).fields).toEqual({ a: 'spaced' });
+
+	await redis.hset(topic, 'alice', '{"data":{"id":"alice"},"ts":32,"fields":{"a":1,"\\u0061":2}}');
+	expect(await redis.eval(UPDATE_SCRIPT, 1, topic, 'alice', '{"a":"fresh"}', '33', '60000', '0')).toBe(1);
+	expect(JSON.parse(await redis.hget(topic, 'alice')).fields).toEqual({ a: 'fresh' });
+
+	// DEL (\x7f) and \u007f canonicalize to the same key and string value in both UPDATE_SCRIPT and sameIdentity.
+	await redis.hset(topic, 'alice', '{"data":{"id":"alice"},"ts":33,"fields":{"k\\u007f":1}}');
+	expect(await redis.eval(UPDATE_SCRIPT, 1, topic, 'alice', '{"k\x7f":2}', '34', '60000', '0')).toBe(1);
+	const rawDel = await redis.hget(topic, 'alice');
+	expect(rawDel).not.toContain('k\\u007f');
+	expect(JSON.parse(rawDel).fields).toEqual({ 'k\x7f': 2 });
+});
+
+it('compares deeply nested legacy identities in JOIN_SCRIPT and FINALIZE_JOIN_SCRIPT without quadratic work', async () => {
+	const nest = (depth, leaf) => '{"id":"alice","n":' + '{"a":'.repeat(depth) + leaf + '}'.repeat(depth) + '}';
+	const { redis } = mockRedisClient();
+	const keys = ['presence:user:{room}:alice', 'presence:topic:{room}', 'presence:pending:{room}'];
+	for (const depth of [250, 500, 750]) {
+		const sameA = nest(depth, '{"x":1,"y":[]}');
+		const sameB = nest(depth, '{"y":[],"x":1}');
+		const diff = nest(depth, '{"x":2,"y":[]}');
+		await redis.del(...keys);
+		await redis.hset(keys[0], 'inst', 'tok0');
+		await redis.hset(keys[1], 'alice', JSON.stringify({ data: JSON.parse(sameB), ts: 10 }));
+		await redis.hset(keys[2], 'alice', JSON.stringify({ epoch: 'e1', version: 1, committedVersion: 1, ts: 10, identity: sameA, revision: 1 }));
+		const sameJoin = await redis.eval(JOIN_SCRIPT, 3, ...keys, 'inst', 'alice', '{"data":' + sameA + ',"ts":20}', '20', '60000', 'tok1', '0', '');
+		expect(sameJoin[6]).toBe(1); // Equivalent reordered identity: revision not bumped by legacy fence.
+		const sameFin = await redis.eval(FINALIZE_JOIN_SCRIPT, 3, ...keys, 'inst', 'alice', 'tok1', 'e1', '2', sameA, '20', '60000', '0');
+		expect(sameFin[4]).toBe(2);
+
+		await redis.hset(keys[1], 'alice', '{"data":' + diff + ',"ts":20}');
+		const diffJoin = await redis.eval(JOIN_SCRIPT, 3, ...keys, 'inst', 'alice', '{"data":' + sameA + ',"ts":30}', '30', '60000', 'tok2', '0', '');
+		expect(diffJoin[6]).toBe(3); // Mutated leaf detected and fenced cleanly.
+	}
+	// Beyond the 1000-level cap, comparison bails out boundedly and fences instead of stalling.
+	const deepA = nest(1100, '1');
+	const deepB = nest(1100, ' 1 ');
+	await redis.del(...keys);
+	await redis.hset(keys[0], 'inst', 'tok0');
+	await redis.hset(keys[1], 'alice', '{"data":' + deepB + ',"ts":10}');
+	await redis.hset(keys[2], 'alice', JSON.stringify({ epoch: 'e1', version: 1, committedVersion: 1, ts: 10, identity: deepA, revision: 1 }));
+	const cappedJoin = await redis.eval(JOIN_SCRIPT, 3, ...keys, 'inst', 'alice', '{"data":' + deepA + ',"ts":20}', '20', '60000', 'tok1', '0', '');
+	expect(cappedJoin[6]).toBe(2);
 });
