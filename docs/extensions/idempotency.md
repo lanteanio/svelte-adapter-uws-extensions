@@ -12,6 +12,8 @@ The store exposes three states via `acquire(key)`:
 - **pending** - another caller acquired the slot and has not committed yet. Decide locally whether to return a 409, retry later, or wait.
 - **result** - a previous run committed. The cached value is returned.
 
+Committed values are stored as JSON. A retry receives that JSON form, so a `Date` is a string and a top-level `undefined` is `null`; class instances and object identity are not preserved.
+
 A short `acquireTtl` (default 60 seconds) bounds how long a pending slot can hold the key, so a crashed owner cannot deadlock retries forever. Each `acquire` stamps the pending slot with a distinct owner token, and `commit`/`abort` act only on the slot they still own (see [Lease loss](#lease-loss-commit-after-expiry)). On `commit` the longer `ttlSeconds` (default 48 hours) governs the cache lifetime. The maximum for either TTL, including a per-acquire override, is 2,251,799,813,685 seconds on both Redis and PostgreSQL.
 
 The Redis and Postgres idempotency stores share the same contract: pick whichever your stack already runs. The adapter's in-memory `Dedup` plugin is a separate process-local message-ID deduplicator with a different contract; see [Pairing with the Dedup plugin](#pairing-with-the-dedup-plugin).
@@ -112,6 +114,7 @@ in the database as well, since a pending lease eventually expires.
 | `table` (Postgres) | `'svti_idempotency'` | Table name |
 | `ttlSeconds` | `172800` (48h) | Result cache lifetime in seconds |
 | `acquireTtl` | `60` | Pending-slot lifetime in seconds (anti-deadlock) |
+| `maxResultBytes` | `262144` | Maximum JSON-encoded result size in bytes; `commit()` rejects larger values with `IDEMPOTENCY_RESULT_TOO_LARGE` without committing the slot |
 | `autoMigrate` (Postgres) | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
 | `cleanupInterval` (Postgres) | `60000` | Maximum jitter delay between bounded expired-row passes in ms (0 disables); [retention limits](../postgres-retention.md) |
 | `breaker` | - | Circuit breaker; bypassed when broken |
