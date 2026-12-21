@@ -180,10 +180,11 @@ function appendSetCookie(response, value) {
  *
  * const cap = capabilityCookie({ secret: process.env.CAP_SECRET, ttlSeconds: 300 });
  *
- * // hooks.server.js - set on the HTML page response.
+ * // hooks.server.js - set on pages and client-side navigations.
  * export const handle = async ({ event, resolve }) => {
  *   const response = await resolve(event);
- *   cap.issue(event, response);
+ *   const type = response.headers.get('content-type') ?? '';
+ *   if (type.startsWith('text/html') || (event.isDataRequest && type)) cap.issue(event, response);
  *   return response;
  * };
  *

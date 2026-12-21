@@ -107,15 +107,24 @@ export const cap = capabilityCookie({ secret: process.env.CAP_SECRET, ttlSeconds
 ```
 
 ```js
-// src/hooks.server.js - set the cookie on the HTML page response.
+// src/hooks.server.js - set the cookie on pages and client-side navigations.
 import { cap } from '#lib/server/cap.js';
 
 export const handle = async ({ event, resolve }) => {
   const response = await resolve(event);
-  cap.issue(event, response); // adds the Set-Cookie
+  const type = response.headers.get('content-type') ?? '';
+  if (type.startsWith('text/html') || (event.isDataRequest && type)) {
+    cap.issue(event, response); // adds the Set-Cookie
+  }
   return response;
 };
 ```
+
+The data requests of client-side navigation keep the cookie of an open tab
+fresh. Leave other responses alone: `cap.issue()` appends a header, which throws
+on the immutable headers of `Response.redirect()` or of a `fetch()` response. An
+endpoint that proxies HTML has to copy it first:
+`new Response(upstream.body, upstream)`.
 
 ```js
 // src/hooks.ws.js - verify before any backend work.
