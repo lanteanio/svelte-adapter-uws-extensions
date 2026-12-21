@@ -109,6 +109,41 @@ describeIntegration('replay migration (sorted-set -> stream, integration)', () =
 			expect(await st.currentEpoch('chat')).toBe(epoch);
 		});
 
+		it('expires the migrated stream with its sequence without writing during a dry run', async () => {
+			const sorted = createReplay(client, { ttlSeconds: 60 });
+			for (let i = 1; i <= 3; i++) await sorted.publish(platform, 'chat', 'created', { id: i });
+			const sequence = client.key('replay:seq:{chat}'), target = client.key('replay:streambuf:{chat}');
+			const remaining = await client.redis.pttl(sequence);
+			expect(remaining).toBeGreaterThan(0);
+			await migrateReplayToStream(client, { topics: ['chat'], dryRun: true });
+			expect(await client.redis.exists(target)).toBe(0);
+			expect(await migrateReplayToStream(client, { topics: ['chat'] })).toEqual({
+				migrated: [{ topic: 'chat', entries: 3, highWaterSeq: 3 }], skipped: []
+			});
+			const migratedTtl = await client.redis.pttl(target);
+			expect(migratedTtl).toBeGreaterThan(0);
+			expect(migratedTtl).toBeLessThanOrEqual(remaining);
+		});
+
+		it('leaves no permanent stream when the topic expires during the copy', async () => {
+			const sorted = createReplay(client, { ttlSeconds: 60 });
+			for (let i = 1; i <= 300; i++) await sorted.publish(platform, 'chat', 'created', { id: i });
+			const target = client.key('replay:streambuf:{chat}');
+			const zrange = client.redis.zrange.bind(client.redis);
+			let pages = 0;
+			client.redis.zrange = async (...args) => {
+				if (++pages === 2) await client.redis.del(client.key('replay:seq:{chat}'), client.key('replay:buf:{chat}'));
+				return zrange(...args);
+			};
+			try {
+				const { migrated, skipped } = await migrateReplayToStream(client, { topics: ['chat'] });
+				expect(migrated).toEqual([]);
+				expect(skipped).toMatchObject([{ topic: 'chat', reason: 'error' }]);
+			} finally { delete client.redis.zrange; }
+			expect(await client.redis.xlen(target)).toBe(256);
+			expect(await client.redis.pttl(target)).toBeGreaterThan(0);
+		});
+
 		it('round-trips a null payload', async () => {
 			const ss = createReplay(client, { size: 50 });
 			await ss.publish(platform, 'chat', 'ping', null);

@@ -149,6 +149,9 @@ export async function migrateReplayToStream(client, options = {}) {
 				if (removed > oldFloor) await redis.set(floorKey, 'f:' + removed, 'XX', 'KEEPTTL');
 			}
 			if (existing > 0 && !dryRun) await redis.unlink(target);
+			// Set with the first page, so a copy that fails or outlives its
+			// topic does not leave a stream that never expires.
+			let remaining = dryRun ? -1 : await redis.pttl(client.key('replay:seq:{' + topic + '}'));
 			const write = async page => {
 				const pipeline = redis.pipeline();
 				for (const entry of page) pipeline.xadd(target, 'MAXLEN', oldFloor === null ? '~' : '=', size, entry.seq + '-0',
@@ -158,6 +161,10 @@ export async function migrateReplayToStream(client, options = {}) {
 				const error = firstCommandError(results);
 				if (error) throw error;
 				if (results.some((reply, index) => reply?.[1] !== page[index].seq + '-0')) throw new Error('incomplete replay migration pipeline');
+				if (remaining > 0) {
+					await redis.pexpire(target, remaining);
+					remaining = -1;
+				}
 			};
 			const { entries, highWaterSeq } = await readSource(source, count, dryRun ? null : write, !summary);
 			migrated.push({ topic, entries, highWaterSeq });
