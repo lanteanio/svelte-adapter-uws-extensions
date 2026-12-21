@@ -143,7 +143,7 @@ function isValidPresencePayload(event, payload) {
  *   hasRecipients: (topic: string) => boolean,
  *   applyErasure: (topic: string, key: string, stamp: number) => void,
  *   observeErasure: (topic: string, key: string, stamp: number) => boolean,
- *   acceptMembership: (topic: string, key: string, joined: number | undefined, leaving?: boolean, heartbeat?: boolean) => boolean | 'refresh',
+ *   acceptMembership: (topic: string, key: string, joined: number | undefined, leaving?: boolean, heartbeat?: boolean, id?: string) => boolean | 'refresh',
  *   localData: Map<string, Map<string, { data: Record<string, any>, fields: Record<string, any> | null }>>,
  *   emit: (fullTopic: string, event: string, data: any, platform: any, opts?: any) => void,
  *   topicHashKey?: (topic: string) => string,

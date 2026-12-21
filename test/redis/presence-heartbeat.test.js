@@ -50,7 +50,7 @@ it('ignores a missing membership reply after the connection has been replaced', 
 			if (name !== 'exec') return batch[name];
 			return async () => {
 				const replies = await batch.exec();
-				observed = replies[0][1];
+				observed = replies[1][1];
 				await release.promise;
 				return replies;
 			};
@@ -100,12 +100,67 @@ async function expectOnlyDepartureStamp() {
 	expect((await client.redis.scan('0'))[1]).toEqual([pending]);
 	expect(await client.redis.hgetall(pending)).toEqual({ '__conn:left': expect.stringMatching(/^\d+$/) });
 	const [ttl] = await client.redis.hpttl(pending, 'FIELDS', 1, '__conn:left');
-	expect(ttl).toBeGreaterThan(0);
-	expect(ttl).toBeLessThanOrEqual(90_000);
+	expect(ttl).toBeGreaterThan(90_000);
+	expect(ttl).toBeLessThanOrEqual(180_000);
 	await vi.advanceTimersByTimeAsync(ttl + 1);
 	expect(await client.redis.hgetall(pending)).toEqual({});
 	expect((await client.redis.scan('0'))[1]).toEqual([]);
 }
+
+it('reserves the membership watermark before a slower-worker rejoin', async () => {
+	const a = replica({ heartbeat: 60_000 }), alice = mockWs({ id: 'alice', name: 'Old' });
+	await a.presence.join(alice, 'room', a.platform);
+	const pending = client.key('presence:pending:{room}');
+	const first = JSON.parse(await client.redis.hget(pending, 'alice'));
+	const reserved = Number(await client.redis.hget(pending, '__conn:left'));
+	expect(reserved).toBe(first.joined);
+	const [ttl] = await client.redis.hpttl(pending, 'FIELDS', 1, '__conn:left');
+	expect(ttl).toBeGreaterThan(90_000);
+	await a.presence.leave(alice, a.platform);
+	vi.setSystemTime(Date.now() - 25);
+	const b = replica({ heartbeat: 60_000 }), fresh = mockWs({ id: 'alice', name: 'Fresh' });
+	await b.presence.join(fresh, 'room', b.platform);
+	const rejoined = JSON.parse(await client.redis.hget(pending, 'alice'));
+	expect(rejoined.joined).toBeGreaterThan(reserved);
+	await b.presence.leave(fresh, b.platform);
+	await expectOnlyDepartureStamp();
+});
+
+it('restores the watermark when cold pending metadata is rebuilt', async () => {
+	const a = replica(), alice = mockWs({ id: 'alice' });
+	await a.presence.join(alice, 'room', a.platform);
+	const pending = client.key('presence:pending:{room}');
+	const joined = JSON.parse(await client.redis.hget(pending, 'alice')).joined;
+	await client.redis.del(pending);
+	await vi.advanceTimersByTimeAsync(100);
+	expect(JSON.parse(await client.redis.hget(pending, 'alice')).joined).toBe(joined);
+	expect(Number(await client.redis.hget(pending, '__conn:left'))).toBeGreaterThanOrEqual(joined);
+	await a.presence.leave(alice, a.platform);
+	await expectOnlyDepartureStamp();
+});
+
+it('refreshes the watermark once per active topic, not once per member', async () => {
+	const a = replica();
+	await a.presence.join(mockWs({ id: 'alice' }), 'room', a.platform);
+	await a.presence.join(mockWs({ id: 'bob' }), 'room', a.platform);
+	const pending = client.key('presence:pending:{room}');
+	const calls = vi.spyOn(client.redis, 'hpexpire');
+	await vi.advanceTimersByTimeAsync(100);
+	const refresh = calls.mock.calls.filter(([key, ttl, , , field]) => key === pending && ttl === 180_000 && field === '__conn:left');
+	expect(refresh).toHaveLength(1);
+});
+
+it('retains the watermark through grace and the following roster TTL', async () => {
+	const a = replica({ grace: 5000, heartbeat: 60_000 }), alice = mockWs({ id: 'alice' });
+	await a.presence.join(alice, 'room', a.platform);
+	await a.presence.hooks.close(alice, { platform: a.platform, code: 1006 });
+	const pending = client.key('presence:pending:{room}');
+	const [ttl] = await client.redis.hpttl(pending, 'FIELDS', 1, '__conn:left');
+	expect(ttl).toBeGreaterThan(180_000);
+	expect(ttl).toBeLessThanOrEqual(185_000);
+	await vi.advanceTimersByTimeAsync(5000);
+	await expectOnlyDepartureStamp();
+});
 
 it.each(['topic:{room}', 'user:{room}:alice', 'pending:{room}'])('restores a member of which only %s was lost', async lost => {
 	const a = replica({ grace: 5000 }), alice = mockWs({ id: 'alice' });

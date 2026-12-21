@@ -171,9 +171,13 @@ TTL, as fingerprints and at most one million.
 the roster publishes joins, identity and field changes, heartbeats, leaves
 and erasures. This keeps a leave from overtaking a join on another node.
 Redis assigns a stamp to the membership that all tabs and workers share.
-On the final leave, Redis keeps the highest departed stamp in a single
-private field per topic for one roster TTL. It contains no user ID. A new
-membership gets a higher stamp even if its worker's clock runs behind.
+Redis reserves the highest membership stamp in one private field per topic
+and refreshes it for two roster TTLs on joins and topic heartbeats. Grace
+holds extend it to the grace window plus two TTLs. After an ordinary final
+departure it remains for one to two TTLs when the heartbeat is at most one
+third of the TTL. A cold departure restores a missing watermark without
+lowering an existing one. The field contains no user ID. A new membership
+gets a higher stamp even if its worker's clock runs behind.
 
 Workers check the stamp on joins, updates, heartbeats and leaves, including
 the replies to their own leave requests. Late frames from a previous

@@ -86,14 +86,16 @@ if not token then
   redis.call('HPEXPIRE', topicKey, ttl, 'FIELDS', 1, user)
   return {first and 1 or 0, raw or false, wrote and 1 or 0, 0, '', 0}
 end
-local metadata = decode(redis.call('HGET', pendingKey, user))
-local erased = ARGV[8] and redis.call('HGET', pendingKey, ARGV[8])
+local stored = ARGV[8] and redis.call('HMGET', pendingKey, user, '__conn:left', ARGV[8])
+  or redis.call('HMGET', pendingKey, user, '__conn:left')
+local metadata = decode(stored[1])
+local left = stored[2]
+local erased = ARGV[8] and stored[3] or nil
 local after = (erased and erased ~= '') and erased or (not first and metadata and metadata.after) or nil
 -- Every owner and tab of one incarnation uses the same stamp, including
 -- the last one to leave. A different owner may have reserved it first.
 local joined = metadata and tonumber(metadata.joined)
 if first or not metadata or (not value and metadata.data) then
-  local left = redis.call('HGET', pendingKey, '__conn:left')
   joined = nextStamp(ts, math.max(tonumber(left) or 0, joined or 0), after)
   metadata = {epoch=token, version=0, committedVersion=0, ts=value and value.ts or 0, data=value and value.data}
 elseif not sameIdentity(metadata.data, value and value.data) then
@@ -114,8 +116,14 @@ if not joined or joined <= (tonumber(after) or 0) then joined = nextStamp(ts, jo
 metadata.joined = joined
 metadata.after = after
 local pendingTTL = ARGV[7] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
-redis.call('HSET', pendingKey, user, cjson.encode(metadata))
+local encoded = cjson.encode(metadata)
+if (tonumber(left) or 0) < joined then
+  redis.call('HSET', pendingKey, user, encoded, '__conn:left', joined)
+else
+  redis.call('HSET', pendingKey, user, encoded)
+end
 redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
+redis.call('HPEXPIRE', pendingKey, 2 * ttl, 'FIELDS', 1, '__conn:left')
 if ARGV[7] == '1' then
   local topicTTL = redis.call('HPTTL', topicKey, 'FIELDS', 1, user)[1]
   if topicTTL ~= -2 then
@@ -190,9 +198,9 @@ local epoch, revision = metadata.epoch or '', tonumber(metadata.revision) or 0
 local joined = metadata.joined and string.format('%.0f', metadata.joined) or ''
 local raw = redis.call('HGET', topicKey, user)
 if remaining == 0 then
-  if raw then recordDeparture(pendingKey, joined, ARGV[5]) end
   redis.call('HDEL', topicKey, user)
-  redis.call('HDEL', pendingKey, user)
+  local pendingRemoved = redis.call('HDEL', pendingKey, user)
+  if raw and pendingRemoved == 0 then recordDeparture(pendingKey, joined, ARGV[5]) end
   if raw and KEYS[4] then redis.call('DEL', KEYS[4]) end
   return {raw or false, 0, raw and 1 or 0, epoch, revision, joined}
 end
@@ -291,9 +299,9 @@ end
 local remaining = KEYS[4] and refreshRosterLease(userKey, topicKey, KEYS[3], userKeyStr) or #redis.call('HKEYS', userKey)
 if remaining == 0 then
   local removed = redis.call('HDEL', topicKey, userKeyStr)
-  if KEYS[3] then redis.call('HDEL', KEYS[3], userKeyStr) end
+  local pendingRemoved = KEYS[3] and redis.call('HDEL', KEYS[3], userKeyStr) or 0
   local announce = removed == 1 or hadHold
-  if announce then recordDeparture(KEYS[3], ARGV[7], ARGV[8]) end
+  if announce and pendingRemoved == 0 then recordDeparture(KEYS[3], ARGV[7], ARGV[8]) end
   if announce and KEYS[4] then redis.call('DEL', KEYS[4]) end
   if announce and ARGV[4] and ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[3], ARGV[4]) end
   return announce and 1 or 0
@@ -382,17 +390,22 @@ ${STAMP_HELPER}
 local userKey, topicKey, pendingKey, leaseKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local user, receipt, ttl = ARGV[1], ARGV[2], ARGV[4]
 redis.call('HPEXPIRE', pendingKey, ttl, 'NX', 'FIELDS', 1, receipt)
-local erased = redis.call('HGET', pendingKey, receipt)
-local private = redis.call('HGET', pendingKey, user)
+local stored = redis.call('HMGET', pendingKey, receipt, user, '__conn:left')
+local erased = stored[1]
+local private = stored[2]
+local left = stored[3]
 local present = private or redis.call('HGET', topicKey, user)
   or #redis.call('HKEYS', userKey) > 0 or #redis.call('HKEYS', leaseKey) > 0
 local stamp = erased
 if present or not erased then
   local metadata = decode(private)
-  stamp = string.format('%.0f', nextStamp(ARGV[3], metadata and metadata.joined, erased))
+  local previous = math.max(tonumber(metadata and metadata.joined) or 0, tonumber(left) or 0)
+  stamp = string.format('%.0f', nextStamp(ARGV[3], previous, erased))
 end
 redis.call('HSET', pendingKey, receipt, stamp)
+if (tonumber(left) or 0) < tonumber(stamp) then redis.call('HSET', pendingKey, '__conn:left', stamp) end
 redis.call('HPEXPIRE', pendingKey, ttl, 'FIELDS', 1, receipt)
+redis.call('HPEXPIRE', pendingKey, 2 * ttl, 'FIELDS', 1, '__conn:left')
 local refused
 local function try(...)
   local reply = redis.pcall(...)
@@ -449,7 +462,14 @@ local afterUpdated = after > 0 and after > (tonumber(metadata.after) or 0)
 if afterUpdated then metadata.after = string.format('%.0f', after) end
 if not complete or not metadata.joined or afterUpdated then
   metadata.joined = metadata.joined or joined
-  redis.call('HSET', pendingKey, user, cjson.encode(metadata))
+  local left = redis.call('HGET', pendingKey, '__conn:left')
+  local watermark = math.max(tonumber(metadata.joined) or 0, joined, after, tonumber(left) or 0)
+  if (tonumber(left) or 0) < watermark then
+    redis.call('HSET', pendingKey, user, cjson.encode(metadata), '__conn:left', watermark)
+  else
+    redis.call('HSET', pendingKey, user, cjson.encode(metadata))
+  end
+  redis.call('HPEXPIRE', pendingKey, 2 * ARGV[11], 'FIELDS', 1, '__conn:left')
 end
 refreshRosterLease(userKey, topicKey, pendingKey, user)
 return {1, raw, metadata.epoch, tonumber(metadata.revision) or 0, string.format('%.0f', metadata.joined)}

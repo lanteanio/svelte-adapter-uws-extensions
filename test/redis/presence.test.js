@@ -2761,8 +2761,8 @@ describe('redis presence purgeUser failures', () => {
 		await tracker.join(mockWs({ id: 'alice' }), 'room', mockPlatform());
 		expect(await tracker.purgeUser(null, 'alice')).toBe(1);
 		const receipts = await client.redis.hgetall(client.key('presence:pending:{room}'));
-		expect(Object.keys(receipts)).toEqual([expect.stringMatching(/^__conn:erase:[0-9a-f]{64}$/)]);
-		await vi.advanceTimersByTimeAsync(3001);
+		expect(Object.keys(receipts)).toEqual(['__conn:left', expect.stringMatching(/^__conn:erase:[0-9a-f]{64}$/)]);
+		await vi.advanceTimersByTimeAsync(6001);
 		expect(await client.redis.hgetall(client.key('presence:pending:{room}'))).toEqual({});
 	});
 

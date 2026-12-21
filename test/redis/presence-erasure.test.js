@@ -435,7 +435,7 @@ it('erases its own members of topics that have no trace left in Redis', async ()
 	expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(2);
 	expect(held.frames).toHaveLength(2);
 	// The receipts expire as well, and this worker's next heartbeat is far off.
-	await vi.advanceTimersByTimeAsync(3000);
+	await vi.advanceTimersByTimeAsync(4001);
 	for (const key of (await client.redis.scan('0'))[1]) expect(await client.redis.hgetall(key)).toEqual({});
 	// Even if this worker's wall clock stepped backwards below joined, local purge still retires alice.
 	vi.setSystemTime(Date.now() - 120_000);
@@ -527,6 +527,24 @@ it.each(['join', 'updated', 'fields'])('does not let a rejected incarnation pois
 	await host.tracker.leave(remote, host.platform);
 	await viewer.tracker.leave(local, viewer.platform);
 	expect(viewer.roster()).not.toHaveProperty('alice');
+});
+
+it('retains the erasure watermark after the receipt is removed', async () => {
+	const viewer = worker(), host = worker(), next = worker();
+	await viewer.join('bob');
+	await host.join('alice', 'Old');
+	const now = Date.now();
+	vi.setSystemTime(now + 60_000);
+	expect(await viewer.tracker.purgeUser(null, 'alice')).toBe(1);
+	const pending = client.key('presence:pending:{room}');
+	const fields = await client.redis.hgetall(pending);
+	const receipt = Object.keys(fields).find(key => key.startsWith('__conn:erase:'));
+	expect(receipt).toBeDefined();
+	expect(Number(await client.redis.hget(pending, '__conn:left'))).toBeGreaterThan(0);
+	await client.redis.hdel(pending, receipt);
+	vi.setSystemTime(now - 60_000);
+	await next.join('alice', 'Fresh');
+	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Fresh' });
 });
 
 it('accepts a slower worker rejoin after an erasure', async () => {

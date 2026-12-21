@@ -23,7 +23,7 @@
  *   - `{prefix}presence:topic:{topic}` - hash, field=userKey, value=JSON{data,ts,fields?}
  *       One entry per unique user on the topic. Backs `list()` / `count()`.
  *   - `{prefix}presence:pending:{topic}` - hash, field=userKey, private identity generations
- *       and committed-identity fence. Reserved fields hold expiring erasure receipts and the last departure stamp.
+ *       and committed-identity fence. Reserved fields hold expiring erasure receipts and the membership/departure watermark.
  *       Neither is included in public roster reads.
  *   - `{prefix}presence:user:{topic}:{userKey}` - hash, field=instanceId (or `instanceId:seq` / `grace:<owner>` when `grace > 0`), value=membership token
  *       One entry per instance presenting, reserving or holding this user. Its live
@@ -372,9 +372,9 @@ export function createPresence(client, options = {}) {
 		recentMemberships.set(id, record);
 	}
 	/** @returns {boolean | 'refresh'} whether to apply an event, or refresh only its existing heartbeat key */
-	function acceptMembership(topic, key, joined, leaving = false, heartbeat = false) {
+	function acceptMembership(topic, key, joined, leaving = false, heartbeat = false, id) {
 		const stamped = Number.isSafeInteger(joined);
-		const id = fingerprint(topic, key);
+		id ??= fingerprint(topic, key);
 		const now = monotonicNow();
 		const erasure = erasureCounts.has(topic) ? erasures.get(id) : undefined;
 		const erased = erasure?.until > now;
@@ -413,10 +413,10 @@ export function createPresence(client, options = {}) {
 
 	// The subscriber ignores our own frames. Apply the same ordering to
 	// replies, which can arrive after a local or remote replacement joined.
-	function localDeparture(topic, key, data, joined, platform) {
+	function localDeparture(topic, key, data, joined, platform, fenceId) {
 		mLeaves?.inc({ topic: mt(topic) });
 		if (localData.get(topic)?.has(key) || heldMembers.get(topic)?.get(key)?.entry) return;
-		if (acceptMembership(topic, key, joined, true)) bufferDiff(topic, 'leave', key, data, platform);
+		if (acceptMembership(topic, key, joined, true, false, fenceId)) bufferDiff(topic, 'leave', key, data, platform);
 	}
 
 	/**
@@ -572,6 +572,7 @@ export function createPresence(client, options = {}) {
 	// A topic's keys share its `{topic}` hash tag (the join and leave scripts
 	// already need them in one slot), so a topic is one unit of owner routing.
 	function heartbeatCommands(topic, out) {
+		out.push(['hpexpire', pendingHashKey(topic), 2 * presenceTtlMs, 'FIELDS', 1, '__conn:left']);
 		const holds = heldMembers.get(topic);
 		if (holds) {
 			let checkHold;
@@ -645,6 +646,7 @@ export function createPresence(client, options = {}) {
 					continue;
 				}
 				if (!Array.isArray(value)) continue;
+				if (command[5] === '__conn:left') continue;
 				for (let field = 0; field < value.length; field++) {
 					if (value[field] !== -2) continue;
 					const first = command.length - value.length;
@@ -758,8 +760,8 @@ export function createPresence(client, options = {}) {
 			return;
 		}
 		tickAdmission = release;
-		// HPEXPIRE refresh per locally-owned (topic, userKey). We do NOT
-		// re-HSET the data here: HSET on an existing field clears its TTL
+		// Refresh each topic's departure watermark once, then each locally-owned
+		// (topic, userKey). We do NOT re-HSET the data here: HSET on an existing field clears its TTL
 		// (Redis 7.4+ semantics) so an HSET-then-HPEXPIRE pair would be
 		// required, doubling the heartbeat cost. Data only changes when a
 		// user's select() output changes, which goes through the JOIN flow
@@ -926,7 +928,7 @@ export function createPresence(client, options = {}) {
 	 * timer announces departure only if Redis still recognizes that lease.
 	 * `entry` is the roster entry the heartbeat keeps carrying, or null once
 	 * another instance announced the member.
-	 * @type {Map<string, Map<string, { topic: string, key: string, data: Record<string, any>, entry: any, joined: number, incarnation?: string, platform: any, owner: string, receipt: string | undefined, timer: any, holdDone: Promise<void> | null }>>}
+	 * @type {Map<string, Map<string, { topic: string, key: string, data: Record<string, any>, entry: any, joined: number, fenceId?: string, incarnation?: string, platform: any, owner: string, receipt: string | undefined, timer: any, holdDone: Promise<void> | null }>>}
 	 */
 	const heldMembers = new Map();
 	const heldOrder = new Set();
@@ -944,7 +946,7 @@ export function createPresence(client, options = {}) {
 		evictHeldForSlot();
 		let byKey = heldMembers.get(topic);
 		if (!byKey) heldMembers.set(topic, byKey = new Map());
-		const record = { topic, key, data, entry, joined: entry.joined, incarnation: entry.relayClock?.incarnation, platform, owner, receipt: undefined, timer: null, holdDone: null };
+		const record = { topic, key, data, entry, joined: entry.joined, fenceId: entry.fenceId, incarnation: entry.relayClock?.incarnation, platform, owner, receipt: undefined, timer: null, holdDone: null };
 		record.timer = setTimer(() => { expireHeld(record).catch(() => { /* reported through the breaker */ }); }, graceMs);
 		record.timer?.unref?.();
 		byKey.set(key, record);
@@ -1120,7 +1122,7 @@ export function createPresence(client, options = {}) {
 			admittedBreaker(b, admitted || release)?.failure(err);
 		}
 		if (userGone === 1) {
-			localDeparture(topic, key, data, record.joined, platform);
+			localDeparture(topic, key, data, record.joined, platform, record.fenceId);
 			if (immediate) flushPendingDiffs();
 		}
 	}
@@ -1357,7 +1359,7 @@ export function createPresence(client, options = {}) {
 				const joined = result[5] ? Number(result[5]) : reservation.joined;
 				if (restored && result[2] === 1) {
 					const data = publicData(restored);
-					localDeparture(topic, key, data, joined, platform);
+					localDeparture(topic, key, data, joined, platform, reservation.fenceId);
 					await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data, joined, incarnation: result[3] || write.epoch });
 				} else if (restored && result[1] === 1) {
 					snapshotClock(restored, result[3], result[4]);
@@ -1409,7 +1411,7 @@ export function createPresence(client, options = {}) {
 		// roster does not freeze); an observer-only leave removes the observer role.
 		const wasParticipant = !!(connTopics && connTopics.has(topic));
 		if (wasParticipant) {
-			const { key, data, owner, joined: reservedStamp } = connTopics.get(topic);
+			const { key, data, owner, joined: reservedStamp, fenceId: reservedFenceId } = connTopics.get(topic);
 			connTopics.delete(topic);
 			if (connTopics.size === 0) wsTopics.delete(ws);
 			indexRemove(topic, key, ws);
@@ -1478,7 +1480,7 @@ export function createPresence(client, options = {}) {
 					}
 					if (released) await released;
 
-					if (userGone === 1) localDeparture(topic, key, data, joined, platform);
+					if (userGone === 1) localDeparture(topic, key, data, joined, platform, prevEntry?.fenceId ?? reservedFenceId);
 				} else {
 					counts.set(key, current - 1);
 					const topicData = localData.get(topic);
@@ -1558,14 +1560,14 @@ export function createPresence(client, options = {}) {
 			}
 		}
 
-		/** @type {Array<{ topic: string, key: string, data: Record<string, any>, owner: string, joined?: number, incarnation?: string, heldOwner?: string, needsUnsub: boolean }>} */
+		/** @type {Array<{ topic: string, key: string, data: Record<string, any>, owner: string, joined?: number, fenceId?: string, incarnation?: string, heldOwner?: string, needsUnsub: boolean }>} */
 		const pendingLeaves = [];
 		const pendingHolds = [];
 		const pendingUpdatedRelays = [];
 		const deferredRestores = [];
 
 		if (connTopics) {
-			for (const [topic, { key, data, committed, matchable, owner, joined }] of connTopics) {
+			for (const [topic, { key, data, committed, matchable, owner, joined, fenceId }] of connTopics) {
 				const counts = localCounts.get(topic);
 				if (!counts) continue;
 
@@ -1601,7 +1603,7 @@ export function createPresence(client, options = {}) {
 					}
 
 					if (hold) continue;
-					pendingLeaves.push({ topic, key, data, owner, joined: entry?.joined ?? joined, incarnation: entry?.relayClock?.incarnation, heldOwner: previous?.owner, needsUnsub });
+					pendingLeaves.push({ topic, key, data, owner, joined: entry?.joined ?? joined, fenceId: entry?.fenceId ?? fenceId, incarnation: entry?.relayClock?.incarnation, heldOwner: previous?.owner, needsUnsub });
 				} else {
 					counts.set(key, current - 1);
 					const topicData = localData.get(topic);
@@ -1704,8 +1706,8 @@ export function createPresence(client, options = {}) {
 		for (let i = 0; i < pendingLeaves.length; i++) {
 			const userGone = results ? (!results[i][0] && results[i][1] === 1) : false;
 			if (!userGone) continue;
-			const { topic, key, data, joined } = pendingLeaves[i];
-			localDeparture(topic, key, data, joined, platform);
+			const { topic, key, data, joined, fenceId } = pendingLeaves[i];
+			localDeparture(topic, key, data, joined, platform, fenceId);
 		}
 		if (pendingUpdatedRelays.length > 0) await Promise.all(pendingUpdatedRelays);
 
@@ -2062,7 +2064,8 @@ export function createPresence(client, options = {}) {
 				if (reply[8]) {
 					const after = Number(reply[8]);
 					reservation.after = after;
-					const prior = erasures.get(fingerprint(topic, key));
+					reservation.fenceId ??= fingerprint(topic, key);
+					const prior = erasures.get(reservation.fenceId);
 					if (!prior || prior.stamp < after) {
 						hgetallInflight.delete(topicHashKey(topic));
 						const readers = pendingRosters.get(topic);
@@ -2251,7 +2254,8 @@ export function createPresence(client, options = {}) {
 			}
 			const stored = entries.get(key);
 			let committed = topicData.get(key);
-			const localErasure = reservation.after === undefined ? erasures.get(fingerprint(topic, key)) : undefined;
+			if (reservation.after === undefined) reservation.fenceId ??= fingerprint(topic, key);
+			const localErasure = reservation.after === undefined ? erasures.get(reservation.fenceId) : undefined;
 			const erasedBefore = reservation.after ?? (localErasure && localErasure.until > monotonicNow() && reservation.joined > localErasure.stamp ? localErasure.stamp : undefined);
 			if (committed !== undefined && erasedBefore !== undefined && !(committed.joined > erasedBefore)) {
 				topicData.delete(key);
@@ -2281,7 +2285,9 @@ export function createPresence(client, options = {}) {
 			}
 			mergeSnapshotFields(committed, stored?.fields, joinWrite?.revision);
 			committed.joined = reservation.joined;
-			acceptMembership(topic, key, committed.joined);
+			reservation.fenceId ??= fingerprint(topic, key);
+			committed.fenceId = reservation.fenceId;
+			acceptMembership(topic, key, committed.joined, false, false, reservation.fenceId);
 			reservation.committed = true;
 			activeTopics.add(topic);
 			if (reservation.after !== undefined) {
@@ -2291,7 +2297,7 @@ export function createPresence(client, options = {}) {
 				committed.after = Math.max(committed.after ?? 0, reservation.after);
 				if (observeErasure(topic, key, reservation.after)) identityChanged = !isNewUser;
 			} else {
-				const localErasure = erasures.get(fingerprint(topic, key));
+				const localErasure = erasures.get(reservation.fenceId);
 				if (localErasure && localErasure.until > monotonicNow() && committed.joined > localErasure.stamp) {
 					committed.after = Math.max(committed.after ?? 0, localErasure.stamp);
 				}

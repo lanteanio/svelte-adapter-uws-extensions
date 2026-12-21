@@ -5,7 +5,9 @@
  * per-user hash (`instanceId:seq`). On a holdable close, that live field is
  * replaced atomically by a `grace:<owner>` field with TTL `graceMs` and a
  * witness field in `presence:grace:{topic}:{userKey}` with TTL
- * `graceMs + presenceTtlMs`. The public roster (`presence:topic:{topic}`) and
+ * `graceMs + presenceTtlMs`. The departure watermark uses `graceMs + 2 *
+ * presenceTtlMs`, leaving another roster TTL after the hold's announcement.
+ * The public roster (`presence:topic:{topic}`) and
  * private pending metadata (`presence:pending:{topic}`) inherit the maximum
  * remaining TTL across all live and held fields in the per-user hash, so a
  * held entry expires on Redis at `graceMs` without heartbeat renewal even if
@@ -17,16 +19,17 @@
  * @module svelte-adapter-uws-extensions/redis/presence/lease
  */
 
-// Departures and new memberships execute on this slot in Redis order, and each
-// new membership starts above the retained stamp. The next actual departure
-// therefore advances the watermark; a delayed reply or an owner that no longer
-// exists does not announce another one. No user data survives here. Expiry
-// bounds this to the lifetime of delayed relay frames.
+// Token joins reserve and refresh the watermark. Only a departure whose
+// expected private metadata is already missing needs this cold fallback.
+// It never lowers a surviving watermark or retains any user identifier.
 export const DEPARTURE_HELPER = `
 local function recordDeparture(pendingKey, joined, ttl)
   if not joined or joined == '' or not ttl then return end
-  redis.call('HSET', pendingKey, '__conn:left', joined)
-  redis.call('HPEXPIRE', pendingKey, ttl, 'FIELDS', 1, '__conn:left')
+  local previous = redis.call('HGET', pendingKey, '__conn:left')
+  if not previous or tonumber(previous) < tonumber(joined) then
+    redis.call('HSET', pendingKey, '__conn:left', joined)
+  end
+  redis.call('HPEXPIRE', pendingKey, 2 * ttl, 'FIELDS', 1, '__conn:left')
 end
 `;
 
@@ -78,6 +81,7 @@ redis.call('HSET', leaseKey, owner, '1')
 redis.call('HPEXPIRE', leaseKey, grace + retention, 'FIELDS', 1, owner)
 redis.call('HDEL', memberKey, owner)
 refreshRosterLease(memberKey, topicKey, pendingKey, user)
+redis.call('HPEXPIRE', pendingKey, grace + 2 * retention, 'FIELDS', 1, '__conn:left')
 return 1
 `;
 
@@ -113,10 +117,10 @@ local disconnected = redis.call('HDEL', memberKey, owner)
 if held == 0 and disconnected == 0 then return 0 end
 if refreshRosterLease(memberKey, topicKey, pendingKey, user) ~= 0 then return 0 end
 local visible = redis.call('HDEL', topicKey, user)
-redis.call('HDEL', pendingKey, user)
+local pendingRemoved = redis.call('HDEL', pendingKey, user)
 redis.call('DEL', leaseKey)
 if visible == 0 and held == 0 then return 0 end
-recordDeparture(pendingKey, ARGV[5], ARGV[6])
+if pendingRemoved == 0 then recordDeparture(pendingKey, ARGV[5], ARGV[6]) end
 if ARGV[4] and ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[3], ARGV[4]) end
 return 1
 `;
