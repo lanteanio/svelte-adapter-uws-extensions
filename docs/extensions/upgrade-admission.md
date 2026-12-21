@@ -31,13 +31,21 @@ export const bucket = createUpgradeBucket(redis, {
 // src/hooks.ws.js
 import { bucket } from '#lib/server/upgrade-bucket.js';
 
-export async function upgrade({ remoteAddress, platform }) {
+let platform;
+
+export function init(ctx) {
+  platform = ctx.platform;
+}
+
+export async function upgrade({ remoteAddress }) {
   // One Redis roundtrip. Returns false to reject; the adapter maps false to a
   // clean rejection, so this composes with your auth.
-  if (!(await bucket.admit(remoteAddress, platform.protection))) return false;
+  if (!(await bucket.admit(remoteAddress, platform?.protection))) return false;
   // ... normal auth / session work ...
 }
 ```
+
+The `upgrade` hook gets no `platform`, so keep the one `init` receives. `platform.protection` stays `'normal'` unless the adapter sets `websocket.protection` to `'auto'` or a pinned level. In its own `'siege'` posture the adapter refuses every new upgrade before this hook runs, so the `siege` budget applies only to a posture string your app supplies itself.
 
 For deployments without Redis, `createLocalUpgradeBucket` is a pure in-process bucket with the same posture-keyed budgets, a hard map-size cap (default `100000` IPs) and LRU eviction among IPs with tokens left, so the bucket map itself cannot become a memory-exhaustion vector under a spoofed-IP flood. When only spent or banned entries remain, new IPs are refused until an expired slot is found.
 
@@ -113,17 +121,24 @@ export const handle = async ({ event, resolve }) => {
 // src/hooks.ws.js - verify before any backend work.
 import { cap } from '#lib/server/cap.js';
 
-export function upgrade({ headers, platform }) {
+let platform;
+
+export function init(ctx) {
+  platform = ctx.platform;
+}
+
+export function upgrade({ headers }) {
   // Optional in 'normal' (verify if present, never reject on absence) so a
   // fresh first-time visitor is never locked out; required under pressure.
-  if (!cap.verify(headers.cookie, { required: platform.protection !== 'normal' })) {
+  const required = (platform?.protection ?? 'normal') !== 'normal';
+  if (!cap.verify(headers.cookie, { required })) {
     return false;
   }
   // ... normal auth ...
 }
 ```
 
-`required` keys off the live posture you pass: optional in `normal` so the zero-config first-visit case never breaks, required only when the server is actually under pressure.
+`required` keys off the live posture you pass: optional in `normal` so the zero-config first-visit case never breaks, required only when the server is actually under pressure. With the adapter's own posture that is `elevated`; the [notes on the bucket](#per-ip-token-bucket) say when it moves.
 
 ### Secret rotation
 

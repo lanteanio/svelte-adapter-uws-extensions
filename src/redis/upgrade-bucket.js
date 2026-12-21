@@ -154,8 +154,14 @@ const validateOptions = defineOptions({
  *   siege: { perMinute: 5 }
  * });
  *
- * export async function upgrade({ remoteAddress, platform }) {
- *   if (!(await bucket.admit(remoteAddress, platform.protection))) return false;
+ * let platform;
+ *
+ * export function init(ctx) {
+ *   platform = ctx.platform;
+ * }
+ *
+ * export async function upgrade({ remoteAddress }) {
+ *   if (!(await bucket.admit(remoteAddress, platform?.protection))) return false;
  *   // ... normal auth / session work ...
  * }
  * ```

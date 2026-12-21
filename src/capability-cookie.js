@@ -188,8 +188,15 @@ function appendSetCookie(response, value) {
  * };
  *
  * // hooks.ws.js - verify before any backend work.
- * export function upgrade({ headers, platform }) {
- *   if (!cap.verify(headers.cookie, { required: platform.protection !== 'normal' })) return false;
+ * let platform;
+ *
+ * export function init(ctx) {
+ *   platform = ctx.platform;
+ * }
+ *
+ * export function upgrade({ headers }) {
+ *   const required = (platform?.protection ?? 'normal') !== 'normal';
+ *   if (!cap.verify(headers.cookie, { required })) return false;
  * }
  * ```
  */

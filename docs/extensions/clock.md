@@ -70,8 +70,9 @@ When two sources disagree by `driftThresholdMs` (default 100 ms) or more, `onDri
 
 A clock skewed past its trip threshold is about to mint stale leases and corrupted orderings. Wire it into [admission control](admission.md) so the machine stops admitting new work until the skew clears:
 
-<!-- doc-code: fragment reason="Upgrade-hook body: clock, platform and res come from the enclosing upgrade handler." -->
+<!-- doc-code: ambient names="clock" -->
 ```js
+// src/hooks.ws.js
 import { createAdmissionControl } from 'svelte-adapter-uws-extensions/admission';
 
 const admission = createAdmissionControl({
@@ -82,8 +83,15 @@ const admission = createAdmissionControl({
   clock
 });
 
-// e.g. in the upgrade hook:
-if (!admission.shouldAccept('upgrades', platform)) return res.writeStatus('503').end();
+let platform;
+
+export function init(ctx) {
+  platform = ctx.platform;
+}
+
+export function upgrade() {
+  if (platform && !admission.shouldAccept('upgrades', platform)) return false;
+}
 ```
 
 Rejections count under `admission_rejected_total{reason="CLOCK_TRIPPED"}`. Any object with a `tripped(): boolean` surface satisfies the `clock` option.
