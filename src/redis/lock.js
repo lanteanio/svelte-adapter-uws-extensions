@@ -44,7 +44,7 @@ import {
 	LEASE_RENEW_SCRIPT as HEARTBEAT_SCRIPT,
 	LEASE_RELEASE_SCRIPT as RELEASE_SCRIPT
 } from '../shared/lease-scripts.js';
-import { defineOptions, option, assertWholeExpiry, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { defineOptions, MAX_TIMER_INTERVAL_MS, option, assertWholeExpiry, timerCeiling, wholeExpiry } from '../shared/options.js';
 
 /**
  * @typedef {Object} DistributedLockOptions
@@ -53,7 +53,7 @@ import { defineOptions, option, assertWholeExpiry, timerCeiling, wholeExpiry } f
  * @property {number} [defaultTtlMs=30000] - Default TTL on a held lock in milliseconds. Heartbeat refreshes this back to the original value before it elapses. Override per call via `withLock(key, fn, { ttlMs })`.
  * @property {number} [retryDelayMs=50] - Sleep between acquire retries when the key is held by another instance.
  * @property {number} [maxWaitMs=5000] - Total time to wait for the key to free up before throwing a `LockAcquireTimeoutError`. Override per call via `withLock(key, fn, { maxWaitMs })`.
- * @property {number} [heartbeatMs] - Interval at which the heartbeat refreshes the TTL. Defaults to `defaultTtlMs / 3` so a single missed beat still leaves margin before the TTL elapses.
+ * @property {number} [heartbeatMs] - Maximum heartbeat interval. Defaults to `defaultTtlMs / 3`. The timer also caps the delay at half the usable time left.
  * @property {(key: string) => string} [mapKey] - Map lock key names to bounded label values for cardinality control on the `lock_acquired_total` / `lock_lost_total` / `lock_acquire_timeouts_total` counters. Default: the identifier-free class "all".
  * @property {import('../shared/breaker.js').BreakerObserver} [breaker]
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics]
@@ -208,7 +208,14 @@ export function createDistributedLock(client, options = {}) {
 		// elapsed appear negative (extending the timeout indefinitely) or
 		// produce a histogram observation that underflows the bucket boundaries.
 		const start = monotonicNow();
-		let leaseDeadline = start + ttlMs, acknowledgedAt;
+		// Redis can count down faster than the holder's monotonic clock.
+		// Allow two coarse timer ticks on top of clock drift. Scale the
+		// timer allowance from 2 ms at 100 ms to 32 ms at 300 ms so a
+		// short lease can still accommodate a slow acquisition.
+		const timerSlackMs = Math.min(32, 2 + Math.floor(Math.max(0, ttlMs - 100) * 0.15));
+		const driftMs = Math.min(ttlMs / 4, Math.ceil(ttlMs * 0.06) + timerSlackMs);
+		const usableMs = ttlMs - driftMs;
+		let leaseDeadline = start + usableMs, acknowledgedAt;
 		while (true) {
 			let result;
 			try {
@@ -263,7 +270,7 @@ export function createDistributedLock(client, options = {}) {
 			const jitter = (randomFloat() - 0.5) * 0.5 * retryDelayMs;
 			const delay = Math.max(0, Math.min(retryDelayMs + jitter, callMaxWaitMs - elapsed));
 			await sleepWithAbort(delay, externalSignal);
-			leaseDeadline = monotonicNow() + ttlMs;
+			leaseDeadline = monotonicNow() + usableMs;
 		}
 
 		// Held: start heartbeat, run user fn under combined signal, release.
@@ -278,9 +285,18 @@ export function createDistributedLock(client, options = {}) {
 		let stopped = false;
 		let settledAt;
 		let lostError;
-		// One timer caps its next wake-up at the last confirmed lease deadline,
-		// including while a Redis reply is pending. Refreshes never queue up.
-		let inFlight = null, finishWaiter;
+		// One timer watches the deadline during a refresh. Schedule the
+		// next renewal once we know how much confirmed time remains.
+		let inFlight = null, finishWaiter, heartbeatTimer;
+		function armTimer(delay) {
+			heartbeatTimer = setTimer(heartbeatDue, delay);
+			if (heartbeatTimer.unref) heartbeatTimer.unref();
+		}
+		function scheduleRenewal(remaining) {
+			// Leave at least half the usable time for the reply, subject
+			// to the timer's one millisecond minimum.
+			armTimer(Math.max(1, Math.min(heartbeatMs, Math.floor(remaining / 2))));
+		}
 		async function heartbeatTick() {
 			try {
 				if (lost || stopped) return;
@@ -294,7 +310,7 @@ export function createDistributedLock(client, options = {}) {
 					lostError = new LockLostError(key);
 					mLost?.inc({ key_class: keyClass });
 					controller.abort(lostError);
-				} else leaseDeadline = sentAt + ttlMs;
+				} else leaseDeadline = sentAt + usableMs;
 			} catch (err) {
 				// An error does not extend the deadline. A later refresh may still
 				// recover within it; the deadline-capped timer detects expiry.
@@ -302,38 +318,35 @@ export function createDistributedLock(client, options = {}) {
 				inFlight = null;
 				finishWaiter?.();
 				finishWaiter = undefined;
+				if (!lost && !stopped) {
+					clearTimer(heartbeatTimer);
+					const remaining = leaseDeadline - monotonicNow();
+					if (remaining <= 0) heartbeatDue();
+					else scheduleRenewal(remaining);
+				}
 			}
 		}
-		let heartbeatTimer;
-		// Wake at the heartbeat interval while more than one interval of lease
-		// remains. Closer to the deadline, wake halfway to it so a renewal is
-		// still sent before expiry: after a slow acquisition, after a failed
-		// renewal, or when a per-call ttlMs is shorter than heartbeatMs. The
-		// final wake lands on the deadline itself.
-		const nextWake = remaining => remaining > heartbeatMs ? heartbeatMs : Math.max(1, Math.floor(remaining / 2));
 		function heartbeatDue() {
 			if (lost) return;
-			const remaining = leaseDeadline - monotonicNow();
+			// Once the callback has finished, keep listening for a pending
+			// ownership verdict through the full TTL. No new renewal is sent.
+			const deadline = stopped ? leaseDeadline + driftMs : leaseDeadline;
+			const remaining = deadline - monotonicNow();
 			if (remaining <= 0) {
-				if (stopped && settledAt < leaseDeadline) {
-					finishWaiter?.();
-					finishWaiter = undefined;
-					return;
+				if (!stopped) {
+					lost = true;
+					lostError = new LockLostError(key);
+					mLost?.inc({ key_class: keyClass });
+					controller.abort(lostError);
 				}
-				lost = true;
-				lostError = new LockLostError(key);
-				mLost?.inc({ key_class: keyClass });
-				controller.abort(lostError);
 				finishWaiter?.();
 				finishWaiter = undefined;
 			} else {
 				if (!stopped && !inFlight) inFlight = Promise.resolve().then(heartbeatTick).catch(() => {});
-				heartbeatTimer = setTimer(heartbeatDue, nextWake(remaining));
-				if (heartbeatTimer.unref) heartbeatTimer.unref();
+				armTimer(Math.min(MAX_TIMER_INTERVAL_MS, remaining));
 			}
 		}
-		heartbeatTimer = setTimer(heartbeatDue, nextWake(leaseDeadline - acknowledgedAt));
-		if (heartbeatTimer.unref) heartbeatTimer.unref();
+		scheduleRenewal(leaseDeadline - acknowledgedAt);
 
 		let result;
 		try {
@@ -343,14 +356,8 @@ export function createDistributedLock(client, options = {}) {
 			stopped = true;
 			// Keep deadline observation alive while an admitted refresh settles.
 			// Expiry releases this wait even if the transport never replies.
-			if (inFlight && !lost) {
-				if (settledAt >= leaseDeadline) {
-					lost = true;
-					lostError = new LockLostError(key);
-					mLost?.inc({ key_class: keyClass });
-					controller.abort(lostError);
-				} else await new Promise(resolve => { finishWaiter = resolve; });
-			}
+			const inTime = settledAt < leaseDeadline;
+			if (inFlight && !lost && inTime) await new Promise(resolve => { finishWaiter = resolve; });
 			clearTimer(heartbeatTimer);
 			if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
 			// A loss verdict always calls controller.abort(...). The signal must
@@ -359,17 +366,16 @@ export function createDistributedLock(client, options = {}) {
 			// controller without lostLock firing. No context: the lock key is the
 			// application's, and it can embed a user or an order id.
 			assert(!lost || controller.signal.aborted, 'lock.heartbeat.signal-aborted-iff-lost');
-			if (!lost && inFlight) {
+			if (!lost && inFlight && inTime) {
 				// The callback completed inside its lease, but its refresh never
 				// replied. Release best-effort without delaying completed work.
 				void evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken).catch(() => {});
 			} else if (!lost) {
 				try {
 					const released = await evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken);
-					// A missing key after the lease deadline is natural expiry and
-					// says nothing about work that settled inside the lease. Before
-					// the deadline, or for work that settled past it, it is loss.
-					if (Number(released) !== 1 && (settledAt >= leaseDeadline || monotonicNow() < leaseDeadline)) {
+					// Only the full TTL can explain a missing key by natural
+					// expiry. Starting the drift margin is no proof of expiry.
+					if (Number(released) !== 1 && (settledAt >= leaseDeadline || monotonicNow() < leaseDeadline + driftMs)) {
 						lost = true;
 						lostError = new LockLostError(key);
 						mLost?.inc({ key_class: keyClass });

@@ -8,10 +8,49 @@ This guide describes how `createDistributedLock` holds its lease, what it guaran
 
 1. **Acquire.** `SET <fullKey> <leaseToken> NX PX <ttlMs>` is an atomic test-and-set with a TTL. The lease token is a per-call random value, so a stale heartbeat or release from a previous holder can never affect a new holder.
 2. **Retry.** When another holder has the key, the call sleeps `retryDelayMs` (with +/-25% jitter) and tries again. After `maxWaitMs` of total wait it throws `LockAcquireTimeoutError`.
-3. **Hold.** While `fn` runs, a heartbeat every `heartbeatMs` (default `defaultTtlMs / 3`) refreshes the TTL with a Lua-atomic `if get == leaseToken then pexpire end`. When less than one interval of lease remains, as after a slow acquisition, a failed renewal, or a per-call `ttlMs` shorter than `heartbeatMs`, the next renewal is sent halfway to the deadline instead. A monotonic deadline starts when each acquire or renewal is sent. If no renewal is confirmed before that deadline, or Redis reports lost ownership, the supplied `AbortSignal` fires with `LockLostError`; a delayed reply cannot revive it.
-4. **Release.** When `fn` settles, with a result or an error, a Lua-atomic `if get == leaseToken then del end` releases the key. It is skipped after a confirmed loss and is a no-op through the compare guard either way. A heartbeat already in flight settles before the call finishes, bounded by its last confirmed lease deadline. Confirmed loss, or a callback completing past its deadline with an unconfirmed release, rejects with `LockLostError`; a callback error keeps precedence. Cleanup delays alone do not invalidate work completed within its confirmed lease: a release that finds the key gone only after the deadline has passed reports natural expiry, not loss. If a refresh is still unanswered at that deadline, release runs best-effort without extending the cleanup wait.
+3. **Hold.** While `fn` runs, a heartbeat refreshes the full TTL with a Lua-atomic `if get == leaseToken then pexpire end`. After acquisition and each heartbeat reply, the next delay is the shorter of `heartbeatMs` (default `defaultTtlMs / 3`) and half the usable time left, rounded down with a 1 ms minimum. A failed request leaves the previous deadline in force. Only one heartbeat can be in flight.
+4. **Release.** When `fn` settles, the lock stops scheduling renewals. Unless ownership was lost, it releases the key with a Lua-atomic `if get == leaseToken then del end`. A confirmed loss rejects the call with `LockLostError`. An error thrown by `fn` keeps precedence.
 
-The `AbortSignal` is how a holder learns about loss: when a heartbeat detects it or the local lease deadline expires, your code can stop instead of continuing to change state another holder now owns. Listen for the `abort` event or check `signal.aborted` at long-running checkpoints.
+### Local deadline
+
+Redis receives the full TTL, including a per-call `ttlMs`. The holder starts
+a monotonic deadline at the send time of the successful acquisition or
+last confirmed renewal. It reserves 6% of the TTL (rounded up) for clock
+drift plus up to 32 ms for timer delays. Timer slack is 2 ms for leases
+up to 100 ms and 32 ms from 300 ms on. Between those lengths it is
+`2 + floor((ttlMs - 100) * 0.15)` ms. The total reserve is capped at a
+quarter of the TTL.
+
+| TTL | Local deadline from send | Expiry with a 5% faster Redis clock | Time to react |
+|---|---|---|---|
+| 100 ms | 92 ms | about 95 ms | about 3 ms |
+| 300 ms | 250 ms | about 286 ms | about 36 ms |
+| 500 ms | 438 ms | about 476 ms | about 38 ms |
+| 1000 ms | 908 ms | about 952 ms | about 44 ms |
+
+An acquisition acknowledged at or after the local deadline fails before
+`fn` starts. While `fn` runs, a loss of ownership or reaching that deadline
+without a confirmed renewal fires the `AbortSignal` with `LockLostError`.
+A late reply cannot revive the holder. Listen for `abort` or check
+`signal.aborted` before making changes. Timer delays and the time it takes
+to stop must fit within the time to react. Clock steps, a stalled event
+loop or a very short TTL can exhaust that margin.
+
+### Cleanup
+
+If `fn` finishes within the local deadline with a heartbeat pending, the
+lock waits for its verdict until the **full TTL** from the last confirmed
+send. A reply of `0` during that wait means ownership was lost, even in
+the reserved margin. If the heartbeat is still unanswered when the TTL
+ends, the lock sends a best-effort release without waiting for a reply.
+
+A release that finds the key missing before the full TTL also reports
+loss. After the full TTL, natural expiry can explain a missing key.
+Cleanup delays or a transport error alone do not invalidate work finished
+inside the local deadline. If the callback ran past that deadline before
+the timer fired, release must confirm ownership for the call to succeed.
+
+### Circuit breaker
 
 Acquisition and fencing report results to the optional circuit breaker only when admitted. An open circuit still allows lock commands, including heartbeats and release. The usual ownership and deadline checks apply.
 
@@ -19,9 +58,9 @@ Acquisition and fencing report results to the optional circuit breaker only when
 
 `withLock` is a TTL lease with cooperative release, not a fencing mutex. The lease expires after `ttlMs` so a crashed holder cannot block the cluster forever, and that same expiry means a holder that stalls past `ttlMs` (a long GC pause, a blocked event loop, a paused debugger) loses the lease while still executing. A successor can then acquire it and run the same critical section concurrently. The `AbortSignal` tells the stalled holder to stop, but it is advisory: code that ignores the signal, or is blocked and never observes it, keeps running.
 
-A lock key that Redis loses has the same effect. A restart without persistence, an eviction under a `volatile-*` or `allkeys-*` policy, or a flush lets a waiting caller in while the holder is still running. The holder finds out at its next heartbeat, up to `heartbeatMs` later, when `signal` aborts with `LockLostError`. Run Redis with persistence and `maxmemory-policy noeviction`, or make sure it never evicts lock keys.
+A lock key that Redis loses has the same effect. A restart without persistence, an eviction under a `volatile-*` or `allkeys-*` policy, or a flush lets a waiting caller in while the holder is still running. The holder finds out at its next heartbeat, at most `heartbeatMs` later, when `signal` aborts with `LockLostError`. Run Redis with persistence and `maxmemory-policy noeviction`, or make sure it never evicts lock keys.
 
-The lease token is internal and never passed to `fn`; it guards only the release and the heartbeat, so a stale holder cannot free or refresh a new holder's key. It does not protect the resource `fn` changes. `withLock` therefore gives mutual exclusion while holders stay responsive, no pause exceeds `ttlMs`, and Redis retains the lock key. When a critical section must be single-writer even across a stall or key loss, the protected resource itself has to reject stale writes: keep the operation idempotent, have the resource check a [monotonic fence](#monotonic-fencing), or use `createTaskRunner`, whose Postgres fence enforces at-most-once commits at the database.
+The lease token is internal and never passed to `fn`; it guards only the release and the heartbeat, so a stale holder cannot free or refresh a new holder's key. It does not protect the resource `fn` changes. `withLock` therefore gives mutual exclusion while Redis keeps the lock key and holders respond to loss before a successor acquires it. When a critical section must be single-writer even across a stall or key loss, the protected resource itself has to reject stale writes: keep the operation idempotent, have the resource check a [monotonic fence](#monotonic-fencing), or use `createTaskRunner`, whose Postgres fence enforces at-most-once commits at the database.
 
 ## Monotonic fencing
 

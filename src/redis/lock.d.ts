@@ -24,7 +24,9 @@ export interface DistributedLockOptions {
 	 * Default TTL on a held lock in milliseconds. The heartbeat refreshes
 	 * this back to the original value before it elapses; if the holder
 	 * dies and stops heartbeating, the lock auto-expires after at most
-	 * `ttlMs` so cluster work isn't permanently blocked.
+	 * `ttlMs` so cluster work isn't permanently blocked. The local renewal
+	 * deadline reserves 6% (rounded up) plus up to 32 ms for scheduling,
+	 * capped at a quarter of the TTL. This also applies to per-call overrides.
 	 * @default 30000
 	 */
 	defaultTtlMs?: number;
@@ -46,9 +48,9 @@ export interface DistributedLockOptions {
 	maxWaitMs?: number;
 
 	/**
-	 * Heartbeat refresh interval in milliseconds. Defaults to
-	 * `defaultTtlMs / 3` so a single missed beat still leaves margin
-	 * before the TTL elapses.
+	 * Maximum delay before sending a heartbeat in milliseconds. Defaults
+	 * to `defaultTtlMs / 3`. After acquisition and each heartbeat reply,
+	 * the delay is capped at half the usable time left (1 ms minimum).
 	 */
 	heartbeatMs?: number;
 
@@ -116,7 +118,7 @@ export interface DistributedLock {
 	 * This is a TTL lease with cooperative release, not a hard fencing mutex:
 	 * a holder that stalls past `ttlMs` loses the lease while still running and
 	 * a successor can overlap it. It gives mutual exclusion under normal
-	 * operation (responsive holders, no stall longer than `ttlMs`); for strict
+	 * operation while holders stop before a successor acquires the key. For strict
 	 * single-writer correctness across a stall, make the protected resource
 	 * reject stale writes or use the task runner's Postgres fence.
 	 *
@@ -127,7 +129,9 @@ export interface DistributedLock {
 	 *
 	 * `fn`'s return value is forwarded only while ownership remains valid.
 	 * A confirmed loss or expired renewal deadline rejects with `LockLostError` even if `fn` ignored its
-	 * signal. Errors thrown by `fn` retain precedence after cleanup.
+	 * signal. If `fn` finishes in time, a pending heartbeat can still report
+	 * ownership loss until the full TTL from the last confirmed send.
+	 * Errors thrown by `fn` retain precedence after cleanup.
 	 *
 	 * @example
 	 * ```js

@@ -51,7 +51,7 @@ await lock.withLock('order-42', async (signal) => {
 
 ### How it works
 
-The [lease protocol](../distributed-locks.md#lease-protocol) describes acquisition, heartbeats, release and how the `AbortSignal` reports loss.
+Redis receives the full TTL. The holder sets an earlier [local deadline](../distributed-locks.md#local-deadline) to allow for clock drift and timer delays. For a 1000 ms TTL, the holder needs a confirmed renewal within 908 ms of the last successful send. If the callback finishes in time, [cleanup](../distributed-locks.md#cleanup) can still observe a pending heartbeat verdict through the full TTL.
 
 ### Cooperative, not a hard mutex
 
@@ -83,7 +83,7 @@ The resource must store that integer atomically with the write and reject any va
 | `defaultTtlMs` | `30000` | TTL on a held lock in milliseconds. The heartbeat refreshes this back to the original value before it elapses; if the holder dies and stops heartbeating, the lock auto-expires after at most `ttlMs` so cluster work is not permanently blocked. |
 | `retryDelayMs` | `50` | Sleep between acquire retries when the key is held by another instance. Constant retry; no exponential backoff. |
 | `maxWaitMs` | `5000` | Total time to wait before throwing `LockAcquireTimeoutError`. Override per call via `withLock(key, fn, { maxWaitMs })`. |
-| `heartbeatMs` | `defaultTtlMs / 3` | Heartbeat refresh interval. Default keeps margin for one missed beat. |
+| `heartbeatMs` | `defaultTtlMs / 3` | Maximum delay before the next heartbeat after acquisition or a heartbeat reply. Capped at half the usable time left (1 ms minimum). |
 | `mapKey` | `() => 'all'` | Map lock key names to bounded label values for metric cardinality. |
 | `fence` | `false` | Pass a durable monotonic fence as the callback's second argument. Requires atomic stale-write rejection by the protected sink. |
 | `breaker` | - | Acquisition and fencing still contact Redis when another store opens the circuit, so callers can coordinate on a healthy lease key. Only admitted calls report results. Renewal and release bypass the breaker. |

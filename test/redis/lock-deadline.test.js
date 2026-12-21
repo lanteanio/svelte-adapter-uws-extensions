@@ -64,6 +64,22 @@ it('allows an authoritative release to confirm ownership after the local conserv
 	await expect(lock.withLock('key', () => { now = 120; return 'done'; })).resolves.toBe('done');
 });
 
+it.each([['still ours', 1, 'done'], ['taken over', 0, LockLostError], ['unreachable', 'error', LockLostError]])(
+	'asks Redis when the callback blocked past the deadline with a heartbeat pending (%s)', async (_, reply, expected) => {
+	const metrics = createMetrics(), started = deferred(), entered = deferred();
+	const lock = createDistributedLock(client, { defaultTtlMs: 1000, heartbeatMs: 300, metrics });
+	client.redis.eval = async script => {
+		if (!script.includes("'DEL'")) { entered.resolve(); return new Promise(() => {}); }
+		if (reply === 'error') throw new Error('partition');
+		return reply;
+	};
+	const result = lock.withLock('key', async () => { started.resolve(); await entered.promise; now = 950; return 'done'; })
+		.then(value => value, error => error.constructor);
+	await started.promise; now = 300; tick();
+	expect(await result).toBe(expected);
+	expect(metrics.serialize().includes('lock_lost_total{key_class="all"} 1')).toBe(expected !== 'done');
+});
+
 it('aborts while a heartbeat reply is stuck and never revives on its late success', async () => {
 	const started = deferred(), finish = deferred(), entered = deferred(), reply = deferred(); let signal, calls = 0;
 	const realEval = client.redis.eval.bind(client.redis);
@@ -86,15 +102,55 @@ it('anchors a successful renewal to its send time rather than reply time', async
 });
 
 it('preserves completed work at expiry when its heartbeat never replied', async () => {
+	const advance = preciseTimers();
 	const started = deferred(), finish = deferred(), entered = deferred(), reply = deferred();
-	let signal;
-	client.redis.eval = async () => { entered.resolve(); await reply.promise; return 1; };
+	let signal, settled = false, releases = 0;
+	client.redis.eval = async script => {
+		if (script.includes("'DEL'")) releases++;
+		else entered.resolve();
+		await reply.promise;
+		return 0;
+	};
 	const lock = createDistributedLock(client, { defaultTtlMs: 100, heartbeatMs: 20 });
 	const result = lock.withLock('key', async s => { signal = s; started.resolve(); await finish.promise; return 'done'; }).then(value => ({ value }), error => ({ error }));
-	await started.promise; now = 20; tick(); await entered.promise; finish.resolve(); await flush();
-	now = 120; tick(); const outcome = await result; reply.resolve(); await flush();
+	void result.then(() => { settled = true; });
+	await started.promise; await advance(20); await entered.promise; finish.resolve(); await flush();
+	await advance(99);
+	expect(settled).toBe(false);
+	await advance(100);
+	expect(settled).toBe(true);
+	expect(releases).toBe(1);
+	const outcome = await result; reply.resolve(); await flush();
 	expect(outcome.value).toBe('done');
 	expect(signal.aborted).toBe(false);
+});
+
+it('waits through the drift margin for a pending renewal to report a takeover', async () => {
+	const advance = preciseTimers();
+	const redisEval = client.redis.eval.bind(client.redis);
+	const delayed = deferred(), finish = deferred(), started = deferred();
+	let signal, verdict, releases = 0;
+	client.redis.eval = async (script, ...args) => {
+		const result = await redisEval(script, ...args);
+		if (script.includes("'PEXPIRE'")) {
+			verdict = result;
+			await delayed.promise;
+		} else releases++;
+		return result;
+	};
+	const lock = createDistributedLock(client, { defaultTtlMs: 1000, heartbeatMs: 300 });
+	const held = lock.withLock('key', async s => { signal = s; started.resolve(); await finish.promise; }).catch(error => error);
+	await started.promise;
+	await client.redis.set(client.key('lock:key'), 'successor', 'XX');
+	await advance(300);
+	expect(verdict).toBe(0);
+	finish.resolve(); await flush();
+	await advance(965);
+	delayed.resolve();
+	expect(await held).toBeInstanceOf(LockLostError);
+	expect(signal.aborted).toBe(true);
+	expect(releases).toBe(0);
+	expect(await client.redis.get(client.key('lock:key'))).toBe('successor');
 });
 
 it('never starts a callback after a stale acquisition acknowledgement', async () => {
@@ -103,6 +159,56 @@ it('never starts a callback after a stale acquisition acknowledgement', async ()
 	const lock = createDistributedLock(client, { defaultTtlMs: 100 });
 	await expect(lock.withLock('key', () => { ran = true; })).rejects.toBeInstanceOf(LockLostError);
 	expect(ran).toBe(false); expect(await client.redis.get(client.key('lock:key'))).toBeNull();
+});
+
+it('rejects acquisition inside the drift margin before exposing the callback', async () => {
+	const set = client.redis.set.bind(client.redis);
+	client.redis.set = async (...args) => { const result = await set(...args); now = 950; return result; };
+	const lock = createDistributedLock(client, { defaultTtlMs: 1000 });
+	let ran = false;
+	await expect(lock.withLock('key', () => { ran = true; })).rejects.toBeInstanceOf(LockLostError);
+	expect(ran).toBe(false);
+	expect(await client.redis.get(client.key('lock:key'))).toBeNull();
+});
+
+it('keeps the drift allowance after renewal without shortening the Redis TTL', async () => {
+	const advance = preciseTimers();
+	const lock = createDistributedLock(client, { defaultTtlMs: 1000, heartbeatMs: 300 });
+	const key = client.key('lock:key');
+	await expect(lock.withLock('key', async signal => {
+		await advance(299);
+		expect(await client.redis.pttl(key)).toBe(701);
+		await advance(300);
+		expect(await client.redis.pttl(key)).toBe(1000);
+		client.redis.eval = async () => { throw new Error('partition'); };
+		await advance(1001);
+		expect(signal.aborted).toBe(false);
+		expect(await client.redis.pttl(key)).toBe(299);
+		await advance(1207);
+		expect(signal.aborted).toBe(false);
+		await advance(1208);
+		expect(signal.aborted).toBe(true);
+		expect(await client.redis.pttl(key)).toBe(92);
+	})).rejects.toBeInstanceOf(LockLostError);
+});
+
+it.each([[300, 250], [500, 438], [1000, 908]])('leaves timer slack with a %i ms TTL and a stuck heartbeat at 5% skew', async (ttlMs, deadline) => {
+	const advance = preciseTimers(1.05);
+	const reply = deferred();
+	let calls = 0;
+	client.redis.eval = async () => { calls++; await reply.promise; return 1; };
+	const lock = createDistributedLock(client);
+	await expect(lock.withLock('key', async signal => {
+		await advance(deadline - 1);
+		expect(signal.aborted).toBe(false);
+		await advance(deadline);
+		const aborted = signal.aborted;
+		await advance(deadline + 32);
+		reply.resolve();
+		expect(aborted).toBe(true);
+		expect(await client.redis.pttl(client.key('lock:key'))).toBeGreaterThan(0);
+	}, { ttlMs })).rejects.toBeInstanceOf(LockLostError);
+	expect(calls).toBe(1);
 });
 
 it('coalesces synchronous renewal failures without wedging future retries', async () => {
@@ -166,18 +272,78 @@ it('rejects when a release reply of 0 follows a callback that settled past the d
 	await expect(lock.withLock('key', () => { now = 110; return 'done'; })).rejects.toBeInstanceOf(LockLostError);
 });
 
-function preciseTimers() {
+function preciseTimers(redisRate = 1) {
 	let due = Infinity;
 	const handle = { unref() {} };
 	// Each override starts from the native defaults. Advance the Redis TTL
 	// with the simulated timer so a stalled test worker cannot expire it.
-	setRuntimeEnv({ clock: { monotonic: () => now, wallEpoch: () => 1000 + now }, timers: {
+	setRuntimeEnv({ clock: { monotonic: () => now, wallEpoch: () => 1000 + Math.floor(now * redisRate) }, timers: {
 		setInterval() { throw new Error('unexpected interval'); }, clearInterval() {},
 		set(fn, ms) { tick = fn; due = now + ms; return handle; },
 		clear() { due = Infinity; }
 	} });
-	return async target => { while (due <= target) { now = due; due = Infinity; tick(); await flush(); } now = target; };
+	return async (target = due) => {
+		if (!Number.isFinite(target)) throw new Error('no timer scheduled');
+		while (due <= target) {
+			now = due;
+			due = Infinity;
+			tick();
+			await flush();
+		}
+		now = target;
+	};
 }
+
+it('keeps the normal heartbeat interval after a fast reply and shortens it after a slow reply', async () => {
+	const advance = preciseTimers();
+	const redisEval = client.redis.eval.bind(client.redis), renewals = [];
+	const reply = deferred();
+	client.redis.eval = async (script, ...args) => {
+		const result = await redisEval(script, ...args);
+		if (script.includes("'PEXPIRE'")) {
+			renewals.push(now);
+			if (renewals.length === 2) await reply.promise;
+		}
+		return result;
+	};
+	const lock = createDistributedLock(client, { defaultTtlMs: 1000 });
+	await lock.withLock('key', async () => {
+		await advance(1100);
+		reply.resolve(); await flush();
+		expect(renewals).toEqual([333, 666]);
+		// The second send confirms ownership until 1574. Half of the
+		// 474 ms left on receipt gives the next renewal a 237 ms delay.
+		await advance(1337);
+		expect(renewals).toEqual([333, 666, 1337]);
+	});
+});
+
+it.each([574, 604, 605])('leaves time for a healthy renewal after a %i ms acquisition', async latency => {
+	const advance = preciseTimers();
+	const set = client.redis.set.bind(client.redis), redisEval = client.redis.eval.bind(client.redis);
+	const reply = deferred();
+	let firstRenewal;
+	client.redis.set = async (...args) => { const result = await set(...args); now = latency; return result; };
+	client.redis.eval = async (script, ...args) => {
+		const result = await redisEval(script, ...args);
+		if (script.includes("'PEXPIRE'") && firstRenewal === undefined) {
+			firstRenewal = now;
+			await reply.promise;
+		}
+		return result;
+	};
+	const lock = createDistributedLock(client, { defaultTtlMs: 1000 });
+	await lock.withLock('key', async signal => {
+		await advance();
+		expect(firstRenewal).toBeGreaterThan(latency);
+		expect(await client.redis.pttl(client.key('lock:key'))).toBe(1000);
+		await advance(firstRenewal + 2);
+		reply.resolve(); await flush();
+		await advance(1100);
+		expect(signal.aborted).toBe(false);
+	});
+	expect(firstRenewal - latency).toBeLessThanOrEqual((908 - latency) / 2);
+});
 
 it('renews before the deadline when acquisition used most of the lease', async () => {
 	const advance = preciseTimers();
