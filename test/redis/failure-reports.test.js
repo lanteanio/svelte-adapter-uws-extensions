@@ -929,6 +929,74 @@ describe('cluster-only failure paths', () => {
 		}
 	});
 
+	it('keeps the permit for a timed-out SSUBSCRIBE until its own reply leaves the queue', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => vi.useRealTimers());
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		const { stream, receive } = answeringSocket(owner);
+		const queued = [];
+		owner.commandQueue = { get length() { return queued.length; }, peekAt: i => queued[i] };
+		const subscribe = owner.ssubscribe.bind(owner);
+		owner.ssubscribe = vi.fn(async name => {
+			if (owner.ssubscribe.mock.calls.length > 2) return subscribe(name);
+			queued.push({ command: { name: 'ssubscribe' } });
+			await subscribe(name);
+			throw new Error('Command timed out');
+		});
+		const undo = vi.spyOn(owner, 'sunsubscribe');
+		try {
+			const pending = bus.followBatch(['first', 'second']);
+			await vi.advanceTimersByTimeAsync(1);
+			receive();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(owner.ssubscribe).toHaveBeenCalledTimes(2);
+			expect(undo).not.toHaveBeenCalled();
+			queued.shift();
+			receive();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(undo.mock.calls).toEqual([['uws:sharded:first']]);
+			expect(owner.ssubscribe).toHaveBeenCalledTimes(3);
+			expect(stream.listenerCount('data')).toBe(1);
+			queued.shift();
+			receive();
+			await vi.advanceTimersByTimeAsync(1);
+			await pending;
+			expect(undo.mock.calls).toEqual([['uws:sharded:first'], ['uws:sharded:second']]);
+			expect(owner.ssubscribe).toHaveBeenCalledTimes(4);
+			expect(stream.listenerCount('data')).toBe(0);
+			expect(owner.closes).toBe(0);
+			expect(owner.subscribed).toEqual(new Set([CHANNEL, 'uws:sharded:first', 'uws:sharded:second']));
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it.each(['end', 'timeout'])('stops waiting for a full subscriber queue on %s', async mode => {
+		vi.useFakeTimers();
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		const { receive } = answeringSocket(owner);
+		const undo = vi.spyOn(owner, 'sunsubscribe');
+		sink = captureRegistered();
+		try {
+			owner.commandQueue = { length: 64 };
+			const closing = bus.unfollow('user:42:inbox');
+			await vi.advanceTimersByTimeAsync(2000);
+			receive();
+			await vi.advanceTimersByTimeAsync(2999);
+			expect(owner.closes).toBe(0);
+			if (mode === 'end') owner.emit('end');
+			else await vi.advanceTimersByTimeAsync(2);
+			await closing;
+			expect(undo).not.toHaveBeenCalled();
+			expect(owner.closes).toBe(mode === 'end' ? 0 : 1);
+		} finally {
+			await bus.deactivate();
+			vi.useRealTimers();
+		}
+	});
+
 	it('keeps a master that redirected while the slot map is still stale', async ({ onTestFinished }) => {
 		vi.useFakeTimers();
 		onTestFinished(() => { vi.useRealTimers(); });

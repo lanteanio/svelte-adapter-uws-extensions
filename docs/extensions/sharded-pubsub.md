@@ -50,7 +50,9 @@ while activation fails. The sharded bus does not retry startup on its own.
 
 **Subscriptions.** Use `bus.hooks` to track subscriptions per `ws` and
 maintain reference counts. The first follower triggers `SSUBSCRIBE` and
-the last departure triggers `SUNSUBSCRIBE`. The subscribe hooks never read a
+the last departure triggers `SUNSUBSCRIBE`. The bus remembers the channel
+selected by `shardKey` on first follow, so releasing a topic during cleanup
+does not call the mapping function again. The subscribe hooks never read a
 replay store, so replay-store outages do not reject subscriptions; `activate()`
 coordinates subscribe-ack generations when `platform.replay` is attached (see
 [Session resumption](redis-replay.md#session-resumption-resumehook)).
@@ -86,13 +88,19 @@ during the command still reject.
 the bus refreshes the slot map and retries on the new owner. Other slots
 on the old connection stay subscribed. When a client `commandTimeout`
 rejects an `SSUBSCRIBE` early while the command stays queued, the bus
-waits for socket traffic and retries on the same connection once the
-master answers. A command still hanging on the confirmed owner after
-five seconds with no bytes arriving on that socket causes the bus to
-replace that connection and restore its subscriptions. If the slot map
-cannot be read, the bus keeps existing subscriptions live and checks the
-timed-out slots before sending more subscribe commands. A temporary reply
-such as `CLUSTERDOWN` leaves the follow counted for automatic repair.
+keeps the command counted until its reply arrives. Neither a message nor
+a server-initiated `SUNSUBSCRIBE` for a moved slot frees its place or
+settles a waiting follow. The bus checks the slot owner,
+undoes any unconfirmed subscription and retries. If the command is still
+queued on the confirmed owner after five seconds, the bus replaces that
+connection and restores its subscriptions.
+
+If the slot map cannot be read, the bus keeps existing subscriptions live
+and checks the timed-out slots before sending more subscribe commands.
+Cleanup still counts unanswered commands against the same limit. If the
+queue stays full for five seconds while cleanup needs space, the bus
+replaces that connection. A temporary reply such as `CLUSTERDOWN` leaves
+the follow counted for automatic repair.
 
 **Authorization.** The exported `subscribe` and `subscribeBatch` follow
 channels as plugin side effects. An armed `authorizeWireSubscribe` gate
@@ -110,10 +118,31 @@ every topic.
 includes up to 512 new channels. Standalone Redis receives the chunks in
 sequence. Redis Cluster requires a separate command for each slot, so a
 batch spanning 140 slots needs at least 140 commands. On Redis Cluster,
-each master subscriber connection runs up to 64 subscribe commands at
-once across all callers, retries and recovery. The adapter's
-`subscribeBatch` hook groups subscriptions on both initial mount and
-reconnect.
+each master subscriber connection runs up to 64 subscription and cleanup
+commands at once across all callers, retries and recovery. Those
+dedicated connections never use automatic pipelining. Your own connections
+keep their settings. The adapter's `subscribeBatch` hook groups
+subscriptions on both initial mount and reconnect.
+
+A timeout leaves the follow counted. The bus keeps acknowledged channels
+and retries only unconfirmed and unsent channels. A confirmed refusal such
+as `NOPERM` rejects the whole call, including a call waiting on an earlier
+follow that Redis refused. Each caller releases only its own counts.
+A new follower retries a refused channel even if a previous socket is
+still releasing its count. A pending follow rejects with `BUS_DEACTIVATED`
+if the bus shuts down while that follow waits for cleanup.
+
+Closing a socket or rolling back a refused call releases the channels no
+other follower needs and cancels their repair. Standalone Redis receives up
+to 512 channels per `SUNSUBSCRIBE`, in order. On Cluster the bus groups them
+by owner and slot within the same 64-command limit. When a socket closes,
+one slow master does not hold up the others. A follower that returns during
+cleanup keeps its subscription or gets a new one on the current slot owner.
+
+Redis may still run a command after its client timeout. The command keeps
+its place in the limit until the reply arrives, and cleanup covers its
+channels. If it is still queued after five seconds, the bus replaces that
+connection and restores the channels still in use.
 
 <!-- doc-code: ambient names="bus" -->
 ```js
@@ -131,10 +160,6 @@ transitions trigger Redis traffic. An empty array changes nothing. A batch
 that would exceed `MAX_SHARDED_BUS_TOPICS` distinct topics on this instance
 rejects with `SHARDED_TOPIC_CAPACITY_EXCEEDED` and adds no counts. Existing
 topics consume no additional capacity.
-
-A partial outage keeps the channels Redis acknowledged and schedules the
-rest for repair. If Redis refuses any channel during admission, the batch
-rejects as a whole. Each caller releases only its own counts.
 
 `bus.hooks.subscribeBatch` skips `__`-prefixed topics and topics already
 counted for that socket. Both subscribe hooks share the result of a pending

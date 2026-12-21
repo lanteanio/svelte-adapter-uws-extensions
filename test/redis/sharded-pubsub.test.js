@@ -1851,6 +1851,159 @@ describe('sharded bus reconcile concurrency, health pendingChannels, and relay e
 		}
 	});
 
+	function rollbackFixture(mode) {
+		const client = mockRedisClient();
+		const node = client.redis.duplicate();
+		const sub = node.duplicate();
+		if (mode === 'cluster') {
+			client.redis.nodes = () => [node];
+			node.cluster = async command => command === 'MYID' ? 'master' : [[0, 16383, ['127.0.0.1', 6379, 'master']]];
+			node.duplicate = () => sub;
+			sub.status = 'ready';
+		} else client.redis.duplicate = () => sub;
+		return { bus: createShardedBus(client), sub };
+	}
+
+	it.each([
+		['followBatch', 'standalone'], ['subscribeBatch', 'standalone'],
+		['followBatch', 'cluster'], ['subscribeBatch', 'cluster']
+	])('bounds rollback when %s also waits for an earlier refusal on %s', async (method, mode) => {
+		const { bus, sub } = rollbackFixture(mode);
+		const ws = {};
+		const follow = topics => method === 'followBatch' ? bus.followBatch(topics) : bus.hooks.subscribeBatch(ws, topics);
+		const topics = Array.from({ length: 1100 }, (_, i) => 't-' + i);
+		const pending = Promise.withResolvers();
+		const cleanup = Promise.withResolvers();
+		const undo = [];
+		try {
+			await bus.activate(mockPlatform());
+			const subscribe = sub.ssubscribe.bind(sub), unsubscribe = sub.sunsubscribe.bind(sub);
+			sub.ssubscribe = (...channels) => channels[0].endsWith(':denied') ? pending.promise : subscribe(...channels);
+			sub.sunsubscribe = async (...channels) => {
+				if (channels[0].endsWith(':denied')) return unsubscribe(...channels);
+				undo.push(channels);
+				await cleanup.promise;
+				return unsubscribe(...channels);
+			};
+			const earlier = follow(['denied']);
+			const later = follow(['denied', ...topics]);
+			const results = Promise.allSettled([earlier, later]);
+			await new Promise(resolve => setImmediate(resolve));
+			expect(sub._shardedChannels.size).toBe(topics.length);
+			pending.reject(Object.assign(new Error('NOPERM'), { name: 'ReplyError' }));
+			await new Promise(resolve => setImmediate(resolve));
+			expect(undo).toHaveLength(mode === 'cluster' ? 64 : 1);
+			// A new follower takes a channel the next chunk would release.
+			await bus.follow(topics[800]);
+			cleanup.resolve();
+			expect((await results).map(r => r.reason.message)).toEqual(['NOPERM', 'NOPERM']);
+			expect(undo.flat()).toHaveLength(topics.length - 1);
+			if (mode === 'standalone') expect(undo.map(group => group.length)).toEqual([512, 511, 76]);
+			expect([...sub._shardedChannels]).toEqual(['uws:sharded:' + topics[800]]);
+			await bus.unfollow(topics[800]);
+			expect(sub._shardedChannels.size).toBe(0);
+		} finally {
+			cleanup.resolve();
+			await bus.deactivate();
+		}
+	});
+
+	it.each([
+		['standalone', 'NOPERM'], ['cluster', 'NOPERM'],
+		['standalone', 'ERR invalid channel'], ['cluster', 'ERR invalid channel']
+	])('bounds subscription rollback and allows retry on %s after %s', async (mode, refusal) => {
+		const { bus, sub } = rollbackFixture(mode);
+		try {
+			await bus.activate(mockPlatform());
+			await bus.follow('existing');
+			const held = [...sub._shardedChannels];
+			const subscribe = sub.ssubscribe.bind(sub), unsubscribe = sub.sunsubscribe.bind(sub);
+			let calls = 0, pending = 0, peak = 0;
+			const completed = [], undone = [];
+			sub.ssubscribe = async (...channels) => {
+				calls++;
+				if (calls > (mode === 'cluster' ? 150 : 7)) {
+					throw Object.assign(new Error(refusal), { name: 'ReplyError' });
+				}
+				completed.push(...channels);
+				return subscribe(...channels);
+			};
+			sub.sunsubscribe = async (...channels) => {
+				undone.push(channels);
+				peak = Math.max(peak, ++pending);
+				await new Promise(resolve => setImmediate(resolve));
+				pending--;
+				return unsubscribe(...channels);
+			};
+			const topics = Array.from({ length: mode === 'cluster' ? 220 : 4500 }, (_, i) => 't-' + i);
+			await expect(bus.followBatch(topics)).rejects.toThrow(refusal);
+			expect(peak).toBe(mode === 'cluster' ? 64 : 1);
+			expect(completed.length).toBeGreaterThan(100);
+			expect(Math.max(...undone.map(chunk => chunk.length))).toBeLessThanOrEqual(512);
+			expect(undone.flat()).toHaveLength(completed.length);
+			expect(undone.flat().sort()).toEqual(completed.sort());
+			expect([...sub._shardedChannels]).toEqual(held);
+			sub.ssubscribe = subscribe;
+			await bus.followBatch(topics);
+			expect(sub._shardedChannels.size).toBe(held.length + topics.length);
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it.each(['standalone', 'cluster'])('bounds cleanup after the last socket leaves a partial admission on %s', async mode => {
+		const { bus, sub } = rollbackFixture(mode);
+		const gate = Promise.withResolvers();
+		const partial = Promise.withResolvers();
+		const socket = {};
+		try {
+			await bus.activate(mockPlatform());
+			await bus.follow('existing');
+			const subscribe = sub.ssubscribe.bind(sub), unsubscribe = sub.sunsubscribe.bind(sub);
+			const completed = [], undone = [];
+			let pending = 0, peak = 0, calls = 0;
+			sub.ssubscribe = async (...channels) => {
+				const call = ++calls;
+				if (mode === 'cluster' && call > 150) {
+					partial.resolve();
+					await gate.promise;
+					throw Object.assign(new Error('CLUSTERDOWN'), { name: 'ReplyError' });
+				}
+				completed.push(...channels);
+				await subscribe(...channels);
+				if (mode === 'standalone' && call === 2) {
+					partial.resolve();
+					await gate.promise;
+					throw new Error('Command timed out');
+				}
+			};
+			sub.sunsubscribe = async (...channels) => {
+				undone.push(channels);
+				peak = Math.max(peak, ++pending);
+				await new Promise(resolve => setImmediate(resolve));
+				pending--;
+				return unsubscribe(...channels);
+			};
+			const topics = Array.from({ length: mode === 'cluster' ? 300 : 4500 }, (_, i) => 't-' + i);
+			const admission = bus.hooks.subscribeBatch(socket, topics);
+			await partial.promise;
+			await bus.hooks.close(socket);
+			gate.resolve();
+			await admission;
+			expect(peak).toBe(mode === 'cluster' ? 64 : 1);
+			expect(pending).toBe(0);
+			expect(undone.flat().sort()).toEqual(completed.sort());
+			if (mode === 'standalone') expect(undone.map(names => names.length)).toEqual([512, 512]);
+			expect([...sub._shardedChannels]).toEqual(['uws:sharded:existing']);
+			sub.ssubscribe = subscribe;
+			await bus.followBatch(topics);
+			expect(sub._shardedChannels.size).toBe(1 + topics.length);
+		} finally {
+			gate.resolve();
+			await bus.deactivate();
+		}
+	});
+
 	it('expires stalled outbound relay batches after maxPendingMs and records expired drop metrics', async () => {
 		const { setRuntimeEnv, resetRuntimeEnv } = await import('../../src/shared/runtime.js');
 		const { createMetrics } = await import('../../src/prometheus/index.js');

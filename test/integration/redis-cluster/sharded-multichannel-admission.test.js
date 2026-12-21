@@ -1,4 +1,5 @@
 import { shardedPubsub } from '../helpers/capabilities.js';
+import { randomUUID } from 'node:crypto';
 import { it, expect } from 'vitest';
 import { clusterClient } from '../helpers/cluster-client.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
@@ -14,8 +15,8 @@ async function until(check) {
 }
 
 // The sharded bus duplicates per master node, never through client.duplicate.
-function busClient(keyPrefix) {
-	const redis = clusterClient();
+function busClient(keyPrefix, options) {
+	const redis = clusterClient(options);
 	return {
 		redis,
 		keyPrefix,
@@ -24,6 +25,46 @@ function busClient(keyPrefix) {
 		quit: () => redis.quit().catch(() => redis.disconnect())
 	};
 }
+
+it.skipIf(!shardedPubsub)('rolls back a refused follow by slot and keeps the existing shard subscription', async () => {
+	const admin = clusterClient();
+	const username = 'inttest-rollback-' + randomUUID();
+	const password = randomUUID();
+	const channelPrefix = username + ':';
+	const allowed = Array.from({ length: 513 }, (_, i) => 'ok:{a}:' + i);
+	allowed.push('ok:{b}:other');
+	let client, bus;
+	try {
+		await admin.ping();
+		const nodes = admin.nodes('master');
+		await Promise.all(nodes.map(node => node.acl('SETUSER', username, 'on', '>' + password, '+@all', '~*', '&' + channelPrefix + 'ok:*')));
+		client = busClient('', { redisOptions: { username, password } });
+		bus = createShardedBus(client, { channelPrefix });
+		await bus.activate(mockPlatform());
+		await bus.follow('ok:{a}:held');
+		async function heldChannels() {
+			const lists = await Promise.all(nodes.map(node => node.pubsub('SHARDCHANNELS', channelPrefix + '*')));
+			return lists.flat();
+		}
+		async function undoCount() {
+			const counts = await Promise.all(nodes.map(async node =>
+				Number((await node.info('commandstats')).match(/cmdstat_sunsubscribe:calls=(\d+)/)?.[1] ?? 0)));
+			return counts.reduce((sum, n) => sum + n, 0);
+		}
+		const before = await undoCount();
+		await expect(bus.followBatch([...allowed, 'denied:{c}'])).rejects.toThrow(/NOPERM/);
+		expect(await heldChannels()).toEqual([channelPrefix + 'ok:{a}:held']);
+		// Two chunks for slot {a}, one command for slot {b}.
+		expect(await undoCount() - before).toBe(3);
+		await bus.followBatch(allowed);
+		expect(await heldChannels()).toHaveLength(allowed.length + 1);
+	} finally {
+		await bus?.deactivate();
+		client?.redis.disconnect();
+		await Promise.allSettled(admin.nodes('master').map(node => node.acl('DELUSER', username)));
+		admin.disconnect();
+	}
+});
 
 it.skipIf(!shardedPubsub).each([false, true])('delivers after a multi-channel admission changes followers (restore=%s)', async restore => {
 	const client = busClient('inttest-multichannel:');

@@ -3,8 +3,7 @@ import { shardedPubsub } from '../helpers/capabilities.js';
  * The sharded bus recovers delivery after a live slot migration.
  *
  * When a hash slot migrates to a new master, Redis drops that slot's shard
- * subscriptions on the old master (ioredis surfaces the server-initiated
- * unsubscribe as a connection error, not a clean event), and a stale slot cache
+ * subscriptions on the old master. A stale slot cache
  * would re-subscribe on the wrong node, where `node.ssubscribe` hangs. This
  * drives a real `CLUSTER SETSLOT` migration of a followed channel's slot and
  * asserts the bus re-resolves the new owner and keeps delivering.
@@ -92,21 +91,21 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 			const toId = [...mastersById.keys()].find((id) => id !== fromId);
 			expect(fromId).toBeTruthy();
 			expect(toId).toBeTruthy();
-			if (queuedPing) {
-				const subscriber = subscribers.get(fromId);
-				const write = subscriber.stream.write.bind(subscriber.stream);
-				// Keep a real ioredis PING command outstanding by delaying its
-				// socket write. The live SUNSUBSCRIBE must update client state while
-				// its parser consumes that command instead of emitting an error.
-				subscriber.stream.write = (chunk, ...args) => {
-					if (chunk.toString().toLowerCase().includes('\r\nping\r\n')) return true;
-					return write(chunk, ...args);
-				};
-				void subscriber.ping().catch(() => {});
-				expect(subscriber.commandQueue.length).toBeGreaterThan(0);
+			const subscriber = subscribers.get(fromId);
+			// Redis pushes SUNSUBSCRIBE before it can read this PING.
+			if (queuedPing) subscriber.stream.cork();
+			const ping = queuedPing && subscriber.ping();
+			try {
+				await importSlotKeys(mastersById, slot, fromId, toId);
+				await finishSlotMigration(mastersById, slot, fromId, toId);
+				if (queuedPing) {
+					await waitFor(() => !subscriber.condition.subscriber);
+					expect(subscriber.commandQueue.length).toBe(1);
+				}
+			} finally {
+				if (queuedPing) subscriber.stream.uncork();
 			}
-			await importSlotKeys(mastersById, slot, fromId, toId);
-			await finishSlotMigration(mastersById, slot, fromId, toId);
+			if (queuedPing) expect(await ping).toBe('PONG');
 
 			// Recovery: once B reconciles onto the new owner, a publish lands.
 			// Publishes are one-shot, so re-emit until B receives (or time out) -
@@ -281,14 +280,15 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 			await busB.activate(b);
 			await busB.followBatch(topics);
 			const platform = busA.wrap(a);
-			timer = setInterval(() => {
+			function publishBatch() {
 				for (let i = 0; i < 20; i++, sent++) {
 					const topic = topics[sent % topics.length];
 					sentByTopic.set(topic, (sentByTopic.get(topic) || 0) + 1);
 					platform.publish(topic, 'msg', sent);
 				}
-			}, 10);
-			await work({ fromId, onMaster, topics, platform, busB, b, subscribers });
+			}
+			const startPublishing = () => { timer = setInterval(publishBatch, 10); };
+			await work({ startPublishing, fromId, onMaster, topics, platform, busB, b, subscribers });
 			clearInterval(timer);
 			const last = sent;
 			const received = () => new Set(b.published.filter(p => p.event === 'msg').map(p => p.data));
@@ -320,7 +320,8 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 		const toIds = [...mastersById.keys()];
 		const channelPrefix = 'busy-reshard:';
 		const moves = [];
-		const { last, sentByTopic, received, receivedByTopic, gaps, subscribers } = await busyMaster(channelPrefix, null, 3000, async ({ fromId, onMaster, topics, busB }) => {
+		const { last, sentByTopic, received, receivedByTopic, gaps, subscribers } = await busyMaster(channelPrefix, null, 3000, async ({ startPublishing, fromId, onMaster, topics, busB }) => {
+			startPublishing();
 			const held = new Set(topics.map(topic => keySlot(channelPrefix + topic)));
 			const free = onMaster('free', 400).filter(topic => {
 				const slot = keySlot(channelPrefix + topic);
@@ -360,7 +361,8 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 	}, 60000);
 
 	it('delivers every message through a master that is slower than the client commandTimeout once', async () => {
-		const { last, received, gaps, subscribers } = await busyMaster('busy-timeout:', { commandTimeout: 1000 }, 1000, async ({ fromId, onMaster, busB }) => {
+		const { last, received, gaps, subscribers } = await busyMaster('busy-timeout:', { commandTimeout: 1000 }, 1000, async ({ startPublishing, fromId, onMaster, busB }) => {
+			startPublishing();
 			await wait(200);
 			await mastersById.get(fromId).client('PAUSE', 2500, 'ALL');
 			await busB.followBatch(onMaster('late', 20));
@@ -373,11 +375,15 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 	}, 60000);
 
 	it('replaces a subscriber on which nothing arrived for the whole subscription deadline', async () => {
-		const { gaps, subscribers } = await busyMaster('busy-silent:', null, 1000, async ({ fromId, onMaster, topics, platform, busB, b }) => {
-			await wait(200);
-			// The deadline, then the master's own chance to give its node id.
+		const { gaps, subscribers } = await busyMaster('busy-silent:', null, 1000, async ({ startPublishing, fromId, onMaster, topics, platform, busB, b, subscribers }) => {
+			// Pause before publishing. Any older bytes still in transit would
+			// correctly keep this subscriber alive during the deadline.
 			await mastersById.get(fromId).client('PAUSE', 13000, 'ALL');
+			const stream = subscribers[0].stream;
+			const before = stream.bytesRead;
+			startPublishing();
 			await busB.followBatch(onMaster('late', 20)).catch(() => {});
+			expect(stream.bytesRead).toBe(before);
 			await waitFor(() => {
 				platform.publish(topics[0], 'again', 1);
 				return b.published.some(p => p.event === 'again');

@@ -150,13 +150,14 @@ export function createSubscriberRecovery() {
  * @param {{ duplicate(overrides?: object): any }} source
  * @param {string} owner - module name reported when a channel is refused
  * @param {{ failedAt: number | null, shared: boolean }} [recovery]
+ * @param {(channel: string) => boolean} [keepShard] - check live demand before restoring shard channels
  * @returns {any}
  */
-export function openSubscriber(source, owner, recovery) {
+export function openSubscriber(source, owner, recovery, keepShard) {
 	// A client the application built may open the duplicate itself.
 	const connection = source.duplicate({ enableReadyCheck: false });
 	keepCommandDataOutOfErrors(connection);
-	return guardSubscriber(connection, owner, recovery);
+	return guardSubscriber(connection, owner, recovery, keepShard);
 }
 
 /** What a PING says of its connection (see answersPing). */
@@ -475,9 +476,10 @@ function channelArgs(args) {
  * @param {any} conn
  * @param {string} owner
  * @param {{ failedAt: number | null, shared: boolean }} [recovery]
+ * @param {(channel: string) => boolean} [keepShard]
  * @returns {any}
  */
-export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared: false }) {
+export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared: false }, keepShard) {
 	if (!conn || !conn.options || typeof conn.on !== 'function') return conn;
 	if (isCluster(conn)) return guardCluster(conn, owner, recovery);
 	conn.options.autoResubscribe = false;
@@ -520,6 +522,7 @@ export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared
 	const subs = trackSubscriptions(conn, owner, KINDS, {
 		send,
 		restore: send,
+		keepShard,
 		isUp: () => conn.status === 'ready',
 		// Hold handshake calls behind ioredis's older offline/unanswered queues.
 		handshakeSocket: () => (conn.status === 'connect' && conn.stream ? conn.stream : null),
@@ -683,12 +686,13 @@ export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared
  *   restore: (name: string, args: unknown[]) => Promise<unknown>,
  *   isUp: () => boolean,
  *   handshakeSocket?: () => unknown,
+ *   keepShard?: (channel: string) => boolean,
  *   onSubscribed?: () => void,
  *   onReleased?: () => void
  * }} io - `isUp` says whether that connection is ready; `handshakeSocket`
  *   names the socket whose handshake holds owner calls, null otherwise
  */
-function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handshakeSocket, onSubscribed, onReleased }) {
+function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handshakeSocket, keepShard, onSubscribed, onReleased }) {
 	/** @type {Map<string, Set<string>>} kind -> channels the owner holds */
 	const held = new Map();
 	for (const kind of kinds) held.set(kind.name, new Set());
@@ -812,7 +816,14 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 	 */
 	async function restoreSlice(kind, slice, set, id, out) {
 		if (id !== round || ended) return;
-		const active = slice.filter((channel) => set.has(channel));
+		// The last socket may already have left while an earlier chunk
+		// of its SUNSUBSCRIBE is still waiting for the old connection.
+		const active = slice.filter(channel => {
+			if (!set.has(channel)) return false;
+			if (kind.name !== 'ssubscribe' || !keepShard || keepShard(channel)) return true;
+			set.delete(channel);
+			return false;
+		});
 		if (active.length === 0) return;
 		if (active.length === 1) {
 			const res = await restoreOne(kind, active[0]);

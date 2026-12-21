@@ -117,6 +117,96 @@ describe('unavailable shard subscriptions', () => {
 		expect(gaps()).toEqual(topics.slice(512));
 	});
 
+	it.each(['followBatch', 'subscribeBatch'])('cancels repair when an earlier refusal rolls back an offline %s', async method => {
+		bus = createShardedBus(client);
+		await bus.activate(platform);
+		const socket = {};
+		const follow = topics => method === 'followBatch' ? bus.followBatch(topics) : bus.hooks.subscribeBatch(socket, topics);
+		const pending = Promise.withResolvers();
+		const subscribe = vi.spyOn(sub, 'ssubscribe').mockReturnValueOnce(pending.promise);
+		const undo = vi.spyOn(sub, 'sunsubscribe');
+		const first = follow(['denied']);
+		sub.status = 'reconnecting';
+		const topics = Array.from({ length: 1100 }, (_, i) => 'lost' + i);
+		const later = follow(['denied', ...topics]);
+		const outcomes = Promise.allSettled([first, later]);
+		await vi.advanceTimersByTimeAsync(1);
+		await bus.follow(topics[300]);
+		pending.reject(reply('NOPERM'));
+		expect((await outcomes).map(r => r.reason.message)).toEqual(['NOPERM', 'NOPERM']);
+		expect(wanted()).toEqual([topics[300]]);
+		expect(undo).not.toHaveBeenCalled();
+		ready();
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(subscribe.mock.calls.slice(1)).toEqual([[channel(topics[300])]]);
+		expect(gaps()).toEqual([topics[300]]);
+		await bus.unfollow(topics[300]);
+		expect(sub._shardedChannels.size).toBe(0);
+		await follow(topics);
+		expect(sub._shardedChannels.size).toBe(topics.length);
+	});
+
+	it('drops a timed-out prefix without retrying released channels or undoing a new follower', async () => {
+		bus = createShardedBus(client);
+		await bus.activate(platform);
+		const socket = {};
+		const topics = Array.from({ length: 1400 }, (_, i) => 't' + i);
+		const send = sub.ssubscribe.bind(sub);
+		const subscribe = vi.spyOn(sub, 'ssubscribe').mockImplementationOnce(send).mockImplementationOnce(async (...names) => {
+			await send(...names);
+			throw new Error('Command timed out');
+		});
+		await bus.hooks.subscribeBatch(socket, topics);
+		const gate = Promise.withResolvers();
+		const release = sub.sunsubscribe.bind(sub);
+		const undo = vi.spyOn(sub, 'sunsubscribe').mockImplementationOnce(async (...names) => {
+			await gate.promise;
+			return release(...names);
+		});
+		const closing = bus.hooks.close(socket);
+		expect(undo).toHaveBeenCalledTimes(1);
+		await bus.follow(topics[800]);
+		await vi.advanceTimersByTimeAsync(2200);
+		expect(subscribe.mock.calls.slice(2)).toEqual([[channel(topics[800])]]);
+		gate.resolve();
+		await closing;
+		expect(undo.mock.calls.map(names => names.length)).toEqual([512, 511]);
+		expect(gaps()).toEqual([topics[800]]);
+		expect(sub._shardedChannels).toEqual(new Set([channel(topics[800])]));
+		await bus.unfollow(topics[800]);
+		expect(sub._shardedChannels.size).toBe(0);
+	});
+
+	it('cancels unsent channels before a slow cleanup and respects a new refusal', async () => {
+		bus = createShardedBus(client);
+		await bus.activate(platform);
+		const socket = {};
+		const topics = Array.from({ length: 1025 }, (_, i) => 't' + i);
+		const send = sub.ssubscribe.bind(sub);
+		const subscribe = vi.spyOn(sub, 'ssubscribe').mockImplementationOnce(send).mockRejectedValueOnce(reply('LOADING'));
+		await bus.hooks.subscribeBatch(socket, topics);
+		const gate = Promise.withResolvers();
+		const release = sub.sunsubscribe.bind(sub);
+		const undo = vi.spyOn(sub, 'sunsubscribe').mockImplementationOnce(async (...names) => {
+			await gate.promise;
+			return release(...names);
+		});
+		const closing = bus.hooks.close(socket);
+		try {
+			subscribe.mockRejectedValueOnce(reply('NOPERM'));
+			await expect(bus.follow(topics[1024])).rejects.toThrow('NOPERM');
+			expect(wanted()).toEqual([]);
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(subscribe).toHaveBeenCalledTimes(3);
+		} finally {
+			gate.resolve();
+			await closing;
+		}
+		expect(undo.mock.calls.map(names => names.length)).toEqual([512]);
+		expect(sub._shardedChannels.size).toBe(0);
+		expect(gaps()).toEqual([]);
+	});
+
 	it('retains the list across another cut and spaces the two rounds ten seconds apart', async () => {
 		bus = createShardedBus(client);
 		await bus.activate(platform);

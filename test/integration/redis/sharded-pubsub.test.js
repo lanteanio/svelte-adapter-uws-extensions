@@ -465,6 +465,143 @@ describeIntegration('redis sharded pubsub bus (integration)', () => {
 	});
 
 	describe('followBatch (real SSUBSCRIBE batching)', () => {
+		it.skipIf(isClusterBackend()).each([false, true])('rolls back on NOPERM and retries on the same connection (overlapping timeout=%s)', async overlap => {
+			const channelPrefix = uniqueChannelPrefix('refused');
+			const username = randomUUID(), password = randomUUID();
+			const topics = Array.from({ length: overlap ? 1400 : 1024 }, (_, i) => 'ok:' + i);
+			const refusal = Promise.withResolvers();
+			const undone = [];
+			let timedOut = false, subscriber;
+			const admin = client.redis;
+			const grant = pattern => admin.acl('SETUSER', username, 'on', '>' + password, '+@all', '~*',
+				'resetchannels', '&' + channelPrefix + pattern);
+			const wrapped = { ...client, duplicate(options) {
+				const sub = admin.duplicate({ ...options, username, password, enableOfflineQueue: true, commandTimeout: 1000 });
+				subscriber = sub;
+				const subscribe = sub.ssubscribe.bind(sub);
+				if (overlap) sub.ssubscribe = async (...names) => {
+					if (names[0] === channelPrefix + 'private') {
+						try { return await subscribe(...names); }
+						finally { await refusal.promise; }
+					}
+					if (names[0] !== channelPrefix + topics[512] || timedOut) return subscribe(...names);
+					sub.stream.pause();
+					try { return await subscribe(...names); }
+					catch (error) { timedOut = error.message === 'Command timed out'; throw error; }
+					finally { sub.stream.resume(); }
+				};
+				const undo = sub.sunsubscribe.bind(sub);
+				sub.sunsubscribe = (...names) => {
+					const reply = undo(...names);
+					undone.push([names.length, sub.commandQueue.length]);
+					return reply;
+				};
+				return sub;
+			} };
+			const bus = createShardedBus(wrapped, { channelPrefix });
+			try {
+				await grant('ok:*');
+				await bus.activate(mockPlatform());
+				await bus.follow('ok:existing');
+				const batch = [...topics, 'private'];
+				const stream = subscriber.stream;
+				const channels = () => admin.pubsub('SHARDCHANNELS', channelPrefix + '*');
+				if (overlap) {
+					const first = bus.follow('private');
+					const second = bus.followBatch(batch);
+					const results = Promise.allSettled([first, second]);
+					// Observe the second call's admission before releasing the
+					// refusal it shares with the first call.
+					await bus.follow(topics[0]);
+					await bus.unfollow(topics[0]);
+					expect(timedOut).toBe(true);
+					expect(await channels()).toHaveLength(1025);
+					refusal.resolve();
+					for (const result of await results) expect(result.reason?.message).toMatch(/NOPERM/);
+				} else {
+					await expect(bus.followBatch(batch)).rejects.toThrow(/NOPERM/);
+				}
+				expect(undone).toHaveLength(2);
+				expect(undone).toEqual([[512, 1], [512, 1]]);
+				if (overlap) await wait(1200);
+				expect(await channels()).toEqual([channelPrefix + 'ok:existing']);
+				await grant('*');
+				await bus.followBatch(batch);
+				expect(subscriber.stream).toBe(stream);
+				expect(await channels()).toHaveLength(batch.length + 1);
+			} finally {
+				refusal.resolve();
+				await bus.deactivate();
+				await admin.acl('DELUSER', username);
+			}
+		});
+
+		it.skipIf(isClusterBackend()).each(['before timeout', 'after timeout', 'after repair'])('releases all followers %s on a connection that accepted a timed-out SSUBSCRIBE', async release => {
+			const channelPrefix = uniqueChannelPrefix('rollback');
+			const topics = Array.from({ length: 1400 }, (_, i) => 't' + i);
+			const last = channelPrefix + topics[1023];
+			const undone = [];
+			const submitted = [], reached = Promise.withResolvers();
+			let before, timeout;
+			// A raw ioredis command timeout leaves the socket open. Hold back the
+			// second reply while Redis processes the request on that same socket.
+			const wrapped = { ...client, duplicate(options) {
+				const sub = client.redis.duplicate({ ...options, enableOfflineQueue: true, commandTimeout: 1000 });
+				const subscribe = sub.ssubscribe.bind(sub);
+				const unsubscribe = sub.sunsubscribe.bind(sub);
+				sub.ssubscribe = async (...channels) => {
+					submitted.push(channels);
+					if (submitted.length !== 3) return subscribe(...channels);
+					sub.stream.pause();
+					reached.resolve();
+					try { return await subscribe(...channels); }
+					catch (error) { timeout = error; throw error; }
+					finally {
+						sub.stream.resume();
+						before = await client.redis.pubsub('SHARDNUMSUB', last);
+					}
+				};
+				sub.sunsubscribe = (...channels) => {
+					const reply = unsubscribe(...channels);
+					undone.push([channels.length, sub.commandQueue.length]);
+					return reply;
+				};
+				return sub;
+			} };
+			const bus = track(createShardedBus(wrapped, { channelPrefix }));
+			const platform = mockPlatform();
+			await bus.activate(platform);
+			await bus.follow('existing');
+			const socket = {};
+			const admission = bus.hooks.subscribeBatch(socket, topics);
+			await reached.promise;
+			if (release === 'before timeout') await bus.hooks.close(socket);
+			await admission;
+			expect(timeout?.message).toBe('Command timed out');
+			expect(before).toEqual([last, 1]);
+			const existing = channelPrefix + 'existing';
+			const channels = () => client.redis.pubsub('SHARDCHANNELS', channelPrefix + '*');
+			if (release === 'after repair') {
+				await waitFor(async () => (await channels()).length === topics.length + 1, 5000);
+				expect(submitted.slice(3).flat()).toEqual(topics.slice(512).map(topic => channelPrefix + topic));
+				const tail = topics.at(-1);
+				await client.redis.spublish(channelPrefix + tail, JSON.stringify({ instanceId: 'peer', topic: tail, event: 'msg', data: 2 }));
+				await waitFor(() => platform.published.some(p => p.data === 2));
+			}
+			if (release !== 'before timeout') await bus.hooks.close(socket);
+			expect(undone).toHaveLength(release === 'after repair' ? 3 : 2);
+			expect(undone).toEqual(release === 'after repair' ? [[512, 1], [512, 1], [376, 1]] : [[512, 1], [512, 1]]);
+			expect(await channels()).toEqual([existing]);
+			// Wait past the first repair deadline. A stale reservation could
+			// silently put the released channels back on the same socket.
+			await wait(1200);
+			expect(await channels()).toEqual([existing]);
+			expect(submitted.length).toBe(release === 'after repair' ? 5 : 3);
+			await bus.follow(topics[1023]);
+			await client.redis.spublish(last, JSON.stringify({ instanceId: 'peer', topic: topics[1023], event: 'msg', data: 1 }));
+			await waitFor(() => platform.published.some(p => p.data === 1));
+		});
+
 		it('SSUBSCRIBEs grouped channels in one round trip', async () => {
 			const channelPrefix = uniqueChannelPrefix('batch');
 			const platformA = mockPlatform();
