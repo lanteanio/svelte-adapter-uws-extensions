@@ -26,6 +26,7 @@ const invalidInputs = {
 		'redis cursor: select() must return JSON-serializable data',
 		'Topic must not contain quotes, backslashes, or control characters',
 		'Topic must not contain quotes, backslashes, control characters, or unpaired surrogates',
+		'redis cursor: purgeUser tenant id must be null or 1-64 characters of [a-zA-Z0-9_.:-]',
 		'cursor.attach: '
 	],
 	'redis/pubsub.js': [
