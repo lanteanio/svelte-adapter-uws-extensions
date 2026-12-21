@@ -40,6 +40,7 @@ export function subscribe(ws, topic, ctx) {
 export const unsubscribe = presence.hooks.unsubscribe;
 
 export function message(ws, ctx) {
+  if (presence.hooks.message(ws, ctx)) return;
   bus.wrap(ctx.platform).publish('chat', 'greeting', { id: ws.getUserData().id });
 }
 
@@ -56,6 +57,10 @@ Subscribe a client to `chat` and send a message. The [bus](pubsub.md) delivers
 the greeting on every instance. [Presence](presence.md) tracks room membership
 and the [registry](registry.md) tracks the open connection. Both close hooks
 receive the original close context, even if presence cleanup fails.
+
+Give each frame to every plugin with a `message` hook before the application
+handles it. The presence client sends frames of its own, for example to request
+the roster after it connects, and its hook returns `true` for them.
 
 For private rooms, [check membership](../operations/authorization.md) before
 every publish and before allowing either room or roster subscriptions.
