@@ -58,6 +58,7 @@ links to individual options and examples.
 
 ### Security
 
+- The [failure limiter recipe](docs/extensions/ratelimit.md#spend-only-on-failure-a-recipe) starts `blockDuration` once the budget is spent. The previous recipe never did, so a client could keep failing at the full rate, for example 10 passwords every second. The composite example gives each user an action budget instead of one that a single user could spend for everyone. Check your code if you copied either.
 - PostgreSQL task dispatch and recovery report tracing-provider failures as sweep errors and retry on the next tick instead of escaping the timer.
 - Updated the development toolchain to Vite 8.3.7 and semver 7.8.6. Runtime dependencies are unchanged.
 - The PostgreSQL notification bridge honors stream projection and redaction when the platform provides the hook. Subscribers, effects, derived streams and aggregates receive projected rows. See [the upgrade instructions](docs/extensions/notify.md#stream-projections) before switching a trigger that already transforms data.

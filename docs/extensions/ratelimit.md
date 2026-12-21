@@ -80,7 +80,7 @@ All methods are asynchronous. Socket and explicit-key checks return the same `{ 
 | Method | Description |
 |---|---|
 | `consume(ws, cost?)` | Attempt to consume tokens. `cost` must be a positive integer. |
-| `peek(ws, cost?)` | Read-only: the verdict a `consume(ws, cost)` **would** return - `{ allowed, remaining, resetMs }` - without spending, initializing the bucket, or moving the allowed/denied counters. |
+| `peek(ws, cost?)` | Read-only: the verdict a `consume(ws, cost)` **would** return - `{ allowed, remaining, resetMs }` - without spending, initializing the bucket, starting `blockDuration`, or moving the allowed/denied counters. |
 | `consumeKey(key, cost?, tenant?)` | Spend a positive integer cost (default 1) from the [explicit bucket](#share-a-bucket-with-http). |
 | `peekKey(key, cost?, tenant?)` | Return the verdict for the same cost without spending, creating a bucket or recording an allowed or denied request. |
 | `reset(key, tenant?)` | Clear a principal bucket, or the tenant aggregate selected by `tenant`. For principal buckets, pass `null` to `reset`, `ban` or `unban` to address the shared no-key bucket. Pass `keyBy(ws) ?? null` when forwarding a custom key. |
@@ -102,20 +102,24 @@ All methods are asynchronous. Socket and explicit-key checks return the same `{ 
 
 ### Spend only on failure (a recipe)
 
-`peek` plus `consume` compose into a failure limiter - admit every request, but charge a point only when the request actually fails (e.g. a rejected auth probe). Successful requests never spend budget; a burst of failures exhausts it and the gate closes:
+`peek` plus `consume` make a failure limiter: every request is admitted, and only one that fails costs a point, for example a rejected password. `peek` writes nothing, so it never starts `blockDuration`. Call `consume` on a denied `peek` to start the ban:
 
 <!-- doc-code: ambient names="handle,limiter" -->
 ```js
 export async function message(ws, { data, platform }) {
-  // Gate on the read-only verdict - this spends nothing.
-  if (!(await limiter.peek(ws)).allowed) return; // over the failure budget: drop
+  if (!(await limiter.peek(ws)).allowed) {
+    await limiter.consume(ws); // the failure budget is spent: start blockDuration
+    return;
+  }
 
   const ok = await handle(data);
   if (!ok) await limiter.consume(ws); // charge a point only on failure
 }
 ```
 
-`peek` reports the exact verdict the matching `consume` would return (including an active ban), so the gate is accurate without a wasted write; it never initializes the bucket and never moves `ratelimit_allowed_total` / `ratelimit_denied_total`.
+`peek` reports the verdict the matching `consume` would return at that moment, including an active ban. It never initializes the bucket and never moves `ratelimit_allowed_total` / `ratelimit_denied_total`.
+
+Attempts that arrive together all pass `peek` before the first failure is charged, so 40 passwords sent at once are all tried. Where that matters, call `consume(ws)` before the attempt and let every attempt cost a point: at most `points` attempts then run per window, however many arrive together. To keep successful attempts free, run one attempt at a time per principal instead; a guard in process memory bounds each instance on its own.
 
 ### Emergency scale (incident switch)
 
@@ -163,7 +167,7 @@ import { createCompositeRateLimit } from 'svelte-adapter-uws-extensions/redis/ra
 const limits = createCompositeRateLimit(redis, {
   dimensions: {
     account: { points: 100, interval: 60000, keyBy: (ws) => ws.getUserData().userId },
-    action:  { points: 10,  interval: 1000,  keyBy: () => 'send-message' },
+    action:  { points: 10,  interval: 1000,  keyBy: (ws) => ws.getUserData().userId },
     ip:      { points: 300, interval: 60000, keyBy: 'ip' }
   }
 });
@@ -175,7 +179,7 @@ if (!allowed) {
 ```
 
 - **All or nothing.** A request is admitted only when EVERY dimension has budget, and consumes from all of them atomically - or from none, so a deny never skews the other counters. The verdict names the tripped dimension (declaration order decides when several would trip) and `remaining` reports every dimension's balance.
-- **`keyBy` is required per dimension** - each dimension must count along its own axis; there is no shared default that could silently collapse the composite into one budget checked N times. A function's result is keyed as `createRateLimit` keys it: a number by its string form, `undefined` and `null` in one no-key bucket of the dimension, and an object, function or symbol makes `consume()` and `peek()` reject.
+- **`keyBy` is required per dimension** - each dimension must count along its own axis; there is no shared default that could silently collapse the composite into one budget checked N times. A constant key such as `() => 'send-message'` is one budget shared by all users: a single user can spend it for everyone. A function's result is keyed as `createRateLimit` keys it: a number by its string form, `undefined` and `null` in one no-key bucket of the dimension, and an object, function or symbol makes `consume()` and `peek()` reject.
 - **Per-dimension `blockDuration`** auto-bans just the dimension that tripped. `reset`, `ban` and `unban` take the dimension name first and apply the same principal-key and duration rules as the single limiter. `clear(tenant?)` scopes to one tenant's space. `clear()` with no argument clears every tenant. A tenant id must be a string without NUL or glob metacharacters.
 - **`peek(ws, cost?)`** is the read-only companion: it reports the same `{ allowed, tripped, remaining, resetMs }` a `consume` would return, checking every dimension without writing to any bucket or moving a counter (the tripped dimension is named without consuming anywhere).
 - **Redis Cluster:** every dimension key for a check shares one hash tag (per tenant), which is what makes the multi-key script legal - and means one tenant's composite buckets live on one shard. That is the standard trade for atomic multi-scope limiting; size budgets so a single hot tenant's check rate fits one shard.

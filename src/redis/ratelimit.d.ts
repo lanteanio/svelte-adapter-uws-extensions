@@ -169,10 +169,13 @@ export interface RedisRateLimiter {
 	consume(ws: WebSocket<any>, cost?: number): Promise<ConsumeResult>;
 	/**
 	 * Read-only: the verdict a `consume(ws, cost)` WOULD return right now,
-	 * without spending, initializing the bucket, or moving
-	 * `ratelimit_allowed_total` / `ratelimit_denied_total`. Enables a "spend only
-	 * on failure" gate - peek to admit every request, then `consume` to charge a
-	 * point only when the request fails.
+	 * without spending, initializing the bucket, starting `blockDuration`, or
+	 * moving `ratelimit_allowed_total` / `ratelimit_denied_total`.
+	 *
+	 * For a "spend only on failure" gate, `consume` when a request fails and
+	 * also when `peek` denies, which starts `blockDuration`. Requests that
+	 * arrive together all pass `peek` before the first failure is charged;
+	 * `consume` up front when that matters.
 	 */
 	peek(ws: WebSocket<any>, cost?: number): Promise<ConsumeResult>;
 	/**
