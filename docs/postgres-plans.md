@@ -39,13 +39,11 @@ schema teardown runs afterward. Increase cardinality within the documented range
 only on a host that can complete this bounded collection. A failed run creates no
 success artifact. The CLI omits raw database errors and connection information.
 
-The native test uses 100,000 rows per store and rejects claim, recovery and
-cleanup scans visiting 5,000 or more rows, as well as temporary spills. This
-is a deterministic regression bound for this fixture, not a production latency
-guarantee. Task migration version 3 adds a partial pending-row index ordered
-by creation time; apply it before runtime readiness when automatic migrations
-are disabled. Alarm evidence includes generation allocation and its retained
-authority table.
+The native test uses 100,000 rows per store and rejects claim, recovery,
+cleanup and first-page task scans visiting 5,000 or more rows, as well as
+temporary spills. The bound applies to this fixture. With automatic
+migrations disabled, apply tasks migration 10 before checking readiness.
+Alarm evidence includes generation allocation and its retained authority table.
 
 The native test is executable with the repository integration configuration:
 
@@ -72,9 +70,30 @@ and memory settings, fixture shape, and these observations:
   after page pruning or lag completed vacuum work while backend statistics are flushed;
   relation size is not a measurement of reclaimable bloat.
 
-Replay has a 90% hot topic; jobs, tasks and dead letters have a 95% hot name/topic.
-Tasks include pending, running, committed and failed rows. Expired idempotency
-entries, due alarms, old terminal tasks and replay retention exercise maintenance.
+Replay has a 90% hot topic. Jobs, tasks and dead letters have about 95% of
+their rows under one name or topic. The 100,000 task rows have distinct
+creation times. The oldest 5,000 have the name `old`, the next three have
+the name `rare` and the rest have the name `hot`. The oldest 2,500 are
+running and the next 20 have failed.
+
+The test checks the first page of `tasks.list()` with the default limit of 50.
+
+| Filter | Rows returned | Index suffix |
+| --- | ---: | --- |
+| None | 50 | `list_recent` |
+| Name `hot`, `old` or `rare` | 50, 50 or 3 | `list_named` |
+| Status `failed` | 20 | `list_failed` |
+| Status `running` | 50 | `running_fence`, then a sort |
+| Status `pending` | 50 | `pending_age` |
+
+`list_recent` is declared `NULLS FIRST`, so only the unfiltered query can use it.
+Otherwise PostgreSQL walks it past all newer rows to find a name or a state
+that only old rows have. `created_at` is never null, so the order of the
+result is the same.
+The bound also applies to `pendingStats()`, which uses `pending_age` to find
+the oldest pending row. It excludes deep offsets and totals from `tasks.counts()`.
+
+Expired idempotency entries, due alarms, old terminal tasks and replay retention exercise maintenance.
 Every third job and every running task is updated. Relative age/distribution is
 repeatable; absolute timestamps and generated ownership tokens are fresh.
 
@@ -90,10 +109,10 @@ must be interpreted together.
 Compare the same operation and SQL digest on the same server settings and fixture
 cardinality. Investigate large estimate errors, unexpected scans on selective
 lookups, disk spills, rising buffer reads, or maintenance duration. A sequential
-scan on a tiny table or a whole-table aggregate can be the correct plan; the
-regression test pins index use only for selective replay, idempotency and alarm
-lookups. It also checks owned-schema cleanup, unchanged preexisting tables and
-explicit behavior when statement statistics are unavailable.
+scan can be appropriate for a tiny table or a whole-table aggregate. The test
+checks index use for selective replay, idempotency and alarm lookups and the
+task reads above. It also checks owned-schema cleanup, unchanged preexisting
+tables and explicit behavior when statement statistics are unavailable.
 
 ## Qualify the deployment
 

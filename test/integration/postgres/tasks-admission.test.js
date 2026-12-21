@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
@@ -177,6 +177,74 @@ it('replaces the functions of version 10 while a producer transaction is open', 
 		migration.release(true);
 	}
 	await runner(owner).ready();
+});
+
+it.each(['list_recent', 'list_named', 'list_failed'])('requires the %s listing index even with a complete ledger', async suffix => {
+	const index = 'idx_' + table + '_' + suffix;
+	await owner.query('DROP INDEX ' + index);
+	await expect(runner(owner).ready()).rejects.toThrow('missing or incompatible index ' + index);
+});
+
+it.each([
+	['list_recent', '(created_at)'],
+	['list_named', '(hashtext(name), created_at NULLS FIRST)'],
+	['list_failed', "(created_at) WHERE status IN ('running', 'failed')"]
+])('rejects an incompatible %s index without tightening older index checks', async (suffix, definition) => {
+	const user = 'idx_' + table + '_user';
+	await owner.query(`DROP INDEX ${user}; CREATE INDEX ${user} ON ${table}(user_id NULLS FIRST)`);
+	await runner(owner).ready();
+	const index = 'idx_' + table + '_' + suffix;
+	await owner.query(`DROP INDEX ${index}; CREATE INDEX ${index} ON ${table}${definition}`);
+	await expect(runner(owner).ready()).rejects.toThrow('missing or incompatible index ' + index);
+});
+
+it('keeps listing indexes separate for tables with overlapping names', async () => {
+	for (const suffix of ['_failed', '_name', '_list']) {
+		const other = table + suffix;
+		await migrate(owner, { store: 'tasks', table: other });
+		await runner(owner, { table: other }).ready();
+	}
+	await runner(owner).ready();
+});
+
+it('upgrades long committed names from version 9 and accepts them on a fresh install', async () => {
+	const name = 'x' + randomBytes(3000).toString('base64url');
+	const old = 'retained_tasks';
+	const options = { store: 'tasks', table: old };
+	const versions = postgresMigrations(options);
+	for (const { version, checksum, statements } of versions.slice(0, 9)) {
+		for (const statement of statements) await owner.query(statement);
+		await owner.query('INSERT INTO svti_schema_migrations(table_name,store,version,checksum) VALUES ($1,$2,$3,$4)', [old, 'tasks', version, checksum]);
+	}
+	await owner.query(`INSERT INTO ${old}(svti_tasks_id,name,status,fence,fence_expires_at,result)
+		VALUES(gen_random_uuid(),$1,'committed',gen_random_uuid(),now(),'42')`, [name]);
+	await migrate(owner, options);
+	const stats = await owner.query('SELECT staattnum FROM pg_statistic WHERE starelid = $1::regclass', ['idx_' + old + '_list_named']);
+	expect(stats.rows).toContainEqual({ staattnum: 1 });
+	expect(await runner(owner, { table: old }).list({ name })).toMatchObject([{ name, result: 42 }]);
+	const fresh = runner(owner);
+	fresh.register(name, async ({ input }) => input);
+	await fresh.run(name, { input: 24 });
+	expect(await fresh.list({ name })).toMatchObject([{ name, input: 24, result: 24 }]);
+});
+
+it('checks the full name before paging even for matching hashes and combined filters', async () => {
+	const names = ['job105254', 'job154236'];
+	expect((await owner.query('SELECT hashtext($1) = hashtext($2) AS same', names)).rows[0].same).toBe(true);
+	const statuses = ['pending', 'running', 'committed', 'failed'];
+	await owner.query(`INSERT INTO ${table}(svti_tasks_id,name,status,input,result,fence,fence_expires_at,created_at)
+		SELECT gen_random_uuid(), ($1::text[])[1+i%2], ($2::text[])[1+i/2%4], to_jsonb(i), to_jsonb(i+100),
+			gen_random_uuid(), now(), now()+i*interval '1 second' FROM generate_series(0,31) i`, [names, statuses]);
+	const r = runner(owner);
+	const rows = Array.from({ length: 32 }, (_, i) => ({
+		name: names[i % 2], status: statuses[Math.floor(i / 2) % 4], input: i, result: i + 100
+	})).reverse();
+	for (const name of [undefined, ...names, 'absent']) {
+		for (const status of [undefined, ...statuses]) {
+			const matches = rows.filter(row => (!name || row.name === name) && (!status || row.status === status));
+			expect(await r.list({ name, status, limit: 3, offset: 1 })).toMatchObject(matches.slice(1, 4));
+		}
+	}
 });
 
 it('rejects a missing admission function on ready even with a complete migration ledger', async () => {

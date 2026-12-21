@@ -32,6 +32,24 @@ describe('PostgreSQL migration contracts', () => {
 			'ALTER TABLE svti_tasks VALIDATE CONSTRAINT chk_svti_tasks_fence_seq'
 		]);
 	});
+	it('builds the listing indexes concurrently in tasks version 10 and preserves versions 3 through 9', () => {
+		const versions = postgresMigrations({ store: 'tasks' });
+		expect(versions.slice(2, 9).map(entry => entry.checksum)).toEqual([
+			'6484809be1b981f3df8bdaaa99b67160e37fcaabe4971fc83e449b85857f9d37',
+			'bb12310407c8013262a20865fd50fe2eb54a410a4bef1302398cb1fca726d5a7',
+			'bfaa6d6a6bd36098de3cee5eb7ec5e9e251849e865b39c2fc7831aebef476110',
+			'ec021309125f283f248708127f5b8d10f832f984540b5088cc1d68061d61e6f1',
+			'cc812bcf3e279abca9bfe95ea3d4f449709c7a78d0a6afdea88cc744e410fd22',
+			'90170b057fcfd0a297b80ed6e344e267f0a4324ebf1acf2bc7de6607324318f4',
+			'ce879ff109d1e32adc6c2841fbbb8fe5cbd05f91d7a3e12cc4379e83b467e689'
+		]);
+		expect(versions[9].statements.filter(sql => sql.startsWith('CREATE INDEX'))).toEqual([
+			'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_tasks_list_recent ON svti_tasks (created_at NULLS FIRST)',
+			'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_tasks_list_named ON svti_tasks (hashtext(name), created_at)',
+			"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_tasks_list_failed ON svti_tasks (created_at) WHERE status = 'failed'"
+		]);
+		expect(versions[9].statements.at(-1)).toBe('ANALYZE svti_tasks');
+	});
 	it('adds claim ownership to jobs as version 3 without changing earlier versions', () => {
 		const versions = postgresMigrations({ store: 'jobs' });
 		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5]);

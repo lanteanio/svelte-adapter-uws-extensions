@@ -138,6 +138,14 @@ CREATE INDEX IF NOT EXISTS idx_svti_tasks_running_fence
     ON svti_tasks (fence_expires_at) WHERE status = 'running';
 CREATE INDEX IF NOT EXISTS idx_svti_tasks_terminal_updated
     ON svti_tasks (updated_at) WHERE status IN ('committed', 'failed');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_tasks_pending_age
+    ON svti_tasks (created_at) WHERE status = 'pending';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_tasks_list_recent
+    ON svti_tasks (created_at NULLS FIRST);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_tasks_list_named
+    ON svti_tasks (hashtext(name), created_at);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_tasks_list_failed
+    ON svti_tasks (created_at) WHERE status = 'failed';
 ```
 
 With `autoMigrate: false`, run `migrate(client, { store: 'tasks' })` with the deployment role before deploying. It adds the nullable trace and erasure columns, the user index, and the versioned CHECK constraints and indexes that `ready()` requires; the nullable columns alone do not pass readiness. `postgresMigrations({ store: 'tasks' })` lists the exact SQL; see [schema transitions and readiness](../postgres-support.md#schema-transitions-and-readiness). Old rows retain null trace context and erasure identity; backfill `user_id` from trusted application identity when historical task erasure is required. The [pending queue limits](../../MIGRATION.md#postgresql-task-enqueue-capacity) cover global and trusted identity counts, retained bytes, and capacity refusals.
@@ -246,10 +254,30 @@ A dashboard or admin endpoint can poll instead:
 
 <!-- doc-code: ambient names="tasks" -->
 ```js
+// On each dashboard tick, use the query for the active view.
 const recent = await tasks.list({ limit: 30 });
+const charges = await tasks.list({ name: 'charge-customer' });
+const running = await tasks.list({ status: 'running' });
+const failures = await tasks.list({ status: 'failed' });
+
+// Refresh totals less often than recent rows.
 const summary = await tasks.counts({ name: 'charge-customer' });
 // summary = { pending, running, committed, failed, total }
 ```
+
+`list()` returns the newest rows first by `createdAt`, including `input` and
+`result`. Rows created at the same instant have no guaranteed order. Name
+and status filters apply together before `limit` (default 50, maximum 1000)
+and `offset`. Large offsets still require walking past earlier matches.
+
+The first page is read from an index without a filter, with a name and with
+the status `pending` or `failed`. With the status `running` it reads all
+running rows from their index and sorts them. The name index stores a hash,
+because an index entry has a size limit and a task name has none.
+
+`counts()` reads every retained row, or every matching row when given a
+name. Poll totals less often than the first page, or update local counters
+from `onStateChange` and reconcile them periodically with the database.
 
 Transitions fired:
 

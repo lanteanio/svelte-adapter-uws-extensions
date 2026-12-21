@@ -467,11 +467,19 @@ END` };
 			`ALTER TABLE ${table} VALIDATE CONSTRAINT ${fenceSeqCheck.name}`
 		]);
 		schema.checkpoints[versions.length] = schema.tables;
-		// Version 10: run admission under the producer locks on the server.
+		// Version 10: server-side admission and newest-first task listings.
 		const admission = taskAdmission(table);
 		const accounting = taskCapacitySchema(table, true, true);
-		schema.tables = schema.tables.map(relation => relation.name === table ? { ...relation, admission, triggers: accounting.triggers } : relation);
-		versions.push([admission.statement, accounting.replaceSync]);
+		const listings = [
+			index('list_recent', ['created_at NULLS FIRST']),
+			index('list_named', ['hashtext(name)', 'created_at']),
+			index('list_failed', ['created_at'], "status = 'failed'")
+		].map(entry => ({ ...entry, checkNullOrder: true }));
+		schema.tables = schema.tables.map(relation => relation.name === table
+			? { ...relation, admission, triggers: accounting.triggers, indexes: [...relation.indexes, ...listings] }
+			: relation);
+		// Existing name statistics do not cover the new hash expression.
+		versions.push([admission.statement, accounting.replaceSync, ...listings.map(entry => indexSql(table, entry)), `ANALYZE ${table}`]);
 		schema.checkpoints[versions.length] = schema.tables;
 	}
 	for (const [offset, statements] of versions.entries()) {

@@ -556,13 +556,17 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		const values = [];
 		if (name !== null && name !== undefined) {
 			values.push(name);
-			clauses.push(`name = $${values.length}`);
+			// Keep the index key fixed-size and exclude hash collisions before paging.
+			clauses.push('hashtext(name) = hashtext($1) AND name = $1');
 		}
 		if (status !== null && status !== undefined) {
 			values.push(status);
 			clauses.push(`status = $${values.length}`);
 		}
 		const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+		// created_at is NOT NULL. A distinct null ordering keeps PostgreSQL
+		// from walking the global index for names or states with only old rows.
+		const globalOrder = name == null && (status == null || status === 'committed');
 		values.push(limit);
 		const limitIdx = values.length;
 		values.push(offset);
@@ -583,7 +587,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              fence_expires_at
 			         FROM ${table}
 			         ${where}
-			        ORDER BY created_at DESC
+			        ORDER BY created_at DESC${globalOrder ? ' NULLS LAST' : ''}
 			        LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
 			values
 		});

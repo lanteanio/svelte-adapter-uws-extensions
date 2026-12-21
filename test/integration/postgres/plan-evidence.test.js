@@ -26,11 +26,29 @@ it('captures real plans, statement I/O and churn across all durable stores in an
 		expect(statements.length).toBeGreaterThan(0);
 		expect(statements.some(p => nodes(p.plan).some(n => n.index)), operation).toBe(true);
 	}
-	for (const operation of ['replay.replay.hot', 'replay.replay.cold', 'jobs.claim.hot', 'jobs.claim.cold', 'tasks.claim', 'tasks.reclaim', 'replay.cleanup', 'replay.cleanup.size', 'idempotency.cleanup', 'tasks.cleanup', 'deadLetter.evict', 'alarms.fail', 'alarms.getExecution', 'alarms.executions', 'alarms.requeue', 'alarms.complete']) {
+	const lists = {
+		'tasks.list': [50, 'list_recent'],
+		'tasks.list.hot': [50, 'list_named'],
+		'tasks.list.old': [50, 'list_named'],
+		'tasks.list.rare': [3, 'list_named'],
+		'tasks.list.failed': [20, 'list_failed'],
+		'tasks.list.running': [50, 'running_fence'],
+		'tasks.list.pending': [50, 'pending_age'],
+		'tasks.pendingStats': [1, 'pending_age']
+	};
+	for (const [operation, [count]] of Object.entries(lists)) {
+		const statement = report.plans.find(p => p.operation === operation);
+		expect(statement?.plan.actualRows, operation).toBe(count);
+	}
+	for (const operation of [...Object.keys(lists), 'replay.replay.hot', 'replay.replay.cold', 'jobs.claim.hot', 'jobs.claim.cold', 'tasks.claim', 'tasks.reclaim', 'replay.cleanup', 'replay.cleanup.size', 'idempotency.cleanup', 'tasks.cleanup', 'deadLetter.evict', 'alarms.fail', 'alarms.getExecution', 'alarms.executions', 'alarms.requeue', 'alarms.complete']) {
 		const statements = report.plans.filter(p => p.operation === operation);
 		expect(statements.length, operation).toBeGreaterThan(0);
 		for (const statement of statements) {
 			const scans = nodes(statement.plan).filter(n => n.relation && n.node.includes('Scan'));
+			if (lists[operation]) {
+				const [, suffix] = lists[operation];
+				expect(scans.some(n => n.index === 'idx_' + n.relation + '_' + suffix), operation).toBe(true);
+			}
 			for (const scan of scans) {
 				const visited = ((scan.actualRows || 0) + (scan.filteredRows || 0)) * (scan.loops || 1);
 				expect(visited, operation + ': ' + JSON.stringify(scan)).toBeLessThan(5000);

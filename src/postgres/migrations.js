@@ -419,15 +419,21 @@ function validateLedger(rows, schema) {
 async function readIndexes(client, table) {
 	const { rows } = await client.query(`SELECT c.relname AS name, i.indisvalid AS valid, i.indisunique AS unique, i.indisprimary AS primary, am.amname AS method,
 		ARRAY(SELECT pg_get_indexdef(i.indexrelid, n, true) || COALESCE((SELECT ' COLLATE ' || quote_ident(co.collname) FROM pg_collation co JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[n - 1]
-			WHERE co.oid = i.indcollation[n - 1] AND co.oid <> a.attcollation), '') || CASE WHEN (i.indoption[n - 1] & 1) <> 0 THEN ' DESC' ELSE '' END FROM generate_series(1, i.indnkeyatts) n) AS columns,
+			WHERE co.oid = i.indcollation[n - 1] AND co.oid <> a.attcollation), '') ||
+			CASE (i.indoption[n - 1] & 3) WHEN 1 THEN ' DESC NULLS LAST' WHEN 2 THEN ' NULLS FIRST' WHEN 3 THEN ' DESC' ELSE '' END
+			FROM generate_series(1, i.indnkeyatts) n) AS columns,
 		pg_get_expr(i.indpred, i.indrelid) AS predicate
 		FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am am ON am.oid = c.relam WHERE i.indrelid = to_regclass($1)`, [table]);
 	return rows;
 }
 
 function compatibleIndex(actual, expected) {
-	const predicate = schemaExpression(actual?.predicate);
-	return actual?.valid && actual.method === 'btree' && actual.unique === expected.unique && JSON.stringify(actual.columns) === JSON.stringify(expected.columns) && predicate !== null && predicate === schemaExpression(expected.predicate);
+	if (!actual?.valid || actual.method !== 'btree' || actual.unique !== expected.unique) return false;
+	// Older declarations accepted either null ordering. Listing indexes rely
+	// on distinct orderings even though the timestamp itself is required.
+	const columns = expected.checkNullOrder ? actual.columns : actual.columns.map(column => column.replace(/ NULLS (FIRST|LAST)$/, ''));
+	const predicate = schemaExpression(actual.predicate);
+	return JSON.stringify(columns) === JSON.stringify(expected.columns) && predicate !== null && predicate === schemaExpression(expected.predicate);
 }
 
 async function validateCatalog(client, schema, known = schema) {

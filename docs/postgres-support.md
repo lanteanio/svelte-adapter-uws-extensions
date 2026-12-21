@@ -189,7 +189,7 @@ server for every store.
 | Replay | Adds event `user_id`, unique identity and retention indexes, sequence `epoch` with default 0 (the store writes a random value per seq space), sequence `last_used_at`, `vacant_until` for vacant topic generations, and `caller_floor` plus `<table>_next_seq` for caller-numbered topics. | First store operation or `ready()`. | Await `store.ready()`. |
 | Idempotency | Adds `user_id`, `tenant_id`, `owner_token` and tenant/user index. | Starts at construction. | Await `store.ready()`. |
 | Jobs | Adds nullable trace columns, nonnegative attempts, consistent claim timestamps and the version 3 `claim_token`. Stop workers of an earlier release before version 3. | First store operation or `ready()`. | Await `queue.ready()`. |
-| Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, the `<table>_receipts` table for `enqueueOnce()` receipts, and `<table>_pending` with statement triggers and the deferred release trigger for atomic queue limits under concurrent claims. Version 10 installs `<table>_admit` for pending tasks. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
+| Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, the `<table>_receipts` table for `enqueueOnce()` receipts, and `<table>_pending` with statement triggers and the deferred release trigger for atomic queue limits under concurrent claims. Version 10 installs `<table>_admit` for pending tasks and three indexes for `list()`. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
 | Dead letter | New PostgreSQL store in this release series. | First store operation or `ready()`. | Await `store.ready()`. |
 | Alarms | New PostgreSQL store in this release series. | Starts at construction. | Await `store.ready()` before scheduling. |
 | Erasure jobs | Stores durable erasure intents and progress. | First store operation or `ready()`. | Await `store.ready()`. |
@@ -331,8 +331,12 @@ adds `vacant_until` and partial index `idx_<table>_vacant_expiry` for expiring
 vacant topic generations; version 5 adds `caller_floor` and `<table>_next_seq`
 for caller-numbered topics.
 
-Tasks version 3 creates the partial pending-task creation-time index concurrently.
-Version 10 installs `<table>_admit`, which runs with the rights of its caller.
+Tasks version 4 replaces the version 3 pending index with `idx_<table>_pending_scope`
+for dispatch. Version 6 adds `idx_<table>_pending_age` for the oldest pending task.
+Version 10 builds `idx_<table>_list_recent`, `idx_<table>_list_named` and
+`idx_<table>_list_failed` concurrently for [task listings](extensions/tasks.md#live-observation)
+and runs `ANALYZE` on the table, because the name index is on a hash without statistics.
+It also installs `<table>_admit`, which runs with the rights of its caller.
 `enqueue()` and `enqueueOnce()` call it once to take the producer locks, check
 the limits and insert, so no producer holds the table lock while it waits for its
 client. If the server or role defaults to another isolation level than READ

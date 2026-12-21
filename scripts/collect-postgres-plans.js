@@ -48,8 +48,14 @@ async function seed(client, rows, checkTime) {
 	// far below its deadline when the host is busy.
 	for (let first = 1; first <= rows; first += 16_384) {
 		checkTime();
-		await client.query(`INSERT INTO plan_tasks(svti_tasks_id,name,input,status,fence,fence_expires_at,updated_at)
-			SELECT md5('task-'||i)::uuid,CASE WHEN i%20=0 THEN 'cold' ELSE 'hot' END,jsonb_build_object('value',i),CASE (i/20)%4 WHEN 0 THEN 'running' WHEN 1 THEN 'pending' WHEN 2 THEN 'committed' ELSE 'failed' END,md5('fence-'||i)::uuid,now()-interval '1 minute',now()-interval '1 hour' FROM generate_series($1::int,$2::int) i`, [first, Math.min(first + 16_383, rows)]);
+		await client.query(`INSERT INTO plan_tasks(svti_tasks_id,name,input,status,fence,fence_expires_at,created_at,updated_at)
+			SELECT md5('task-'||i)::uuid,
+				CASE WHEN i <= $3::int/20 THEN 'old' WHEN i <= $3::int/20+3 THEN 'rare' ELSE 'hot' END,
+				jsonb_build_object('value',i),
+				CASE WHEN i <= $3::int/40 THEN 'running' WHEN i <= $3::int/40+$3::int/5000 THEN 'failed'
+					WHEN (i/20)%4=1 THEN 'pending' ELSE 'committed' END,
+				md5('fence-'||i)::uuid,now()-interval '1 minute',now()-interval '1 hour'-interval '1 second'*($3::int-i),now()-interval '1 hour'
+			FROM generate_series($1::int,$2::int) i`, [first, Math.min(first + 16_383, rows), rows]);
 	}
 	await client.query(`INSERT INTO plan_idempotency(svti_idempotency_key,status,result,expires_at)
 		SELECT 'key-'||i,'committed',jsonb_build_object('value',i),now()+interval '1 second'*CASE WHEN i%5=0 THEN -3600 ELSE 3600 END FROM generate_series(1,$1::int) i`, [rows]);
@@ -172,11 +178,18 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 		tasks.register('hot', async () => ({ ok: true }));
 		await capture('tasks.run', () => tasks.run('hot', { input: { value: 1 } }));
 		await capture('tasks.enqueue', () => tasks.enqueue('hot', { input: { value: 1 } }));
-		await capture('tasks.list', () => tasks.list({ name: 'cold', limit: 25 }));
+		await capture('tasks.list', () => tasks.list());
+		await capture('tasks.list.hot', () => tasks.list({ name: 'hot' }));
+		await capture('tasks.list.old', () => tasks.list({ name: 'old' }));
+		await capture('tasks.list.rare', () => tasks.list({ name: 'rare' }));
+		await capture('tasks.list.failed', () => tasks.list({ status: 'failed' }));
+		await capture('tasks.list.running', () => tasks.list({ status: 'running' }));
+		await capture('tasks.list.pending', () => tasks.list({ status: 'pending' }));
+		await capture('tasks.pendingStats', () => tasks.pendingStats());
 		await capture('tasks.counts', () => tasks.counts());
 		const sql = createTaskSql({ client: observed, table: 'plan_tasks', fenceTtl: 30, rowTtl: 60, autoMigrate: false });
 		const pending = await capture('tasks.claim', () => sql.claimPending(25, ['hot']));
-		await capture('tasks.reclaim', () => sql.reclaimStuck(25, ['hot']));
+		await capture('tasks.reclaim', () => sql.reclaimStuck(25, ['old']));
 		if (pending.length)
 			await capture('tasks.heartbeat', () => sql.heartbeatFence(pending[0].id, pending[0].fence, 1000));
 		if (pending.length) {
