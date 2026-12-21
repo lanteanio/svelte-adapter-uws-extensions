@@ -307,6 +307,9 @@ export function createShardedBus(client, options = {}) {
 	let reopenTimer = null;
 	let reopenRetryMs = 0;
 	let reopenAttempt = null;
+	// Repairs in a row that lost their connection. After the second one the
+	// ready event no longer skips the backoff.
+	let repairCuts = 0;
 	// A subscriber connection ended since the last restore that completed.
 	let subscriberEndReported = false;
 	/** @type {number | null} */
@@ -1789,7 +1792,8 @@ export function createShardedBus(client, options = {}) {
 			standaloneReady = true;
 			// A second cut can leave nothing for the guard to restore.
 			if (restoringStandalone?.size === 0) restored();
-			if (missingStandalone.size) scheduleReopen(true);
+			if (!repairCuts) reopenRetryMs = 0;
+			if (missingStandalone.size) scheduleReopen(repairCuts < 2);
 			if (subscribedChannels.size > 0 || reopenAttempt) return;
 			if (subscriberEndReported) restoredStandalone(false);
 			else reportSubscriberRecovered(false);
@@ -1889,10 +1893,12 @@ export function createShardedBus(client, options = {}) {
 				return;
 			}
 			if (typeof sub.status === 'string' && sub.status !== 'ready') {
+				repairCuts++;
 				release();
 				scheduleReopen();
 				return;
 			}
+			repairCuts = 0;
 			const failed = refused.find(entry => missingStandalone.get(entry.channel) === channels.get(entry.channel));
 			if (accepted) {
 				mResubscribes?.inc(accepted);
@@ -2055,6 +2061,7 @@ export function createShardedBus(client, options = {}) {
 		}
 		if (reopenTimer !== null) { clearTimer(reopenTimer); reopenTimer = null; }
 		reopenRetryMs = 0;
+		repairCuts = 0;
 		subscriberEndReported = false;
 		topologyRefresh = null;
 		reconciling = false;

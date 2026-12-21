@@ -135,6 +135,63 @@ describe.skipIf(!shardedPubsub)('sharded follows during an outage', () => {
 		}
 	});
 
+	it.skipIf(cluster)('backs off when each subscribe for a new room loses the connection', async () => {
+		const admin = createBackendClient();
+		const prefix = randomUUID() + ':';
+		const { proxy, client } = await isolate(admin.redis, prefix);
+		const bus = createShardedBus(client, { channelPrefix: prefix });
+		try {
+			await bus.activate(mockPlatform());
+			proxy.disconnectOn('ssubscribe');
+			await bus.follow('room');
+			await wait(2500);
+			expect(proxy.lost).toBeGreaterThan(1);
+			expect(proxy.lost).toBeLessThan(8);
+			proxy.disconnectOn(null);
+			await until(async () => expect(await admin.redis.pubsub('SHARDNUMSUB', prefix + 'room')).toEqual([prefix + 'room', 1]));
+		} finally {
+			proxy.disconnectOn(null);
+			await bus.deactivate();
+			await client.quit();
+			await proxy.down();
+			await admin.quit();
+		}
+	});
+
+	it.skipIf(cluster)('retries a refused room soon after a long outage', async () => {
+		const admin = createBackendClient();
+		const username = 'retry-' + randomUUID();
+		const password = randomUUID();
+		const prefix = username + ':';
+		const proxy = await outageProxy(admin.redis.options, proxyPort);
+		const grant = pattern => admin.redis.acl('SETUSER', username, 'on', '>' + password, '+@all', '~*',
+			'resetchannels', '&' + prefix + pattern);
+		let bus, client;
+		try {
+			await grant('*');
+			client = createRedisClient({ url: 'redis://127.0.0.1:' + proxy.port, autoShutdown: false, options: { username, password } });
+			bus = createShardedBus(client, { channelPrefix: prefix });
+			await bus.activate(mockPlatform());
+			await bus.follow('held');
+			proxy.cut();
+			await bus.follow('room');
+			await grant('held');
+			// Long enough for the retry delay to reach four seconds.
+			await wait(3500);
+			proxy.restore();
+			await until(async () => expect((await admin.redis.acl('LOG')).flat()).toContain(username));
+			await grant('*');
+			await until(async () => expect(await admin.redis.pubsub('SHARDNUMSUB', prefix + 'room')).toEqual([prefix + 'room', 1]), 3000);
+		} finally {
+			proxy.restore();
+			await bus?.deactivate();
+			await client?.quit();
+			await proxy.down();
+			await admin.redis.acl('DELUSER', username);
+			await admin.quit();
+		}
+	});
+
 	it('rejects confirmed ACL refusals without retaining single or bulk follows', async () => {
 		const admin = createBackendClient();
 		await admin.redis.ping();

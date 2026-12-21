@@ -120,6 +120,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE](#extensions-err-postgres-background-queue-sample) | `postgres.background.queue.sample.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.background-queue event=postgres.background.queue.sample.failed severity=warn] PostgreSQL background queue sampling failed.` |
 | [EXTENSIONS-ERR-REDIS-CLIENT](#extensions-err-redis-client) | `redis.client.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.client.failed severity=error] The Redis client created by createRedisClient reported an error.` |
 | [EXTENSIONS-ERR-REDIS-RESUBSCRIBE](#extensions-err-redis-resubscribe) | `redis.subscriber.resubscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.resubscribe.failed severity=error] Redis refused a subscription restored after a reconnect.` |
+| [EXTENSIONS-ERR-REDIS-SUBSCRIBER-INTERRUPTED](#extensions-err-redis-subscriber-interrupted) | `redis.subscriber.interrupted` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.interrupted severity=error] A Redis subscriber disconnected before it could restore its channels.` |
 | [EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT](#extensions-err-redis-subscriber-silent) | `redis.subscriber.silent` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.silent severity=error] A Redis subscriber connection stopped answering and was closed.` |
 | [EXTENSIONS-ERR-REDIS-SUBSCRIBER-UNREACHABLE](#extensions-err-redis-subscriber-unreachable) | `redis.subscriber.unreachable` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.unreachable severity=error] No node of the Redis Cluster accepted a subscriber connection.` |
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER](#extensions-err-pubsub-subscriber) | `redis.pubsub.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.failed severity=error] The pub/sub bus subscriber connection reported an error.` |
@@ -1331,6 +1332,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** Refused channels are retried with a backoff from 1 to 30 seconds while the connection stays up, and again after every reconnect or move to a new cluster node connection, until Redis accepts them or the module releases them. Channels Redis accepts are restored at once.
 - **Next action:** Grant the Redis user the channels this package subscribes to, or restore the server configuration that changed; the next retry restores the subscription.
 - **Runtime help:** `docs/errors.md#extensions-err-redis-resubscribe`
+- **Runtime sources:** [src/shared/redis-subscriber.js](../src/shared/redis-subscriber.js)
+
+<a id="extensions-err-redis-subscriber-interrupted"></a>
+## `EXTENSIONS-ERR-REDIS-SUBSCRIBER-INTERRUPTED`
+
+- **Code/event:** `redis.subscriber.interrupted`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.interrupted severity=error] A Redis subscriber disconnected before it could restore its channels.`
+- **Cause:** A standalone subscriber reconnected and lost the connection again before Redis acknowledged all its subscriptions.
+- **Consequence:** This instance can miss messages until its subscriptions return. The owner attribute names the module. Each subscriber reports the interruption once per outage.
+- **Automatic recovery:** The minimum reconnect delay doubles from 100 ms to 2 seconds until the channels are restored or released. The configured retryStrategy can wait longer or stop.
+- **Next action:** Check the Redis server and any proxy between it and this instance for connections closed after login.
+- **Runtime help:** `docs/errors.md#extensions-err-redis-subscriber-interrupted`
 - **Runtime sources:** [src/shared/redis-subscriber.js](../src/shared/redis-subscriber.js)
 
 <a id="extensions-err-redis-subscriber-silent"></a>

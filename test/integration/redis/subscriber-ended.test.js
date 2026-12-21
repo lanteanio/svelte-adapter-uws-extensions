@@ -1,18 +1,21 @@
 /**
- * Integration tests for bus subscriber connections that end for good, against
+ * Integration tests for bus subscriber connections that drop or end, against
  * a real Redis server and, with INTEGRATION_BACKEND=cluster, a real Redis
  * Cluster.
  *
- * On a standalone server the client's retryStrategy gives up at once, so
+ * For the terminal cases the client's retryStrategy gives up at once, so
  * CLIENT KILL ends the subscriber the way an exhausted strategy does after an
  * outage: ioredis emits 'end' and never reconnects it. A Redis Cluster's
  * per-master connections of the sharded bus never reconnect at all, so
  * CLIENT KILL ends one of them for good with the default options. Each test
- * pins that the end is reported and that delivery from another instance
+ * pins that the outage is reported and that delivery from another instance
  * resumes on a fresh connection.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
+import { outageProxy } from '../helpers/outage-proxy.js';
+import { openSubscriber } from '../../../src/shared/redis-subscriber.js';
+import { createRedisClient } from '../../../src/redis/index.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -89,6 +92,96 @@ describe('bus subscribers that end for good (integration)', () => {
 
 	afterAll(async () => {
 		await admin.quit();
+	});
+
+	it('backs off when a proxy disconnects a standalone subscriber on every restore', async () => {
+		const server = servers()[0];
+		const name = uniqueName('restore');
+		const channel = 'inttest-restore:' + name;
+		const password = uniqueName('password');
+		await server.acl('SETUSER', name, 'on', '>' + password, '+@all', '&' + channel);
+		cleanups.push(() => server.acl('DELUSER', name));
+		const proxy = await outageProxy(server.options);
+		cleanups.push(() => proxy.down());
+		const client = createRedisClient({
+			url: 'redis://' + proxy.host + ':' + proxy.port, autoShutdown: false,
+			options: { connectionName: name, username: name, password }
+		});
+		cleanups.push(() => client.quit());
+		const delays = [];
+		const duplicate = client.duplicate.bind(client);
+		client.duplicate = options => {
+			const sub = duplicate(options);
+			sub.on('reconnecting', delay => delays.push(delay));
+			return sub;
+		};
+		const platform = mockPlatform();
+		const bus = createPubSubBus(client, { channel });
+		cleanups.push(() => bus.deactivate());
+		await bus.activate(platform);
+		const first = client.redis.options.retryStrategy(1);
+		proxy.disconnectOn(channel);
+		expect(await killSubscribers(name)).toBe(1);
+		await wait(6000);
+		expect(proxy.lost).toBeGreaterThanOrEqual(3);
+		expect(proxy.lost).toBeLessThan(10);
+		expect(delays[0]).toBe(first);
+		expect(delays.slice(1, 4)).toEqual([100, 200, 400]);
+		expect(sink.records.map(r => r.event)).toEqual(['redis.subscriber.interrupted']);
+		expect(sink.records[0].attributes).toMatchObject({ owner: 'pubsub' });
+		expect(JSON.stringify(sink.records)).not.toContain(channel);
+
+		proxy.disconnectOn(null);
+		const delivered = async data => {
+			const envelope = JSON.stringify({ instanceId: 'remote', topic: 'chat', event: 'back', data });
+			await waitFor(async () => {
+				await server.publish(channel, envelope);
+				return platform.published.some(p => p.data === data);
+			});
+		};
+		await delivered(1);
+		expect(sink.records.map(r => r.event)).toEqual(['redis.subscriber.interrupted', 'redis.pubsub.subscriber.recovered']);
+
+		// An ordinary drop after a complete restore takes the original delay again.
+		const before = delays.length;
+		expect(await killSubscribers(name)).toBe(1);
+		await delivered(2);
+		expect(delays.slice(before)).toEqual([first]);
+		expect(sink.records).toHaveLength(2);
+	});
+
+	it('forgets a partial restore when the owner releases the channels before retry', async () => {
+		const server = servers()[0];
+		const name = uniqueName('release');
+		const password = uniqueName('password');
+		const kept = name + ':kept', denied = name + ':denied', next = name + ':next';
+		await server.acl('SETUSER', name, 'on', '>' + password, '+@all', '&' + name + ':*');
+		cleanups.push(() => server.acl('DELUSER', name));
+		const sub = openSubscriber({
+			duplicate: options => server.duplicate({
+				...options, connectionName: name, username: name, password, retryStrategy: () => 25, enableOfflineQueue: true
+			})
+		}, 'test');
+		cleanups.push(async () => sub.disconnect());
+		const delays = [];
+		sub.on('reconnecting', delay => delays.push(delay));
+		await sub.subscribe(kept, denied);
+		// Revoking access disconnects the subscriber, then only one channel
+		// can be restored. Drop both before the first refusal retry.
+		await server.acl('SETUSER', name, 'resetchannels', '&' + kept, '&' + next);
+		await waitFor(() => sink.records.some(r => r.event === 'redis.subscriber.resubscribe.failed'));
+		expect(await server.publish(kept, 'ok')).toBe(1);
+		await sub.unsubscribe(kept, denied);
+		await sub.subscribe(next);
+		expect(await killSubscribers(name)).toBe(1);
+		await waitFor(() => delays.length === 2);
+		expect(delays).toEqual([25, 25]);
+		expect(sink.records.some(r => r.event === 'redis.subscriber.interrupted')).toBe(false);
+		const received = [];
+		sub.on('message', (channel, value) => received.push([channel, value]));
+		await waitFor(async () => await server.publish(next, 'ok') === 1);
+		await waitFor(() => received.length > 0);
+		expect(received).toEqual([[next, 'ok']]);
 	});
 
 	it('pub/sub bus: a subscriber killed for good is reported and replaced, and delivery resumes', async () => {

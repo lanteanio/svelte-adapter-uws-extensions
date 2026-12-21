@@ -15,6 +15,7 @@ export async function outageProxy(target, listenPort = 0) {
 	let cut = false;
 	const sockets = new Set();
 	let marker = null;
+	let disconnect = null;
 	let seen = 0;
 	const server = createServer(inbound => {
 		if (cut) return inbound.destroy();
@@ -27,6 +28,12 @@ export async function outageProxy(target, listenPort = 0) {
 			socket.on('close', () => { sockets.delete(socket); inbound.destroy(); outbound.destroy(); });
 		}
 		inbound.on('data', chunk => {
+			if (disconnect !== null && chunk.includes(disconnect)) {
+				seen++;
+				silent = true;
+				inbound.end();
+				return;
+			}
 			if (!silent && marker !== null && chunk.includes(marker)) {
 				seen++;
 				silent = true;
@@ -48,7 +55,9 @@ export async function outageProxy(target, listenPort = 0) {
 	return {
 		host: '127.0.0.1',
 		port,
-		/** Requests forwarded without passing the answer back. */
+		/** Drop the connection on a matching request, or stop dropping on null. */
+		disconnectOn(text) { disconnect = text; },
+		/** Requests dropped or forwarded without passing the answer back. */
 		get lost() { return seen; },
 		/** Forward a request containing `text`, then drop its connection instead of answering. */
 		loseRepliesTo(text) { marker = text; },

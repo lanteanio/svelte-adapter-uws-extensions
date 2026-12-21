@@ -68,6 +68,17 @@ subscriber owner restores membership after reconnect. Raw `client.redis.duplicat
 inherits the underlying connection's current options; use the wrapper's duplicate
 method for this subscriber policy.
 
+On standalone Redis, the first reconnect of a package subscriber uses the
+client's normal `retryStrategy`. If the connection drops again during
+`SUBSCRIBE`, `PSUBSCRIBE` or `SSUBSCRIBE` restoration, the subscriber reports
+[`redis.subscriber.interrupted`](errors.md#extensions-err-redis-subscriber-interrupted)
+once per outage. The minimum delay starts at 100 ms and doubles up to 2 s.
+The strategy can still wait longer or stop. A successful login alone does
+not reset the delay. Once Redis acknowledges all held channels or the owner
+releases them, the next disconnect uses the normal timing again. This
+also applies when the owner releases the channels after a partial refusal
+and subscribes to a different channel before the refusal retry.
+
 Existing `options` and duplicate overrides select a workload-specific policy:
 
 ```js

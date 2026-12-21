@@ -126,6 +126,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	POSTGRES_BACKGROUND_QUEUE_SAMPLE: 'EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE',
 	REDIS_CLIENT: 'EXTENSIONS-ERR-REDIS-CLIENT',
 	REDIS_RESUBSCRIBE: 'EXTENSIONS-ERR-REDIS-RESUBSCRIBE',
+	REDIS_SUBSCRIBER_INTERRUPTED: 'EXTENSIONS-ERR-REDIS-SUBSCRIBER-INTERRUPTED',
 	REDIS_SUBSCRIBER_SILENT: 'EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT',
 	REDIS_SUBSCRIBER_UNREACHABLE: 'EXTENSIONS-ERR-REDIS-SUBSCRIBER-UNREACHABLE',
 	PUBSUB_SUBSCRIBER: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBER',
@@ -1157,6 +1158,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'Refused channels are retried with a backoff from 1 to 30 seconds while the connection stays up, and again after every reconnect or move to a new cluster node connection, until Redis accepts them or the module releases them. Channels Redis accepts are restored at once.',
 		nextAction: 'Grant the Redis user the channels this package subscribes to, or restore the server configuration that changed; the next retry restores the subscription.',
 		sources: ['src/shared/redis-subscriber.js'], anchor: 'extensions-err-redis-resubscribe'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_INTERRUPTED,
+		event: 'redis.subscriber.interrupted', component: 'runtime.redis.subscriber', severity: 'error',
+		problemPrefix: 'A Redis subscriber disconnected before it could restore its channels.',
+		cause: 'A standalone subscriber reconnected and lost the connection again before Redis acknowledged all its subscriptions.',
+		consequence: 'This instance can miss messages until its subscriptions return. The owner attribute names the module. Each subscriber reports the interruption once per outage.',
+		automaticRecovery: 'The minimum reconnect delay doubles from 100 ms to 2 seconds until the channels are restored or released. The configured retryStrategy can wait longer or stop.',
+		nextAction: 'Check the Redis server and any proxy between it and this instance for connections closed after login.',
+		sources: ['src/shared/redis-subscriber.js'], anchor: 'extensions-err-redis-subscriber-interrupted'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT,

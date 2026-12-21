@@ -152,6 +152,70 @@ describe('guarded subscriber connections', () => {
 		]);
 	});
 
+	it('keeps the reconnect backoff through partial restores and rearms it after the last reply', async () => {
+		const conn = fakeConn();
+		conn.options.retryStrategy = () => 25;
+		const subscribe = conn.ssubscribe;
+		let hold = true;
+		conn.ssubscribe = (...channels) => hold && channels.length === 1
+			? new Promise(() => {}) : subscribe(...channels);
+		guardSubscriber(conn, 'test');
+		sink = captureRegistered();
+		const drop = () => {
+			conn.status = 'close';
+			const delay = conn.options.retryStrategy(1);
+			conn.emit('reconnecting', delay);
+			return delay;
+		};
+		conn.emit('ready');
+		await conn.ssubscribe(...Array.from({ length: 513 }, (_, i) => 's:' + i));
+		expect(drop()).toBe(25);
+		for (const expected of [100, 200, 400, 800, 1600, 2000, 2000]) {
+			conn.reconnect();
+			await flush();
+			expect(conn.server.ssubscribe.size).toBe(512);
+			await conn.subscribe('other');
+			expect(drop()).toBe(expected);
+		}
+		expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_INTERRUPTED]);
+		hold = false;
+		conn.reconnect();
+		await flush();
+		expect(conn.server.ssubscribe.size).toBe(513);
+		expect(drop()).toBe(25);
+		hold = true;
+		conn.reconnect();
+		await flush();
+		expect(drop()).toBe(100);
+		expect(sink.ids()).toEqual([
+			EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_INTERRUPTED,
+			'redis.subscriber.recovered',
+			EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_INTERRUPTED
+		]);
+		conn.emit('end');
+	});
+
+	it('respects a slower or terminal retry strategy and leaves initial connections alone', async () => {
+		const conn = fakeConn();
+		const strategy = vi.fn(times => times === 1 ? 10 : times === 2 ? 3000 : null);
+		conn.options.retryStrategy = strategy;
+		guardSubscriber(conn, 'test');
+		sink = captureRegistered();
+		const retry = times => conn.options.retryStrategy(times);
+		expect(retry(1)).toBe(10);
+		conn.emit('ready');
+		conn.reconnect();
+		expect(retry(1)).toBe(10);
+		await conn.psubscribe('pattern:*');
+		conn.gate = new Promise(() => {});
+		conn.reconnect();
+		expect(retry(2)).toBe(3000);
+		expect(retry(3)).toBeNull();
+		expect(strategy.mock.calls).toEqual([[1], [1], [2], [3]]);
+		expect(strategy.mock.contexts.every(receiver => receiver === conn.options)).toBe(true);
+		conn.emit('end');
+	});
+
 	it('send nothing on the first ready, which flushes what was queued while connecting', async () => {
 		const conn = guardSubscriber(fakeConn(), 'pubsub');
 		await conn.subscribe('a');

@@ -66,10 +66,8 @@ const UNDO_NAMES = new Set(CLUSTER_KINDS.map((kind) => kind.undo));
 const RETRY_FIRST_MS = 1000;
 const RETRY_MAX_MS = 30000;
 
-// A cluster node connection that ends before any command on it succeeded is
-// replaced after a delay growing by this step up to the cap, so a node that
-// cannot be reached or refuses the login is not dialled in a tight loop; one
-// that answered is replaced at once.
+// Cluster node replacements grow by this step. Interrupted standalone
+// restores double the delay from the same starting point up to the cap.
 const REOPEN_STEP_MS = 100;
 const REOPEN_MAX_MS = 2000;
 
@@ -476,6 +474,7 @@ function channelArgs(args) {
  *
  * @param {any} conn
  * @param {string} owner
+ * @param {{ failedAt: number | null, shared: boolean }} [recovery]
  * @returns {any}
  */
 export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared: false }) {
@@ -486,6 +485,12 @@ export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared
 	conn.on('close', () => clearSocketTimeout(conn));
 
 	let closed = false;
+	let restoring = false;
+	let restoreDelay = 0;
+	function resetBackoff() {
+		restoring = false;
+		restoreDelay = 0;
+	}
 	const noteFailure = () => {
 		if (closed) return;
 		if (recovery.failedAt === null) recovery.failedAt = monotonicNow();
@@ -518,16 +523,47 @@ export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared
 		isUp: () => conn.status === 'ready',
 		// Hold handshake calls behind ioredis's older offline/unanswered queues.
 		handshakeSocket: () => (conn.status === 'connect' && conn.stream ? conn.stream : null),
+		onReleased: () => {
+			// A new subscription can arrive before the refusal retry. It
+			// belongs to this socket, not to the interrupted restore.
+			if (restoring && !subs.holdsAny()) resetBackoff();
+		},
 		onSubscribed: () => {
-			if (!subs.hasRefused() && !subs.hasPending()) reportRecovered();
+			if (!restoring && !subs.hasRefused() && !subs.hasPending()) reportRecovered();
 		}
 	});
+
+	// ioredis resets its retry counter at ready, before any subscription
+	// reply. Leave the first reconnect to the client's strategy. If another
+	// socket closes during restoration, keep a floor across handshakes until
+	// all the held channels are back. A strategy may still stop or wait longer.
+	const retryStrategy = conn.options.retryStrategy;
+	if (typeof retryStrategy === 'function') {
+		conn.options.retryStrategy = function (...args) {
+			const delay = retryStrategy.apply(this, args);
+			if (closed || !restoring || !subs.holdsAny() || typeof delay !== 'number') return delay;
+			// Report after ioredis has scheduled the retry. A diagnostic listener
+			// can close the subscriber synchronously.
+			if (restoreDelay === 0) conn.once('reconnecting', reportInterrupted);
+			restoreDelay = restoreDelay === 0 ? REOPEN_STEP_MS : Math.min(restoreDelay * 2, REOPEN_MAX_MS);
+			return Math.max(delay, restoreDelay);
+		};
+	}
+	function reportInterrupted() {
+		if (closed) return;
+		noteFailure();
+		conn.emit(SUBSCRIBER_FAILED);
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_INTERRUPTED, { attributes: { owner } });
+	}
 
 	// The first ready sends what the owner queued while connecting; every later
 	// one follows a reconnect that dropped the subscriptions. Either may follow
 	// a socket that closed in its handshake.
 	let readyBefore = false;
-	conn.on(SUBSCRIBER_RESTORED, reportRecovered);
+	conn.on(SUBSCRIBER_RESTORED, () => {
+		resetBackoff();
+		reportRecovered();
+	});
 	conn.on('ready', () => {
 		subs.flushHeld();
 		if (!readyBefore) {
@@ -535,7 +571,11 @@ export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared
 			if (!subs.holdsAny() && !subs.hasPending() && !recovery.shared) reportRecovered();
 			return;
 		}
-		if (!subs.holdsAny() && !subs.hasPending()) reportRecovered();
+		restoring = subs.holdsAny();
+		if (!restoring) {
+			restoreDelay = 0;
+			if (!subs.hasPending()) reportRecovered();
+		}
 		subs.restoreAll();
 	});
 	// A failed socket can leave older commands queued for the next attempt.
@@ -642,11 +682,13 @@ export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared
  *   send: (name: string, args: unknown[]) => Promise<unknown>,
  *   restore: (name: string, args: unknown[]) => Promise<unknown>,
  *   isUp: () => boolean,
- *   handshakeSocket?: () => unknown
+ *   handshakeSocket?: () => unknown,
+ *   onSubscribed?: () => void,
+ *   onReleased?: () => void
  * }} io - `isUp` says whether that connection is ready; `handshakeSocket`
  *   names the socket whose handshake holds owner calls, null otherwise
  */
-function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handshakeSocket, onSubscribed }) {
+function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handshakeSocket, onSubscribed, onReleased }) {
 	/** @type {Map<string, Set<string>>} kind -> channels the owner holds */
 	const held = new Map();
 	for (const kind of kinds) held.set(kind.name, new Set());
@@ -723,6 +765,7 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 				}
 			}
 			for (const key of keys) inFlight.set(key, id);
+			onReleased?.();
 			const reply = dispatch(kind.undo, args, prefix, keys, id);
 			const settle = () => {
 				for (const key of keys) {
