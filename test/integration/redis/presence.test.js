@@ -5,8 +5,8 @@ import { hashFieldTtl } from '../helpers/capabilities.js';
  *
  * Exercises the JOIN_SCRIPT / LEAVE_SCRIPT Lua bodies plus the per-field
  * HPEXPIRE TTL primitive that the in-memory mock can only approximate.
- * Covers the new Design G storage layout (per-user hash + per-topic hash
- * keyed by userKey, no compound fields), real server-side field expiry
+ * Covers the storage layout (per-user hash + per-topic hash keyed by
+ * userKey, no compound fields), real server-side field expiry
  * timing, multi-tab dedup, cross-instance broadcast semantics, and the
  * activation gate that rejects servers without per-field hash TTL.
  *

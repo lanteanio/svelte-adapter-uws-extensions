@@ -8,7 +8,7 @@
  * @module svelte-adapter-uws-extensions/redis/presence/lua
  */
 
-import { JSON_PARTS } from '../../shared/json-parts.js';
+import { JSON_PARTS, JSON_STRICT, JSON_VALIDATION } from '../../shared/json-parts.js';
 import { DEPARTURE_HELPER, LEASE_HELPERS } from './lease.js';
 
 const DECODE_HELPER = `
@@ -83,6 +83,7 @@ end
 // deeply nested input cannot monopolize Redis's command thread.
 const IDENTITY_HELPERS = `
 ${ROW_HELPERS}
+${JSON_STRICT}
 local function sameIdentity(a, b)
   if a == b then return true end
   if not a or not b then return false end
@@ -171,7 +172,7 @@ if not token then
 end
 local stored = ARGV[8] and redis.call('HMGET', pendingKey, user, '__conn:left', ARGV[8])
   or redis.call('HMGET', pendingKey, user, '__conn:left')
-local metadata = decode(stored[1])
+local metadata = privateRow(stored[1])
 local left = stored[2]
 local erased = ARGV[8] and stored[3] or nil
 local after = (erased and erased ~= '') and erased or (not first and metadata and metadata.after) or nil
@@ -403,6 +404,7 @@ return 0
  */
 export const UPDATE_SCRIPT = String.raw`
 ${ROW_HELPERS}
+${JSON_VALIDATION}
 -- Replace a single simple name in place. Only called after patch has already
 -- been validated as a single-key JSON object with no outer whitespace.
 -- Bails out to jsonParts if fields contains duplicate keys or Unicode escapes.

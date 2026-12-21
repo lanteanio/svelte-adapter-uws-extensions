@@ -72,8 +72,9 @@ export interface RedisPresenceOptions {
 	 * `select: (ud) => ({ id: ud.id, name: ud.name })`. Only top-level
 	 * `__`-prefixed, `constructor` and `prototype` names are dropped from it,
 	 * as the cross-instance relay and the read-back from Redis drop them. It
-	 * must return a JSON-serializable object. `join()` throws a `TypeError`
-	 * for a non-object result or a projection serialized as a scalar.
+	 * must return a JSON-serializable plain object. `join()` throws a
+	 * `TypeError` for an array or other non-object result, or a projection
+	 * serialized as a scalar or array.
 	 * @default the `key` field only
 	 */
 	select?: (userData: any) => Record<string, any>;

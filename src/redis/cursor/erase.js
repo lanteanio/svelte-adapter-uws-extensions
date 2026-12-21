@@ -120,7 +120,6 @@ end
 // write but before Redis executes it or before the relay reaches this worker.
 export const SNAPSHOT_SCRIPT = `
 -- CURSOR_SNAPSHOT_V1
-${SNAPSHOT_FIELDS}
 pcall(redis.replicate_commands)
 ${REDIS_NOW}
 local issued = string.match(ARGV[1], '(%d+)$')
@@ -178,6 +177,7 @@ for first = 3, #ARGV, 256 do
     redis.call('HSET', KEYS[1], unpack(ARGV, first, last))
     stored = stored + #markers
   else
+    ${SNAPSHOT_FIELDS}
     local fields = {}
     for j, marker in ipairs(receipts) do
       local i = first + (j - 1) * 2
