@@ -224,7 +224,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	 * the first value could pass the cap and the second could fail inside the
 	 * storage breaker, misclassifying caller input as a transient DB failure.
 	 */
-	async function insertAttempt(taskId, name, encodedInput, idempotencyKey, fence, requestId, stamp, traceContext, receipt) {
+	async function insertAttempt(taskId, name, encodedInput, idempotencyKey, fence, requestId, stamp, traceContext, receipt, transactionScope) {
 		const columns = ['svti_tasks_id', 'name', 'input', 'svti_idempotency_key', 'request_id', 'status', 'fence', 'fence_expires_at', 'fence_seq', 'user_id'];
 		const expressions = ['$1', '$2', '$3::jsonb', '$4', '$5', "'running'", '$6', "now() + ($7 || ' seconds')::interval", '1', '$8'];
 		const values = [taskId, name, encodeJsonb(encodedInput), idempotencyKey ?? null, requestId ?? null, fence, fenceTtl, stamp.userId];
@@ -295,7 +295,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			       SELECT id, status, result FROM prior_run WHERE status IS NOT NULL AND (SELECT ok FROM owner)
 			       UNION ALL SELECT (SELECT svti_tasks_id FROM started), 'started', NULL FROM reserved`,
 			values
-		}, lease);
+		}, lease, transactionScope);
 		const row = res.rows[0];
 		if (row?.status !== 'started') return row ?? { status: 'running' };
 		// A trigger can suppress the task insert even when the receipt was reserved.
@@ -375,7 +375,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// until the cache confirms ownership. On takeover even a recovery sweep
 	// must never see a runnable row for the stale owner.
 	const superseded = new Error('Task slot superseded');
-	async function reserveRun(statement, lease) {
+	async function reserveRun(statement, lease, transactionScope) {
 		if (!lease?.current) return client.query(statement);
 		let failure;
 		try {
@@ -393,7 +393,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 				}
 				if (!owned) throw superseded;
 				return result;
-			});
+			}, undefined, transactionScope);
 		} catch (error) {
 			if (error === superseded) return { rows: failure ? [failure] : [] };
 			throw error;
@@ -657,7 +657,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// Acquire the producer lock in its own READ COMMITTED statement. The
 	// admission/insert statement then sees the preceding producer's committed
 	// counters even when this connection waited for that producer.
-	function admittedQuery(statement, stamp) {
+	function admittedQuery(statement, stamp, transactionScope) {
 		return withTransaction(client, async tx => {
 			// An erasure waiting on one principal must leave other producers free.
 			if (stamp.version === 1 && stamp.userId !== null) {
@@ -665,7 +665,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			}
 			await tx.query("SELECT pg_advisory_xact_lock(hashtextextended('svti:tasks:pending:' || $1::regclass::oid::text,0))", [table]);
 			return tx.query(statement);
-		}, { isolation: 'read committed' });
+		}, { isolation: 'read committed' }, transactionScope);
 	}
 
 	function capacityGate(values, stamp, encodedInput) {
@@ -694,7 +694,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		return row?.refused ?? null;
 	}
 
-	async function insertPending(taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext) {
+	async function insertPending(taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, transactionScope) {
 		const columns = ['svti_tasks_id', 'name', 'input', 'svti_idempotency_key', 'request_id', 'user_id'];
 		const expressions = ['$1', '$2', '$3::jsonb', '$4', '$5', '$6'];
 		const values = [taskId, name, encodeJsonb(encodedInput), idempotencyKey ?? null, requestId ?? null, stamp.userId];
@@ -711,7 +711,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		const stmt = insertStatement(traceContext != null ? 'tasks_enqueue_trace_' : 'tasks_enqueue_', columns, expressions, values, stamp, 'WHERE (SELECT refused IS NULL FROM gate)');
 		const gate = capacityGate(stmt.values, stamp, encodedInput);
 		stmt.text = `WITH ${gate}, inserted AS (${stmt.text} RETURNING 1) SELECT refused FROM gate`;
-		return refusal((await admittedQuery(stmt, stamp)).rows[0]);
+		return refusal((await admittedQuery(stmt, stamp, transactionScope)).rows[0]);
 	}
 
 	/*
@@ -734,7 +734,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		AND greatest(r.created_at, floor(extract(epoch FROM t.updated_at) * 1000)::bigint)
 		    + (r.dedup_expires_at - r.created_at) > ${NOW_MS}))`;
 
-	async function insertReceiptTask(scope, taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, ttlMs) {
+	async function insertReceiptTask(scope, taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, ttlMs, transactionScope) {
 		const fenced = stamp.version === 1 && stamp.userId !== null;
 		// Keep $3 for exact receipt comparisons. Only send the jsonb text
 		// separately if it differs. Capacity uses the original byte count.
@@ -767,7 +767,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			       UNION ALL SELECT NULL::uuid, NULL::text, gate.refused FROM gate WHERE gate.refused IS NOT NULL
 			         AND (gate.refused='missing' OR NOT EXISTS (SELECT 1 FROM ${receipts} WHERE scope=$1 AND dedup_expires_at > ${ADMISSION_MS}))`,
 			values
-		}, stamp);
+		}, stamp, transactionScope);
 		const row = res.rows[0];
 		const refused = refusal(row);
 		if (refused) return { refused };
@@ -1035,11 +1035,11 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// stamped with this user's id, in one statement. Rows a forgetIdentity
 	// runner stamped belong to one tenant's user and are erased only through
 	// their exact identity.
-	async function deleteByUser(userId) {
+	async function deleteByUser(userId, transactionScope) {
 		return withTransaction(client, async tx => {
 			await tx.query(`SELECT pg_advisory_xact_lock(${FENCE_KEY(1)})`, [table, JSON.stringify([null, userId])]);
 			return deleteUserRows(tx, userId);
-		}, { isolation: 'read committed' });
+		}, { isolation: 'read committed' }, transactionScope);
 	}
 
 	async function deleteUserRows(tx, userId) {
@@ -1063,7 +1063,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// none. Their tenant is unknown, so they are neither deleted nor ruled out.
 	// The exclusive identity lock first waits out inserts of this identity
 	// already in flight (see insertStatement).
-	async function deleteByIdentity(identity) {
+	async function deleteByIdentity(identity, transactionScope) {
 		const untenanted = identity.tenantId === null;
 		return withTransaction(client, async (tx) => {
 			await tx.query({
@@ -1072,7 +1072,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 				values: [table, JSON.stringify([identity.tenantId, identity.userId])]
 			});
 			return deleteIdentityRows(tx, identity, untenanted);
-		}, { isolation: 'read committed' });
+		}, { isolation: 'read committed' }, transactionScope);
 	}
 
 	async function deleteIdentityRows(tx, identity, untenanted) {

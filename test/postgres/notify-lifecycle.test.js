@@ -297,6 +297,17 @@ describe('Postgres notification session lifecycle', () => {
 		const rejected = expect(bridge.activate(platform)).rejects.toMatchObject({ message: expect.stringContaining('different database or server') });
 		await vi.advanceTimersByTimeAsync(5000); await rejected;
 	});
+	it('counts a notification session that cannot connect even on a class 22 reply', async () => {
+		const failure = Object.assign(new Error('connection refused'), { severity: 'ERROR', code: '22023' });
+		state.connect = () => Promise.reject(failure);
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const { bridge, platform } = setup({ autoReconnect: false, breaker });
+		try {
+			await expect(bridge.activate(platform)).rejects.toMatchObject({ code: '22023', severity: 'ERROR' });
+			expect(breaker.state).toBe('broken');
+		} finally { breaker.destroy(); }
+	});
+
 	it('releases a half-open breaker probe when local pool admission refuses the probe', async () => {
 		const held = deferred();
 		state.route = ([channel, payload]) => {

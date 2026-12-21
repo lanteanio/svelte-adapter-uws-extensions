@@ -1140,7 +1140,7 @@ export function createReplay(client, options = {}) {
 		},
 
 		async clear() {
-			await withBreaker(b, async () => {
+			await withBreaker(b, async transactionScope => {
 				await ensureTable();
 				// Delete every seq-table row and every data row. A republished
 				// topic draws a new random epoch, so a long-lived client holding
@@ -1162,7 +1162,7 @@ export function createReplay(client, options = {}) {
 						SELECT topic FROM ${seqTable} ORDER BY topic FOR UPDATE
 					) DELETE FROM ${seqTable} s USING locked l WHERE s.topic = l.topic`);
 					await tx.query(`DELETE FROM ${table}`);
-				});
+				}, undefined, transactionScope);
 			});
 			// Drop the in-process cache so cachedEpoch does not serve a stale
 			// value; the next currentEpoch read-through repopulates it.
@@ -1170,7 +1170,7 @@ export function createReplay(client, options = {}) {
 		},
 
 		async clearTopic(topic) {
-			await withBreaker(b, async () => {
+			await withBreaker(b, async transactionScope => {
 				await ensureTable();
 				const res = await withTransaction(client, async (tx) => {
 					// Lock/reset the seq-table row FIRST - the same row a publish to
@@ -1196,7 +1196,7 @@ export function createReplay(client, options = {}) {
 						`DELETE FROM ${table}
 						  WHERE topic = $1`, [topic]);
 					return r;
-				});
+				}, undefined, transactionScope);
 				if (res.rows.length > 0) epochCacheSet(topic, parseInt(res.rows[0].epoch, 10));
 				if (res.rows[0]?.created === true) await enforceMaxTopics();
 			});

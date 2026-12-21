@@ -12,7 +12,7 @@ export function taskAcquisition(key, breaker) {
 	return task;
 }
 
-export async function acquireTaskSlot(key, client, breaker, acquire) {
+export async function acquireTaskSlot(key, client, breaker, acquire, failure) {
 	const task = { key, client, breaker };
 	try {
 		const slot = await acquisitions.run(task, acquire);
@@ -21,9 +21,7 @@ export async function acquireTaskSlot(key, client, breaker, acquire) {
 		if (task.release && !slot.acquired) admittedBreaker(breaker, task.release)?.success();
 		return { slot, lease: task.lease };
 	} catch (error) {
-		if (task.release && error?.code !== 'PG_CAPACITY_EXCEEDED') {
-			admittedBreaker(breaker, task.release)?.failure(error);
-		}
+		if (task.release) failure(breaker, error, task.release);
 		throw error;
 	} finally {
 		task.release?.();

@@ -15,6 +15,8 @@ import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createReplay } from '../../../src/postgres/replay.js';
+import { createJobQueue } from '../../../src/postgres/jobs.js';
+import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
 
@@ -75,6 +77,35 @@ describe('postgres replay (integration)', () => {
 		await client.query(`DROP TABLE IF EXISTS ${TABLE}`); await forgetFixtureMigrations(client, [TABLE]);
 		await client.query(`DROP TABLE IF EXISTS ${TABLE}_seq`);
 		await client.end();
+	});
+
+	it('keeps jobs available and returns the shared probe after PostgreSQL rejects replay data', async () => {
+		const breaker = createCircuitBreaker({ failureThreshold: 5, resetTimeout: 100 });
+		const jobsTable = TABLE + '_jobs';
+		const jobs = createJobQueue(client, { table: jobsTable, breaker });
+		// The extracted user is a text parameter even when the payload is valid JSON.
+		const store = createReplay(client, { table: TABLE, size: 5, cleanupInterval: 0, breaker, forgetUserId: () => 'bad\0id' });
+		const refused = () => expect(store.publish(platform, 'chat', 'message', 'hello')).resolves.toMatchObject({
+			outcome: 'storage-rejected', persisted: false, error: { severity: 'ERROR', code: '22021' }
+		});
+		try {
+			for (let i = 0; i < 20; i++) await refused();
+			expect(breaker.state).toBe('healthy');
+			await expect(jobs.enqueue('mail', { id: 1 })).resolves.toBeTruthy();
+			await expect(jobs.enqueue('bad\0queue', null)).rejects.toMatchObject({ code: '22021' });
+			expect(breaker.failures).toBe(0);
+			for (let i = 0; i < 5; i++) breaker.failure(new Error('connection lost'));
+			await expect.poll(() => breaker.state).toBe('probing');
+			await refused();
+			expect(breaker.state).toBe('probing');
+			await expect(jobs.enqueue('mail', { id: 2 })).resolves.toBeTruthy();
+			expect(breaker.state).toBe('healthy');
+		} finally {
+			store.destroy();
+			breaker.destroy();
+			await client.query(`DROP TABLE IF EXISTS ${jobsTable}`);
+			await forgetFixtureMigrations(client, [jobsTable]);
+		}
 	});
 
 	it('raises the floor in the same PostgreSQL TTL cleanup that deletes a caller event', async () => {

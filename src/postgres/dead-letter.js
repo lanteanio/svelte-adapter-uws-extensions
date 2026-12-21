@@ -449,7 +449,7 @@ export function createDeadLetter(client, options = {}) {
 		const error = typeof snap.error === 'string' ? displayText(snap.error) : snap.error;
 		const values = [snap.webhookId, snap.topic, snap.event, encodeJsonb(data), snap.attempts | 0, error, failedAt, userId, tenantScope ?? '', traceparent, tracestate];
 		const dataBytes = serializationError ? 0 : Buffer.byteLength(data);
-		const res = await withBreaker(b, () => withTransaction(client, async (tx) => {
+		const res = await withBreaker(b, transactionScope => withTransaction(client, async (tx) => {
 			// Pool checkout and BEGIN can both wait past the caller's deadline.
 			assertOpen();
 			if (snap.key !== null) return keyedInsert(tx, snap, scope, userId, values, dataBytes, serializationError, assertOpen);
@@ -489,7 +489,7 @@ export function createDeadLetter(client, options = {}) {
 				  ) ${ttlMs > 0 ? `AND LEAST(NULLIF($7::bigint, 0), $13::bigint) > $13::bigint - ${ttlMs}` : ''} RETURNING ${pkCol}`,
 				[...values, deliveryStart(snap, dbNow), dbNow, dataBytes]
 			)).rows[0], added: true };
-		}, READ_COMMITTED_TX));
+		}, READ_COMMITTED_TX, transactionScope));
 		if (Object.hasOwn(res, 'error')) throw res.error;
 		// No row: a purge ran while this delivery was in flight.
 		if (!res.row) return null;
@@ -619,7 +619,7 @@ export function createDeadLetter(client, options = {}) {
 		/** @param {string} id @returns {Promise<boolean>} */
 		async remove(id) {
 			await ensureTable();
-			const res = await withBreaker(b, () => withTransaction(client, (tx) => tx.query(`DELETE FROM ${table} WHERE ${pkCol} = $1`, [id]), READ_COMMITTED_TX));
+			const res = await withBreaker(b, transactionScope => withTransaction(client, (tx) => tx.query(`DELETE FROM ${table} WHERE ${pkCol} = $1`, [id]), READ_COMMITTED_TX, transactionScope));
 			return res.rowCount > 0;
 		},
 
@@ -724,7 +724,7 @@ export function createDeadLetter(client, options = {}) {
 			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
 			const scope = tenantTopicSql(tenantId, 2);
 			await ensureTable();
-			return withBreaker(b, () => withTransaction(client, async (tx) => {
+			return withBreaker(b, transactionScope => withTransaction(client, async (tx) => {
 				const fenceScope = tenantId || '~';
 				// The fence and the delete commit atomically under the lock add()
 				// takes, stamped with the same post-lock clock add() reads. Keep the
@@ -742,12 +742,12 @@ export function createDeadLetter(client, options = {}) {
 					[userId, scope.value]
 				);
 				return res.rowCount || 0;
-			}, READ_COMMITTED_TX));
+			}, READ_COMMITTED_TX, transactionScope));
 		},
 
 		async clear() {
 			await ensureTable();
-			await withBreaker(b, () => withTransaction(client, (tx) => tx.query(`DELETE FROM ${table}`), READ_COMMITTED_TX));
+			await withBreaker(b, transactionScope => withTransaction(client, (tx) => tx.query(`DELETE FROM ${table}`), READ_COMMITTED_TX, transactionScope));
 		},
 
 		/** Stop retention maintenance. */

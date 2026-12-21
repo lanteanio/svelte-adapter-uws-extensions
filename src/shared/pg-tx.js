@@ -47,9 +47,10 @@ import { emitRegisteredFailure } from './diagnostic.js';
  * @param {import('../postgres/index.js').PgClient} client
  * @param {(tx: PgTxClient) => Promise<T>} fn
  * @param {{ isolation?: 'read committed' }} [options]
+ * @param {{ unsafe: boolean }} [transactionScope] - Marked when the connection cannot be trusted afterwards.
  * @returns {Promise<T>}
  */
-export async function withTransaction(client, fn, options) {
+export async function withTransaction(client, fn, options, transactionScope) {
 	const begin = options?.isolation === 'read committed' ? 'BEGIN ISOLATION LEVEL READ COMMITTED' : 'BEGIN';
 	// client.connect(), not client.pool.connect(): the wrapper redacts the
 	// connection DSN out of pg's error text, and connection acquisition is
@@ -98,6 +99,7 @@ export async function withTransaction(client, fn, options) {
 		return result;
 	} finally {
 		if (typeof pgClient.removeListener === 'function') pgClient.removeListener('error', onError);
+		if (unsafe && transactionScope) transactionScope.unsafe = true;
 		pgClient.release(unsafe);
 	}
 }

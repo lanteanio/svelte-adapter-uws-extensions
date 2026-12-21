@@ -34,6 +34,17 @@ export const limiter = createRateLimit(redis, { points: 10, interval: 1000, brea
 
 These extensions share a failure count. A failed operation can open the circuit for all of them.
 
+PostgreSQL stores exclude local pool capacity refusals and nonfatal data
+exceptions reported by PostgreSQL (SQLSTATE class 22 with severity
+`ERROR`). The caller still receives the error, including in the storage
+outcome of `replay.publish`. These refusals leave the failure count
+unchanged and free a probe for the next call. Timeouts, connection
+failures, fatal errors, resource limits and missing tables still count. So
+do failed rollbacks, notification session failures and unrecognized
+severities, including localized names the driver cannot distinguish from a
+fatal error. The general-purpose `withBreaker` helper counts all thrown
+errors, including data exceptions.
+
 ### Options
 
 | Option | Default | Description |

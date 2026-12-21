@@ -753,7 +753,7 @@ export function createTaskRunner(client, options = {}) {
 				const returnStatus = attempt === startingAttempt ? claim?.status : 'running';
 
 				if (fence === null || fence === undefined || attempt > startingAttempt) {
-					const acquirePostgres = async () => {
+					const acquirePostgres = async (transactionScope) => {
 						if (fence === null || fence === undefined) {
 							// Entry path from run(): row does not exist yet.
 							fence = randomUuid();
@@ -768,7 +768,8 @@ export function createTaskRunner(client, options = {}) {
 									requestId,
 									stamp,
 									traceContext,
-									receipt
+									receipt,
+									transactionScope
 								);
 							});
 							if (priorRun) return;
@@ -1412,7 +1413,7 @@ export function createTaskRunner(client, options = {}) {
 					: undefined;
 				const { slot, lease } = await acquireTaskSlot(cacheKey, client, b, () => acquireMeta !== undefined
 					? idempotency.acquire(cacheKey, undefined, acquireMeta)
-					: idempotency.acquire(cacheKey));
+					: idempotency.acquire(cacheKey), pgFailure);
 				if (slot.acquired) {
 					let result;
 					// Use the cache namespace and actual owner. Switching identity
@@ -1536,14 +1537,15 @@ export function createTaskRunner(client, options = {}) {
 			const taskId = randomUuid();
 			const refused = await runTraceOperation(tracePlatform, 'postgres.tasks.enqueue', 'producer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
 				traceContext = currentTraceContext;
-				return withBreaker(b, () => sql.insertPending(
+				return withBreaker(b, transactionScope => sql.insertPending(
 					taskId,
 					name,
 					encodedInput,
 					idempotencyKey,
 					requestId,
 					stamp,
-					traceContext
+					traceContext,
+					transactionScope
 				));
 			});
 			if (refused) rejectCapacity(refused);
@@ -1592,7 +1594,7 @@ export function createTaskRunner(client, options = {}) {
 				try {
 					receipt = await runTraceOperation(tracePlatform, 'postgres.tasks.enqueue', 'producer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
 						traceContext = currentTraceContext;
-						return withBreaker(b, () => sql.insertReceiptTask(scope, taskId, name, encodedInput, key, requestId, stamp, traceContext, ttlMs));
+						return withBreaker(b, transactionScope => sql.insertReceiptTask(scope, taskId, name, encodedInput, key, requestId, stamp, traceContext, ttlMs, transactionScope));
 					});
 				} catch (error) {
 					if (definiteFailure(error)) throw error;
@@ -1745,12 +1747,12 @@ export function createTaskRunner(client, options = {}) {
 			if (qualified) {
 				const identity = purgeIdentity(tenantId, userId, 'postgres tasks: purgeUser');
 				await sql.ensureTable();
-				const { removed, residue } = await withBreaker(b, () => sql.deleteByIdentity(identity));
+				const { removed, residue } = await withBreaker(b, transactionScope => sql.deleteByIdentity(identity, transactionScope));
 				if (residue) throw legacyResidueError('ERASURE_INCOMPLETE', 'postgres tasks: rows written without forgetIdentity name no tenant and may hold this user', removed);
 				return removed;
 			}
 			await sql.ensureTable();
-			const removed = await withBreaker(b, () => sql.deleteByUser(userId));
+			const removed = await withBreaker(b, transactionScope => sql.deleteByUser(userId, transactionScope));
 			// A raw user id is global. The composed store's tenant-specific
 			// purge cannot reach slots written without a tenant.
 			if (tenantId != null && idempotency?.purgeUser) await idempotency.purgeUser(null, userId);
