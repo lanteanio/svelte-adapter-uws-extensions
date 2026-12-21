@@ -110,6 +110,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING](#extensions-err-smooth-epoch-missing) | `redis.smooth.epoch.missing` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.epoch.missing severity=error] A smooth cluster call arrived without an ownership epoch; the caller predates the SmoothCluster ownershipVersion 1 contract.` |
 | [EXTENSIONS-ERR-SMOOTH-LEASE-FAILED](#extensions-err-smooth-lease-failed) | `redis.smooth.lease.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.lease.failed severity=error] A smooth ownership lease call failed at Redis.` |
 | [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog) | `redis.smooth.relay.backlog` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames exceeded a topic or shared backlog limit. The relay dropped queued frames.` |
+| [EXTENSIONS-ERR-SMOOTH-ROOM-UNLISTED](#extensions-err-smooth-room-unlisted) | `redis.smooth.room.unlisted` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.room.unlisted severity=warn] A smooth sync request targeted a topic outside roomTopics; visitors on this server cannot receive that world, so roomTopics must name every topic they can join.` |
 | [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated) | `replay.resume.topics-truncated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.topics-truncated severity=warn] A resume request presented more topics than the per-request bound; the remainder were not resumed.` |
 | [EXTENSIONS-ERR-RESUME-REPLAY-FAILED](#extensions-err-resume-replay-failed) | `replay.resume.replay-failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.replay-failed severity=error] A resume gap-fill failed for one or more topics; those topics were told to rehydrate.` |
 | [EXTENSIONS-ERR-HEALTH-POLICY](#extensions-err-health-policy) | `health.policy.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.health event=health.policy.failed severity=warn] The health notice omitted a field or the policy details.` |
@@ -1210,6 +1211,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** Relaying continues with the newest frames once the call in flight settles.
 - **Next action:** Check Redis latency and connectivity from this instance.
 - **Runtime help:** `docs/errors.md#extensions-err-smooth-relay-backlog`
+- **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
+
+<a id="extensions-err-smooth-room-unlisted"></a>
+## `EXTENSIONS-ERR-SMOOTH-ROOM-UNLISTED`
+
+- **Code/event:** `redis.smooth.room.unlisted`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.room.unlisted severity=warn] A smooth sync request targeted a topic outside roomTopics; visitors on this server cannot receive that world, so roomTopics must name every topic they can join.`
+- **Cause:** createSmoothCluster was configured with roomTopics, and requestSync was called for a smooth topic whose base topic is not in that list. The topic name is omitted because topics can carry user, board or tenant identifiers.
+- **Consequence:** This server neither owns nor subscribes to the unlisted topic, so visitors connected here receive no broadcasts for it and their join times out to an empty world. Reported once per streak (60 s quiet window); the requests attribute counts unlisted sync requests since coordinator creation.
+- **Automatic recovery:** None while roomTopics omits the topic.
+- **Next action:** Add every exact logical wire topic visitors of this server can join to roomTopics (the base topic covers its cells), or leave roomTopics unset on servers whose visitors join topics created at run time (per board, match or tenant).
+- **Runtime help:** `docs/errors.md#extensions-err-smooth-room-unlisted`
 - **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
 
 <a id="extensions-err-resume-topics-truncated"></a>

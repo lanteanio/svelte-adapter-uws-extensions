@@ -116,6 +116,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	SMOOTH_EPOCH_MISSING: 'EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING',
 	SMOOTH_LEASE_FAILED: 'EXTENSIONS-ERR-SMOOTH-LEASE-FAILED',
 	SMOOTH_RELAY_BACKLOG: 'EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG',
+	SMOOTH_ROOM_UNLISTED: 'EXTENSIONS-ERR-SMOOTH-ROOM-UNLISTED',
 	RESUME_TOPICS_TRUNCATED: 'EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED',
 	RESUME_REPLAY_FAILED: 'EXTENSIONS-ERR-RESUME-REPLAY-FAILED',
 	PROMETHEUS_SERIES_CAP: 'EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP',
@@ -1056,6 +1057,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'Relaying continues with the newest frames once the call in flight settles.',
 		nextAction: 'Check Redis latency and connectivity from this instance.',
 		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-relay-backlog'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.SMOOTH_ROOM_UNLISTED,
+		event: 'redis.smooth.room.unlisted', component: 'runtime.redis.smooth', severity: 'warn',
+		problemPrefix: 'A smooth sync request targeted a topic outside roomTopics; visitors on this server cannot receive that world, so roomTopics must name every topic they can join.',
+		cause: 'createSmoothCluster was configured with roomTopics, and requestSync was called for a smooth topic whose base topic is not in that list. The topic name is omitted because topics can carry user, board or tenant identifiers.',
+		consequence: 'This server neither owns nor subscribes to the unlisted topic, so visitors connected here receive no broadcasts for it and their join times out to an empty world. Reported once per streak (60 s quiet window); the requests attribute counts unlisted sync requests since coordinator creation.',
+		automaticRecovery: 'None while roomTopics omits the topic.',
+		nextAction: 'Add every exact logical wire topic visitors of this server can join to roomTopics (the base topic covers its cells), or leave roomTopics unset on servers whose visitors join topics created at run time (per board, match or tenant).',
+		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-room-unlisted'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.RESUME_TOPICS_TRUNCATED,

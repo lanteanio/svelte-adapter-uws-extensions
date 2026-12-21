@@ -290,7 +290,11 @@ function positive(v, fallback) {
  *   holder goes quiet or dies. A grant guarantees the caller 98% of this; the
  *   rest absorbs clock rate differences between Redis and the instance.
  * @property {'receive'|'publish'} [shardedRooms] - Stage Redis 7 sharded room reception before enabling sharded publishing.
- * @property {string[]} [roomTopics] - Local logical wire topics. Configuring this enables per-room publishing.
+ * @property {string[]} [roomTopics] - Exact logical wire topics hosted here
+ *   (the base topic covers its cells), fixed at construction. Every topic a
+ *   visitor of this server can join must be listed; leave unset on servers
+ *   whose visitors can join topics created at run time (per board, match or
+ *   tenant).
  * @property {number} [maxEnvelopeBytes=1048576] - Reject inbound relay
  *   envelopes larger than this BEFORE JSON.parse. Defends against a bus-side
  *   DoS on shared-Redis deployments.
@@ -818,6 +822,19 @@ export function createSmoothCluster(client, options = {}) {
 		}
 	}
 
+	let unlistedRoomAt = -Infinity;
+	let unlistedRoomRequests = 0;
+	function reportUnlistedRoom() {
+		unlistedRoomRequests++;
+		const now = monotonicNow();
+		const reported = now - unlistedRoomAt < HANDLER_STREAK_MS;
+		unlistedRoomAt = now;
+		if (reported) return;
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_ROOM_UNLISTED, {
+			attributes: { requests: unlistedRoomRequests }
+		});
+	}
+
 	const subscriberRecovery = createSubscriberRecovery();
 
 	/** Bring up the relay subscriber once; idempotent. */
@@ -1039,6 +1056,9 @@ export function createSmoothCluster(client, options = {}) {
 		requestSync(wireTopic, identity, originInstance, corr) {
 			ensureSubscriber(); // so the targeted reply finds a live subscriber
 			publish({ i: instanceId, k: KIND_SYNC_REQUEST, t: wireTopic, id: identity, o: originInstance, c: corr });
+			if (!destroyed && roomTopics && isValidBusTopic(wireTopic) && !roomTopics.has(leaseTopicOf(wireTopic))) {
+				reportUnlistedRoom();
+			}
 		},
 
 		/**

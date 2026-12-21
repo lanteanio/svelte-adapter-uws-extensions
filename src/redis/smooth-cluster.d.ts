@@ -12,12 +12,22 @@ export interface SmoothClusterOptions {
 	 */
 	leaseMs?: number;
 	/**
-	 * Logical wire topics hosted here, such as ['__smooth:arena'] (including
-	 * their cells). Enables room channels. Omit for passive delivery of all
-	 * rooms and legacy-compatible room publishing during a rolling upgrade.
+	 * Exact logical wire topics hosted on this server, such as
+	 * `['__smooth:arena']`. Fixed at construction; each base topic covers its
+	 * cells (`__smoothcell:<name>#<cell>`). Every topic a visitor of this
+	 * server can join must be listed: an unlisted topic is neither owned nor
+	 * received here, so its visitors get an empty world, and the server reports
+	 * `EXTENSIONS-ERR-SMOOTH-ROOM-UNLISTED`. Topics created at run time (per
+	 * board, match or tenant) cannot be listed; leave `roomTopics` unset on
+	 * every server whose visitors can join such worlds (and during a rolling
+	 * upgrade) so the pattern subscription receives all rooms.
 	 */
 	roomTopics?: string[];
-	/** Enable Redis 7+ shard subscriptions for roomTopics. Stage 'receive' on each room host before selecting 'publish'. */
+	/**
+	 * Enable Redis 7+ shard subscriptions for `roomTopics` (requires
+	 * `roomTopics`). Stage `'receive'` on every room host before selecting
+	 * `'publish'`.
+	 */
 	shardedRooms?: 'receive' | 'publish';
 	/** Reject inbound relay envelopes larger than this BEFORE JSON.parse. Default 1048576. */
 	maxEnvelopeBytes?: number;

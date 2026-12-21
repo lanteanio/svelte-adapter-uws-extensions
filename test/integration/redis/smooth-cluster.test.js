@@ -12,10 +12,12 @@
  * topic must share a slot, or the scripts fail with CROSSSLOT. The mock suite at
  * test/redis/smooth-cluster.test.js stays the exhaustive behavior surface.
  */
-import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { shardedPubsub } from '../helpers/capabilities.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createSmoothCluster } from '../../../src/redis/smooth-cluster.js';
+import { EXTENSIONS_ERROR_IDS } from '../../../src/error-registry.js';
+import { registeredRecord } from '../../helpers/diagnostic-line.js';
 
 const PREFIX = 'inttest-smooth:';
 
@@ -644,5 +646,54 @@ describe('redis smooth cluster coordinator (integration)', () => {
 
 		// The fresh owner recovers the previous owner's state instead of starting empty.
 		expect(await b.readSnapshot(T)).toEqual(catalog);
+	});
+
+	it('logs EXTENSIONS-ERR-SMOOTH-ROOM-UNLISTED within 1 s on both servers when visitors join a board outside roomTopics', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const clientB = createBackendClient({ keyPrefix: PREFIX });
+			clients.push(clientB);
+			const listed = '__smooth:shape:r1';
+			const unlisted = '__smooth:shape:r2';
+			const a = track(createSmoothCluster(client, { roomTopics: [listed] }));
+			const b = track(createSmoothCluster(clientB, { roomTopics: [listed] }));
+			const ra = recorder(a);
+			const rb = recorder(b);
+
+			// Listed board r1 works across both servers without emitting the unlisted warning.
+			await waitFor(() => {
+				a.requestSync(listed, 'v1', a.instanceId, 'r1-open');
+				b.requestSync(listed, 'v2', b.instanceId, 'r1-open');
+				return ra.syncs.length > 0 && rb.syncs.length > 0;
+			}, 6000);
+			const { epoch } = await a.acquireOwner(listed);
+			a.relayBroadcast(listed, 'update', { n: 30 }, undefined, 1, epoch);
+			await waitFor(() => rb.broadcasts.some((f) => f.wireTopic === listed && f.seq === 1));
+			expect(warn.mock.calls.filter(([line]) => typeof line === 'string' && line.includes('redis.smooth.room.unlisted'))).toHaveLength(0);
+
+			// Visitors join unlisted board r2 on both servers: acquireOwner returns null silently,
+			// and each server's requestSync logs the warning within 1 s without the topic name.
+			const started = Date.now();
+			expect(await a.acquireOwner(unlisted)).toBeNull();
+			expect(await b.acquireOwner(unlisted)).toBeNull();
+			expect(warn.mock.calls.filter(([line]) => typeof line === 'string' && line.includes('redis.smooth.room.unlisted'))).toHaveLength(0);
+
+			a.requestSync(unlisted, 'visitor-a', a.instanceId, 'r2-join-a');
+			b.requestSync(unlisted, 'visitor-b', b.instanceId, 'r2-join-b');
+			const elapsedMs = Date.now() - started;
+			expect(elapsedMs).toBeLessThan(1000);
+
+			const unlistedLines = warn.mock.calls
+				.map(([line]) => line)
+				.filter((line) => typeof line === 'string' && line.includes('redis.smooth.room.unlisted'));
+			expect(unlistedLines).toHaveLength(2);
+			for (const line of unlistedLines) {
+				expect(line).not.toContain('shape:r2');
+				const record = registeredRecord(line, EXTENSIONS_ERROR_IDS.SMOOTH_ROOM_UNLISTED);
+				expect(record.attributes).toEqual({ requests: 1 });
+			}
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });

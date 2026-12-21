@@ -1166,4 +1166,83 @@ describe('createSmoothCluster degraded relay owner', () => {
 			breaker.destroy();
 		}
 	});
+
+	it('reports unlisted roomTopics sync requests once per 60 s quiet streak without leaking the topic name', async () => {
+		let clock = 10_000;
+		let warn;
+		let partitioned;
+		let inboxOnly;
+		let unpartitioned;
+		try {
+			setRuntimeEnv({ clock: { monotonic: () => clock } });
+			warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const client = mockRedisClient('smooth-unlisted:');
+			partitioned = createSmoothCluster(client, { roomTopics: ['__smooth:a'] });
+			inboxOnly = createSmoothCluster(client, { roomTopics: [] });
+			unpartitioned = createSmoothCluster(client);
+
+			// Listed base topic, its cell topic, and invalid topic strings never report.
+			partitioned.requestSync('__smooth:a', 'u1', partitioned.instanceId, 'c-listed-1');
+			partitioned.requestSync('__smoothcell:a#0,0', 'u1', partitioned.instanceId, 'c-listed-2');
+			partitioned.requestSync('', 'u1', partitioned.instanceId, 'c-invalid-1');
+			partitioned.requestSync('__smooth:' + 'x'.repeat(260), 'u1', partitioned.instanceId, 'c-invalid-2');
+			expect(warn).not.toHaveBeenCalled();
+
+			// Unlisted non-sync operations never report.
+			expect(await partitioned.acquireOwner('__smooth:unlisted-acq')).toBeNull();
+			partitioned.relayCommand('__smooth:unlisted-cmd', 'u1', partitioned.instanceId, [{ id: 1 }]);
+			partitioned.relayShoot('__smooth:unlisted-shoot', 'u1', partitioned.instanceId, { cmd: 1, reach: 10, rewindAge: 0 });
+			partitioned.relayBroadcast('__smooth:unlisted-bc', 'update', {}, undefined, 1, '1');
+			partitioned.relayAck('__smooth:unlisted-ack', 'u1', partitioned.instanceId, {}, '1');
+			partitioned.relayLeave('__smooth:unlisted-leave', 'u1', partitioned.instanceId);
+			expect(warn).not.toHaveBeenCalled();
+
+			// Coordinator without roomTopics never reports.
+			unpartitioned.requestSync('__smooth:a', 'u1', unpartitioned.instanceId, 'c-unpart-1');
+			unpartitioned.requestSync('__smooth:b', 'u1', unpartitioned.instanceId, 'c-unpart-2');
+			expect(warn).not.toHaveBeenCalled();
+
+			// First unlisted sync request reports immediately without the topic name.
+			partitioned.requestSync('__smooth:secret-board-b', 'u1', partitioned.instanceId, 'c-1');
+			expect(warn).toHaveBeenCalledTimes(1);
+			const firstLine = warn.mock.calls[0][0];
+			expect(firstLine).not.toContain('secret-board-b');
+			const first = registeredRecord(firstLine, EXTENSIONS_ERROR_IDS.SMOOTH_ROOM_UNLISTED);
+			expect(first.attributes).toEqual({ requests: 1 });
+
+			// Further unlisted requests within 60 s (including 59_999 ms boundary) are suppressed and extend the quiet window.
+			clock += 30_000;
+			partitioned.requestSync('__smooth:secret-board-c', 'u1', partitioned.instanceId, 'c-2');
+			clock += 59_999;
+			partitioned.requestSync('__smooth:secret-board-d', 'u1', partitioned.instanceId, 'c-3');
+			expect(warn).toHaveBeenCalledTimes(1);
+
+			// After 60_000 ms without an unlisted request, the next unlisted base or cell reports again.
+			clock += 60_000;
+			partitioned.requestSync('__smoothcell:secret-board-e#2,3', 'u1', partitioned.instanceId, 'c-4');
+			expect(warn).toHaveBeenCalledTimes(2);
+			const secondLine = warn.mock.calls[1][0];
+			expect(secondLine).not.toContain('secret-board-e');
+			const second = registeredRecord(secondLine, EXTENSIONS_ERROR_IDS.SMOOTH_ROOM_UNLISTED);
+			expect(second.attributes).toEqual({ requests: 4 });
+
+			// Empty roomTopics (inbox-only) also reports on sync requests.
+			inboxOnly.requestSync('__smooth:any-board', 'u1', inboxOnly.instanceId, 'c-empty');
+			expect(warn).toHaveBeenCalledTimes(3);
+			expect(warn.mock.calls[2][0]).not.toContain('any-board');
+			expect(registeredRecord(warn.mock.calls[2][0], EXTENSIONS_ERROR_IDS.SMOOTH_ROOM_UNLISTED).attributes).toEqual({ requests: 1 });
+
+			// Destroyed coordinator never reports.
+			partitioned.destroy();
+			clock += 120_000;
+			partitioned.requestSync('__smooth:after-destroy', 'u1', partitioned.instanceId, 'c-dead');
+			expect(warn).toHaveBeenCalledTimes(3);
+		} finally {
+			warn?.mockRestore();
+			partitioned?.destroy();
+			inboxOnly?.destroy();
+			unpartitioned?.destroy();
+			resetRuntimeEnv();
+		}
+	});
 });

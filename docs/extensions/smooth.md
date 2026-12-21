@@ -84,6 +84,8 @@ owner frame to drop duplicates, older frames and output from replaced owners.
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `leaseMs` | `10000` | Per-topic lease duration in milliseconds. A full grant reserves about 2% for clock rate differences. |
+| `roomTopics` | Unset (all rooms) | Exact logical wire topics (for example `['__smooth:arena']`) this server owns and subscribes to; a base topic covers its cells. Fixed at construction. List every topic a visitor of this server can join. An unlisted topic is neither owned nor received here, so its visitors get an empty world, and the server reports [`EXTENSIONS-ERR-SMOOTH-ROOM-UNLISTED`](../errors.md#extensions-err-smooth-room-unlisted). Topics created at run time (per board, match or tenant) cannot be listed, so leave `roomTopics` unset on every server whose visitors can join such worlds. |
+| `shardedRooms` | Unset | Redis 7+ shard subscriptions (`'receive'` or `'publish'`). Requires `roomTopics`; deploy `'receive'` on every participant of each room before switching publishers to `'publish'`. See the [smooth channel rollout](../../MIGRATION.md#smooth-room-and-inbox-channels). |
 | `maxEnvelopeBytes` | `1048576` | Maximum relay message size. |
 | `snapshotTtlMs` | `3 * leaseMs` | Warm handoff snapshot lifetime in milliseconds. |
 | `breaker` and `onError` | Optional | Circuit breaker and error callback for subscription and relay handler failures. |
