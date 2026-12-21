@@ -1,3 +1,4 @@
+import { nativeTestServer } from '../helpers/capabilities.js';
 import { afterEach, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -66,7 +67,7 @@ function clock() {
 	};
 }
 
-it('bounds a receiver to 64 local and Redis peer movers per tick while preserving FIFO and latest queued values', async () => {
+it.runIf(nativeTestServer)('bounds a receiver to 64 local and Redis peer movers per tick while preserving FIFO and latest queued values', async () => {
 	const identity = randomUUID(), topic = 'movers-' + identity, prefix = 'cursor-movers:' + identity + ':';
 	const time = clock();
 	const start = async (name, topicThrottle) => {

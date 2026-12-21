@@ -85,6 +85,27 @@ jobs:
               | xargs --no-run-if-empty docker image inspect --format '{{join .RepoDigests " "}}' | sort
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+  bun:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [redis, postgres]
+    env:
+      SVELTE_REALTIME_ADAPTER: svelte-adapter-uws
+      SERVICE: ${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.13.1'
+          cache: npm
+      - run: npm ci
+      - run: npm install --global bun@latest
+      - run: bun --version
+      - run: bun --bun node_modules/vitest/vitest.mjs run --config "vitest.config.integration.$SERVICE.js"
   ntp:
     needs: support
     runs-on: ubuntu-24.04

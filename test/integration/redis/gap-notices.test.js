@@ -9,16 +9,17 @@
  * then receive the adapter's `__realtime.gap` event on its topic, and
  * delivery must work again afterwards.
  */
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it as test } from 'vitest';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { supportedBus } from '../helpers/capabilities.js';
+import { nativeTestServer, supportedBus } from '../helpers/capabilities.js';
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 
+const it = test.runIf(nativeTestServer);
 const cleanups = [];
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) {

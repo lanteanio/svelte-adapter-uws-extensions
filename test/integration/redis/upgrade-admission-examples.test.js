@@ -2,16 +2,17 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { WebSocket } from 'ws';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as upgradeBucket from '../../../src/redis/upgrade-bucket.js';
 import { capabilityCookie } from '../../../src/capability-cookie.js';
 import * as admission from '../../../src/shared/admission.js';
 import { loadDocExample } from '../../helpers/doc-example.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+import { nativeTestServer } from '../helpers/capabilities.js';
 
 const page = 'docs/extensions/upgrade-admission.md';
 
 async function serve(hooks) {
-	const { createTestServer } = await import('svelte-adapter-uws/testing');
 	const server = await createTestServer({ handler: hooks });
 	onTestFinished(() => server.close());
 	return server;
@@ -27,7 +28,7 @@ function upgradeStatus(server, headers = {}) {
 	});
 }
 
-describe.runIf(!process.versions.bun)('documented upgrade hooks', () => {
+describe.runIf(nativeTestServer)('documented upgrade hooks', () => {
 	it('share one budget per address across servers and follow the live posture', async () => {
 		const redis = createBackendClient({ keyPrefix: 'inttest-upgrade-docs:' + randomUUID() + ':' });
 		onTestFinished(async () => {

@@ -1,3 +1,4 @@
+import { nativeTestServer } from '../helpers/capabilities.js';
 import { afterEach, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
@@ -133,7 +134,7 @@ async function fence(fx) {
 	await waitFor(() => seen(fx.observer, fx.topic, x), 'fence ' + x);
 }
 
-it.each([
+it.runIf(nativeTestServer).each([
 	['a raw native unsubscribe', 'raw-unsubscribe'],
 	['platform.unsubscribe of the room itself', 'revoke-room']
 ])('stops relaying and persisting a socket\'s moves after %s, until it attaches again', async (_label, revoke) => {
@@ -155,7 +156,7 @@ it.each([
 	await waitFor(() => seen(observer, topic, 4), 'move after a fresh attach');
 });
 
-it('does not announce a revoked socket that never moved', async () => {
+it.runIf(nativeTestServer)('does not announce a revoked socket that never moved', async () => {
 	const fx = await fixture();
 	const { cursor, topic, actor, observer } = fx;
 	await command(actor, 'revoke-room');
@@ -167,7 +168,7 @@ it('does not announce a revoked socket that never moved', async () => {
 	expect((await cursor.list(topic)).some((entry) => entry.user.id === 'actor')).toBe(false);
 });
 
-it('releases a spectator\'s viewport report on every detach across attach cycles', async () => {
+it.runIf(nativeTestServer)('releases a spectator\'s viewport report on every detach across attach cycles', async () => {
 	const { topic, actor } = await fixture();
 	for (let i = 0; i < 3; i++) {
 		if (i > 0) expect((await command(actor, 'attach')).tap).toBe(true);
@@ -179,7 +180,7 @@ it('releases a spectator\'s viewport report on every detach across attach cycles
 	}
 });
 
-it('releases a viewport report when the room is revoked without a call into the tracker', async () => {
+it.runIf(nativeTestServer)('releases a viewport report when the room is revoked without a call into the tracker', async () => {
 	const { topic, actor } = await fixture();
 	report(actor, topic);
 	expect((await command(actor, 'state')).reports).toBe(1);
@@ -189,7 +190,7 @@ it('releases a viewport report when the room is revoked without a call into the 
 	expect((await command(actor, 'state')).reports).toBe(0);
 });
 
-it('sends no roster from a real backend read in flight when the tap is withdrawn', async () => {
+it.runIf(nativeTestServer)('sends no roster from a real backend read in flight when the tap is withdrawn', async () => {
 	const fx = await fixture();
 	const { topic, actor, marker, observer } = fx;
 	move(marker, topic, 7);

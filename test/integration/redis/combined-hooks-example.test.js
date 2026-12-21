@@ -2,15 +2,16 @@
 import * as crypto from 'node:crypto';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createConnectionRegistry } from '../../../src/redis/registry.js';
 import { loadDocExample } from '../../helpers/doc-example.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+import { nativeTestServer } from '../helpers/capabilities.js';
 
-it.runIf(!process.versions.bun)('greets the room for an application message only, not for frames of the presence client', async () => {
-	const { createTestServer } = await import('svelte-adapter-uws/testing');
+it.runIf(nativeTestServer)('greets the room for an application message only, not for frames of the presence client', async () => {
 	const name = 'inttest-combined:' + crypto.randomUUID();
 	const redis = createBackendClient({ keyPrefix: name + ':' });
 	const cleanups = [];

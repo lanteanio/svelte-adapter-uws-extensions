@@ -42,6 +42,27 @@ function covered(roots) {
 }
 
 describe('integration tier coverage', () => {
+	it('runs both standalone suites on Bun every night, even when one of them fails', () => {
+		const { on, jobs: { bun } } = parse(read('.github/workflows/integration.yml'));
+		expect(on.schedule).toHaveLength(1);
+		expect(bun.if).toBe("github.event_name == 'schedule'");
+		expect(bun.strategy).toEqual({ 'fail-fast': false, matrix: { service: ['redis', 'postgres'] } });
+		expect(bun.env.SERVICE).toBe('${{ matrix.service }}');
+		expect(bun.steps.at(-1).run).toBe('bun --bun node_modules/vitest/vitest.mjs run --config "vitest.config.integration.$SERVICE.js"');
+	});
+
+	it('skips the native test server on Bun and documents where', () => {
+		const section = read('docs/ci-support.md').split('## Nightly Bun checks')[1].split('\n## ')[0];
+		const documented = [...section.matchAll(/^(?:- |  ).*$/gm)].flatMap(([line]) => [...line.matchAll(/`([a-z-]+)`/g)].map(match => match[1]));
+		const native = [];
+		for (const service of ['redis', 'postgres']) for (const file of readdirSync(new URL('integration/' + service, import.meta.url))) {
+			const source = file.endsWith('.test.js') ? read('test/integration/' + service + '/' + file) : '';
+			if (/createTestServer\(/.test(source)) expect(source, file).toContain('nativeTestServer');
+			if (/nativeTestServer|replayReconnectIntegrationCases/.test(source)) native.push(file.replace('.test.js', ''));
+		}
+		expect(documented.sort()).toEqual(native.sort());
+	});
+
 	it('finds every backend tier', () => {
 		expect(tiers.length).toBeGreaterThan(0);
 		for (const tier of tiers) {

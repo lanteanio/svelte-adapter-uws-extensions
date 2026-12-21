@@ -53,6 +53,7 @@ links to individual options and examples.
 
 ### Added
 
+- Nightly integration checks run the Redis and PostgreSQL drivers on Bun, including recovery after dropped connections. See [runtime coverage](docs/ci-support.md#nightly-bun-checks).
 - PostgreSQL `createForgetClusterStore` on `/postgres/forget-jobs` persists per-worker erasure requests and confirmations. The [worker setup guide](docs/extensions/erasure.md#confirm-erasure-on-every-worker) also covers Realtime's Redis store with the Redis or Valkey client. Both require a Realtime build with `startForgetCluster`.
 - Redis `createRateLimit` now offers [`consumeKey()` and `peekKey()`](docs/extensions/ratelimit.md#share-a-bucket-with-http) so HTTP handlers can share a bucket with WebSocket clients.
 

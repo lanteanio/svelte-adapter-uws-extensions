@@ -1,3 +1,4 @@
+import { nativeTestServer } from '../helpers/capabilities.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
@@ -9,7 +10,7 @@ import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 import { createDegradationPolicy } from '../../../src/shared/degradation.js';
 import { invalidHealthEvents } from '../../helpers/health-envelope-corpus.js';
 
-describe('health controls through Redis and the native WebSocket transport', () => {
+describe.runIf(nativeTestServer)('health controls through Redis and the native WebSocket transport', () => {
 	let client;
 	beforeAll(() => { client = createBackendClient({ keyPrefix: 'inttest-health-envelope:' }); });
 	afterAll(async () => { await client.quit(); });

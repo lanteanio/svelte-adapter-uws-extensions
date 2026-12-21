@@ -1,3 +1,4 @@
+import { nativeTestServer } from '../helpers/capabilities.js';
 import { snapshotRows, storageKey } from '../../helpers/cursor-erasure.js';
 import { afterEach, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
@@ -64,7 +65,7 @@ async function cursorServer(tracker, topic) {
 	return server;
 }
 
-it('removes an erased cursor from real local and remote WebSocket observers', async () => {
+it.runIf(nativeTestServer)('removes an erased cursor from real local and remote WebSocket observers', async () => {
 	const id = randomUUID(), topic = 'erase-' + id, prefix = 'cursor-erase:' + id + ':';
 	const localClient = createBackendClient({ keyPrefix: prefix }), peerClient = createBackendClient({ keyPrefix: prefix }); clients.push(localClient, peerClient);
 	const make = client => {
@@ -193,7 +194,7 @@ it('does not share a pre-erasure read after a peer withdrawal', async () => {
 	}
 });
 
-it('keeps peer movement withdrawn through erasure until a fresh join', async () => {
+it.runIf(nativeTestServer)('keeps peer movement withdrawn through erasure until a fresh join', async () => {
 	const topic = 'board', prefix = 'cursor-erase:' + randomUUID() + ':';
 	const options = { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 };
 	const worker = () => {

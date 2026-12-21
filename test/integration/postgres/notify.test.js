@@ -17,6 +17,7 @@ import { mockPlatform } from '../../helpers/mock-platform.js';
 import { mockRedisClient } from '../../helpers/mock-redis.js';
 import { createMetrics } from '../../../src/prometheus/index.js';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { nativeTestServer } from '../helpers/capabilities.js';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { WebSocket } from 'ws';
 import { once } from 'node:events';
@@ -83,7 +84,7 @@ describe('postgres notify bridge (integration)', () => {
 		await waitFor(() => platform.published.some(item => item.event === 'restored'));
 	});
 
-	it.each(['all', 'advisory'])('projects once before native %s delivery and counts withheld rows', async multiListener => {
+	it.runIf(nativeTestServer).each(['all', 'advisory'])('projects once before native %s delivery and counts withheld rows', async multiListener => {
 		const channel = 'project_' + multiListener;
 		const metrics = createMetrics();
 		const server = await createTestServer({ handler: { subscribe: () => null } });
@@ -129,7 +130,7 @@ describe('postgres notify bridge (integration)', () => {
 		}
 	});
 
-	it('delivers the documented trigger once on each server in single-listener mode', async () => {
+	it.runIf(nativeTestServer)('delivers the documented trigger once on each server in single-listener mode', async () => {
 		const page = 'docs/extensions/notify.md';
 		const redis = mockRedisClient('notify-example:');
 		const cleanups = [() => client.query('DROP TABLE messages; DROP FUNCTION notify_table_change()')];

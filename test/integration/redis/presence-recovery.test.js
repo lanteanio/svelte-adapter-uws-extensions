@@ -6,7 +6,7 @@ import { UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createBackendClient, resetBackendKeys, setBackendConfig } from '../helpers/backend.js';
-import { hashFieldTtl } from '../helpers/capabilities.js';
+import { hashFieldTtl, nativeTestServer } from '../helpers/capabilities.js';
 import { subscriberGap } from '../helpers/subscriber-gap.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { parkFrame } from '../../helpers/park-frame.js';
@@ -76,7 +76,7 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 		await Promise.all(clients.splice(0).map(client => client.quit()));
 	});
 
-	it('delivers the recovered state and only the pending live change to a WebSocket', async () => {
+	it.runIf(nativeTestServer)('delivers the recovered state and only the pending live change to a WebSocket', async () => {
 		const viewer = worker({ binary: false }), peer = worker();
 		const server = await createTestServer({
 			handler: {

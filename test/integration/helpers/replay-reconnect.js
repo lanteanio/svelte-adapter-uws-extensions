@@ -9,7 +9,7 @@ import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 import { mockRedisClient } from '../../helpers/mock-redis.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { subscribedWs } from '../../helpers/mock-ws.js';
-import { shardedPubsub } from './capabilities.js';
+import { nativeTestServer, shardedPubsub } from './capabilities.js';
 
 const WAIT = { timeout: 10000 };
 const REPLAY = '__replay:';
@@ -31,7 +31,7 @@ const REPLAY = '__replay:';
 export function replayReconnectIntegrationCases(fixture) {
 	const busNames = shardedPubsub ? ['pub/sub', 'sharded'] : ['pub/sub'];
 
-	describe.each(busNames)('real-client reconnect (%s bus)', { timeout: 30000 }, (busName) => {
+	describe.runIf(nativeTestServer).each(busNames)('real-client reconnect (%s bus)', { timeout: 30000 }, (busName) => {
 		const createBus = busName === 'sharded' ? createShardedBus : createPubSubBus;
 
 		async function openRig(topic, replayOverride = null) {

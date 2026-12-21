@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { nativeTestServer } from '../helpers/capabilities.js';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createBackendClient } from '../helpers/backend.js';
 import { createClusterClock } from '../../../src/redis/clock.js';
@@ -31,7 +32,7 @@ function expectHeld(circuit) {
 	expect(() => circuit.guard()).toThrow(expect.objectContaining({ code: 'CIRCUIT_BROKEN' }));
 }
 
-it.each(['observer', 'open', 'probing'])('Redis operations stay available (%s)', async kind => {
+it.runIf(nativeTestServer).each(['observer', 'open', 'probing'])('Redis operations stay available (%s)', async kind => {
 	const prefix = 'int-availability:' + randomUUID() + ':';
 	const client = createBackendClient({ keyPrefix: prefix });
 	const observer = createBackendClient({ keyPrefix: prefix });
@@ -145,9 +146,9 @@ it.each(['observer', 'probing'])('observes a rejected coverage SET when PEXPIRE 
 		// Redis rejects PX 0 after the driver has already refused PEXPIRE.
 		redis.set = (key, value, nx, px) => set.call(redis, key, value, nx, px, 0);
 		redis.pexpire = invalidPrefix(redis, 'pexpire');
-		await expect(sessions.set('item', {})).rejects.toThrow(/Symbol/);
+		await expect(sessions.set('item', {})).rejects.toThrow(/symbol/i);
 		expect(await redis.exists(client.key('sess:item'))).toBe(0);
-		expect(failures.map(err => err.message)).toEqual(kind === 'observer' ? [expect.stringMatching(/Symbol/)] : []);
+		expect(failures.map(err => err.message)).toEqual(kind === 'observer' ? [expect.stringMatching(/symbol/i)] : []);
 		redis.set = set;
 		redis.pexpire = pexpire;
 		await sessions.set('item', { retry: true });
@@ -174,10 +175,10 @@ it.each(['observer', 'probing'])('checks coverage again after EXISTS throws (%s)
 		await redis.ping();
 		release = await holdProbe(circuit);
 		redis.exists = invalidPrefix(redis, 'exists');
-		await expect(sessions.set('item', {})).rejects.toThrow(/Symbol/);
+		await expect(sessions.set('item', {})).rejects.toThrow(/symbol/i);
 		redis.exists = exists;
 		expect(await redis.exists(client.key('sess:item'))).toBe(0);
-		expect(failures.map(err => err.message)).toEqual(kind === 'observer' ? [expect.stringMatching(/Symbol/)] : []);
+		expect(failures.map(err => err.message)).toEqual(kind === 'observer' ? [expect.stringMatching(/symbol/i)] : []);
 		expect(await redis.del(key)).toBe(1);
 		// Pass the store's one-second check interval, well before renewal.
 		await wait(1050);
@@ -201,7 +202,7 @@ it('observes a failed marker GET when the paired coverage EXISTS throws', async 
 		await redis.hset(key, 'wrong', 'type');
 		redis.exists = invalidPrefix(redis, 'exists');
 		await expect(sessions.purgeUser('tenant', 'user')).rejects.toMatchObject({
-			erasureIndexIncomplete: true, cause: { message: expect.stringMatching(/Symbol/) }
+			erasureIndexIncomplete: true, cause: { message: expect.stringMatching(/symbol/i) }
 		});
 		expect(circuit.state).toBe('broken');
 		await redis.del(key);

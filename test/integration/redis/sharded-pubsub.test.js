@@ -1,4 +1,4 @@
-import { shardedPubsub } from '../helpers/capabilities.js';
+import { nativeTestServer, shardedPubsub } from '../helpers/capabilities.js';
 /**
  * Integration tests for redis/sharded-pubsub against a real Redis 7 server.
  *
@@ -97,7 +97,7 @@ describeIntegration('redis sharded pubsub bus (integration)', () => {
 		});
 	});
 
-	it.skipIf(typeof subscriptions.registerPrefixSubscribeGate !== 'function')
+	it.skipIf(!nativeTestServer || typeof subscriptions.registerPrefixSubscribeGate !== 'function')
 		.each(['subscribe', 'subscribe-batch'])('delivers rewritten %s topics across instances and releases the wire channels', async type => {
 			const prefix = '@wire-' + randomUUID() + '/';
 			const first = prefix + 'first';

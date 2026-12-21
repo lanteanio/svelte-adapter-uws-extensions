@@ -1,4 +1,4 @@
-import { hashFieldTtl } from '../helpers/capabilities.js';
+import { nativeTestServer, hashFieldTtl } from '../helpers/capabilities.js';
 /**
  * Integration tests for redis/presence against a real Redis 7.4+ (or
  * Valkey 9.0+) server, selected by INTEGRATION_REDIS_URL.
@@ -1885,7 +1885,7 @@ ${LEAVE_SCRIPT}`;
 		});
 	});
 
-	describe('cross-node Redis grace lease over real WebSockets', () => {
+	describe.runIf(nativeTestServer)('cross-node Redis grace lease over real WebSockets', () => {
 		const servers = [];
 		const sockets = [];
 

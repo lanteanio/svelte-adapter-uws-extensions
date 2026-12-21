@@ -35,6 +35,32 @@ the manifest or lockfile. Each job logs the installed versions and image digests
 These profiles exercise the real service suites; they do not widen published
 client dependency ranges.
 
+## Nightly Bun checks
+
+The scheduled Integration workflow runs the standalone Redis and PostgreSQL
+suites independently with the latest stable Bun and the locked ioredis
+and pg drivers. A failure in one suite leaves the other running.
+This covers lost Redis replies, a dropped Redis handshake, and notifications
+after PostgreSQL terminates the listening session. Start Docker and run
+the suites from the package root after `npm ci`.
+
+```sh
+export SVELTE_REALTIME_ADAPTER=svelte-adapter-uws
+bun --bun node_modules/vitest/vitest.mjs run --config vitest.config.integration.redis.js
+bun --bun node_modules/vitest/vitest.mjs run --config vitest.config.integration.postgres.js
+```
+
+The adapter selection identifies the installed helper package. Its test
+server uses uWebSockets.js, which runs on Node only, so Bun skips the cases
+that connect real WebSocket clients:
+
+- all of Redis `coalesced-native`, `combined-hooks-example`,
+  `cursor-movers-native`, `cursor-withdrawal`, `gap-notices`,
+  `platform-inventory`, `system-envelope` and `upgrade-admission-examples`;
+- single cases of Redis `breaker-compatibility`, `cursor-purge-native`,
+  `presence`, `presence-recovery`, `replay`, `replay-stream` and
+  `sharded-pubsub`, and of PostgreSQL `notify` and `replay`.
+
 ## Server lines
 
 Redis and Valkey run the standalone suite, the cluster-specific suite, and the
