@@ -32,6 +32,24 @@ it('dispatches a waiting worker when overlapping recovery finds no rows', async 
 	});
 });
 
+it.each(['recovery', 'dispatch'])('gives both filled queues a turn on one thread when %s always fires first', async first => {
+	const order = [];
+	const onStateChange = ({ newStatus, result }) => { if (newStatus === 'committed') order.push(result.value); };
+	await withWorker({ recoveryInterval: 2000, onStateChange }, async (runner, ticks, client, table) => {
+		for (let i = 0; i < 5; i++) await runner.enqueue('work', { input: { value: 'recovery' } });
+		await client.query(`UPDATE ${table} SET status = 'running', attempts = 1, fence_expires_at = 'epoch'`);
+		for (let i = 0; i < 5; i++) await runner.enqueue('work', { input: { value: 'dispatch' } });
+		const sweeps = [ticks.get(2000), ticks.get(1000)];
+		if (first === 'dispatch') sweeps.reverse();
+		for (let round = 0; round < 100 && order.length < 10; round++) {
+			await Promise.all(sweeps.map(tick => tick()));
+			await new Promise(resolve => setTimeout(resolve, 10));
+		}
+		expect(order).toHaveLength(10);
+		expect(new Set(order.slice(0, 4)).size).toBe(2);
+	});
+});
+
 it('uses the idle thread on the next dispatch after recovery used its last slot inline', async () => {
 	await withWorker({ recoveryInterval: 2000, recoveryBatchSize: 1 }, async (runner, ticks, client, table) => {
 		runner.register('inline', async () => 'done');
