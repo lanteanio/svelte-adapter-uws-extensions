@@ -70,6 +70,13 @@ coordinator uses the legacy channel for older recipients. See the
 for per-room routing with `roomTopics` and Redis 7+ shard routing with
 `shardedRooms`.
 
+When the relay connection comes back, the coordinator calls the optional
+`onRelayGap()` handler passed to `onMessage()`, because broadcasts sent in the
+meantime are lost. It calls it once, after Redis has confirmed every channel
+again, also when a Redis Cluster lost several connections at the same time. A
+caller can then ask the owners for their current state. A first subscribe that
+succeeds makes no call.
+
 ### Ordering and backlog
 
 For broadcasts, acknowledgements, sync replies and snapshot writes, a

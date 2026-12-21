@@ -736,4 +736,130 @@ describe('redis smooth cluster coordinator (integration)', () => {
 			warn.mockRestore();
 		}
 	});
+
+	async function killSubscribers(adminClient, predicate) {
+		const nodes = typeof adminClient.redis.nodes === 'function'
+			? adminClient.redis.nodes('all')
+			: [adminClient.redis];
+		// All lists come first: a killed connection moves to another node, where
+		// it must not be killed a second time.
+		const lists = await Promise.all(nodes.map((node) => node.client('LIST')));
+		const kills = lists.flatMap((list, i) => String(list).split('\n').flatMap((line) => {
+			const count = (name) => Number(new RegExp('\\b' + name + '=(\\d+)').exec(line)?.[1] ?? 0);
+			const id = count('id');
+			return id && predicate({ sub: count('sub'), psub: count('psub'), ssub: count('ssub') })
+				? [nodes[i].client('KILL', 'ID', id)]
+				: [];
+		}));
+		const results = await Promise.allSettled(kills);
+		return results.filter((result) => result.status === 'fulfilled').length;
+	}
+
+	it('invokes onRelayGap when a subscriber connection is killed and restored, never on initial subscribe', async () => {
+		const clientB = createBackendClient({ keyPrefix: PREFIX });
+		clients.push(clientB);
+		const a = track(createSmoothCluster(client));
+		const b = track(createSmoothCluster(clientB));
+		let bGaps = 0;
+		const ra = recorder(a);
+		const bBroadcasts = [];
+		b.onMessage({
+			onBroadcast: (wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch) => {
+				bBroadcasts.push({ wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch });
+			},
+			onRelayGap: () => { bGaps++; }
+		});
+		const T = '__smooth:gap:kill';
+		await waitFor(() => {
+			b.requestSync(T, 'p1', b.instanceId, 'warm');
+			return ra.syncs.length > 0;
+		}, 6000);
+		const { epoch } = await a.acquireOwner(T);
+		a.relayBroadcast(T, 'update', { x: 20 }, undefined, 1, epoch);
+		await waitFor(() => bBroadcasts.some((f) => f.seq === 1), 6000);
+		expect(bGaps).toBe(0);
+
+		const killed = await killSubscribers(client, ({ sub, psub }) => sub > 0 || psub > 0);
+		expect(killed).toBeGreaterThan(0);
+
+		await waitFor(() => bGaps > 0, 8000);
+		// Live delivery resumes after the subscriber restores.
+		a.relayBroadcast(T, 'update', { x: 35 }, undefined, 2, epoch);
+		await waitFor(() => bBroadcasts.some((f) => f.seq === 2), 6000);
+		expect(bGaps).toBe(1);
+	});
+
+	it('invokes onRelayGap once when a subscriber reopens after a failed subscribe', async () => {
+		const clientB = createBackendClient({ keyPrefix: PREFIX });
+		clients.push(clientB);
+		let failFirst = true;
+		const origDuplicate = clientB.duplicate.bind(clientB);
+		clientB.duplicate = (...args) => {
+			const dup = origDuplicate(...args);
+			if (failFirst) {
+				failFirst = false;
+				queueMicrotask(() => dup.disconnect());
+			}
+			return dup;
+		};
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const a = track(createSmoothCluster(client));
+			const b = track(createSmoothCluster(clientB));
+			const ra = recorder(a);
+			const bBroadcasts = [];
+			let bGaps = 0;
+			const T = '__smooth:gap:reopen';
+			b.onMessage({
+				onBroadcast: (_t, _e, data, _x, seq) => bBroadcasts.push({ data, seq }),
+				onRelayGap: () => { bGaps++; }
+			});
+			await waitFor(() => errSpy.mock.calls.length > 0, 4000);
+			expect(bGaps).toBe(0);
+
+			// Next relay reopens the subscriber cleanly and fires onRelayGap once.
+			await waitFor(() => {
+				b.requestSync(T, 'p1', b.instanceId, 'reopen');
+				return bGaps === 1 && ra.syncs.length > 0;
+			}, 6000);
+			const { epoch } = await a.acquireOwner(T);
+			a.relayBroadcast(T, 'update', { x: 42 }, undefined, 1, epoch);
+			await waitFor(() => bBroadcasts.some((f) => f.seq === 1), 6000);
+			expect(bGaps).toBe(1);
+		} finally {
+			errSpy.mockRestore();
+		}
+	});
+
+	it.skipIf(!shardedPubsub)('invokes onRelayGap when a shardedRooms publish subscriber connection is killed and restored', async () => {
+		const clientB = createBackendClient({ keyPrefix: PREFIX });
+		clients.push(clientB);
+		const T = '__smooth:gap:sharded';
+		const a = track(createSmoothCluster(client, { roomTopics: [T], shardedRooms: 'publish' }));
+		const b = track(createSmoothCluster(clientB, { roomTopics: [T], shardedRooms: 'publish' }));
+		let bGaps = 0;
+		const ra = recorder(a);
+		const bBroadcasts = [];
+		b.onMessage({
+			onBroadcast: (wireTopic, _e, data, _x, seq) => bBroadcasts.push({ wireTopic, data, seq }),
+			onRelayGap: () => { bGaps++; }
+		});
+		await waitFor(() => {
+			b.requestSync(T, 'p1', b.instanceId, 'shard-warm');
+			return ra.syncs.length > 0;
+		}, 6000);
+		const { epoch } = await a.acquireOwner(T);
+		a.relayBroadcast(T, 'update', { x: 10 }, undefined, 1, epoch);
+		await waitFor(() => bBroadcasts.some((f) => f.seq === 1), 6000);
+		expect(bGaps).toBe(0);
+
+		// On Redis Cluster the shard subscriptions have connections of their own.
+		const killed = await killSubscribers(client, ({ ssub }) => ssub > 0);
+		expect(killed).toBeGreaterThan(0);
+
+		await waitFor(() => bGaps > 0, 10000);
+		a.relayBroadcast(T, 'update', { x: 99 }, undefined, 2, epoch);
+		await waitFor(() => bBroadcasts.some((f) => f.seq === 2), 8000);
+		expect(bGaps).toBe(1);
+	});
 });

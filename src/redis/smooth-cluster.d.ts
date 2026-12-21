@@ -74,6 +74,12 @@ export interface SmoothClusterHandlers {
 	onLeave?: (wireTopic: string, identity: string, originInstance: string) => void;
 	/** Owner: resolve a forwarded shot against its ring. `payload` carries the edge-measured durations (`{ cmd, reach, rewindAge, detect? }`). */
 	onShoot?: (wireTopic: string, identity: string, originInstance: string, payload: unknown) => void;
+	/**
+	 * Optional: relayed frames may have been missed. Called once the relay
+	 * connection is back and Redis has confirmed every channel again, not after
+	 * a first subscribe that succeeds.
+	 */
+	onRelayGap?: () => void;
 }
 
 /**

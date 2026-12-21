@@ -70,6 +70,7 @@ links to individual options and examples.
 - PostgreSQL `createForgetClusterStore` on `/postgres/forget-jobs` persists per-worker erasure requests and confirmations. The [worker setup guide](docs/extensions/erasure.md#confirm-erasure-on-every-worker) also covers Realtime's Redis store with the Redis or Valkey client. Both require a Realtime build with `startForgetCluster`. A slot that is still held is refused with its name, its owner and the way to take it over after a crash. The PostgreSQL store also remembers [erased documents](docs/extensions/erasure.md#erased-documents-and-open-pages), so that a page that was offline cannot bring one back after a server restart, and the [check after a restore](docs/recovery.md#run-the-read-only-verifier) covers its tables.
 - Redis `createRateLimit` now offers [`consumeKey()` and `peekKey()`](docs/extensions/ratelimit.md#share-a-bucket-with-http) so HTTP handlers can share a bucket with WebSocket clients.
 - `runRedisSim` and `runPgSim` accept `authorizeWireSubscribe` like the adapter's `runSim`. Pass `false` when a simulated handler has an `upgrade` hook and [public topics](docs/extensions/testing.md).
+- Redis `createSmoothCluster` calls the new optional [`onRelayGap()`](docs/extensions/smooth.md#routing-commands-and-replies) handler of `onMessage()` once after its connection was lost, when every room is received again. A caller can then ask the owners for the state it missed.
 
 ### Security
 

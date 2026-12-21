@@ -13,6 +13,7 @@ import { SMOOTH_TOPIC_PREFIX, CELL_TOPIC_PREFIX } from 'svelte-adapter-uws/plugi
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createSmoothCluster } from '../../src/redis/smooth-cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
+import { SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { registeredRecord } from '../helpers/diagnostic-line.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 
@@ -1362,6 +1363,216 @@ describe('createSmoothCluster degraded relay owner', () => {
 			partitioned?.destroy();
 			inboxOnly?.destroy();
 			unpartitioned?.destroy();
+		}
+	});
+
+	it('invokes onRelayGap on SUBSCRIBER_RESTORED, never on initial subscribe or after destroy', async () => {
+		const client = mockRedisClient('smooth-gap:');
+		const subs = [];
+		const origDuplicate = client.duplicate.bind(client);
+		client.duplicate = (...args) => {
+			const dup = origDuplicate(...args);
+			subs.push(dup);
+			return dup;
+		};
+		let gaps = 0;
+		const coord = createSmoothCluster(client);
+		try {
+			coord.onMessage({ onRelayGap: () => { gaps++; } });
+			await settle();
+			expect(subs).toHaveLength(1);
+			expect(gaps).toBe(0);
+
+			// Guarded subscriber restore after a connection drop invokes onRelayGap.
+			subs[0]._listeners.get(SUBSCRIBER_RESTORED)();
+			expect(gaps).toBe(1);
+
+			// Destroyed coordinator ignores any further restore signals.
+			coord.destroy();
+			subs[0]._listeners.get(SUBSCRIBER_RESTORED)();
+			expect(gaps).toBe(1);
+		} finally {
+			coord.destroy();
+		}
+	});
+
+	it('invokes onRelayGap once when a subscriber reopens after failed subscribe attempts', async () => {
+		const client = mockRedisClient('smooth-gap-reopen:');
+		let failRemaining = 2;
+		const origDuplicate = client.duplicate.bind(client);
+		client.duplicate = (...args) => {
+			const dup = origDuplicate(...args);
+			if (failRemaining > 0) {
+				failRemaining--;
+				dup.subscribe = () => Promise.reject(new Error('NOPERM transient'));
+			}
+			return dup;
+		};
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		let gaps = 0;
+		const coord = createSmoothCluster(client);
+		try {
+			coord.onMessage({ onRelayGap: () => { gaps++; } });
+			await settle();
+			expect(gaps).toBe(0);
+
+			// Second attempt also fails: still no onRelayGap.
+			coord.requestSync('__smooth:r1', 'u1', coord.instanceId, 'c1');
+			await settle();
+			expect(gaps).toBe(0);
+
+			// Third attempt succeeds: subscriber recovered after a gap, notifies once.
+			coord.requestSync('__smooth:r1', 'u1', coord.instanceId, 'c2');
+			await settle();
+			expect(gaps).toBe(1);
+
+			// Further normal relays do not re-trigger onRelayGap.
+			coord.requestSync('__smooth:r1', 'u1', coord.instanceId, 'c3');
+			await settle();
+			expect(gaps).toBe(1);
+		} finally {
+			errSpy.mockRestore();
+			coord.destroy();
+		}
+	});
+
+	it('defers a mid-subscribe SUBSCRIBER_RESTORED until subscribe completes and ignores stale replaced subscribers', async () => {
+		const client = mockRedisClient('smooth-gap-race:');
+		let releasePsub;
+		const psubGate = new Promise((resolve) => { releasePsub = resolve; });
+		let failFirst = true;
+		const subs = [];
+		const origDuplicate = client.duplicate.bind(client);
+		client.duplicate = (...args) => {
+			const dup = origDuplicate(...args);
+			subs.push(dup);
+			if (failFirst) {
+				failFirst = false;
+				dup.subscribe = () => Promise.reject(new Error('transient'));
+			} else {
+				const origPsub = dup.psubscribe.bind(dup);
+				dup.psubscribe = async (...patterns) => {
+					await psubGate;
+					return origPsub(...patterns);
+				};
+			}
+			return dup;
+		};
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		let gaps = 0;
+		const coord = createSmoothCluster(client);
+		try {
+			coord.onMessage({ onRelayGap: () => { gaps++; } });
+			await settle();
+			expect(subs).toHaveLength(1);
+			expect(gaps).toBe(0);
+
+			// Reopen with a second subscriber whose psubscribe is still pending.
+			coord.requestSync('__smooth:r1', 'u1', coord.instanceId, 'c1');
+			await settle();
+			expect(subs).toHaveLength(2);
+			expect(gaps).toBe(0);
+
+			// Stale torn-down first subscriber cannot trigger onRelayGap.
+			subs[0]._listeners.get(SUBSCRIBER_RESTORED)();
+			expect(gaps).toBe(0);
+
+			// A mid-subscribe SUBSCRIBER_RESTORED on the active subscriber does not fire prematurely,
+			// and merges cleanly with the pending recovery into one call once subscribe finishes.
+			subs[1]._listeners.get(SUBSCRIBER_RESTORED)();
+			expect(gaps).toBe(0);
+
+			releasePsub();
+			await settle();
+			expect(gaps).toBe(1);
+
+			// Also verify mid-subscribe SUBSCRIBER_RESTORED on a first subscriber (no prior failure).
+			let releaseCleanPsub;
+			const cleanGate = new Promise((resolve) => { releaseCleanPsub = resolve; });
+			const cleanClient = mockRedisClient('smooth-gap-mid:');
+			const cleanSubs = [];
+			const origCleanDup = cleanClient.duplicate.bind(cleanClient);
+			cleanClient.duplicate = (...args) => {
+				const dup = origCleanDup(...args);
+				cleanSubs.push(dup);
+				const origPsub = dup.psubscribe.bind(dup);
+				dup.psubscribe = async (...patterns) => {
+					await cleanGate;
+					return origPsub(...patterns);
+				};
+				return dup;
+			};
+			let cleanGaps = 0;
+			const cleanCoord = createSmoothCluster(cleanClient);
+			try {
+				cleanCoord.onMessage({ onRelayGap: () => { cleanGaps++; } });
+				await settle();
+				expect(cleanSubs).toHaveLength(1);
+				cleanSubs[0]._listeners.get(SUBSCRIBER_RESTORED)();
+				expect(cleanGaps).toBe(0);
+				releaseCleanPsub();
+				await settle();
+				expect(cleanGaps).toBe(1);
+			} finally {
+				releaseCleanPsub();
+				cleanCoord.destroy();
+			}
+		} finally {
+			releasePsub();
+			errSpy.mockRestore();
+			coord.destroy();
+		}
+	});
+
+	it('catches sync and async onRelayGap failures via SMOOTH_HANDLER and tolerates omitted onRelayGap', async () => {
+		const client = mockRedisClient('smooth-gap-err:');
+		const subs = [];
+		const origDuplicate = client.duplicate.bind(client);
+		client.duplicate = (...args) => {
+			const dup = origDuplicate(...args);
+			subs.push(dup);
+			return dup;
+		};
+		let clock = 1_000;
+		setRuntimeEnv({ clock: { monotonic: () => clock } });
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		let mode = 'sync';
+		const coord = createSmoothCluster(client);
+		const older = createSmoothCluster(client);
+		try {
+			coord.onMessage({
+				onRelayGap: () => {
+					if (mode === 'sync') throw new Error('secret-topic-leak sync boom');
+					return Promise.reject(new Error('secret-topic-leak async boom'));
+				}
+			});
+			older.onMessage({});
+			await settle();
+			expect(subs).toHaveLength(2);
+
+			// Older caller without onRelayGap handles restore silently.
+			expect(() => subs[1]._listeners.get(SUBSCRIBER_RESTORED)()).not.toThrow();
+
+			// Sync throw is caught, reported via SMOOTH_HANDLER with handler='onRelayGap' and redacted message.
+			expect(() => subs[0]._listeners.get(SUBSCRIBER_RESTORED)()).not.toThrow();
+			expect(errSpy).toHaveBeenCalledTimes(1);
+			expect(errSpy.mock.calls[0][0]).not.toContain('secret-topic-leak');
+			const syncRec = registeredRecord(errSpy.mock.calls[0][0], EXTENSIONS_ERROR_IDS.SMOOTH_HANDLER);
+			expect(syncRec.attributes.handler).toBe('onRelayGap');
+
+			// Async rejection after the 60 s quiet window is also caught and reported cleanly.
+			mode = 'async';
+			clock += 60_000;
+			subs[0]._listeners.get(SUBSCRIBER_RESTORED)();
+			await settle();
+			expect(errSpy).toHaveBeenCalledTimes(2);
+			expect(errSpy.mock.calls[1][0]).not.toContain('secret-topic-leak');
+			const asyncRec = registeredRecord(errSpy.mock.calls[1][0], EXTENSIONS_ERROR_IDS.SMOOTH_HANDLER);
+			expect(asyncRec.attributes.handler).toBe('onRelayGap');
+		} finally {
+			errSpy.mockRestore();
+			coord.destroy();
+			older.destroy();
 			resetRuntimeEnv();
 		}
 	});

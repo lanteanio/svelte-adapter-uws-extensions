@@ -72,7 +72,7 @@ import { needsClusterTag, clusterTag, isCluster, keySlot } from '../shared/clust
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, reportCommandError } from '../shared/command-errors.js';
-import { guardSubscriber, openSubscriber, createSubscriberRecovery } from '../shared/redis-subscriber.js';
+import { guardSubscriber, openSubscriber, createSubscriberRecovery, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { defineOptions, option } from '../shared/options.js';
 
@@ -421,12 +421,14 @@ export function createSmoothCluster(client, options = {}) {
 	 * @type {{
 	 *   onCommand: Function | null, onSync: Function | null,
 	 *   onSyncReply: Function | null, onBroadcast: Function | null,
-	 *   onAck: Function | null, onLeave: Function | null, onShoot: Function | null
+	 *   onAck: Function | null, onLeave: Function | null, onShoot: Function | null,
+	 *   onRelayGap: Function | null
 	 * }}
 	 */
 	let handlers = {
 		onCommand: null, onSync: null, onSyncReply: null,
-		onBroadcast: null, onAck: null, onLeave: null, onShoot: null
+		onBroadcast: null, onAck: null, onLeave: null, onShoot: null,
+		onRelayGap: null
 	};
 	/** @type {any} */
 	let subscriber = null;
@@ -435,6 +437,8 @@ export function createSmoothCluster(client, options = {}) {
 	let subscriberReady = null;
 	// One report per failure streak: every relay retries a failed subscribe.
 	let subscribeFailing = false;
+	// Frames were lost before the current subscriber held every channel.
+	let inboundLost = false;
 	let destroyed = false;
 	// A caller without epochs predates the v1 contract; reported once.
 	let missingEpochReported = false;
@@ -816,7 +820,9 @@ export function createSmoothCluster(client, options = {}) {
 		const reported = now - handlerFailedAt < HANDLER_STREAK_MS;
 		handlerFailedAt = now;
 		if (reported) return;
-		const redact = typeof id === 'string' && id ? [topic, id] : [topic];
+		const redact = topic === null
+			? true
+			: (typeof id === 'string' && id ? [topic, id] : [topic]);
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_HANDLER, {
 			error: err,
 			redact,
@@ -881,6 +887,20 @@ export function createSmoothCluster(client, options = {}) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SHOTS_DROPPED, { attributes: { shots } });
 	}));
 
+	function notifyRelayGap() {
+		if (destroyed || !handlers.onRelayGap) return;
+		let result;
+		try {
+			result = handlers.onRelayGap();
+		} catch (err) {
+			reportHandlerFailure('onRelayGap', null, err);
+			return;
+		}
+		if (result && typeof result.then === 'function') {
+			result.then(undefined, (err) => reportHandlerFailure('onRelayGap', null, err));
+		}
+	}
+
 	const subscriberRecovery = createSubscriberRecovery();
 
 	/** Bring up the relay subscriber once; idempotent. */
@@ -891,7 +911,13 @@ export function createSmoothCluster(client, options = {}) {
 			? guardSubscriber(client.duplicate({ enableReadyCheck: false, shardedSubscribers: true }), 'smooth-cluster', subscriberRecovery)
 			: openSubscriber(client, 'smooth-cluster', subscriberRecovery);
 		subscriber = sub;
+		let subReady = false;
 		sub.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SUBSCRIBER, { error: err }));
+		sub.on(SUBSCRIBER_RESTORED, () => {
+			if (destroyed || subscriber !== sub) return;
+			if (!subReady) { inboundLost = true; return; }
+			notifyRelayGap();
+		});
 		const receive = (ch, message) => {
 			if (destroyed || subscriber !== sub) return;
 			if (ch !== channel && ch !== inbox && !ch.startsWith(roomPrefix) && !(shardMode && ch.startsWith(shardPrefix))) return;
@@ -978,10 +1004,20 @@ export function createSmoothCluster(client, options = {}) {
 				}
 			}
 		}
-		subscriberReady = subscribeChannels().then(() => { subscribeFailing = false; return null; }, (err) => {
+		subscriberReady = subscribeChannels().then(() => {
+			if (destroyed || subscriber !== sub) return null;
+			subReady = true;
+			subscribeFailing = false;
+			if (inboundLost) {
+				inboundLost = false;
+				notifyRelayGap();
+			}
+			return null;
+		}, (err) => {
 			// Failed subscribe: tear down so the next relay re-subscribes fresh.
 			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
 			if (subscriber === sub) { subscriber = null; subscriberReady = null; }
+			inboundLost = true;
 			reportCommandError(options, err);
 			if (!subscribeFailing) {
 				subscribeFailing = true;
@@ -1044,8 +1080,9 @@ export function createSmoothCluster(client, options = {}) {
 		 *   - onAck(wireTopic, identity, payload, epoch): the commanding client's instance delivers the ack to its local socket.
 		 *   - onLeave(wireTopic, identity, originInstance): owner drops the surrogate and broadcasts the remove.
 		 *   - onShoot(wireTopic, identity, originInstance, payload): owner resolves a forwarded shot against its ring (the payload carries edge-measured durations).
+		 *   - onRelayGap(): optional; frames may have been missed, called once every channel is subscribed again (not after a first subscribe that succeeds).
 		 * Frames from the owner that carry no valid epoch are dropped.
-		 * @param {{ onCommand?: Function, onSync?: Function, onSyncReply?: Function, onBroadcast?: Function, onAck?: Function, onLeave?: Function, onShoot?: Function }} h
+		 * @param {{ onCommand?: Function, onSync?: Function, onSyncReply?: Function, onBroadcast?: Function, onAck?: Function, onLeave?: Function, onShoot?: Function, onRelayGap?: Function }} h
 		 */
 		onMessage(h) {
 			handlers = {
@@ -1055,7 +1092,8 @@ export function createSmoothCluster(client, options = {}) {
 				onBroadcast: typeof h.onBroadcast === 'function' ? h.onBroadcast : null,
 				onAck: typeof h.onAck === 'function' ? h.onAck : null,
 				onLeave: typeof h.onLeave === 'function' ? h.onLeave : null,
-				onShoot: typeof h.onShoot === 'function' ? h.onShoot : null
+				onShoot: typeof h.onShoot === 'function' ? h.onShoot : null,
+				onRelayGap: typeof h.onRelayGap === 'function' ? h.onRelayGap : null
 			};
 			ensureSubscriber();
 		},
@@ -1418,7 +1456,8 @@ export function createSmoothCluster(client, options = {}) {
 			for (const cancel of waitingPublishes) cancel();
 			handlers = {
 				onCommand: null, onSync: null, onSyncReply: null,
-				onBroadcast: null, onAck: null, onLeave: null, onShoot: null
+				onBroadcast: null, onAck: null, onLeave: null, onShoot: null,
+				onRelayGap: null
 			};
 			if (subscriber) {
 				const s = subscriber;
