@@ -8,8 +8,14 @@ const SLICE = 128;
 const MAX_ATTEMPTS = 5;
 const MAX_CATALOG_BACKOFF_MS = 30000;
 const MAX_OBSERVED = 8192;
+const MAX_OWED = MAX_OBSERVED * 2;
 const SOURCE = 'postgres-notify';
 const RELAY = Object.freeze({ seq: false, jitterMs: 1000 });
+
+function remember(set, topic, limit) {
+	if (!set.delete(topic) && set.size === limit) set.delete(set.values().next().value);
+	set.add(topic);
+}
 
 // Only bridges on the same worker platform can cover one another.
 const workers = new WeakMap();
@@ -107,18 +113,18 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 			job.sent.add(topic);
 			if (job.group?.sent.has(topic)) continue;
 			try {
+				if (attempt > 1 && !advisory && capabilities.subscribers && (target.subscribers(topic) | 0) <= 0) continue;
 				if (target[method](topic, GAP_EVENT, job.data, job.options) === false) {
-					job.sent.delete(topic);
-					refused.add(topic);
+					if (advisory || !capabilities.subscribers || (target.subscribers(topic) | 0) > 0) {
+						job.sent.delete(topic);
+						refused.add(topic);
+					}
 				} else job.group?.sent.add(topic);
 			} catch { /* a throwing publisher may already have delivered */ }
 		}
 		if (job !== round) return;
 		if (end < length) schedule(job, () => offer(job, topics, end, attempt, refused, length), 0);
 		else if (refused.size && attempt < MAX_ATTEMPTS) {
-			// The initial scan is complete. Retrying reads the current
-			// platform in offer() and keeps the original attempt limit.
-			job.scanning = false;
 			schedule(job, () => offer(job, [...refused], 0, attempt + 1, new Set()), backoff(attempt));
 		} else {
 			round = null;
@@ -169,6 +175,7 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 			if (typeof catalog === 'function') topics = advisory ? await catalog() : await catalog(local);
 			if (job !== round) return;
 			if (!Array.isArray(topics)) throw new TypeError('notify bridge: gapTopics provider must return an array');
+			job.scanning = false;
 			offer(job, topics, 0, 1, new Set());
 		} catch {
 			if (job !== round) return;
@@ -193,14 +200,13 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 		observe(topic) {
 			if (!trackHistory || !applicationTopic(topic)) return;
 			// Reinsert to refresh recency. A parser can name arbitrarily many topics.
-			if (!observed.delete(topic) && observed.size === MAX_OBSERVED) observed.delete(observed.values().next().value);
-			observed.add(topic);
+			remember(observed, topic, MAX_OBSERVED);
 		},
 		recovered(reason) {
 			if (Array.isArray(catalog) && !catalog.length) return;
 			// Pin each recovery's history before live traffic can evict it.
 			// A further loss interrupts delivery but still owes these topics.
-			for (const topic of observed) owed.add(topic);
+			for (const topic of observed) remember(owed, topic, MAX_OWED);
 			begin({ data: Object.freeze({ source: SOURCE, reason }), sent: new Set(), options: RELAY });
 		},
 		retarget(target) {

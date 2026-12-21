@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { registerPgLifecycle } from '../../src/postgres/_client-lifecycle.js';
 import { createNotifyBridge } from '../../src/postgres/notify.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
@@ -491,4 +492,115 @@ it('discards a late filter result from an earlier connection', async () => {
 	pending.resolve(['old']);
 	await vi.advanceTimersByTimeAsync(20000);
 	expect(notified()).toEqual(['orders:a']);
+});
+
+it('caps pending observed topics at 16384 across stacked recoveries', async () => {
+	const provider = vi.fn(topics => topics.slice(0, 1))
+		.mockImplementationOnce(topics => topics.slice(0, 1))
+		.mockImplementationOnce(() => []);
+	await start({ gapTopics: provider });
+	await change('round0');
+	await reconnect();
+	expect(provider).toHaveBeenCalledTimes(1);
+	for (let wave = 0; wave < 3; wave++) {
+		for (let i = 0; i < 8192; i++) db._notify(channel, JSON.stringify({ topic: `w${wave}:${i}`, event: 'changed' }));
+		await Promise.resolve();
+		await reconnect();
+	}
+	await vi.advanceTimersByTimeAsync(11000);
+	expect(provider).toHaveBeenCalledTimes(2);
+	const offered = new Set(provider.mock.calls[1][0]);
+	expect(offered.size).toBe(16384);
+	expect(offered.has('w0:0')).toBe(false);
+	expect(offered.has('w1:0')).toBe(true);
+	expect(offered.has('w2:8191')).toBe(true);
+});
+
+it('does not leak worker state or delay sibling bridges when activation rejects on a closing client', async () => {
+	const closing = mockPgClient();
+	registerPgLifecycle(closing, { closing: true, stoppers: new Set() });
+	const rejected = createNotifyBridge(closing, { channel: 'closing_channel', reconnectInterval: 10 });
+	const prevEnv = process.env.NODE_ENV;
+	process.env.NODE_ENV = 'development';
+	try {
+		await expect(rejected.activate(platform)).rejects.toMatchObject({ code: 'PG_CLIENT_CLOSING' });
+		const contributor = globalThis[Symbol.for('svelte-adapter-uws.dashboard-contributors')]?.get('cluster-health');
+		expect(contributor?.()?.notify).toBeUndefined();
+	} finally {
+		process.env.NODE_ENV = prevEnv;
+	}
+	// If activePlatform had been mutated, re-activating with the same object would skip assertWorker.
+	const origPublish = platform.publish;
+	platform.publish = undefined;
+	try {
+		await expect(rejected.activate(platform)).rejects.toThrow();
+	} finally {
+		platform.publish = origPublish;
+	}
+	// A sibling bridge on the same platform stays sole worker (no 1000 ms hold).
+	await connect('orders:solo');
+	await start();
+	await reconnect();
+	expect(notified()).toEqual(['orders:solo']);
+});
+
+it('does not retry unsubscribed local topics or notify late subscribers, while retrying genuinely refused subscribed topics', async () => {
+	const receive = vi.spyOn(platform, 'deliverReceived');
+	await start();
+	await change('orders:empty');
+	const ws = await connect('orders:busy');
+	receive.mockClear();
+	receive.mockImplementation((topic) => {
+		if (topic === 'orders:busy') return false;
+		return platform.subscribers(topic) > 0;
+	});
+	await reconnect();
+	// Past the 100 ms first retry backoff; a late subscriber must not get a stale notice.
+	await vi.advanceTimersByTimeAsync(150);
+	await connect('orders:empty');
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(receive.mock.calls.filter(call => call[0] === 'orders:empty')).toHaveLength(1);
+	expect(receive.mock.calls.filter(call => call[0] === 'orders:busy')).toHaveLength(5);
+	// Also stop retrying a genuinely refused topic once its subscriber leaves.
+	receive.mockClear();
+	await vi.advanceTimersByTimeAsync(10000);
+	await reconnect();
+	expect(receive.mock.calls.filter(call => call[0] === 'orders:busy')).toHaveLength(1);
+	await platform.unsubscribe(ws, 'orders:busy');
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(receive.mock.calls.filter(call => call[0] === 'orders:busy')).toHaveLength(1);
+});
+
+it('does not send a reconnect notice on initial LISTEN after deactivate and reactivate', async () => {
+	await connect('orders:a');
+	await start();
+	await bridge.deactivate();
+	await bridge.activate(platform);
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(notices()).toEqual([]);
+	await reconnect();
+	expect(notified()).toEqual(['orders:a']);
+});
+
+it('does not rescan, re-invoke gapTopics, or reset refusal attempts when retargeted mid-offer', async () => {
+	const topics = Array.from({ length: 300 }, (_, i) => 'orders:' + i);
+	await connect(...topics);
+	const scan = vi.spyOn(platform, 'sendTo');
+	const provider = vi.fn(list => list);
+	const origReceive = platform.deliverReceived;
+	const receive = vi.spyOn(platform, 'deliverReceived').mockImplementation((topic, event, data, options) => {
+		if (topic === 'orders:0') return false;
+		return origReceive.call(platform, topic, event, data, options);
+	});
+	await start({ gapTopics: provider });
+	listener()._emit('end');
+	await vi.advanceTimersByTimeAsync(14);
+	expect(receive.mock.calls.length).toBeGreaterThan(1);
+	expect(receive.mock.calls.length).toBeLessThan(300);
+	await bridge.activate(new Proxy(platform, {}));
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(scan).toHaveBeenCalledTimes(1);
+	expect(provider).toHaveBeenCalledTimes(1);
+	expect(receive.mock.calls.filter(call => call[0] === 'orders:0')).toHaveLength(5);
+	expect(notified()).toEqual(topics.slice(1).sort());
 });

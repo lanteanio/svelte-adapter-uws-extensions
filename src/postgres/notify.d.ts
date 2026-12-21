@@ -26,9 +26,10 @@ export type NotifyBridgeOptions = NotifyBridgeSettings & (
 		 * Select the topics to notify locally when LISTEN resumes, including
 		 * the first success after failed startup. By default this covers all
 		 * tracked application subscriptions and the 8192 most recently
-		 * forwarded topics at each recovery. Pending rounds retain these
-		 * topics through subsequent traffic. Without sendTo only the
-		 * forwarding history is available.
+		 * forwarded topics at each recovery. Pending rounds retain up to
+		 * 16384 distinct forwarded topics through subsequent traffic and
+		 * further recoveries. Without sendTo only the forwarding history is
+		 * available.
 		 *
 		 * An array replaces the default. A provider receives the deduplicated
 		 * union of both lists and can filter it or return its own list.

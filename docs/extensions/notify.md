@@ -139,7 +139,8 @@ in either of two lists. Topics starting with `__` never get notices.
   topics. This covers direct `ws.subscribe()` subscriptions missing from
   the connection record if the bridge has seen their topic. New traffic
   cannot evict topics from a pending round. Further recoveries add their
-  own snapshots until the round completes.
+  own snapshots until the round completes, capped at 16384 distinct
+  topics.
 - When the round runs, the bridge reads current local subscriptions in
   slices. This covers topics with no prior notifications. Without `sendTo`
   on a custom platform, only the forwarding history is available.

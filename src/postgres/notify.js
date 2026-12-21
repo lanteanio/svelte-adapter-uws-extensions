@@ -640,6 +640,7 @@ export function createNotifyBridge(client, options) {
 		gaps.clear();
 		stopDashboard?.();
 		stopDashboard = null;
+		listenAttempted = false;
 		if (deactivating) return deactivating;
 		if (!active && !conn && !flight && closing.size === 0) return Promise.resolve();
 		active = false;
@@ -670,10 +671,12 @@ export function createNotifyBridge(client, options) {
 		async activate(platform) {
 			if (platform !== activePlatform || !platform) platformCaps.assertWorker(platform);
 			if (deactivating) await deactivating;
+			const tracing = traceEnabled(platform);
+			if (!active) unsubscribeShutdown = onPgShutdown(client, deactivate);
 			startDashboard();
 			if (activePlatform !== platform) gaps.retarget(platform);
 			activePlatform = platform;
-			activeTracing = traceEnabled(platform);
+			activeTracing = tracing;
 			if (active) {
 				if (flight || !conn) {
 					if (reconnectTimer) { clearTimer(reconnectTimer); reconnectTimer = null; }
@@ -681,7 +684,6 @@ export function createNotifyBridge(client, options) {
 				}
 				return;
 			}
-			unsubscribeShutdown = onPgShutdown(client, deactivate);
 			active = true;
 			const epoch = ++generation;
 			try { await runFlight(); }
