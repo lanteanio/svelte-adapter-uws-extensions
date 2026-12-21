@@ -5,11 +5,13 @@ function neutralRefusal(error, unsafeTransaction) {
 	try {
 		if (unsafeTransaction) return false;
 		if (refusedBeforeAdmission(error)) return true;
-		// pg exposes the translated severity. Only a clear statement
-		// error is safe here: connection startup can fail with 22023.
 		const code = error?.code;
-		return error?.severity === 'ERROR'
-			&& typeof code === 'string' && /^22[0-9A-Z]{3}$/.test(code);
+		if (typeof code !== 'string' || !/^22[0-9A-Z]{3}$/.test(code)) return false;
+		// pg exposes the translated severity. A refused connection setting
+		// also reports 22023, so that code needs the untranslated name.
+		const severity = error.severity;
+		if (code === '22023') return severity === 'ERROR';
+		return typeof severity === 'string' && severity !== '' && severity !== 'FATAL' && severity !== 'PANIC';
 	} catch {
 		// A driver accessor must not mask the error or strand a probe.
 		return false;

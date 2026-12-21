@@ -14,10 +14,13 @@ import { installFakeRuntimeClock, releaseRuntimeClock } from '../helpers/runtime
 import { mockPgClient } from '../helpers/mock-pg.js';
 
 const cleanup = [];
-it.each(['22000', '22P02', '22P05', '22021', '22012'])('keeps the previous failure count across PostgreSQL data error %s', async code => {
+it.each([
+	['22000', 'ERROR'], ['22P02', 'ERROR'], ['22P05', 'ERROR'], ['22021', 'ERROR'], ['22012', 'ERROR'], ['22023', 'ERROR'],
+	['22P05', 'FEHLER'], ['22P02', 'ERREUR']
+])('keeps the previous failure count across PostgreSQL data error %s (%s)', async (code, severity) => {
 	const breaker = createCircuitBreaker({ failureThreshold: 2 });
 	cleanup.push(() => breaker.destroy());
-	const failure = Object.assign(new Error('invalid value'), { severity: 'ERROR', code });
+	const failure = Object.assign(new Error('invalid value'), { severity, code });
 	breaker.failure(new Error('connection lost'));
 	await expect(withBreaker(breaker, () => { throw failure; })).rejects.toBe(failure);
 	expect(breaker.state).toBe('healthy');
@@ -29,7 +32,7 @@ it.each(['22000', '22P02', '22P05', '22021', '22012'])('keeps the previous failu
 it.each([
 	['57014', 'ERROR'], ['ETIMEDOUT'], ['08006', 'ERROR'], ['ECONNRESET'],
 	['53300', 'ERROR'], ['42P01', 'ERROR'], ['54000', 'ERROR'], ['57P01', 'ERROR'],
-	['22023', 'FATAL'], ['22023', 'PANIC'], ['22023', 'FATALE'], ['22P02', ''], ['PG_CAPACITY_EXCEEDED'],
+	['22023', 'FATAL'], ['22023', 'PANIC'], ['22023', 'FATALE'], ['22023', 'FEHLER'], ['22P02', 'FATAL'], ['22P02', 'PANIC'], ['22P02', ''], ['PG_CAPACITY_EXCEEDED'],
 	['22P02'], ['2202', 'ERROR'], ['220001', 'ERROR'], ['22xyz', 'ERROR']
 ])('counts dependency errors and unconfirmed replies (%s, %s)', async (code, severity) => {
 	const breaker = createCircuitBreaker({ failureThreshold: 5 });
