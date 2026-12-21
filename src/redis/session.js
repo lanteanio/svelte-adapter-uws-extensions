@@ -30,7 +30,7 @@
  * @module svelte-adapter-uws-extensions/redis/session
  */
 
-import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker, observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { execMultiSlot, firstCommandError, isCluster, clusterTopology } from '../shared/cluster.js';
@@ -741,9 +741,10 @@ export function createDistributedSession(client, options = {}) {
 	// clock has moved on by more than `ttlMs / 4` more than the monotonic one
 	// since that renewal started (suspended hosts, summed over every suspend),
 	// and when an EXISTS of the key finds it gone (eviction, a flush, a
-	// failover that lost it). That EXISTS is sent alongside a legacy command,
-	// not awaited, at most one at a time and at most once per CHECK_EVERY_MS;
-	// when it finds the key gone it starts a background renewal.
+	// failover that lost it). That EXISTS is sent alongside a legacy command or
+	// after a read that already slid the record, not awaited, at most one at a
+	// time and at most once per CHECK_EVERY_MS; when it finds the key gone it
+	// starts a background renewal.
 	let coveredUntil = -Infinity;
 	let coverage = null;
 	let failedAt = -Infinity;
@@ -812,10 +813,13 @@ export function createDistributedSession(client, options = {}) {
 		if (coverage || monotonicNow() - failedAt < RETRY_AFTER_MS) return;
 		renewCoverage(gate).catch(() => { /* the next command that needs it retries */ });
 	}
-	function coverLegacyWrites(gate = breaker) {
+	function coverageLeft() {
 		const mono = monotonicNow();
 		if (coveredUntil > -Infinity && (wallEpoch() - renewedWall) - (mono - renewedMono) > ttlMs / 4) coveredUntil = -Infinity;
-		const left = coveredUntil - mono;
+		return coveredUntil - mono;
+	}
+	function coverLegacyWrites(gate = breaker) {
+		const left = coverageLeft();
 		if (left >= RENEW_BELOW) return null;
 		if (left >= AWAIT_BELOW) {
 			renewInBackground(gate);
@@ -994,10 +998,41 @@ export function createDistributedSession(client, options = {}) {
 		}
 	}
 
+	// Whether a read can extend the TTL before it has seen the record. Not in a
+	// store with an owner index, which has to be extended first, not while the
+	// coverage needs a renewal, which a miss must not cause, and not without a
+	// prefix, where a token can name a key that is no session.
+	function slidesEarly() {
+		return refreshOnGet && keyPrefix !== '' && !forgetUserId && !qualified && coverageLeft() >= RENEW_BELOW;
+	}
+
+	// Read a record, with the PEXPIRE in the same round trip when `early`. GET
+	// goes first, so it takes the one call a half-open breaker admits.
+	async function readRaw(key, early) {
+		const read = sendRegardless(breaker, () => redis.get(key));
+		if (!early) return read;
+		return (await Promise.all([read, slideEarly(key, read)]))[0];
+	}
+
+	// Never rejects. The breaker hears of a failure only when the read worked:
+	// an outage counts once per read, and a success must not erase a failed one.
+	async function slideEarly(key, read) {
+		let release;
+		try { release = guardBreaker(breaker); } catch { /* sent all the same, decides nothing */ }
+		try {
+			await redis.pexpire(key, ttlMs);
+		} catch (err) {
+			if (release && await read.then(() => true, () => false)) admittedBreaker(breaker, release)?.failure(err);
+		} finally {
+			release?.();
+		}
+	}
+
 	async function get(token) {
 		validateToken(token);
 		const key = fullKey(token);
-		const raw = await sendRegardless(breaker, () => redis.get(key));
+		const early = slidesEarly();
+		const raw = await readRaw(key, early);
 		if (raw == null) {
 			mGet?.inc({ result: 'miss' });
 			return null;
@@ -1029,7 +1064,10 @@ export function createDistributedSession(client, options = {}) {
 			// the index field cannot be refreshed first, the record keeps its
 			// current TTL instead of outliving its field. Redis failures were
 			// already reported to the breaker where they happened.
-			try { await slide(key, token, data); } catch { /* not slid */ }
+			try {
+				if (early) checkCoverage();
+				else await slide(key, token, data);
+			} catch { /* not slid */ }
 		}
 		mGet?.inc({ result: 'hit' });
 		return data;
@@ -1132,7 +1170,9 @@ export function createDistributedSession(client, options = {}) {
 	async function readRecord(token) {
 		validateToken(token);
 		const key = fullKey(token);
-		const raw = await sendRegardless(breaker, () => redis.get(key));
+		// An absolute lifetime has to be checked before the record is extended.
+		const early = maxAgeMs === undefined && slidesEarly();
+		const raw = await readRaw(key, early);
 		if (raw == null) return null;
 		let rec;
 		try { rec = JSON.parse(raw); } catch { return null; }
@@ -1156,6 +1196,7 @@ export function createDistributedSession(client, options = {}) {
 			try {
 				if (stored !== null) await slideQualified(key, token, stored.identity);
 				else if (qualified) await adoptLegacy(key, token, raw, legacyLayout);
+				else if (early) checkCoverage();
 				else await slide(key, token, rec);
 			} catch { /* not slid */ }
 		}

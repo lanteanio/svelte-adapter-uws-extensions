@@ -134,6 +134,100 @@ describe('redis distributed session', () => {
 		});
 	});
 
+	describe.each(['get', 'withHooks'])('%s sliding refresh', kind => {
+		const data = { userId: 'owner' };
+
+		async function setup(options = {}) {
+			const store = createDistributedSession(client, { identify: ctx => ctx.token, ...options });
+			if (kind === 'get') {
+				await store.set('tok', data);
+				return () => store.get('tok');
+			}
+			const token = await store.create(data);
+			const { upgrade } = store.withHooks();
+			return async () => {
+				const result = await upgrade({ token });
+				return result === false ? false : store.of({ getUserData: () => result });
+			};
+		}
+
+		it('sends GET first, sends PEXPIRE before the reply and waits for both', async () => {
+			const read = await setup();
+			const reply = Promise.withResolvers();
+			const expiry = Promise.withResolvers();
+			const get = client.redis.get.bind(client.redis);
+			const calls = [];
+			client.redis.get = async key => {
+				calls.push('get');
+				await reply.promise;
+				return get(key);
+			};
+			client.redis.pexpire = () => { calls.push('pexpire'); return expiry.promise; };
+			let done = false;
+			const result = read().finally(() => { done = true; });
+			const sent = calls.slice();
+			reply.resolve();
+			await new Promise(resolve => setImmediate(resolve));
+			const waiting = !done;
+			expiry.resolve(1);
+			expect(await result).toEqual(data);
+			expect(sent).toEqual(['get', 'pexpire']);
+			expect(waiting).toBe(true);
+			expect(calls).toEqual(sent);
+		});
+
+		it.each(['READONLY', 'MISCONF'])('handles an early %s while GET is pending', async code => {
+			const read = await setup();
+			const get = client.redis.get.bind(client.redis);
+			client.redis.get = async key => {
+				await new Promise(resolve => setImmediate(resolve));
+				return get(key);
+			};
+			client.redis.pexpire = () => Promise.reject(new Error(code));
+			expect(await read()).toEqual(data);
+			client.redis.pexpire = () => { throw new Error(code); };
+			expect(await read()).toEqual(data);
+		});
+
+		it('gives the single half-open probe to GET, whatever becomes of PEXPIRE', async () => {
+			vi.useFakeTimers();
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100 });
+			try {
+				const read = await setup({ breaker });
+				breaker.failure();
+				vi.advanceTimersByTime(100);
+				expect(breaker.state).toBe('probing');
+				client.redis.pexpire = () => Promise.reject(new Error('READONLY'));
+				expect(await read()).toEqual(data);
+				expect(breaker.state).toBe('healthy');
+			} finally {
+				breaker.destroy();
+				vi.useRealTimers();
+			}
+		});
+
+		it('reports a refused PEXPIRE after a good read, and an outage once per read', async () => {
+			const breaker = { guard: () => () => {}, success: vi.fn(), failure: vi.fn() };
+			const read = await setup({ breaker });
+			breaker.success.mockClear();
+			client.redis.pexpire = () => Promise.reject(new Error('READONLY'));
+			expect(await read()).toEqual(data);
+			expect(breaker.success).toHaveBeenCalledTimes(1);
+			expect(breaker.failure).toHaveBeenCalledTimes(1);
+
+			breaker.success.mockClear();
+			breaker.failure.mockClear();
+			client.redis.get = () => Promise.reject(new Error('gone'));
+			await read().catch(() => {});
+			// GET fails while PEXPIRE is still on its way: no unhandled rejection.
+			client.redis.pexpire = () => new Promise(resolve => setImmediate(resolve, 1));
+			await read().catch(() => {});
+			await new Promise(resolve => setImmediate(resolve));
+			expect(breaker.failure).toHaveBeenCalledTimes(2);
+			expect(breaker.success).not.toHaveBeenCalled();
+		});
+	});
+
 	describe('touch', () => {
 		it('returns true when the session is present', async () => {
 			const s = createDistributedSession(client);
@@ -446,6 +540,14 @@ describe('redis distributed session', () => {
 			const lost = 'forgetUserId' in extractor ? 1 : 0;
 			expect(kept.userId).toBe('u1');
 			expect(Object.keys(kept)).toHaveLength(201 - lost);
+		});
+
+		it('does not extend a key that is no session when the store has no prefix', async () => {
+			const s = createDistributedSession(client, { ...idOpts, keyPrefix: '' });
+			await s.create({});
+			await client.redis.set(client.key('counter'), '5');
+			expect(await s.withHooks().upgrade(ctxWith('counter'))).toEqual({});
+			expect(await client.redis.pttl(client.key('counter'))).toBe(-1);
 		});
 
 		it.each([
