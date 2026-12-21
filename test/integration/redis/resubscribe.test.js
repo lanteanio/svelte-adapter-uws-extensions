@@ -17,6 +17,7 @@ import { shardedPubsub, hashFieldTtl } from '../helpers/capabilities.js';
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
+import { createTopicBroadcast } from '../../../src/redis/topic-broadcast.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { createConnectionRegistry } from '../../../src/redis/registry.js';
@@ -134,6 +135,30 @@ describe('subscriber re-subscription after a reconnect (integration)', () => {
 		process.off('unhandledRejection', unhandled);
 		await onEveryServer('ACL', 'DELUSER', user).catch(() => {});
 		await admin.quit();
+	});
+
+	it('topic readiness rejects a refused subscription and waits through a refused restore', async () => {
+		const client = userClient('inttest-resub:topic:');
+		const channel = client.key('topic-broadcast:events');
+		const peer = createTopicBroadcast(client, { requestTimeoutMs: 1500, heartbeat: 60000 });
+		cleanups.push(() => peer.destroy());
+		sink = captureRegistered();
+		await revokeChannels();
+		expect(peer.onRequest(async () => [])).toBeUndefined();
+		await expect(peer.ready()).rejects.toThrow(/^NOPERM/);
+		expect(sink.ids()).toContain(EXTENSIONS_ERROR_IDS.TOPIC_BROADCAST_SUBSCRIBE);
+		await grantAllChannels();
+		await peer.ready();
+		expect(await numsub(channel)).toBe(1);
+
+		await revokeChannels();
+		await waitFor(() => sink.ids().includes(EXTENSIONS_ERROR_IDS.REDIS_RESUBSCRIBE));
+		await expect(peer.ready()).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT' });
+		expect(await numsub(channel)).toBe(0);
+		await grantAllChannels();
+		await waitFor(async () => await numsub(channel) === 1);
+		await peer.ready();
+		expect(unhandled).not.toHaveBeenCalled();
 	});
 
 	it('pub/sub bus: a refused re-subscribe is reported, and delivery resumes once the channel is granted again', async () => {

@@ -30,12 +30,9 @@
  *     write has not yet landed, rather than concluding instantly that it is alone.
  *     The set is a completion HINT, never a publish gate or a reply filter: every
  *     instance receives the broadcast over the shared channel and any reply that
- *     arrives before completion is collected, so a just-joined instance is not
- *     dropped. The only residual is a peer that is BOTH absent from the presence
- *     set AND slower to answer than the wait window - bounded to the sub-second
- *     gap between a fresh instance's start and its first presence write, and
- *     self-healing on the next call. A generous TTL (heartbeat x 3) keeps a
- *     GC-paused-but-live instance in the set.
+ *     arrives before completion is collected. To participate in the first
+ *     broadcast, await ready() before admitting traffic. It confirms both
+ *     the subscription and the presence write on this worker.
  *   - **Single-slot presence on Redis Cluster.** The presence key carries a
  *     `{...}` hash tag so its ZADD / ZRANGEBYSCORE land on one slot on a Cluster
  *     client (the pub/sub channel needs no tag - classic PUBLISH/SUBSCRIBE
@@ -57,7 +54,12 @@ import { MAX_REGISTRY_PENDING_REQUESTS } from '../shared/caps.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
-import { openSubscriber, createSubscriberRecovery } from '../shared/redis-subscriber.js';
+import {
+	openSubscriber, closeConnection, createSubscriberRecovery, connectionReady, subscriberConnected, reconnectSubscriber,
+	SUBSCRIBER_FAILED, SUBSCRIBER_DISCONNECTED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED
+} from '../shared/redis-subscriber.js';
+import { isCluster } from '../shared/cluster.js';
+import { ConnectionError, TimeoutError, operationError } from '../shared/errors.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { defineOptions, interval, MAX_TIMER_INTERVAL_MS, option } from '../shared/options.js';
 
@@ -70,18 +72,52 @@ const SERVER_NOW = `
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 `;
+// Cluster retries can deliver a write or a disconnect after the next
+// subscription. A member's score therefore also counts this worker's
+// subscriptions, as 1/1024 ms each below its time. Scores hold that exactly,
+// and peers of any version still read them as times.
+const GENERATIONS = 1024;
+const SUPERSEDED = `
+local function superseded(absent)
+  local members = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', '+inf', 'WITHSCORES')
+  for i = 1, #members, 2 do
+    if members[i] == ARGV[1] then
+      local ahead = (-tonumber(members[i + 1]) * ${GENERATIONS} - tonumber(ARGV[2])) % ${GENERATIONS}
+      return ahead > 0 and ahead < ${GENERATIONS / 2}
+    end
+  end
+  return absent
+end
+`;
 const REFRESH_PRESENCE = `
 pcall(redis.replicate_commands)
-${SERVER_NOW}
-redis.call('ZADD', KEYS[1], now, ARGV[1])
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - tonumber(ARGV[2]))
-if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[2]) then
-  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+${SERVER_NOW}${SUPERSEDED}
+if superseded(false) then return 0 end
+redis.call('ZADD', KEYS[1], now - tonumber(ARGV[2]) / ${GENERATIONS}, ARGV[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - tonumber(ARGV[3]))
+if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[3]) then
+  redis.call('PEXPIRE', KEYS[1], ARGV[3])
 end
 return 1
 `;
+const REMOVE_PRESENCE = SUPERSEDED + `
+if superseded(true) then return 0 end
+return redis.call('ZREM', KEYS[1], ARGV[1])
+`;
 const READ_PRESENCE = SERVER_NOW + "return redis.call('ZRANGEBYSCORE', KEYS[1], now - tonumber(ARGV[1]), '+inf')";
 const validateTimeout = interval({ min: 0, exclusiveMin: true });
+
+const destroyedError = () => operationError('TOPIC_BROADCAST_DESTROYED', 'topic-broadcast: coordinator destroyed');
+
+const commandError = () => new ConnectionError('redis', 'topic-broadcast command connection changed during confirmation');
+
+function trackCommandConnection(redis) {
+	const stream = redis.stream;
+	// PUBLISH can use any master. Ignore unopened pool connections.
+	const masters = isCluster(redis) ? redis.nodes('master').filter(node => node.status === 'ready') : null;
+	return () => connectionReady(redis) && redis.stream === stream &&
+		(!masters || (masters.length > 0 && masters.every(connectionReady)));
+}
 
 const DEFAULT_TIMEOUT_MS = 5000;
 const DEFAULT_HEARTBEAT_MS = 10000;
@@ -153,8 +189,9 @@ const validateOptions = defineOptions({
  * import { createTopicBroadcast } from 'svelte-adapter-uws-extensions/redis/topic-broadcast';
  *
  * const redis = createRedisClient({ url: process.env.REDIS_URL });
- * export function init({ platform }) {
+ * export async function init({ platform }) {
  *   platform.topicBroadcast = createTopicBroadcast(redis);
+ *   await platform.topicBroadcast.ready();
  *   // realtime detects platform.topicBroadcast and wires its onRequest handler.
  * }
  * ```
@@ -171,6 +208,7 @@ export function createTopicBroadcast(client, options = {}) {
 	const channel = client.key(keyPrefix + 'topic-broadcast:events');
 	// Hash-tagged so ZADD / ZRANGEBYSCORE stay on one slot on a Cluster client.
 	const presenceKey = client.key(keyPrefix + '{topic-broadcast}:instances');
+	let presenceGeneration = 0;
 	const heartbeatMs = positive(options.heartbeat, DEFAULT_HEARTBEAT_MS);
 	const presenceTtlMs = Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(positive(options.presenceTtlMs, heartbeatMs * PRESENCE_TTL_MULT)));
 	const defaultTimeoutMs = positive(options.requestTimeoutMs, DEFAULT_TIMEOUT_MS);
@@ -265,7 +303,14 @@ export function createTopicBroadcast(client, options = {}) {
 			if (settled) return;
 			settled = true;
 			waitingPublishes.delete(send);
-			if (destroyed || (b && !admittedBreaker(b, release))) { release(); return; }
+			if (destroyed) { release(); return; }
+			if (b && !admittedBreaker(b, release)) {
+				// Another successful probe can retire ours while SUBSCRIBE waits.
+				release();
+				if (!b.isHealthy) return;
+				try { release = guardBreaker(b); } catch { return; }
+				if (!admittedBreaker(b, release)) { release(); return; }
+			}
 			const left = deadline - monotonicNow();
 			try {
 				const ack = redis.publish(channel, encodeRequest ? encodeRequest(left) : msg).then(
@@ -279,26 +324,133 @@ export function createTopicBroadcast(client, options = {}) {
 		};
 		// One removable entry per parked publish. A stalled subscription
 		// must not retain every expired request via promise callbacks.
-		if (subscriber && !listening) waitingPublishes.add(send);
+		// A reply already being served when the subscriber disconnects can
+		// still go out over the command connection during restoration.
+		if (subscriber && !listening && (encodeRequest || cancelSubscribe)) waitingPublishes.add(send);
 		else send();
 		return send;
 	}
 
-	/** Stamp this instance's presence and evict instances stale beyond the TTL. */
+	// Only explicit ready() calls own a promise. Heartbeats also run for
+	// synchronous onRequest callers and may fail without a waiter.
+	let readiness = null;
+	let stamp = null;
+	let cancelSubscribe = null;
+
+	function takeReadiness() {
+		const wait = readiness;
+		readiness = null;
+		if (wait) clearTimer(wait.timer);
+		return wait;
+	}
+
+	function failReady(error) {
+		takeReadiness()?.reject(withoutCommandData(error));
+	}
+
+	function takeStamp() {
+		const current = stamp;
+		stamp = null;
+		if (current) clearTimer(current.timer);
+		return current;
+	}
+
+	function stopListening() {
+		if (listening && heartbeatTimer) void removePresence();
+		listening = false;
+		takeStamp()?.release();
+	}
+
+	function retryConfirmation() {
+		stopListening();
+		reconnectSubscriber(subscriber);
+	}
+
+	function registrationTimedOut() {
+		const error = new TimeoutError('redis', 'topic-broadcast readiness', defaultTimeoutMs);
+		failReady(error);
+		// Retire a stuck initial SUBSCRIBE so the next call can start fresh.
+		// A reconnect already has a guard that retries the held channel.
+		cancelSubscribe?.(error);
+		const current = takeStamp();
+		if (current?.confirming) retryConfirmation();
+		if (current) admittedBreaker(b, current.release)?.failure(error);
+	}
+
+	/** Stamp only an acknowledged subscription. Concurrent checks share the write. */
 	async function refreshPresence() {
-		// The command connection can finish ZADD before the separate
-		// subscriber accepts SUBSCRIBE. Never advertise that window.
-		if (destroyed || !listening) return;
-		let admission;
-		try { admission = guardBreaker(b); } catch { return; }
+		if (destroyed || !listening || stamp) return;
+		let release;
+		try { release = guardBreaker(b); } catch (err) { failReady(err); return; }
+		// Bound a heartbeat even without a waiter: it can own the only probe.
+		const generation = presenceGeneration;
+		const current = { release, confirming: false, timer: setTimer(registrationTimedOut, defaultTimeoutMs) };
+		current.timer.unref?.();
+		stamp = current;
+		// Redis stamps the member sometime after dispatch. Leave at least
+		// a third of its lifetime for discovery and the next heartbeat.
+		const freshUntil = monotonicNow() + presenceTtlMs * 2 / 3;
+		let commandsReady;
 		try {
-			await evalCached(redis, REFRESH_PRESENCE, 1, presenceKey, instanceId, presenceTtlMs);
-			admittedBreaker(b, admission)?.success();
+			const written = await evalCached(redis, REFRESH_PRESENCE, 1, presenceKey, instanceId, generation, presenceTtlMs);
+			if (written === 0) throw new ConnectionError('redis', 'topic-broadcast registration superseded');
+			// A dead socket can still look ready until its close event runs.
+			// An idempotent SUBSCRIBE confirms this channel on the subscriber
+			// itself, even if the command connection stayed up throughout.
+			if (stamp === current && readiness && monotonicNow() < freshUntil) {
+				if (monotonicNow() >= readiness.deadline) return registrationTimedOut();
+				if (!subscriberConnected(subscriber)) return stopListening();
+				commandsReady = trackCommandConnection(redis);
+				current.confirming = true;
+				await subscriber.subscribe(channel);
+				current.confirming = false;
+				if (!commandsReady()) throw commandError();
+			}
 		} catch (err) {
-			admittedBreaker(b, admission)?.failure(err);
-			// Best-effort: a missed stamp self-corrects on the next tick; a live
-			// instance only drops out after a full TTL of silence.
+			if (stamp !== current) return;
+			takeStamp();
+			if (current.confirming) retryConfirmation();
+			failReady(err);
+			admittedBreaker(b, release)?.failure(err);
+			return;
 		}
+		// The command connection can outlive the subscriber. An old reply
+		// cannot confirm a new subscription or leave a stopped worker listed.
+		if (stamp !== current) {
+			if (destroyed || !listening) void removePresence(generation);
+			return;
+		}
+		if (readiness && monotonicNow() >= readiness.deadline) return registrationTimedOut();
+		if (!subscriberConnected(subscriber)) return stopListening();
+		takeStamp();
+		const admitted = admittedBreaker(b, release);
+		// A sibling probe may already have closed the breaker. Only a
+		// current admission can change its state.
+		if (b && !admitted && !b.isHealthy) {
+			failReady(new ConnectionError('redis', 'topic-broadcast presence admission expired'));
+			return;
+		}
+		const wait = readiness;
+		admitted?.success();
+		if (!wait || readiness !== wait || !listening) return;
+		// Breaker listeners can close a socket or outlast the deadline.
+		if (admitted) {
+			if (!subscriberConnected(subscriber)) return stopListening();
+			if (commandsReady && !commandsReady()) return failReady(commandError());
+		}
+		const now = monotonicNow();
+		if (now >= wait.deadline) return registrationTimedOut();
+		if (now >= freshUntil) {
+			// Keep the original deadline across renewals.
+			void refreshPresence();
+			return;
+		}
+		takeReadiness()?.resolve();
+	}
+
+	async function removePresence(generation = presenceGeneration) {
+		try { await evalCached(redis, REMOVE_PRESENCE, 1, presenceKey, instanceId, generation); }
+		catch { /* TTL evicts us anyway */ }
 	}
 
 	/**
@@ -324,13 +476,55 @@ export function createTopicBroadcast(client, options = {}) {
 
 	const subscriberRecovery = createSubscriberRecovery();
 
+	function start() {
+		ensureSubscriber();
+		if (!heartbeatTimer && !destroyed) {
+			heartbeatTimer = setIntervalTimer(refreshPresence, heartbeatMs);
+			heartbeatTimer.unref?.();
+		} else if (!readiness) return;
+		void refreshPresence();
+	}
+
 	function ensureSubscriber() {
 		if (subscriber || destroyed) return;
 		const sub = openSubscriber(client, 'topic-broadcast', subscriberRecovery);
 		subscriber = sub;
+		let generation = 0;
+		const offline = () => {
+			if (subscriber !== sub) return;
+			generation++;
+			stopListening();
+		};
+		const subscribed = () => {
+			if (destroyed || subscriber !== sub) return;
+			cancelSubscribe = null;
+			subscribeFailing = false;
+			presenceGeneration = (presenceGeneration + 1) % GENERATIONS;
+			listening = true;
+			for (const send of waitingPublishes) send();
+			if (heartbeatTimer) void refreshPresence();
+		};
+		const ended = (err) => {
+			if (subscriber !== sub) return;
+			const starting = !!cancelSubscribe;
+			offline();
+			cancelSubscribe = null;
+			subscriber = null;
+			failReady(err);
+			for (const send of waitingPublishes) send();
+			// The terminal event can precede the SUBSCRIBE rejection.
+			if (starting) reportFailure(err);
+		};
+		// Cluster subscriptions live on a separate node socket. A ready
+		// connection alone says nothing about Redis accepting the channel.
+		sub.on(isCluster(sub) ? SUBSCRIBER_DISCONNECTED : 'close', offline);
+		sub.on(SUBSCRIBER_FAILED, offline);
+		sub.on(SUBSCRIBER_RESTORING, offline);
+		sub.on(SUBSCRIBER_RESTORED, subscribed);
+		sub.on('end', () => ended(new ConnectionError('redis', 'topic-broadcast subscriber ended')));
 		sub.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.TOPIC_BROADCAST_SUBSCRIBER, { error: err }));
 		sub.on('message', (ch, message) => {
-			if (ch !== channel) return;
+			if (ch !== channel || subscriber !== sub) return;
 			if (!validator.acceptRaw(message)) return; // size cap before parse
 			let parsed;
 			try { parsed = JSON.parse(message); } catch { return; }
@@ -339,25 +533,33 @@ export function createTopicBroadcast(client, options = {}) {
 			if (parsed.k === KIND_REQUEST) handleInboundRequest(parsed);
 			else if (parsed.k === KIND_REPLY) handleInboundReply(parsed);
 		});
-		sub.subscribe(channel).then(() => {
-			if (destroyed || subscriber !== sub) return;
-			subscribeFailing = false;
-			listening = true;
-			for (const send of waitingPublishes) send();
-			if (heartbeatTimer) void refreshPresence();
-		}, (err) => {
-			// Failed subscribe: tear down so the next broadcast re-subscribes fresh.
-			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
-			if (subscriber === sub) {
-				subscriber = null;
-				for (const send of waitingPublishes) send();
+		cancelSubscribe = (err) => {
+			ended(err);
+			closeConnection(sub);
+		};
+		function reportFailure(err) {
+			if (typeof options.onError === 'function') {
+				try { Promise.resolve(options.onError(withoutCommandData(err))).catch(() => {}); } catch { /* host handler */ }
 			}
-			if (typeof options.onError === 'function') { try { options.onError(withoutCommandData(err)); } catch { /* host handler */ } }
 			if (!subscribeFailing) {
 				subscribeFailing = true;
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.TOPIC_BROADCAST_SUBSCRIBE, { error: err });
 			}
-		});
+		}
+		async function subscribe() {
+			const attempt = generation;
+			try { await sub.subscribe(channel); }
+			catch (err) {
+				if (subscriber === sub) cancelSubscribe?.(err);
+				return;
+			}
+			if (subscriber !== sub || !cancelSubscribe) return;
+			// A reconnect can precede bookkeeping for the first successful
+			// reply, leaving the guard with no channel to restore.
+			if (generation !== attempt) void subscribe();
+			else subscribed();
+		}
+		void subscribe();
 	}
 
 	/** Another instance asked us to serve a topic request over our local subscribers. */
@@ -405,13 +607,29 @@ export function createTopicBroadcast(client, options = {}) {
 		 * @param {(topic: string, event: string, data: any, opts: { timeoutMs: number }) => Promise<any[]>} fn
 		 */
 		onRequest(fn) {
+			if (destroyed) return;
 			handler = typeof fn === 'function' ? fn : null;
-			ensureSubscriber();
-			if (!heartbeatTimer && !destroyed) {
-				refreshPresence();
-				heartbeatTimer = setIntervalTimer(refreshPresence, heartbeatMs);
-				if (heartbeatTimer.unref) heartbeatTimer.unref();
+			start();
+		},
+
+		/**
+		 * Start the subscriber and heartbeat independently of onRequest.
+		 * Allow requestTimeoutMs for subscription, presence and confirmation.
+		 * @returns {Promise<void>}
+		 */
+		ready() {
+			if (readiness) return readiness.promise;
+			const wait = Promise.withResolvers();
+			// Shutdown may reject the check before its caller awaits it.
+			wait.promise.catch(() => {});
+			if (destroyed) {
+				wait.reject(destroyedError());
+				return wait.promise;
 			}
+			const deadline = monotonicNow() + defaultTimeoutMs;
+			readiness = { ...wait, deadline, timer: setTimer(registrationTimedOut, defaultTimeoutMs) };
+			try { start(); } catch (err) { failReady(err); }
+			return wait.promise;
 		},
 
 		/**
@@ -604,19 +822,21 @@ export function createTopicBroadcast(client, options = {}) {
 				clearIntervalTimer(heartbeatTimer);
 				heartbeatTimer = null;
 			}
-			(async () => {
-				try {
-					try { await redis.zrem(presenceKey, instanceId); } catch { /* best-effort: TTL evicts us anyway */ }
-					handler = null;
-					if (subscriber) {
-						const s = subscriber;
-						subscriber = null;
-						try { await s.quit().catch(() => s.disconnect()); } catch { /* already gone */ }
-					}
-				} finally {
-					finishDestroy();
-				}
-			})();
+			if (readiness) failReady(destroyedError());
+			cancelSubscribe = null;
+			takeStamp()?.release();
+			handler = null;
+			if (subscriber) {
+				const sub = subscriber;
+				subscriber = null;
+				closeConnection(sub);
+			}
+			// A command connection still trying to connect may never drain.
+			const timer = setTimer(finishDestroy, defaultTimeoutMs);
+			removePresence().then(() => {
+				clearTimer(timer);
+				finishDestroy();
+			});
 			return destroyPromise;
 		}
 	};

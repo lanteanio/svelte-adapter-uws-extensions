@@ -6,6 +6,7 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createTopicBroadcast } from '../../src/redis/topic-broadcast.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { installSteppedClock } from '../helpers/stepped-clock.js';
 
 /** Flush pending microtasks + immediates so sync mock-redis pub/sub + async handlers settle. */
@@ -131,6 +132,172 @@ describe('redis topic-broadcast coordinator', () => {
 		await expect(make().broadcast('room', 'ping', null, { timeoutMs: 2 ** 31 })).rejects.toThrow();
 	});
 
+	describe('readiness', () => {
+		beforeEach(() => vi.useFakeTimers());
+		afterEach(() => vi.useRealTimers());
+
+		function holdPresence() {
+			const gate = Promise.withResolvers();
+			const define = client.redis.defineCommand.bind(client.redis);
+			client.redis.defineCommand = (name, options) => {
+				define(name, options);
+				if (options.lua.includes('ZADD')) vi.spyOn(client.redis, name).mockImplementationOnce(() => gate.promise);
+			};
+			return gate;
+		}
+
+		it('shares the subscription deadline and can retry a stalled attempt', async () => {
+			const old = Promise.withResolvers();
+			const sub = client.duplicate();
+			sub.subscribe = () => old.promise;
+			const duplicate = vi.spyOn(client, 'duplicate').mockReturnValueOnce(sub);
+			const peer = make({ requestTimeoutMs: 40 });
+			const first = peer.ready();
+			expect(peer.ready()).toBe(first);
+			expect(peer.onRequest(serve([]))).toBeUndefined();
+			await vi.advanceTimersByTimeAsync(40);
+			await expect(first).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT', ms: 40 });
+			await peer.ready();
+			old.reject(new Error('late refusal'));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(duplicate).toHaveBeenCalledTimes(2);
+			expect(await client.redis.zrange(client.key('{topic-broadcast}:instances'), 0, -1)).toEqual([peer.instanceId]);
+		});
+
+		it('uses one deadline for subscription and presence even with a shorter heartbeat', async () => {
+			const sub = client.duplicate();
+			const subscribed = Promise.withResolvers();
+			sub.subscribe = () => subscribed.promise;
+			vi.spyOn(client, 'duplicate').mockReturnValueOnce(sub);
+			const gate = holdPresence();
+			const peer = make({ requestTimeoutMs: 40, heartbeat: 10 });
+			const ready = peer.ready();
+			await vi.advanceTimersByTimeAsync(25);
+			subscribed.resolve(1);
+			await vi.advanceTimersByTimeAsync(15);
+			await expect(ready).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT' });
+			gate.reject(new Error('late write'));
+			await peer.ready();
+		});
+
+		it('keeps the readiness deadline when every acknowledgement is too old', async () => {
+			setRuntimeEnv({ clock: { monotonic: () => performance.now() } });
+			try {
+				const define = client.redis.defineCommand.bind(client.redis);
+				let writes = 0;
+				client.redis.defineCommand = (name, options) => {
+					define(name, options);
+					if (!options.lua.includes('ZADD')) return;
+					const run = client.redis[name].bind(client.redis);
+					client.redis[name] = async (...args) => {
+						writes++;
+						const reply = await run(...args);
+						await new Promise(resolve => setTimeout(resolve, 35));
+						return reply;
+					};
+				};
+				const peer = make({ heartbeat: 10, requestTimeoutMs: 85 });
+				const ready = peer.ready();
+				await vi.advanceTimersByTimeAsync(85);
+				await expect(ready).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT', ms: 85 });
+				expect(writes).toBe(3);
+				await peer.destroy();
+				await vi.advanceTimersByTimeAsync(50);
+				expect(writes).toBe(3);
+			} finally { resetRuntimeEnv(); }
+		});
+
+		it('keeps restored presence when the old connection finally acknowledges its write', async () => {
+			const sub = client.duplicate();
+			vi.spyOn(client, 'duplicate').mockReturnValueOnce(sub);
+			const gate = holdPresence();
+			const peer = make();
+			const ready = peer.ready();
+			await vi.advanceTimersByTimeAsync(0);
+			sub._listeners.get('close')();
+			sub._listeners.get(SUBSCRIBER_RESTORED)();
+			await ready;
+			gate.resolve(1);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(await client.redis.zrange(client.key('{topic-broadcast}:instances'), 0, -1)).toEqual([peer.instanceId]);
+		});
+
+		it('releases the only probe on shutdown even with a stuck presence removal', async () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
+			try {
+				breaker.failure(new Error('offline'));
+				await vi.advanceTimersByTimeAsync(10);
+				const gate = holdPresence();
+				const peer = make({ breaker, requestTimeoutMs: 40 });
+				const ready = peer.ready();
+				await vi.advanceTimersByTimeAsync(0);
+				expect(() => breaker.guard()).toThrow();
+				const removal = vi.spyOn(client.redis, 'eval').mockImplementationOnce(() => new Promise(() => {}));
+				const closing = peer.destroy();
+				expect(removal).toHaveBeenCalledOnce();
+				const release = breaker.guard();
+				await expect(ready).rejects.toMatchObject({ code: 'TOPIC_BROADCAST_DESTROYED' });
+				await expect(peer.ready()).rejects.toMatchObject({ code: 'TOPIC_BROADCAST_DESTROYED' });
+				await vi.advanceTimersByTimeAsync(40);
+				await closing;
+				gate.resolve(1);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(breaker.state).toBe('probing');
+				expect(() => breaker.guard()).toThrow();
+				release();
+			} finally { breaker.destroy(); }
+		});
+
+		it.each([0, 20])('rejects a stalled probe with probeTimeout=%i and ignores its late success', async probeTimeout => {
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10, probeTimeout });
+			try {
+				breaker.failure(new Error('offline'));
+				await vi.advanceTimersByTimeAsync(10);
+				const gate = holdPresence();
+				const peer = make({ breaker, requestTimeoutMs: 40 });
+				const ready = peer.ready();
+				await vi.advanceTimersByTimeAsync(probeTimeout || 40);
+				expect(breaker.state).toBe('broken');
+				gate.resolve(1);
+				await expect(ready).rejects.toMatchObject({ code: probeTimeout ? 'CONNECTION_FAILED' : 'OPERATION_TIMEOUT' });
+				expect(breaker.state).toBe('broken');
+				await vi.advanceTimersByTimeAsync(10);
+				await peer.ready();
+				expect(breaker.state).toBe('healthy');
+			} finally { breaker.destroy(); }
+		});
+
+		it('does not confirm a new subscription with a previous connection\'s presence reply', async () => {
+			const sub = client.duplicate();
+			vi.spyOn(client, 'duplicate').mockReturnValueOnce(sub);
+			const gate = holdPresence();
+			const peer = make({ heartbeat: 10 });
+			const done = vi.fn();
+			const ready = peer.ready().then(done);
+			await vi.advanceTimersByTimeAsync(0);
+			sub._listeners.get('close')();
+			gate.resolve(1);
+			await vi.advanceTimersByTimeAsync(50);
+			expect(done).not.toHaveBeenCalled();
+			expect(await client.redis.zrange(client.key('{topic-broadcast}:instances'), 0, -1)).toEqual([]);
+			sub._listeners.get(SUBSCRIBER_RESTORED)();
+			await ready;
+			expect(await client.redis.zrange(client.key('{topic-broadcast}:instances'), 0, -1)).toEqual([peer.instanceId]);
+		});
+
+		it('rejects a terminal disconnect and a synchronous connection failure', async () => {
+			const sub = client.duplicate();
+			sub.subscribe = () => new Promise(() => {});
+			vi.spyOn(client, 'duplicate').mockReturnValueOnce(sub).mockImplementationOnce(() => { throw new Error('unavailable'); });
+			const peer = make();
+			const ready = peer.ready();
+			sub._listeners.get('end')();
+			await expect(ready).rejects.toMatchObject({ code: 'CONNECTION_FAILED' });
+			await expect(peer.ready()).rejects.toThrow('unavailable');
+			await peer.ready();
+		});
+	});
+
 	describe('whole broadcast deadline', () => {
 		beforeEach(() => {
 			vi.useFakeTimers();
@@ -219,7 +386,7 @@ describe('redis topic-broadcast coordinator', () => {
 			const run = client.redis.eval.bind(client.redis);
 			let fail = true;
 			client.redis.eval = async (script, ...args) => {
-				if (fail && String(script).includes('ZRANGEBYSCORE')) throw new Error('NOPERM');
+				if (fail && String(script).endsWith("'+inf')")) throw new Error('NOPERM');
 				return run(script, ...args);
 			};
 			const began = performance.now();
@@ -318,7 +485,7 @@ describe('redis topic-broadcast coordinator', () => {
 			beforeEach(() => {
 				const run = client.redis.eval.bind(client.redis);
 				client.redis.eval = async (script, ...args) => {
-					if (String(script).includes('ZRANGEBYSCORE')) throw new Error('NOPERM');
+					if (String(script).endsWith("'+inf')")) throw new Error('NOPERM');
 					return run(script, ...args);
 				};
 			});
@@ -449,7 +616,7 @@ describe('redis topic-broadcast coordinator', () => {
 				const freshEval = freshClient.redis.eval.bind(freshClient.redis);
 				let failReads = true;
 				freshClient.redis.eval = async (script, ...args) => {
-					if (failReads && String(script).includes('ZRANGEBYSCORE')) throw new Error('NOPERM');
+					if (failReads && String(script).endsWith("'+inf')")) throw new Error('NOPERM');
 					return freshEval(script, ...args);
 				};
 				const origin = createTopicBroadcast(freshClient);

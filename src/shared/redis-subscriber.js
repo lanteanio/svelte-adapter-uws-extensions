@@ -98,12 +98,36 @@ const CLUSTER_ALL_FAILED = 'Failed to refresh slots cache.';
 
 // Internal lifecycle events, emitted when a guarded subscriber reports a
 // liveness/reachability failure or when a restore starts and succeeds.
+export const SUBSCRIBER_DISCONNECTED = Symbol.for('uws.extensions.subscriber.disconnected');
 export const SUBSCRIBER_FAILED = Symbol.for('uws.extensions.subscriber.failed');
 export const SUBSCRIBER_RESTORING = Symbol.for('uws.extensions.subscriber.restoring');
 export const SUBSCRIBER_RESTORED = Symbol.for('uws.extensions.subscriber.restored');
 // The sharded bus can notify the viewers of restored channels while the
 // remaining ones still need a retry.
 export const SUBSCRIBER_PARTIAL = Symbol.for('uws.extensions.subscriber.partial');
+
+// A Cluster can stay ready while the node carrying its channels is down.
+const subscriberNodes = new WeakMap();
+
+function subscriberConnection(sub) {
+	return isCluster(sub) ? subscriberNodes.get(sub) : sub;
+}
+
+/** A socket can already be gone before ioredis emits close or end. */
+export function connectionReady(conn) {
+	return !!conn && (conn.status === undefined || conn.status === 'ready') &&
+		!conn.stream?.destroyed && !conn.stream?.readableEnded && !conn.stream?.writableEnded;
+}
+
+export function subscriberConnected(sub) {
+	return connectionReady(subscriberConnection(sub));
+}
+
+/** Force normal channel restoration after an unanswered subscription. */
+export function reconnectSubscriber(sub) {
+	const conn = subscriberConnection(sub);
+	if (conn) dropSocket(conn);
+}
 
 /**
  * Per-instance subscriber recovery tracker for components that tear down and
@@ -340,6 +364,14 @@ function dropSocket(conn) {
 	return true;
 }
 
+// ioredis clears this timer on the next data event. A socket destroyed
+// with an unanswered command can never deliver that event.
+export function clearSocketTimeout(conn) {
+	if (conn.socketTimeoutTimer === undefined) return;
+	clearTimer(conn.socketTimeoutTimer);
+	conn.socketTimeoutTimer = undefined;
+}
+
 /**
  * Close a connection that is not to reconnect, at once, whatever state its
  * peer is in.
@@ -357,6 +389,7 @@ export function closeConnection(conn) {
 	const betweenAttempts = conn.status === 'reconnecting';
 	conn.disconnect();
 	dropSocket(conn);
+	clearSocketTimeout(conn);
 	if (betweenAttempts && conn.status === 'reconnecting') endBetweenAttempts(conn);
 }
 
@@ -449,6 +482,8 @@ export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared
 	if (!conn || !conn.options || typeof conn.on !== 'function') return conn;
 	if (isCluster(conn)) return guardCluster(conn, owner, recovery);
 	conn.options.autoResubscribe = false;
+	// A timer left on a closed stream would destroy its replacement.
+	conn.on('close', () => clearSocketTimeout(conn));
 
 	let closed = false;
 	const noteFailure = () => {
@@ -537,6 +572,7 @@ export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared
 	/** @type {any} */
 	let quitTimer = null;
 	conn.on('end', () => {
+		clearSocketTimeout(conn);
 		closed = true;
 		if (!recovery.shared) recovery.failedAt = null;
 		subs.end();
@@ -1116,6 +1152,7 @@ function guardCluster(cluster, owner, recovery = { failedAt: null, shared: false
 			return;
 		}
 		current = conn;
+		subscriberNodes.set(cluster, conn);
 		sent = [];
 		proven = false;
 		faulted = false;
@@ -1137,9 +1174,12 @@ function guardCluster(cluster, owner, recovery = { failedAt: null, shared: false
 			conn.on(event, (pattern, channel, message) => { cluster.emit(event, pattern, channel, message); });
 		}
 		conn.on('end', () => {
+			clearSocketTimeout(conn);
 			retire(conn);
 			if (conn !== current) return;
 			current = null;
+			// The Cluster can stay up while no node carries its channels.
+			if (subs.holdsAny()) cluster.emit(SUBSCRIBER_DISCONNECTED);
 			// The calls it did not answer go first, in the order they were made.
 			const cut = [];
 			for (const call of sent) {
@@ -1166,6 +1206,7 @@ function guardCluster(cluster, owner, recovery = { failedAt: null, shared: false
 
 	/** Stop re-emitting what `conn` receives. */
 	function retire(conn) {
+		if (subscriberNodes.get(cluster) === conn) subscriberNodes.delete(cluster);
 		for (const event of MESSAGE_EVENTS) conn.removeAllListeners(event);
 		for (const event of PATTERN_EVENTS) conn.removeAllListeners(event);
 	}

@@ -46,11 +46,13 @@ describe('Redis periodic workers: bounded in-flight ticks and single-flight tear
 	it('topic-broadcast.js shares a single destroy() teardown promise across concurrent callers', async () => {
 		const client = mockRedisClient('tb:');
 		const tb = createTopicBroadcast(client);
-		let releaseZrem;
-		const origZrem = client.redis.zrem.bind(client.redis);
-		client.redis.zrem = (...args) => new Promise((resolve) => {
-			releaseZrem = () => resolve(origZrem(...args));
-		});
+		await tb.ready();
+		const cleanup = Promise.withResolvers();
+		const run = client.redis.eval.bind(client.redis);
+		client.redis.eval = async (...args) => {
+			await cleanup.promise;
+			return run(...args);
+		};
 
 		let secondDone = false;
 		const d1 = tb.destroy();
@@ -59,8 +61,9 @@ describe('Redis periodic workers: bounded in-flight ticks and single-flight tear
 		await Promise.resolve();
 		expect(secondDone).toBe(false);
 
-		releaseZrem();
+		cleanup.resolve();
 		await Promise.all([d1, d2]);
 		expect(secondDone).toBe(true);
+		expect(await client.redis.zrange(client.key('{topic-broadcast}:instances'), 0, -1)).toEqual([]);
 	});
 });

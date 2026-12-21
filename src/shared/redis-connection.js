@@ -5,7 +5,7 @@ import { monotonicNow, setTimer, clearTimer } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from './diagnostic.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
-import { endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
+import { clearSocketTimeout, endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
 
 // Verify the private completion seam once per connection. If ioredis changes
 // it, keep its native per-command timers instead of risking lost deadlines.
@@ -356,6 +356,7 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 	let connectionReady = false;
 	redis.on('ready', () => { connectionReady = redis.status === 'ready' && !redis.stream?.destroyed; });
 	redis.on('close', () => {
+		clearSocketTimeout(redis);
 		const wasReady = connectionReady;
 		connectionReady = false;
 		const error = socketDeadline(redis) ?? new ConnectionError('redis', 'connection closed before the command reply; execution is uncertain', withoutCommandData(redis.stream?.errored));

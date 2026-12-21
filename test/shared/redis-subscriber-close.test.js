@@ -7,6 +7,7 @@ import Redis from 'ioredis';
 import { describe, it, expect, afterEach } from 'vitest';
 import { closeConnection } from '../../src/shared/redis-subscriber.js';
 import { createRedisClient } from '../../src/redis/index.js';
+import { createTopicBroadcast } from '../../src/redis/topic-broadcast.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -112,6 +113,20 @@ afterEach(async () => {
 });
 
 describe('closeConnection between two reconnect attempts', () => {
+	it('bounds topic readiness and destroy even with unlimited Redis retries', async () => {
+		const { client, dups } = trackedClient(await closedPort(), {
+			retryStrategy: () => 10000, maxRetriesPerRequest: null, commandTimeout: 10000
+		});
+		cleanup.push(() => client.quit());
+		const peer = createTopicBroadcast(client, { requestTimeoutMs: 200 });
+		cleanup.push(() => peer.destroy());
+		const result = await within(peer.ready().catch(error => error));
+		expect(result).toMatchObject({ code: 'OPERATION_TIMEOUT', ms: 200 });
+		await until(() => dups[0].status === 'end');
+		expect(await within(peer.destroy())).toBeUndefined();
+		expect(await within(client.quit())).toBeUndefined();
+	});
+
 	it('ends the connection, rejects what it queued, and lets quit() settle', async () => {
 		const conn = new Redis({ host: '127.0.0.1', port: await closedPort(), retryStrategy: () => 10000, maxRetriesPerRequest: null });
 		conn.on('error', () => {});

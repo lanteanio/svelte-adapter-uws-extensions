@@ -19,7 +19,8 @@ export interface TopicBroadcastOptions {
 	/**
 	 * Default reply budget for `broadcast(...)` when the call omits
 	 * `timeoutMs`. Covers presence lookup, local subscribers and remote
-	 * replies together. Values above 2147483647 ms are rejected.
+	 * replies together. Also bounds ready() and presence removal on shutdown.
+	 * Values above 2147483647 ms are rejected.
 	 * @default 5000
 	 */
 	requestTimeoutMs?: number;
@@ -59,9 +60,10 @@ export interface TopicBroadcast {
 	readonly instanceId: string;
 
 	/**
-	 * Register the local-serve handler and start the relay subscriber +
-	 * presence heartbeat. The handler runs `platform.requestTopic` over this
-	 * instance's own subscribers and returns their per-subscriber outcomes.
+	 * Synchronously register the local handler and start the subscriber and
+	 * heartbeat. Use ready() to wait for Redis. The handler runs
+	 * `platform.requestTopic` over this instance's own subscribers and
+	 * returns their per-subscriber outcomes.
 	 */
 	onRequest(
 		fn: (
@@ -71,6 +73,17 @@ export interface TopicBroadcast {
 			opts: { timeoutMs: number }
 		) => Promise<Array<TopicReplyOutcome>>
 	): void;
+
+	/**
+	 * Start the subscriber and heartbeat independently of onRequest. Wait
+	 * for fresh presence and a final SUBSCRIBE acknowledgement on the
+	 * current socket. The command connection must stay up during
+	 * confirmation. Concurrent callers share one requestTimeoutMs deadline.
+	 * Rejects on failure, breaker refusal, timeout or destruction. A stalled
+	 * confirmation triggers subscriber recovery. After a disconnect, waits
+	 * for restoration and a fresh presence write.
+	 */
+	ready(): Promise<void>;
 
 	/**
 	 * Broadcast a request to every subscriber of `topic` across the cluster
@@ -97,7 +110,7 @@ export interface TopicBroadcast {
 		opts?: { timeoutMs?: number }
 	): Promise<Array<TopicReplyOutcome<TReply>>>;
 
-	/** Tear down the subscriber + heartbeat and drop this instance's presence. Idempotent. */
+	/** Reject pending readiness checks, stop the subscriber and heartbeat and remove presence. Idempotent. */
 	destroy(): Promise<void>;
 }
 
