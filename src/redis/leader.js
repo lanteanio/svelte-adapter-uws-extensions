@@ -1,18 +1,25 @@
 /**
  * Cluster-wide leader election via Redis lease.
  *
- * One worker across the cluster holds the lease at any moment; the
+ * At most one worker across the cluster holds the lease for as long as Redis
+ * keeps the lease key (persistence on, no eviction of it); the
  * synchronous `isLeader()` getter is microsecond-cost and cached. Use
  * for cluster-wide singletons (cron schedulers, periodic cleanup,
  * health probes that should run from one place) where firing N times
  * across N workers would be wrong.
  *
- * Backing primitive: SET NX or an owner-aware script to acquire,
- * Lua-atomic compare-and-pexpire to renew, Lua-atomic compare-and-delete
- * to release. The compare-on-mutate guard means a stale renewal from a
- * worker that already lost leadership cannot extend somebody else's
- * lease, and a release call from one worker cannot delete somebody
- * else's lease.
+ * Backing primitive: an owner-aware script to acquire, Lua-atomic
+ * compare-and-pexpire to renew, Lua-atomic compare-and-mark to release. The
+ * compare-on-mutate guard means a stale renewal from a worker that already
+ * lost leadership cannot extend somebody else's lease, and a release call
+ * from one worker cannot touch somebody else's lease.
+ *
+ * Lost keys: `isLeader()` answers from a cached deadline, so a leader whose
+ * key vanished keeps leading until its next renewal. A follower remembers the
+ * TTL it last saw on the holder's key. If it then takes a missing key that
+ * should still be there, it keeps the lease but waits `leaseMs` before it
+ * leads. `stop()` leaves an empty value behind, which a follower takes over
+ * without that wait.
  *
  * Failure model: fail-closed. A renewal that throws (Redis disconnect
  * or network partition) drops `_isLeader` to false and surfaces
@@ -24,8 +31,9 @@
  * holds leadership until the partition heals - jobs miss ticks rather
  * than double-fire.
  *
- * GC pause caveat: a long stop-the-world pause on the leader can cause
- * brief overlap with a freshly-elected successor. Recommend job
+ * Overlap caveats: a worker that starts after the key was lost never saw the
+ * previous holder and leads at once, and a long stop-the-world pause between
+ * the `isLeader()` check and the work can overlap a successor. Recommend job
  * idempotency at the consumer; this primitive does not provide fencing
  * tokens (consumer sinks for cron-style work rarely have the
  * machinery to consume them anyway).
@@ -35,9 +43,9 @@
 
 import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
-import { randomBytes, monotonicNow, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { randomBytes, monotonicNow, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
-import { LEASE_ACQUIRE_SCRIPT, LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../shared/lease-scripts.js';
+import { LEASE_RENEW_SCRIPT } from '../shared/lease-scripts.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -50,12 +58,37 @@ const DEFAULT_LEASE_MS = 30_000;
 const OWNER_TOKEN = /:[0-9a-f]{32}-[1-9][0-9]*$/;
 let ownerSequence = 0;
 
+// Claims a missing or released key, or extends our own. Returns { outcome, ttl }:
+// 0 = held by another worker, with its remaining TTL
+// 1 = the key was missing, or already ours from an unanswered attempt
+// 2 = taken over from a worker that stopped
+const ACQUIRE_SCRIPT = `
+-- LEADER_ACQUIRE
+local v = redis.call('GET', KEYS[1])
+if v and v ~= '' and v ~= ARGV[1] then
+  return {0, redis.call('PTTL', KEYS[1])}
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return {v == '' and 2 or 1, 0}
+`;
+
+// Replaces our own value with an empty one, which no instanceId can be, so
+// that followers can tell a clean stop from a lost key.
+const RELEASE_SCRIPT = `
+-- LEADER_RELEASE
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('SET', KEYS[1], '', 'PX', ARGV[2])
+  return 1
+end
+return 0
+`;
+
 /**
  * @typedef {Object} LeaderOptions
  * @property {string} [key='leader'] - Redis key for the lease (prefixed by the client's keyPrefix).
  * @property {string} [instanceId] - This worker's identity. Default: `randomBytes(8).toString('hex')`. Override only if you want a stable identity for diagnostics; correctness does not depend on it.
  * @property {number} [leaseMs=30000] - TTL on the lease in milliseconds. Worst-case window between leader death and successor takeover.
- * @property {number} [renewMs] - Renewal interval in milliseconds. Must be `< leaseMs`. Default: `leaseMs / 3`. Also the interval at which non-leaders attempt fresh acquire.
+ * @property {number} [renewMs] - Renewal interval in milliseconds. Must be `< leaseMs`. Default: `leaseMs / 3`. Non-leaders attempt a fresh acquire at least this often.
  * @property {(err: Error) => void} [onError] - Called on every Redis failure (renewal, fresh acquire, release). Use for structured logging. Errors never escape the renewal interval regardless.
  * @property {(key: string) => string} [mapKey] - Map the lease key to a bounded label value for cardinality control on the four leader counters. Default: the identifier-free class "all".
  * @property {import('../shared/breaker.js').BreakerObserver} [breaker]
@@ -66,7 +99,7 @@ let ownerSequence = 0;
  * @typedef {Object} Leader
  * @property {() => boolean} isLeader - Synchronous cached check. Microsecond-cost. Call at the top of every cron tick / scheduled job.
  * @property {() => Promise<string | null>} currentLeader - Single-GET diagnostic read of the current owner's instanceId. Returns null if unowned or on Redis failure.
- * @property {() => Promise<void>} stop - Stop the renewal interval and best-effort release the lease via compare-and-delete so a sibling can take over within `renewMs` instead of `leaseMs`. Idempotent. Never throws.
+ * @property {() => Promise<void>} stop - Stop the renewal interval and best-effort release the lease so a sibling can take over within `renewMs` instead of `leaseMs`. Idempotent. Never throws.
  * @property {string} instanceId - This worker's identity (provided or generated).
  * @property {string} key - The fully-prefixed lease key (useful for diagnostics).
  */
@@ -166,12 +199,28 @@ export function createLeader(client, options = {}) {
 
 	let _isLeader = false;
 	// True once this worker has attempted to write or extend the lease key and
-	// has not yet observed a confirmed non-error miss. Drives owner-aware
-	// re-acquire (preventing self-lockout against our own unexpired key) and
-	// ensures stop() still runs compare-and-delete even after _isLeader flipped
-	// false on a transient error or late reply.
+	// has not yet observed a confirmed non-error miss. Ensures stop() still
+	// releases even after _isLeader flipped false on a transient error or late
+	// reply.
 	let mayHoldLease = false;
 	let leaseDeadline = 0;
+	// The last look at another worker's lease: its TTL then, and when that ends.
+	// Without one, seenUntil is 0. A lease in its last millisecond has TTL 0.
+	let seenTtl = 0;
+	let seenUntil = 0;
+	// A Redis clock that runs faster than the holder's ends the lease before the
+	// holder's own deadline. Its successor leaves that much time.
+	const driftMs = Math.min(renewMs, Math.ceil(leaseMs * 0.06));
+	// A holder that renews on time never shows less than leaseMs - renewMs. One
+	// this far behind has stopped, unless its renewal lands in what is left.
+	const overdueTtl = Math.min(driftMs, (leaseMs - renewMs) / 2);
+	// The end of this worker's own last lease, 0 before the first.
+	let ledUntil = 0;
+	// This worker does not lead before then, even while it holds the lease.
+	let leadFrom = 0;
+	// Delay to the next look when renewMs would be too late for one.
+	let nextLook = renewMs;
+	let lookTimer = null;
 	// Until this deadline an unanswered renewal may have left our key
 	// live. Check ownership before attempting a fresh claim.
 	let reclaimUntil = 0;
@@ -179,7 +228,11 @@ export function createLeader(client, options = {}) {
 	let stopPromise = null;
 	let timer = null;
 	let inFlight = null;
-	const isLeader = () => !stopped && _isLeader && monotonicNow() < leaseDeadline;
+	const isLeader = () => {
+		if (stopped || !_isLeader) return false;
+		const now = monotonicNow();
+		return now < leaseDeadline && now >= leadFrom;
+	};
 	const stopDashboard = registerClusterHealth('leader', () => ({ backend: 'redis', isLeader: isLeader() }));
 
 	function reportError(err, operation) {
@@ -205,25 +258,43 @@ export function createLeader(client, options = {}) {
 		return Number(await evalCached(redis, LEASE_RENEW_SCRIPT, 1, fullKey, owner, leaseMs)) === 1;
 	}
 
-	async function acquireLease(reclaiming) {
-		// A client can replay the very first command after a lost reply.
-		// Compare the unique owner, never the diagnostic label.
-		const ownerAware = mayHoldLease || options.instanceId !== undefined;
+	// The owner is unique, so an attempt whose reply was lost, or one the
+	// client sent again, finds its own value instead of locking itself out.
+	async function acquireLease(reclaiming, sentAt) {
 		const acquire = () => {
 			mayHoldLease = true;
-			return ownerAware
-				? evalCached(redis, LEASE_ACQUIRE_SCRIPT, 1, fullKey, owner, leaseMs)
-				: redis.set(fullKey, owner, 'NX', 'PX', leaseMs);
+			return evalCached(redis, ACQUIRE_SCRIPT, 1, fullKey, owner, leaseMs);
 		};
 		const reply = reclaiming ? await acquire() : await sendRegardless(breaker, acquire);
-		return ownerAware ? Number(reply) === 1 : reply === 'OK';
+		const outcome = Number(reply[0]);
+		if (outcome === 0) {
+			const ttl = Number(reply[1]);
+			seenTtl = ttl < 0 ? leaseMs : ttl;
+			seenUntil = sentAt + seenTtl;
+			// Look again while the key must still be there, so that the last look
+			// before a crashed holder's lease ends shows an overdue renewal.
+			nextLook = Math.min(renewMs, Math.max(1, seenTtl / 2));
+			return false;
+		}
+		const now = monotonicNow();
+		// Another worker may lead still when this one has seen its lease, or when
+		// our own lease ended and nobody told us what came after it.
+		if (outcome === 1 && (seenUntil > 0 || (ledUntil > 0 && now >= ledUntil))) {
+			// After a look that came too early or too late, or none, the holder may
+			// have renewed since, or a successor may have led and lost the key.
+			const lost = now < seenUntil || now >= seenUntil + driftMs || seenTtl > overdueTtl;
+			leadFrom = lost ? now + leaseMs : seenUntil + driftMs;
+		}
+		seenTtl = seenUntil = 0;
+		return true;
 	}
 
 	async function tick() {
 		if (stopped) return;
+		nextLook = renewMs;
 		let sentAt = monotonicNow();
 		// The last confirmed lease outlives a failed renewal. Until it ends the
-		// key can only be ours, and SET NX would lose against our own key.
+		// key can only be ours.
 		const ownLease = sentAt < leaseDeadline;
 		if (!ownLease) dropLeadership();
 		const reclaiming = sentAt < reclaimUntil;
@@ -236,22 +307,19 @@ export function createLeader(client, options = {}) {
 					// Lease vanished or was taken over by another worker.
 					leaseDeadline = 0;
 					mayHoldLease = false;
-					if (_isLeader || stopped) {
-						reclaimUntil = 0;
-						dropLeadership();
-						return;
-					}
-					// An earlier renewal failed or arrived late: claim a vanished key now.
+					dropLeadership();
+					if (stopped) return;
+					// Claim a vanished key now, or see how long the new holder has it.
 					step = 'acquire';
 					sentAt = monotonicNow();
 				}
 			}
 			if (!held) {
-				held = await acquireLease(reclaiming);
+				held = await acquireLease(ownLease || reclaiming, sentAt);
 				if (!held) {
 					// Confirmed non-error miss: another worker holds the key.
 					mayHoldLease = false;
-					if (reclaiming) reclaimUntil = 0;
+					reclaimUntil = 0;
 					return;
 				}
 			}
@@ -270,7 +338,7 @@ export function createLeader(client, options = {}) {
 				leaseDeadline = 0;
 				dropLeadership(true);
 			} else {
-				leaseDeadline = deadline;
+				leaseDeadline = ledUntil = deadline;
 				reclaimUntil = 0;
 				if (_isLeader) mRenewals?.inc({ key_class: keyClass });
 				else {
@@ -282,6 +350,9 @@ export function createLeader(client, options = {}) {
 			// Only an unanswered renewal of a confirmed lease may have extended
 			// our key on Redis; repeated failures must not extend reclaimUntil.
 			leaseDeadline = 0;
+			// After an unanswered claim our value in the key no longer proves
+			// that nobody else led in between.
+			if (step === 'acquire') reclaimUntil = 0;
 			dropLeadership(ownLease && step === 'renew');
 			reportError(err, step);
 		}
@@ -289,8 +360,12 @@ export function createLeader(client, options = {}) {
 
 	function startTick() {
 		if (stopped || inFlight !== null) return;
+		clearTimer(lookTimer);
 		const p = tick().catch(() => {}).finally(() => {
 			if (inFlight === p) inFlight = null;
+			if (stopped || nextLook >= renewMs) return;
+			lookTimer = setTimer(startTick, nextLook);
+			if (lookTimer.unref) lookTimer.unref();
 		});
 		inFlight = p;
 	}
@@ -305,7 +380,7 @@ export function createLeader(client, options = {}) {
 	async function currentLeader() {
 		try {
 			const v = await sendRegardless(breaker, () => redis.get(fullKey));
-			return v && v.replace(OWNER_TOKEN, '');
+			return v ? v.replace(OWNER_TOKEN, '') : null;
 		} catch (err) {
 			if (onError) {
 				try { onError(withoutCommandData(err)); } catch { /* swallow */ }
@@ -321,6 +396,7 @@ export function createLeader(client, options = {}) {
 		leaseDeadline = 0;
 		reclaimUntil = 0;
 		stopDashboard();
+		clearTimer(lookTimer);
 		if (timer) {
 			clearIntervalTimer(timer);
 			timer = null;
@@ -330,15 +406,19 @@ export function createLeader(client, options = {}) {
 			// renewal landing right as we try to release.
 			try { await inFlight; } catch { /* swallow */ }
 
-			if (_isLeader || mayHoldLease) {
+			// While an earlier holder may still lead, our key has to run out: a
+			// released one would let any worker lead at once.
+			const now = monotonicNow();
+			const waiting = now < leadFrom || seenUntil > 0 || (ledUntil > 0 && now >= ledUntil);
+			if ((_isLeader || mayHoldLease) && !waiting) {
 				try {
-					// A final compare-and-delete must still free an owned lease
-					// during an outage. It reports no shared breaker verdict.
-					await evalCached(redis, LEASE_RELEASE_SCRIPT, 1, fullKey, owner);
+					// A final release must still free an owned lease during an
+					// outage. It reports no shared breaker verdict.
+					await evalCached(redis, RELEASE_SCRIPT, 1, fullKey, owner, leaseMs);
 				} catch (err) {
 					// Best-effort: a release failure leaves the key in place
-					// until its TTL elapses. The compare-and-delete shape means
-					// we never accidentally release someone else's lease.
+					// until its TTL elapses. The compare guard means we never
+					// accidentally release someone else's lease.
 					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_RELEASE, { error: err, attributes: { keyClass } });
 				}
 				_isLeader = false;

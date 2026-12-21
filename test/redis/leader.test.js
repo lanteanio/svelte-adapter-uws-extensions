@@ -103,7 +103,7 @@ describe('redis leader', () => {
 			expect(Number(match[1])).toBeGreaterThanOrEqual(2);
 		});
 
-		it('stop() releases the lease via compare-and-delete', async () => {
+		it('stop() releases the lease with a short-lived clean-release marker', async () => {
 			const l = createLeader(client, { leaseMs: 600, renewMs: 60 });
 			await waitFor(() => l.isLeader());
 			expect(await client.redis.get('app:leader')).toBe(l.instanceId);
@@ -111,7 +111,8 @@ describe('redis leader', () => {
 			await l.stop();
 
 			expect(l.isLeader()).toBe(false);
-			expect(await client.redis.get('app:leader')).toBe(null);
+			expect(await client.redis.get('app:leader')).toBe('');
+			expect(await l.currentLeader()).toBe(null);
 		});
 
 		it('stop() is idempotent', async () => {
@@ -218,9 +219,10 @@ describe('redis leader', () => {
 				const l = track(createLeader(client, { leaseMs: 600, renewMs: 50, onError: () => {} }));
 				await waitFor(() => l.isLeader());
 
-				client.redis.eval = async () => { throw new Error('renew down'); };
+				const failEval = async () => { throw new Error('tick down'); };
+				client.redis.eval = failEval;
+				client.redis.evalsha = failEval;
 				await waitFor(() => !l.isLeader(), { timeoutMs: 500 });
-				client.redis.set = async () => { throw new Error('acquire down'); };
 				// Inside the confirmed lease a retry still renews; afterwards it acquires.
 				await waitFor(() => lines.some((line) => line.includes('"operation":"acquire"')), { timeoutMs: 2000 });
 			} finally {
@@ -342,7 +344,8 @@ describe('redis leader', () => {
 	});
 
 	describe('after one lost renewal', () => {
-		let breaker, acquired;
+		let breaker, evals;
+		const claims = () => evals.mock.calls.filter(([script]) => script.includes('LEADER_ACQUIRE')).length;
 
 		beforeEach(() => {
 			vi.useFakeTimers();
@@ -364,11 +367,10 @@ describe('redis leader', () => {
 			breaker.failure(new Error('another store failed'));
 			vi.spyOn(client.redis, 'evalsha').mockRejectedValueOnce(new Error('connection lost'));
 			vi.spyOn(client.redis, 'eval').mockRejectedValueOnce(new Error('connection lost'));
-			acquired = vi.spyOn(client.redis, 'set');
 			await vi.advanceTimersByTimeAsync(renewMs);
 			expect(l.isLeader()).toBe(false);
 			vi.restoreAllMocks();
-			acquired = vi.spyOn(client.redis, 'set');
+			evals = vi.spyOn(client.redis, 'eval');
 			return l;
 		}
 
@@ -376,7 +378,7 @@ describe('redis leader', () => {
 			const l = await loseOneRenewal();
 			await vi.advanceTimersByTimeAsync(100);
 			expect(l.isLeader()).toBe(true);
-			expect(acquired).not.toHaveBeenCalled();
+			expect(claims()).toBe(0);
 			expect(breaker.state).toBe('broken');
 		});
 
@@ -392,6 +394,8 @@ describe('redis leader', () => {
 			const l = await loseOneRenewal(200);
 			await client.redis.del('app:leader');
 			await vi.advanceTimersByTimeAsync(200);
+			expect(await client.redis.get('app:leader')).toBe(l.instanceId);
+			await vi.advanceTimersByTimeAsync(300);
 			expect(l.isLeader()).toBe(true);
 			expect(breaker.state).toBe('broken');
 		});
@@ -403,9 +407,9 @@ describe('redis leader', () => {
 			await vi.advanceTimersByTimeAsync(400);
 			expect(l.isLeader()).toBe(false);
 			expect(await client.redis.get('app:leader')).toBe('other');
-			acquired.mockClear();
+			evals.mockClear();
 			await vi.advanceTimersByTimeAsync(400);
-			expect(acquired).toHaveBeenCalled();
+			expect(claims()).toBeGreaterThan(0);
 			expect(await client.redis.get('app:leader')).toBe('other');
 			expect(breaker.state).toBe('broken');
 		});
@@ -414,25 +418,24 @@ describe('redis leader', () => {
 			const l = await loseOneRenewal(100);
 			const evalsha = vi.spyOn(client.redis, 'evalsha').mockRejectedValue(new Error('still down'));
 			const evalSpy = vi.spyOn(client.redis, 'eval').mockRejectedValue(new Error('still down'));
-			acquired.mockRejectedValue(new Error('still down'));
 			await vi.advanceTimersByTimeAsync(400);
 			expect(l.isLeader()).toBe(false);
 			evalsha.mockRestore();
 			evalSpy.mockRestore();
-			acquired.mockRestore();
 			await vi.advanceTimersByTimeAsync(100);
-			expect(l.isLeader()).toBe(true);
 			expect(await client.redis.get('app:leader')).toBe(l.instanceId);
+			await vi.advanceTimersByTimeAsync(300);
+			expect(l.isLeader()).toBe(true);
 			expect(breaker.state).toBe('broken');
 		});
 
 		it('extends its own live key when an unanswered renewal outlived the local deadline', async () => {
 			const l = await loseOneRenewal(200);
 			await client.redis.set('app:leader', l.instanceId, 'PX', 60_000);
-			acquired.mockClear();
+			evals.mockClear();
 			await vi.advanceTimersByTimeAsync(200);
 			expect(l.isLeader()).toBe(true);
-			expect(acquired).not.toHaveBeenCalled();
+			expect(claims()).toBe(0);
 			expect(breaker.state).toBe('broken');
 		});
 
@@ -450,12 +453,12 @@ describe('redis leader', () => {
 				await new Promise(resolve => setTimeout(resolve, 200));
 				return res;
 			});
-			acquired = vi.spyOn(client.redis, 'set');
+			evals = client.redis.eval;
 			await vi.advanceTimersByTimeAsync(450);
 			expect(l.isLeader()).toBe(false);
 			await vi.advanceTimersByTimeAsync(100);
 			expect(l.isLeader()).toBe(true);
-			expect(acquired).not.toHaveBeenCalled();
+			expect(claims()).toBe(0);
 			expect(breaker.state).toBe('broken');
 		});
 	});
@@ -545,29 +548,34 @@ describe('redis leader', () => {
 			let mono = 1000;
 			setRuntimeEnv({ clock: { monotonic: () => mono } });
 
-			let resolveSet;
-			const origSet = client.redis.set.bind(client.redis);
-			client.redis.set = (...args) => new Promise((resolve) => {
-				resolveSet = () => resolve(origSet(...args));
+			let resolveAcquire;
+			const origEval0 = client.redis.eval.bind(client.redis);
+			client.redis.eval = (...args) => new Promise((resolve) => {
+				resolveAcquire = () => resolve(origEval0(...args));
 			});
 
 			const l = track(createLeader(client, { leaseMs: 300, renewMs: 100 }));
 			// Slow RTT past leaseMs before Redis reply returns.
 			mono += 350;
-			resolveSet();
+			resolveAcquire();
 			await sleep(20);
 			expect(l.isLeader()).toBe(false);
 
 			// Now allow normal acquire, then stall renewal past leaseMs.
-			client.redis.set = origSet;
+			client.redis.eval = origEval0;
 			await l.stop();
 			vi.useFakeTimers();
 			mono = 5000;
 			let resolveRenew;
 			const origEval = client.redis.eval.bind(client.redis);
-			client.redis.eval = (...args) => new Promise((resolve) => {
-				resolveRenew = () => resolve(origEval(...args));
-			});
+			const origEvalsha = client.redis.evalsha.bind(client.redis);
+			client.redis.eval = (...args) => {
+				if (String(args[0]).includes('PEXPIRE')) {
+					return new Promise((resolve) => { resolveRenew = () => resolve(origEval(...args)); });
+				}
+				return origEval(...args);
+			};
+			client.redis.evalsha = (...args) => origEvalsha(...args);
 			try {
 				const m = createMetrics();
 				const l2 = track(createLeader(client, { key: 'renew-late', leaseMs: 300, renewMs: 100, metrics: m }));
@@ -585,37 +593,43 @@ describe('redis leader', () => {
 				expect(m.serialize()).toMatch(/leader_lost_total\{key_class="all"\} 1/);
 			} finally {
 				client.redis.eval = origEval;
+				client.redis.evalsha = origEvalsha;
 			}
 		});
 
 		it('drops overlapping interval ticks during a Redis stall without a burst storm on recovery', async () => {
 			vi.useFakeTimers();
-			const renewals = vi.spyOn(client.redis, 'eval');
-			let setCalls = 0;
+			let acquireCalls = 0;
+			let renewCalls = 0;
 			let resolveFirst;
-			const origSet = client.redis.set.bind(client.redis);
-			client.redis.set = (...args) => {
-				setCalls++;
-				if (setCalls === 1) {
-					return new Promise((resolve) => { resolveFirst = () => resolve(origSet(...args)); });
+			const origEval = client.redis.eval.bind(client.redis);
+			client.redis.eval = (...args) => {
+				if (String(args[0]).includes('LEADER_ACQUIRE')) {
+					acquireCalls++;
+					if (acquireCalls === 1) {
+						return new Promise((resolve) => { resolveFirst = () => resolve(origEval(...args)); });
+					}
+				} else if (String(args[0]).includes('PEXPIRE')) {
+					renewCalls++;
 				}
-				return origSet(...args);
+				return origEval(...args);
 			};
 
 			const l = track(createLeader(client, { leaseMs: 3000, renewMs: 50 }));
-			expect(setCalls).toBe(1);
+			expect(acquireCalls).toBe(1);
 			// Advance through 20 missed intervals while the first tick is stalled.
 			vi.advanceTimersByTime(1000);
-			expect(setCalls).toBe(1);
+			expect(acquireCalls).toBe(1);
 
 			// Unblock the first tick: no queued backlog of ticks should burst immediately.
 			resolveFirst();
 			await vi.advanceTimersByTimeAsync(0);
 			expect(l.isLeader()).toBe(true);
-			expect(setCalls).toBe(1);
-			expect(renewals).not.toHaveBeenCalled();
+			expect(acquireCalls).toBe(1);
+			expect(renewCalls).toBe(0);
 			await vi.advanceTimersByTimeAsync(50);
-			expect(renewals).toHaveBeenCalledOnce();
+			expect(renewCalls).toBe(1);
+			client.redis.eval = origEval;
 			await l.stop();
 		});
 
@@ -645,23 +659,29 @@ describe('redis leader', () => {
 		});
 
 		it('stop() during an in-flight acquire or renew releases the Redis key and does not emit leader_lost_total', async () => {
-			// Case 1: stop() while initial SET NX PX is in-flight.
+			// Case 1: stop() while initial acquire script is in-flight.
 			let resolveAcquire;
-			const origSet = client.redis.set.bind(client.redis);
-			client.redis.set = (...args) => new Promise((resolve) => {
-				resolveAcquire = () => resolve(origSet(...args));
-			});
+			const origEval1 = client.redis.eval.bind(client.redis);
+			let interceptedAcq = false;
+			client.redis.eval = (...args) => {
+				if (!interceptedAcq && String(args[0]).includes('LEADER_ACQUIRE')) {
+					interceptedAcq = true;
+					return new Promise((resolve) => { resolveAcquire = () => resolve(origEval1(...args)); });
+				}
+				return origEval1(...args);
+			};
 			const m1 = createMetrics();
 			const l1 = createLeader(client, { key: 'stop-acq', leaseMs: 600, renewMs: 100, metrics: m1 });
 			const stop1 = l1.stop();
 			expect(l1.isLeader()).toBe(false);
 			resolveAcquire();
 			await stop1;
-			expect(await client.redis.get('app:stop-acq')).toBeNull();
+			expect(await client.redis.get('app:stop-acq')).toBe('');
+			expect(await l1.currentLeader()).toBeNull();
 			expect(m1.serialize()).not.toMatch(/leader_lost_total\{/);
 
 			// Case 2: stop() while renewal LEASE_RENEW_SCRIPT is in-flight.
-			client.redis.set = origSet;
+			client.redis.eval = origEval1;
 			vi.useFakeTimers();
 			const m2 = createMetrics();
 			const l2 = createLeader(client, { key: 'stop-ren', leaseMs: 600, renewMs: 100, metrics: m2 });
@@ -672,7 +692,7 @@ describe('redis leader', () => {
 			const origEval = client.redis.eval.bind(client.redis);
 			let intercepted = false;
 			client.redis.eval = (...args) => {
-				if (!intercepted) {
+				if (!intercepted && String(args[0]).includes('PEXPIRE')) {
 					intercepted = true;
 					return new Promise((resolve) => { resolveRenew = () => resolve(origEval(...args)); });
 				}
@@ -685,14 +705,15 @@ describe('redis leader', () => {
 				expect(l2.isLeader()).toBe(false);
 				resolveRenew();
 				await stop2;
-				expect(await client.redis.get('app:stop-ren')).toBeNull();
+				expect(await client.redis.get('app:stop-ren')).toBe('');
+				expect(await l2.currentLeader()).toBeNull();
 				expect(m2.serialize()).not.toMatch(/leader_lost_total\{/);
 			} finally {
 				client.redis.eval = origEval;
 			}
 		});
 
-		it('post-stall tick drops stale leadership, emits leader_lost_total, and immediately attempts fresh acquire', async () => {
+		it('post-stall tick drops stale leadership, emits leader_lost_total, and claims the key at once but leads a lease later', async () => {
 			vi.useFakeTimers();
 			let mono = 1000;
 			setRuntimeEnv({ clock: { monotonic: () => mono } });
@@ -706,9 +727,16 @@ describe('redis leader', () => {
 			mono += 500;
 			expect(l.isLeader()).toBe(false);
 
-			// Next tick should record the loss and immediately re-acquire in the same tick.
+			// Next tick should record the loss and re-acquire in the same tick.
 			vi.advanceTimersByTime(100);
 			for (let i = 0; i < 8; i++) await Promise.resolve();
+			expect(await client.redis.get('app:post-stall')).toBe(l.instanceId);
+			// Another worker may have led during the stall.
+			mono += 290;
+			expect(l.isLeader()).toBe(false);
+			vi.advanceTimersByTime(100);
+			for (let i = 0; i < 8; i++) await Promise.resolve();
+			mono += 10;
 			expect(l.isLeader()).toBe(true);
 			const out = m.serialize();
 			expect(out).toMatch(/leader_lost_total\{key_class="all"\} 1/);
@@ -718,16 +746,16 @@ describe('redis leader', () => {
 		it('recovers immediately on the next tick instead of self-locking out after an unanswered initial acquire', async () => {
 			vi.useFakeTimers();
 			setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
-			const origSet = client.redis.set.bind(client.redis);
+			const origEval = client.redis.eval.bind(client.redis);
 			let first = true;
-			client.redis.set = async (...args) => {
-				if (first) {
+			client.redis.eval = async (...args) => {
+				if (first && String(args[0]).includes('LEADER_ACQUIRE')) {
 					first = false;
 					// Redis writes our key, then the reply is lost on the wire.
-					await origSet(...args);
+					await origEval(...args);
 					throw new Error('reply lost');
 				}
-				return origSet(...args);
+				return origEval(...args);
 			};
 
 			const l = track(createLeader(client, { key: 'unanswered-acq', leaseMs: 30_000, renewMs: 100, onError() {} }));
@@ -736,9 +764,10 @@ describe('redis leader', () => {
 			expect(await client.redis.get('app:unanswered-acq')).toBe(l.instanceId);
 
 			// Next tick must re-acquire our own unexpired lease via owner-aware Lua
-			// rather than failing SET NX against our own instanceId for leaseMs.
+			// rather than failing against our own instanceId for leaseMs.
 			await vi.advanceTimersByTimeAsync(100);
 			expect(l.isLeader()).toBe(true);
+			client.redis.eval = origEval;
 			await l.stop();
 		});
 
@@ -761,6 +790,10 @@ describe('redis leader', () => {
 			// Redis recovers while our own key is still present.
 			evalSpy.mockRestore();
 			await vi.advanceTimersByTimeAsync(100);
+			expect(l.isLeader()).toBe(false);
+			mono += 290;
+			await vi.advanceTimersByTimeAsync(100);
+			mono += 10;
 			expect(l.isLeader()).toBe(true);
 			await l.stop();
 		});
@@ -781,22 +814,348 @@ describe('redis leader', () => {
 
 			evalSpy.mockRestore();
 			await l1.stop();
-			expect(await client.redis.get('app:stop-after-err')).toBeNull();
+			expect(await client.redis.get('app:stop-after-err')).toBe('');
+			expect(await l1.currentLeader()).toBeNull();
 
 			// Case 2: unanswered initial acquire wrote our key before rejecting.
-			const origSet = client.redis.set.bind(client.redis);
-			client.redis.set = async (...args) => {
-				await origSet(...args);
-				throw new Error('reply lost');
+			const origEval = client.redis.eval.bind(client.redis);
+			let failedOnce = false;
+			client.redis.eval = async (...args) => {
+				if (!failedOnce && String(args[0]).includes('LEADER_ACQUIRE')) {
+					failedOnce = true;
+					await origEval(...args);
+					throw new Error('reply lost');
+				}
+				return origEval(...args);
 			};
 			const l2 = createLeader(client, { key: 'stop-after-acq-err', leaseMs: 30_000, renewMs: 100, onError() {} });
 			await vi.advanceTimersByTimeAsync(0);
 			expect(l2.isLeader()).toBe(false);
 			expect(await client.redis.get('app:stop-after-acq-err')).toBe(l2.instanceId);
 
-			client.redis.set = origSet;
+			client.redis.eval = origEval;
 			await l2.stop();
-			expect(await client.redis.get('app:stop-after-acq-err')).toBeNull();
+			expect(await client.redis.get('app:stop-after-acq-err')).toBe('');
+			expect(await l2.currentLeader()).toBeNull();
+		});
+	});
+
+	describe('a lease key that Redis loses early', () => {
+		const slow = { leaseMs: 30_000, renewMs: 10_000 };
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+			setRuntimeEnv({ clock: { monotonic: () => Date.now(), wallEpoch: () => Date.now() } });
+		});
+
+		afterEach(async () => {
+			for (const l of leaders) await l.stop();
+			leaders = [];
+			resetRuntimeEnv();
+			vi.useRealTimers();
+		});
+
+		async function start(instanceId, options = slow) {
+			const l = track(createLeader(client, { instanceId, onError() {}, ...options }));
+			await vi.advanceTimersByTimeAsync(0);
+			return l;
+		}
+
+		// Milliseconds until `next` leads. Fails if `old` ever leads at the same time.
+		async function untilLeads(next, old, limit) {
+			for (let ms = 0; ms <= limit; ms += 10) {
+				if (next.isLeader()) {
+					expect(old.isLeader()).toBe(false);
+					return ms;
+				}
+				await vi.advanceTimersByTimeAsync(10);
+			}
+			return Infinity;
+		}
+
+		// Hold back what the workers send, by script and owner id.
+		function intercept(script, instanceId, handle) {
+			const origEval = client.redis.eval.bind(client.redis);
+			client.redis.eval = (...args) => String(args[0]).includes(script) && args[3].startsWith(instanceId)
+				? handle(() => origEval(...args))
+				: origEval(...args);
+			return () => { client.redis.eval = origEval; };
+		}
+
+		it('makes a follower that ticks first wait until the old leader has certainly stepped down', async () => {
+			const a = await start('a');
+			await vi.advanceTimersByTimeAsync(4_000);
+			const b = await start('b');
+			await vi.advanceTimersByTimeAsync(8_000);
+			await client.redis.del('app:leader');
+
+			await vi.advanceTimersByTimeAsync(2_000);
+			expect(await b.currentLeader()).toBe('b');
+			expect(a.isLeader()).toBe(true);
+			expect(await untilLeads(b, a, 40_000)).toBe(30_000);
+		});
+
+		it('lets the leader take the lease back when its own renewal comes first', async () => {
+			const a = await start('a');
+			await vi.advanceTimersByTimeAsync(1_000);
+			const b = await start('b');
+			await vi.advanceTimersByTimeAsync(6_000);
+			await client.redis.del('app:leader');
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(a.isLeader()).toBe(true);
+			expect(await a.currentLeader()).toBe('a');
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(a.isLeader()).toBe(true);
+			expect(b.isLeader()).toBe(false);
+		});
+
+		it.each([
+			[30_000, 10_000, 4],
+			[1_000, 600, 8],
+			[1_000, 900, 8],
+			[30_000, 29_990, 20]
+		])('holds for leaseMs %i and renewMs %i without flooding Redis', async (leaseMs, renewMs, looks) => {
+			const a = await start('a', { leaseMs, renewMs });
+			await vi.advanceTimersByTimeAsync(leaseMs / 10);
+			let sent = 0;
+			intercept('LEADER_ACQUIRE', 'b', send => { sent++; return send(); });
+			const b = await start('b', { leaseMs, renewMs });
+			await vi.advanceTimersByTimeAsync(3 * renewMs);
+			expect(a.isLeader()).toBe(true);
+			expect(sent).toBeLessThanOrEqual(3 * looks);
+			await client.redis.del('app:leader');
+			expect(await untilLeads(b, a, 3 * leaseMs)).toBeGreaterThan(leaseMs - 50);
+		});
+
+		it.each([[30_000, 10_000], [900, 300], [1_000, 900]])(
+			'replaces a crashed leader as soon as its lease ends (leaseMs %i, renewMs %i)', async (leaseMs, renewMs) => {
+			const a = await start('a', { leaseMs, renewMs });
+			intercept('PEXPIRE', 'a', async () => { throw new Error('gone'); });
+			intercept('LEADER_ACQUIRE', 'a', async () => { throw new Error('gone'); });
+			// The follower sees the lease end 3 ms before and after Redis does.
+			intercept('LEADER_ACQUIRE', 'b', async send => {
+				await new Promise(r => setTimeout(r, 3));
+				const reply = await send();
+				await new Promise(r => setTimeout(r, 3));
+				return reply;
+			});
+			await vi.advanceTimersByTimeAsync(100);
+			const b = await start('b', { leaseMs, renewMs });
+			const waited = await untilLeads(b, a, 3 * leaseMs);
+			expect(waited).toBeGreaterThanOrEqual(leaseMs - 100);
+			expect(waited).toBeLessThanOrEqual(leaseMs * 1.06 + 50);
+		});
+
+		it.each([0.95, 1.05])('replaces a crashed leader on time when the Redis clock runs at %f times ours', async rate => {
+			setRuntimeEnv({ clock: { monotonic: () => Date.now(), wallEpoch: () => Date.now() * rate } });
+			const a = await start('a');
+			intercept('PEXPIRE', 'a', async () => { throw new Error('gone'); });
+			intercept('LEADER_ACQUIRE', 'a', async () => { throw new Error('gone'); });
+			const b = await start('b');
+			const waited = await untilLeads(b, a, 60_000);
+			expect(waited).toBeGreaterThan(30_000 / rate + 1_750);
+			expect(waited).toBeLessThan(30_000 / rate + 1_850);
+		});
+
+		it('does not lead next to a leader that is cut off from a Redis with a faster clock', async () => {
+			setRuntimeEnv({ clock: { monotonic: () => Date.now(), wallEpoch: () => Date.now() * 1.05 } });
+			const a = await start('a');
+			intercept('PEXPIRE', 'a', () => new Promise(() => {}));
+			const b = await start('b');
+			leaders = [b];
+			await vi.advanceTimersByTimeAsync(29_900);
+			expect(a.isLeader()).toBe(true);
+			expect(await b.currentLeader()).toBe('b');
+			expect(await untilLeads(b, a, 5_000)).toBeLessThan(1_000);
+		});
+
+		it('waits when the follower could not look while the holder kept renewing', async () => {
+			const a = await start('a');
+			await vi.advanceTimersByTimeAsync(5_000);
+			const b = await start('b');
+			// Commands of b sit in the client's queue until its connection is back.
+			const queued = [];
+			const restore = intercept('LEADER_ACQUIRE', 'b', send => new Promise(r => queued.push(() => r(send()))));
+			await vi.advanceTimersByTimeAsync(26_000);
+			expect(a.isLeader()).toBe(true);
+			await client.redis.del('app:leader');
+			restore();
+			for (const run of queued) run();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(await b.currentLeader()).toBe('b');
+			expect(await untilLeads(b, a, 40_000)).toBe(30_000);
+		});
+
+		it.each(['answered', 'lost'])('makes a former leader wait that comes back after another one took over (claim %s)', async claim => {
+			const a = await start('a');
+			const b = await start('b');
+			const queued = [];
+			const restore = intercept('PEXPIRE', 'a', send => new Promise(r => queued.push(() => r(send()))));
+			await vi.advanceTimersByTimeAsync(36_000);
+			expect(b.isLeader()).toBe(true);
+			await client.redis.del('app:leader');
+			restore();
+			if (claim === 'lost') {
+				let first = true;
+				intercept('LEADER_ACQUIRE', 'a', async send => {
+					const reply = await send();
+					if (!first) return reply;
+					first = false;
+					throw new Error('reply lost');
+				});
+			}
+			for (const run of queued) run();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(await a.currentLeader()).toBe('a');
+			expect(await untilLeads(a, b, 60_000)).toBeGreaterThanOrEqual(30_000);
+		});
+
+		it.each([false, true])('does not take its own value from an unanswered claim as proof that nobody else led (stops: %s)', async stops => {
+			const often = { leaseMs: 30_000, renewMs: 3_000 };
+			const a = await start('a', often);
+			const b = await start('b', often);
+			// The renewal at 3 s fails after 25 s, the ones after it at once.
+			let wait = 25_000;
+			const restore = intercept('PEXPIRE', 'a', () => new Promise((_, reject) => { setTimeout(() => reject(new Error('gone')), wait); wait = 0; }));
+			await vi.advanceTimersByTimeAsync(34_000);
+			expect(b.isLeader()).toBe(true);
+			restore();
+			intercept('PEXPIRE', 'b', () => new Promise(() => {}));
+			leaders = [a];
+			await client.redis.del('app:leader');
+			const claim = intercept('LEADER_ACQUIRE', 'a', async send => { await send(); throw new Error('reply lost'); });
+			await vi.advanceTimersByTimeAsync(3_000);
+			claim();
+			expect(await a.currentLeader()).toBe('a');
+			if (stops) {
+				await a.stop();
+				expect(await client.redis.get('app:leader')).not.toBe('');
+				return;
+			}
+			expect(await untilLeads(a, b, 60_000)).toBeGreaterThanOrEqual(29_000);
+		});
+
+		it('does not take the key back beside a successor it has seen when the key is lost again', async () => {
+			const a = await start('a');
+			await vi.advanceTimersByTimeAsync(4_000);
+			const b = await start('b');
+			await vi.advanceTimersByTimeAsync(8_000);
+			await client.redis.del('app:leader');
+			// b takes the key at 14 s, a sees it at 20 s, b renews at 24 s.
+			await vi.advanceTimersByTimeAsync(12_500);
+			expect(await a.currentLeader()).toBe('b');
+			intercept('PEXPIRE', 'b', () => new Promise(() => {}));
+			leaders = [a];
+			await client.redis.del('app:leader');
+			await vi.advanceTimersByTimeAsync(20_500);
+			expect(await a.currentLeader()).toBe('a');
+			expect(b.isLeader()).toBe(true);
+			expect(await untilLeads(a, b, 40_000)).toBeLessThan(20_000);
+		});
+
+		it('waits when its look at an ending lease comes too late to rule out a successor', async () => {
+			const a = await start('a');
+			intercept('PEXPIRE', 'a', async () => { throw new Error('gone'); });
+			intercept('LEADER_ACQUIRE', 'a', async () => { throw new Error('gone'); });
+			const b = await start('b');
+			const c = await start('c');
+			await vi.advanceTimersByTimeAsync(29_000);
+			const queued = [];
+			const restore = intercept('LEADER_ACQUIRE', 'b', send => new Promise(r => queued.push(() => r(send()))));
+			await vi.advanceTimersByTimeAsync(4_000);
+			expect(c.isLeader()).toBe(true);
+			await client.redis.del('app:leader');
+			restore();
+			for (const run of queued) run();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(await b.currentLeader()).toBe('b');
+			expect(await untilLeads(b, c, 40_000)).toBe(30_000);
+		});
+
+		it('waits when an overdue renewal may have landed after the last look', async () => {
+			const a = await start('a');
+			intercept('PEXPIRE', 'a', send => new Promise(r => setTimeout(() => r(send()), 14_000)));
+			const b = await start('b');
+			// The last look of b shows less than 7 s left, the renewal lands at 24 s.
+			await vi.advanceTimersByTimeAsync(23_500);
+			const queued = [];
+			const restore = intercept('LEADER_ACQUIRE', 'b', send => new Promise(r => queued.push(() => r(send()))));
+			await vi.advanceTimersByTimeAsync(8_000);
+			expect(a.isLeader()).toBe(true);
+			await client.redis.del('app:leader');
+			restore();
+			for (const run of queued) run();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(await b.currentLeader()).toBe('b');
+			expect(a.isLeader() && b.isLeader()).toBe(false);
+			expect(await untilLeads(b, a, 40_000)).toBe(30_000);
+		});
+
+		it('waits when the reply to the early claim was lost', async () => {
+			const a = await start('a');
+			await vi.advanceTimersByTimeAsync(4_000);
+			const b = await start('b');
+			await vi.advanceTimersByTimeAsync(6_000);
+			await client.redis.del('app:leader');
+			intercept('PEXPIRE', 'a', () => new Promise(() => {}));
+			const restore = intercept('LEADER_ACQUIRE', 'b', async send => { await send(); throw new Error('reply lost'); });
+			await vi.advanceTimersByTimeAsync(4_000);
+			expect(await b.currentLeader()).toBe('b');
+			restore();
+			leaders = [b];
+			expect(await untilLeads(b, a, 50_000)).toBeGreaterThan(30_000);
+		});
+
+		it('keeps waiting across a failed renewal', async () => {
+			const a = await start('a');
+			await vi.advanceTimersByTimeAsync(4_000);
+			const b = await start('b');
+			await client.redis.del('app:leader');
+			await vi.advanceTimersByTimeAsync(6_000);
+			// The leader ticked first and has the key again. Lose it once more.
+			await client.redis.del('app:leader');
+			await vi.advanceTimersByTimeAsync(4_000);
+			expect(await b.currentLeader()).toBe('b');
+			const restore = intercept('PEXPIRE', 'b', async () => { throw new Error('blip'); });
+			await vi.advanceTimersByTimeAsync(10_000);
+			restore();
+			expect(await untilLeads(b, a, 40_000)).toBe(20_000);
+		});
+
+		it('waits after a key without a TTL disappears', async () => {
+			await client.redis.set('app:leader', 'manual');
+			const b = await start('b', { leaseMs: 3_000, renewMs: 1_000 });
+			await client.redis.del('app:leader');
+			await vi.advanceTimersByTimeAsync(3_900);
+			expect(b.isLeader()).toBe(false);
+			await vi.advanceTimersByTimeAsync(200);
+			expect(b.isLeader()).toBe(true);
+		});
+
+		it('hands over on the next tick after stop()', async () => {
+			const a = await start('a');
+			await vi.advanceTimersByTimeAsync(1_000);
+			const b = await start('b');
+			await a.stop();
+			expect(await b.currentLeader()).toBeNull();
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(b.isLeader()).toBe(true);
+		});
+
+		it('lets its lease run out when it stops before it led', async () => {
+			const a = await start('a');
+			intercept('PEXPIRE', 'a', () => new Promise(() => {}));
+			await vi.advanceTimersByTimeAsync(4_000);
+			const b = await start('b');
+			await client.redis.del('app:leader');
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(await b.currentLeader()).toBe('b');
+			await b.stop();
+			// A worker that never saw a's lease must not lead next to it.
+			const c = await start('c');
+			expect(a.isLeader()).toBe(true);
+			leaders = [c];
+			expect(await untilLeads(c, a, 60_000)).toBeLessThanOrEqual(31_850);
 		});
 	});
 });

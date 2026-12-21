@@ -2,7 +2,7 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
-Cluster-wide leader-election primitive via Redis lease. One worker across the cluster holds the lease at any moment; the synchronous `isLeader()` getter is microsecond-cost and cached. Use for cluster-wide singletons (cron schedulers, periodic cleanup, health probes that should run from one place) where firing N times across N workers would be wrong. Designed to plug into `svelte-realtime`'s `live.configureCron({ leader })` hook.
+Cluster-wide leader-election primitive via Redis lease. At most one worker across the cluster leads for as long as [Redis keeps the lease key](#redis-has-to-keep-the-key); the synchronous `isLeader()` getter is microsecond-cost and cached. Use for cluster-wide singletons (cron schedulers, periodic cleanup, health probes that should run from one place) where firing N times across N workers would be wrong. Designed to plug into `svelte-realtime`'s `live.configureCron({ leader })` hook.
 
 ### Setup
 
@@ -38,12 +38,12 @@ export async function shutdown() {
 
 Each worker writes its own owner value into the lease. A generated `instanceId` is already unique. When you pass one, the value is `<instanceId>:<random token>`, so workers that share a host or service name still elect one leader, and a restarted worker with the same name waits for the old lease to end. `currentLeader()` cuts the token off again. During an upgrade, workers on an earlier version show the full value.
 
-1. **Acquire.** A generated id starts with `SET <fullKey> <owner> NX PX <leaseMs>`. For a supplied id or an unanswered attempt, a Lua script claims a free key or extends the exact owner value. This also handles a Redis client resending the first command after a lost reply.
-2. **Renew.** Every `renewMs` (default `leaseMs / 3`), a Lua script extends the TTL only if the stored owner matches. A mismatch ends leadership.
-3. **Re-acquire.** For up to `leaseMs` after a failed or late renewal the worker first tries to extend its own key. If the key vanished it can claim it on the same tick. Once another worker holds the key or the window ends, normal acquisition resumes.
-4. **Release.** When this elector might still hold the lease, `stop()` runs a Lua script that deletes the key only if the owner matches.
+1. **Acquire.** On construction and on every tick without the lease, a Lua script claims a free key or extends this worker's own value, which also covers a lost reply. If another worker holds the key, it returns the remaining TTL.
+2. **Renew.** Every `renewMs` (default `leaseMs / 3`), a Lua script extends the TTL only if the stored owner matches. A mismatch ends leadership at once, and the same tick claims the key again if it is free.
+3. **Re-acquire.** For up to `leaseMs` after a failed or late renewal the worker first tries to extend its own key. If the key vanished it claims it on the same tick, and leads at once while its last confirmed lease still runs. Once another worker holds the key or the window ends, normal acquisition resumes.
+4. **Release.** `stop()` replaces this worker's value with an empty one that lasts `leaseMs`. The next worker to tick takes it over and leads at once. `currentLeader()` returns `null` meanwhile.
 
-The compare-on-mutate guard on both renew and release means a stale tick from a worker that already lost leadership cannot extend or release somebody else's lease. Same shape and the same shared Lua scripts as `redis/lock`'s heartbeat - intentionally identical so the two primitives can't drift on lease semantics.
+The compare-on-mutate guard on both renew and release means a stale tick from a worker that already lost leadership cannot extend or release somebody else's lease.
 
 ### Failure model: fail-closed
 
@@ -53,6 +53,19 @@ Across the cluster, a partitioned Redis means the lease expires server-side and 
 
 GC-pause caveat: a long stop-the-world pause on the leader can cause brief overlap with a freshly-elected successor. Make jobs idempotent at the consumer; this primitive does not provide fencing tokens (consumer sinks for cron-style work rarely have the machinery to consume them anyway).
 
+### Redis has to keep the key
+
+Run Redis with persistence, and with `maxmemory-policy noeviction` or another setup that never evicts the lease key. A restart without persistence, an eviction or a flush removes the key while the leader still counts on it. Its `isLeader()` stays true until its next renewal, at most `renewMs` later.
+
+- If the leader ticks first, it takes the key back and goes on leading.
+- If a follower ticks first, it takes the key but `isLeader()` stays false for `leaseMs`, because the old leader may still count on its lease. No job runs in that time, and `currentLeader()` already names the waiting worker. If that worker stops first, its lease runs out before the next one leads.
+- A worker that could not reach Redis for too long cannot tell an expired lease from a lost one, so it waits `leaseMs` as well when it finds the key gone. That includes a former leader. After a Redis outage longer than `leaseMs`, jobs resume up to `leaseMs` after Redis is back.
+- A worker that starts after the key was lost never saw the old leader. It leads at once, so both can run a job until the old leader's next renewal.
+
+A crashed leader is not affected: its key ends on time and a follower takes it on its next look. The follower leads once 6% of `leaseMs` (at most `renewMs`) have passed since the old lease ended, because a Redis clock that runs faster than the worker's ends the lease a little early. When `renewMs` is more than a third of `leaseMs`, followers look at the key more often than every `renewMs`. Use the same `leaseMs` and `renewMs` on every worker.
+
+A Redis user with restricted commands needs `EVALSHA`, `EVAL`, `GET`, `SET`, `PEXPIRE` and `PTTL` on the lease key.
+
 ### Options
 
 | Option | Default | Description |
@@ -60,7 +73,7 @@ GC-pause caveat: a long stop-the-world pause on the leader can cause brief overl
 | `key` | `'leader'` | Redis key for the lease (prefixed by the client `keyPrefix`). |
 | `instanceId` | random hex | This worker's identity. Override only if you want a stable identity for diagnostics; correctness does not depend on it. |
 | `leaseMs` | `30000` | TTL on the lease in milliseconds. Worst-case window between leader death and successor takeover. |
-| `renewMs` | `leaseMs / 3` | Renewal interval, also the interval at which non-leaders attempt fresh acquire. Must be `< leaseMs`. |
+| `renewMs` | `leaseMs / 3` | Renewal interval. Non-leaders attempt a fresh acquire at least this often. Must be `< leaseMs`. |
 | `onError` | - | Called on every Redis failure. Use for structured logging. Errors never escape the renewal interval regardless. |
 | `mapKey` | `() => 'all'` | Map the lease key to a bounded label value for cardinality control on the four `leader_*` counters. |
 | `breaker` | - | New claims and leader lookups report results only when admitted. Renewal, reclaim and release bypass the breaker without a verdict. |
@@ -72,7 +85,7 @@ GC-pause caveat: a long stop-the-world pause on the leader can cause brief overl
 |---|---|
 | `isLeader()` | Synchronous cached check. Microsecond-cost. Call at the top of every scheduled-job entry. |
 | `currentLeader()` | Single-GET diagnostic read of the current owner's `instanceId`. Returns `null` if unowned or on Redis failure. |
-| `stop()` | Stop the renewal interval and best-effort release the lease via compare-and-delete. Idempotent. Never throws. |
+| `stop()` | Stop the renewal interval and best-effort release the lease so that another worker takes over within `renewMs`. Idempotent. Never throws. |
 | `instanceId` | This worker's identity (provided or generated). |
 | `key` | The fully-prefixed lease key (useful for diagnostics). |
 
@@ -87,4 +100,4 @@ GC-pause caveat: a long stop-the-world pause on the leader can cause brief overl
 
 ### When to use which
 
-The leader is a long-lived observer for "exactly one of N workers fires this scheduled job"; [`createDistributedLock`](lock.md) serializes one function for "at most one worker runs this critical section". Both run the same lease scripts. The [coordination guide](../distributed-locks.md#choosing-a-coordination-primitive) compares them with the task runner and idempotency store.
+The leader is a long-lived observer for "one of N workers fires this scheduled job"; [`createDistributedLock`](lock.md) serializes one function for "at most one worker runs this critical section". Both need a Redis that keeps their keys. The [coordination guide](../distributed-locks.md#choosing-a-coordination-primitive) compares them with the task runner and idempotency store.

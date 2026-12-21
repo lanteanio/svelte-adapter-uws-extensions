@@ -3,11 +3,10 @@
  *
  * The mock-based suite at test/redis/leader.test.js exhaustively covers
  * the surface; this file pins the wire-level invariants only a real
- * server can prove: actual SET ... NX PX admission, real PEXPIRE
- * sliding under renewal ticks, the LEASE_RENEW_SCRIPT and
- * LEASE_RELEASE_SCRIPT value-match guards under genuine GET-then-mutate
- * atomicity, and the cross-instance handoff where a leader's lease
- * expires and a sibling on a separate ioredis connection takes over.
+ * server can prove: actual Lua acquire with PX TTL and PTTL reporting, real
+ * PEXPIRE sliding under renewal ticks, value-matched renew and clean-release
+ * guards under genuine GET-then-mutate atomicity, early key-loss holdoff, and
+ * cross-instance handoff via clean stop() or real TTL expiry.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
@@ -59,7 +58,8 @@ describe('redis leader (integration)', () => {
 			expect(pttl).toBeLessThanOrEqual(5000);
 
 			await l.stop();
-			expect(await client.redis.exists(client.key('leader'))).toBe(0);
+			expect(await client.redis.get(client.key('leader'))).toBe('');
+			expect(await l.currentLeader()).toBe(null);
 		});
 
 		it('respects a custom key on the wire', async () => {
@@ -164,7 +164,7 @@ describe('redis leader (integration)', () => {
 				await waitFor(() => worker.isLeader());
 				expect(proxy.lost).toBe(1);
 				await worker.stop();
-				expect(await client.redis.exists(client.key('leader'))).toBe(0);
+				expect(await client.redis.get(client.key('leader'))).toBe('');
 			} finally {
 				await worker?.stop();
 				await other.quit();
@@ -247,13 +247,42 @@ describe('redis leader (integration)', () => {
 				await winner.stop();
 
 				// Loser's next acquire tick (within renewMs) should win,
-				// because the explicit release deleted the key.
+				// because stop() released the key.
 				await waitFor(async () => loser.isLeader(), { timeoutMs: 1500 });
 				expect(loser.isLeader()).toBe(true);
 
 				await loser.stop();
 			} finally {
 				await Promise.all([clientA.quit(), clientB.quit()]);
+			}
+		});
+
+		it('never has two leaders after Redis loses the lease key', async () => {
+			const clientB = createBackendClient({ keyPrefix: 'inttest-leader:' });
+			const leaseMs = 1500;
+			const a = createLeader(client, { instanceId: 'host', leaseMs, renewMs: 500 });
+			let b;
+			try {
+				await waitFor(() => a.isLeader());
+				// The follower looks far more often, so it finds the missing key first.
+				b = createLeader(clientB, { instanceId: 'host', leaseMs, renewMs: 50 });
+				await wait(200);
+				expect(b.isLeader()).toBe(false);
+				// Right after a renewal, so that the leader stays unaware for longest.
+				await waitFor(async () => await client.redis.pttl(client.key('leader')) > leaseMs - 60, { intervalMs: 5 });
+				const old = await client.redis.get(client.key('leader'));
+				await client.redis.del(client.key('leader'));
+				const lostAt = performance.now();
+				await waitFor(async () => ![null, old].includes(await client.redis.get(client.key('leader'))), { intervalMs: 5 });
+				expect(a.isLeader()).toBe(true);
+				await waitFor(() => {
+					expect(a.isLeader() && b.isLeader()).toBe(false);
+					return b.isLeader();
+				}, { intervalMs: 2, timeoutMs: 3 * leaseMs });
+				expect(performance.now() - lostAt).toBeGreaterThanOrEqual(leaseMs - 5);
+			} finally {
+				await Promise.all([a.stop(), b?.stop()]);
+				await clientB.quit();
 			}
 		});
 
@@ -287,8 +316,8 @@ describe('redis leader (integration)', () => {
 		});
 	});
 
-	describe('release script (compare-and-delete)', () => {
-		it('stop() does not delete the key if a sibling has taken over', async () => {
+	describe('release script', () => {
+		it('stop() does not touch the key if a sibling has taken over', async () => {
 			const clientA = createBackendClient({ keyPrefix: 'inttest-leader:' });
 			const clientB = createBackendClient({ keyPrefix: 'inttest-leader:' });
 			try {

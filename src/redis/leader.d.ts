@@ -21,8 +21,8 @@ export interface LeaderOptions {
 	 */
 	leaseMs?: number;
 	/**
-	 * Renewal interval in milliseconds. Must be `< leaseMs`. Also the
-	 * interval at which non-leaders attempt fresh acquire.
+	 * Renewal interval in milliseconds. Must be `< leaseMs`. Non-leaders
+	 * attempt a fresh acquire at least this often.
 	 * @default leaseMs / 3
 	 */
 	renewMs?: number;
@@ -58,10 +58,10 @@ export interface Leader {
 	 */
 	currentLeader(): Promise<string | null>;
 	/**
-	 * Stop the renewal interval and best-effort release the lease via
-	 * compare-and-delete so a sibling can take over within `renewMs`
-	 * instead of `leaseMs`. Idempotent. Never throws - a release
-	 * failure just means the lease will expire on its own.
+	 * Stop the renewal interval and best-effort release the lease so a
+	 * sibling can take over within `renewMs` instead of `leaseMs`.
+	 * Idempotent. Never throws - a release failure just means the lease
+	 * will expire on its own.
 	 */
 	stop(): Promise<void>;
 	/** This worker's identity (provided or generated). */

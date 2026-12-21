@@ -1,36 +1,15 @@
 /**
  * Shared Lua scripts for Redis lease primitives.
  *
- * Both `redis/lock` (request-scoped `withLock(fn)`) and `redis/leader`
- * (long-lived `isLeader()` observer) implement leases on top of
- * `SET key value NX PX ttlMs`. While the holder is alive, a periodic
- * tick refreshes the TTL via compare-and-pexpire; on release, a
- * compare-and-delete clears the key only if we still own it.
- *
- * Centralized here so the two consumers can't drift on the value-guard
- * semantics. Both scripts are O(1) and Redis-cluster-safe (single key).
+ * `redis/lock` (request-scoped `withLock(fn)`) and `redis/leader`
+ * (long-lived `isLeader()` observer) refresh their lease with the same
+ * compare-and-pexpire, centralized here so they can't drift on the
+ * value-guard semantics. The compare-and-delete releases a lock; the leader
+ * has its own scripts to acquire and release. Both scripts are O(1) and
+ * Redis-cluster-safe (single key).
  *
  * @module svelte-adapter-uws-extensions/shared/lease-scripts
  */
-
-/**
- * Owner-aware compare-and-set: acquire the lease when absent or already held
- * by this holder's identity, refreshing the TTL in either case.
- *
- * KEYS[1] = lease key
- * ARGV[1] = holder's identity
- * ARGV[2] = TTL in milliseconds
- *
- * Returns 1 if acquired or extended, 0 if held by a different holder.
- */
-export const LEASE_ACQUIRE_SCRIPT = `
-local v = redis.call('GET', KEYS[1])
-if not v or v == ARGV[1] then
-  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
-  return 1
-end
-return 0
-`;
 
 /**
  * Compare-and-pexpire: refresh the TTL only if the value still matches.
