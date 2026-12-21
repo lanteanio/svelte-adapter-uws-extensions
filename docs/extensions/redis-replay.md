@@ -123,6 +123,8 @@ Read the stored epoch directly with `replay.currentEpoch(topic)` (async) or its 
 
 The hook resolves the **covered watermark** - `{ [topic]: highestSeqCovered }` for every topic it gap-filled - and the adapter's replay-to-live cutover reads that return value. The adapter buffers live frames published while the resume is in flight (past the store read, before the connection joins live fan-out) and flushes them after cutover, skipping every frame the gap-fill already delivered: with the watermark the dedup boundary is exact, so a publish landing inside the resume window arrives exactly once - no gap, no duplicate.
 
+Replayed frames travel on `__replay:{topic}` (`msg`, `truncated`, `rehydrate`, and `end`), not on `{topic}` itself. A plain `on(topic)` store does not apply that gap-fill: listen to `on('__replay:' + topic)` directly, or use `onReplay()`, which applies both the initial replay and reconnect gap-fills in order.
+
 `replay()` itself resolves the same watermark for one topic: the highest seq it delivered, or `sinceSeq` when the client was already current and the stored seq counter confirms it. It resolves `undefined` when the replay was denied - and when the presented offset exceeds the counter, because the offset is client-controlled wire input and an unverifiable claim must never become a trusted watermark (frames below it would be silently skipped at the flush).
 
 A topic the hook did not gap-fill (a `rehydrate` mismatch, a denied replay, an unverifiable offset) is absent from the map, and the adapter falls back to its conservative pre-window floor for it.
