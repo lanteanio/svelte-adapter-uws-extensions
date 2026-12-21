@@ -6,6 +6,8 @@
 
 Use letters, digits and underscores for the library name. The library code is plain Lua and must start with `#!lua name=<libname>` - the wrapper parses the name from the shebang. Inside the library, declare functions via `redis.register_function(...)`. Function names are global on the Redis server (not namespaced by library), which is why `call(funcName, ...)` keys on function name only.
 
+`call()` passes `keys` as given, without the client's `keyPrefix`. Build them with `redis.key(...)`.
+
 <!-- doc-code: ambient names="redis" -->
 ```js
 import { createFunctionLibrary } from 'svelte-adapter-uws-extensions/redis/functions';
@@ -23,7 +25,7 @@ end)
 
 await lib.load();
 const removed = await lib.call('cleanup', {
-  keys: ['presence:room1'],
+  keys: [redis.key('presence:room1')],
   args: [Date.now(), 90000]
 });
 

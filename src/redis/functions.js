@@ -11,6 +11,8 @@
  * without an app redeploy. `call(funcName, { keys, args })` issues
  * `FCALL` against the function (note: FCALL keys on function name,
  * not library name - function names are global across the server).
+ * `keys` go out as given, without `client.keyPrefix`. Build them with
+ * `client.key(...)`.
  *
  * Requires Redis 7+. `load()` runs `INFO server` on first call and
  * throws on older servers; users on Redis 6 should use `redis.eval`
@@ -80,7 +82,7 @@ const validateOptions = defineOptions({
  *   end)
  * `);
  * await lib.load();
- * await lib.call('cleanup', { keys: ['presence:room1'], args: [Date.now(), 90000] });
+ * await lib.call('cleanup', { keys: [redis.key('presence:room1')], args: [Date.now(), 90000] });
  * ```
  */
 export function createFunctionLibrary(client, code, options = {}) {

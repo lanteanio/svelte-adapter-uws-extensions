@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
+import { loadDocExample } from '../helpers/doc-example.js';
 import { createFunctionLibrary } from '../../src/redis/functions.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 
@@ -133,6 +134,26 @@ describe('redis function library', () => {
 
 			expect(receivedKeys).toEqual(['presence:room1']);
 			expect(receivedArgs).toHaveLength(2);
+		});
+
+		it('passes bare keys untouched and caller-prefixed keys once', async () => {
+			const fcallCalls = [];
+			const origFcall = client.redis.fcall;
+			client.redis.fcall = async (...args) => {
+				fcallCalls.push(args);
+				return origFcall.call(client.redis, ...args);
+			};
+			client._registerFunction('cleanup', () => 0);
+
+			const lib = createFunctionLibrary(client, SAMPLE_LIB);
+			await lib.load();
+			await lib.call('cleanup', { keys: ['presence:room1'], args: [1] });
+			await lib.call('cleanup', { keys: [client.key('presence:room1')], args: [2] });
+
+			expect(fcallCalls).toEqual([
+				['cleanup', 1, 'presence:room1', 1],
+				['cleanup', 1, 'test:presence:room1', 2]
+			]);
 		});
 
 		it('handles a call with no keys and no args', async () => {
@@ -283,5 +304,14 @@ describe('redis function library', () => {
 			expect(out).toMatch(/redis_function_calls_total\{function="cleanup",library="ws-presence"\} 1/);
 			expect(out).toMatch(/redis_function_errors_total\{function="count_live",library="ws-presence"\} 1/);
 		});
+	});
+
+	it('runs the guide example with a key under the client prefix', async () => {
+		const redis = mockRedisClient('tenant-a:');
+		const fcall = vi.spyOn(redis.redis, 'fcall');
+		await loadDocExample('docs/extensions/functions.md', 'createFunctionLibrary', {
+			modules: { 'svelte-adapter-uws-extensions/redis/functions': { createFunctionLibrary } }, globals: { redis }
+		});
+		expect(fcall.mock.calls.map(call => call.slice(0, 3))).toEqual([['cleanup', 1, 'tenant-a:presence:room1']]);
 	});
 });

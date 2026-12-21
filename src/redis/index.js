@@ -20,7 +20,7 @@ import { guardRedisConnection, reportRedisErrors } from '../shared/redis-connect
 /**
  * @typedef {Object} RedisClientOptions
  * @property {string} [url='redis://localhost:6379'] - Redis connection URL
- * @property {string} [keyPrefix=''] - Prefix for all keys written by extensions
+ * @property {string} [keyPrefix=''] - Prefix for the keys of all extensions and for `redis.key(k)`
  * @property {boolean} [autoShutdown=true] - Listen for `sveltekit:shutdown` and disconnect
  * @property {import('ioredis').RedisOptions} [options] - Override ioredis defaults: one retry, 5s command/connect/socket deadlines, no automatic replay of unanswered commands, reconnect without replay on READONLY errors, bounded startup buffering and no offline buffering after first ready
  */

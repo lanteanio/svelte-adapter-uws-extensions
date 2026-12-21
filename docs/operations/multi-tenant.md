@@ -6,11 +6,11 @@
 
 When two or more tenants share one Redis (or one Postgres) instance, the defaults will collide silently. The failure mode is the worst-case shape: cross-tenant data leakage on subscribe, cross-tenant cache hits on idempotency keys, cross-tenant lock contention on lock keys. Nothing throws; the wrong tenant just sees the wrong data.
 
-The package gives you the knobs to fix this, but the defaults are tuned for the single-tenant 80% case. Multi-tenant deployments must explicitly opt in. Two namespaces matter: **keys** and **channels**. They are separate concerns and need separate handling.
+The package gives you the knobs to fix this, but the defaults are tuned for the single-tenant 80% case. Multi-tenant deployments must explicitly opt in. Three Redis namespaces matter: **keys**, **channels**, and **Redis functions**. They are separate concerns and need separate handling.
 
 ## Keys (`keyPrefix`)
 
-Every Redis extension that stores state in keys honors a `keyPrefix` option that stacks on top of the underlying client's `keyPrefix`. Setting the client's prefix once isolates **all** key-based extensions for that client at the same time:
+Every Redis extension puts the client's `keyPrefix` in front of its keys, so setting it once isolates **all** extensions on that client. Some also have a `keyPrefix` option of their own, which comes after the client's. It does not reach your own commands on `redis.redis` or [Redis functions](#redis-functions):
 
 <!-- doc-code: ambient names="createConnectionRegistry,createDistributedLock,createDistributedSession,createIdempotencyStore,tenantId" -->
 ```js
@@ -34,7 +34,7 @@ Each extension has its own per-extension default sub-prefix (`lock:`, `sess:`, `
 
 ## Channels (`channel` / `channelPrefix`)
 
-ioredis's `keyPrefix` does NOT apply to pub/sub commands (`PUBLISH`, `SUBSCRIBE`, `SSUBSCRIBE`). Redis channels are a separate namespace from keys, and ioredis only rewrites the key-shaped commands. **Channels are not auto-prefixed.** A `createPubSubBus(redis)` call on a `keyPrefix: 'tenant-A:'` client still publishes on the literal channel name `uws:pubsub` -- the same channel every other tenant on the same Redis is subscribed to.
+Redis channels are a separate namespace from keys, and the client's `keyPrefix` applies to keys only. **Channels are not auto-prefixed.** A `createPubSubBus(redis)` call on a `keyPrefix: 'tenant-A:'` client still publishes on the literal channel name `uws:pubsub` -- the same channel every other tenant on the same Redis is subscribed to.
 
 The three extensions that default to a globally-named channel must be overridden explicitly per tenant:
 
@@ -57,6 +57,13 @@ const sharded = createShardedBus(redis, {
 
 The `createConnectionRegistry` extension is the exception in this category: its channels are built via `client.key(keyPrefix + '__registry-events')` at the application layer, so a registry-level `keyPrefix` option DOES isolate registry channels too. Pass `` createConnectionRegistry(redis, { identify: ws => ws.getUserData()?.userId, keyPrefix: `tenant-${tenantId}:` }) `` if you mount it on a shared client without a client-level prefix.
 
+## Redis functions
+
+[`createFunctionLibrary`](../extensions/functions.md) is NOT isolated by `keyPrefix`:
+
+- `call()` passes `keys` as given. Build each one with `redis.key(...)`, or all tenants read and write the same keys.
+- Library and function names are global on the server, across all prefixes and databases. Share one library between the tenants, or put the tenant into both names when tenants load different scripts.
+
 ## Topic-name collisions on the sharded bus
 
 `createShardedBus` uses **one Redis channel per topic** (after the `channelPrefix`). Topic names are user-supplied. Two tenants that both use a topic literally called `'alerts'` -- even with different `channelPrefix` values -- still land on different channels because the prefix is part of the channel name. But topic names that travel through your client API (e.g. a URL path or a wire field) and a subscriber that re-uses one bus across tenants would re-introduce the collision. Keep one bus per tenant, or build the per-tenant tenancy into the topic name itself if you must share a bus.
@@ -67,7 +74,7 @@ The LISTEN/NOTIFY channel name is supplied by the caller (`createNotifyBridge(pg
 
 ## Per-database isolation (alternative)
 
-If your Redis is configured with multiple databases (the `db` option on the connection string), each tenant can use a different `db` number for full isolation without any per-extension overrides. Costs: limited to 16 databases by default, more complex to monitor, and Redis Cluster does not support multiple databases at all. Per-prefix isolation is the recommended approach for any deployment that might scale past 16 tenants or onto Cluster.
+If your Redis is configured with multiple databases (the `db` option on the connection string), each tenant can use a different `db` number to isolate **keys**. Channels and Redis functions are shared by all databases, so set the channel overrides above, and a client `keyPrefix` as well: presence, cursors, the registry and others build their channel names from it. Costs: limited to 16 databases by default, more complex to monitor, and Redis Cluster does not support multiple databases at all. Per-prefix isolation is the recommended approach for any deployment that might scale past 16 tenants or onto Cluster.
 
 ## Full multi-tenant example
 

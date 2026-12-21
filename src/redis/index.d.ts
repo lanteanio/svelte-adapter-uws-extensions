@@ -3,7 +3,7 @@ import type { Redis, RedisOptions } from 'ioredis';
 export interface RedisClientOptions {
 	/** Redis connection URL. @default 'redis://localhost:6379' */
 	url?: string;
-	/** Prefix for all keys written by extensions. @default '' */
+	/** Prefix for the keys of all extensions and for `redis.key(k)`. @default '' */
 	keyPrefix?: string;
 	/** Listen for `sveltekit:shutdown` and disconnect. @default true */
 	autoShutdown?: boolean;

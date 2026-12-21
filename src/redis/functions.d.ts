@@ -10,7 +10,7 @@ export interface FunctionLibraryOptions {
 }
 
 export interface FunctionCallOptions {
-	/** Keys passed to the function. */
+	/** Keys passed to the function as given, without the client's `keyPrefix`. Build them with `client.key(...)`. */
 	keys?: ReadonlyArray<string>;
 	/** Args passed to the function. */
 	args?: ReadonlyArray<string | number>;
