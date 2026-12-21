@@ -131,9 +131,13 @@ const bus = createPubSubBus(redis);
 
 const bridge = createNotifyBridge(pg, {
   channel: 'table_changes',
+  parse: (payload) => {
+    const row = JSON.parse(payload);
+    return { topic: row.table, event: row.op, data: row.data };
+  },
   multiListener: 'advisory',
   lockId: 0x6e6f7466,  // any stable 32-bit id; e.g. CRC32 of the channel name
-  gapTopics: ['orders'] // concrete topics this channel can affect (or () => [...])
+  gapTopics: ['messages'] // concrete topics this channel can affect (or () => [...])
 });
 
 export async function init({ platform }) {

@@ -4,6 +4,14 @@ import { inventoryMarkdown } from '../../scripts/check-doc-code.js';
 
 const AsyncFunction = (async () => {}).constructor;
 
+/** The one block of a page in `language` that contains `marker`. */
+export function docExample(page, marker, language = 'js') {
+	const source = readFileSync(new URL('../../' + page, import.meta.url), 'utf8');
+	const blocks = inventoryMarkdown(source, page).filter(block => block.language === language && block.content.includes(marker));
+	if (blocks.length !== 1) throw new Error(`${page}: ${blocks.length} ${language} blocks contain ${marker}`);
+	return blocks[0].content;
+}
+
 /**
  * Load the one js block of a page that contains `marker` and return what it
  * exports. Each import resolves from `modules` by its specifier; `globals`
@@ -14,11 +22,8 @@ const AsyncFunction = (async () => {}).constructor;
  * @param {{ modules?: Record<string, object>, globals?: Record<string, unknown> }} [context]
  */
 export async function loadDocExample(page, marker, { modules = {}, globals = {} } = {}) {
-	const source = readFileSync(new URL('../../' + page, import.meta.url), 'utf8');
-	const blocks = inventoryMarkdown(source, page).filter(block => block.language === 'js' && block.content.includes(marker));
-	if (blocks.length !== 1) throw new Error(`${page}: ${blocks.length} js blocks contain ${marker}`);
 	const exported = [];
-	const body = blocks[0].content
+	const body = docExample(page, marker)
 		.replace(/^import \{([^}]+)\} from '([^']+)';$/gm, (_line, names, from) => {
 			if (!modules[from]) throw new Error(`${page}: no module given for ${from}`);
 			return `const {${names.replaceAll(' as ', ': ')}} = modules[${JSON.stringify(from)}];`;

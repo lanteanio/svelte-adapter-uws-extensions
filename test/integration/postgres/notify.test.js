@@ -11,7 +11,10 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createNotifyBridge } from '../../../src/postgres/notify.js';
+import { createPubSubBus } from '../../../src/redis/pubsub.js';
+import { docExample, loadDocExample } from '../../helpers/doc-example.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+import { mockRedisClient } from '../../helpers/mock-redis.js';
 import { createMetrics } from '../../../src/prometheus/index.js';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
@@ -123,6 +126,58 @@ describe('postgres notify bridge (integration)', () => {
 			await bridge?.deactivate();
 			socket.terminate();
 			await server.close();
+		}
+	});
+
+	it('delivers the documented trigger once on each server in single-listener mode', async () => {
+		const page = 'docs/extensions/notify.md';
+		const redis = mockRedisClient('notify-example:');
+		const cleanups = [() => client.query('DROP TABLE messages; DROP FUNCTION notify_table_change()')];
+		await client.query('CREATE TABLE messages (id serial PRIMARY KEY, body text)');
+		const start = async () => {
+			const frames = [];
+			let listener;
+			const { init } = await loadDocExample(page, "multiListener: 'advisory'", { globals: { pg: client, redis }, modules: {
+				'svelte-adapter-uws-extensions/redis/pubsub': { createPubSubBus: redis => {
+					const bus = createPubSubBus(redis, { platformContract: TEST_PLATFORM_CONTRACT });
+					cleanups.push(() => bus.deactivate());
+					return bus;
+				} },
+				'svelte-adapter-uws-extensions/postgres/notify': { createNotifyBridge: (pg, options) => {
+					listener = createNotifyBridge(pg, { ...options, pollInterval: 100, platformContract: TEST_PLATFORM_CONTRACT });
+					cleanups.push(() => listener.deactivate());
+					return listener;
+				} }
+			} });
+			const server = await createTestServer({ handler: { init, subscribe: () => null } });
+			cleanups.push(() => server.close());
+			const socket = server.track(new WebSocket(server.wsUrl));
+			socket.on('message', raw => frames.push(JSON.parse(raw.toString())));
+			await once(socket, 'open');
+			socket.send(JSON.stringify({ type: 'subscribe', topic: 'messages', ref: 1 }));
+			await waitFor(() => frames.some(frame => frame.type === 'subscribed'));
+			const events = () => frames.filter(frame => frame.topic === 'messages' && frame.event).map(({ event, data }) => [event, data]);
+			return { events, stop: () => listener.deactivate() };
+		};
+		try {
+			await client.query(docExample(page, 'CREATE TRIGGER messages_notify', 'sql'));
+			const leader = await start();
+			const follower = await start();
+			const changes = [['created', { id: 1, body: 'a' }], ['updated', { id: 1, body: 'b' }], ['deleted', { id: 1, body: 'b' }]];
+			for (const sql of ["INSERT INTO messages (body) VALUES ('a')", "UPDATE messages SET body = 'b'", 'DELETE FROM messages']) await client.query(sql);
+			for (const { events } of [leader, follower]) {
+				await waitFor(() => events().length >= 3);
+				await wait(100);
+				expect(events()).toEqual(changes);
+			}
+			await leader.stop();
+			await waitFor(() => follower.events().length === 4);
+			expect(follower.events()[3]).toEqual(['__realtime.gap', { source: 'postgres-notify', reason: 'leader-handover' }]);
+			await client.query("INSERT INTO messages (body) VALUES ('c')");
+			await waitFor(() => follower.events().length === 5);
+			expect(follower.events()[4]).toEqual(['created', { id: 2, body: 'c' }]);
+		} finally {
+			for (const cleanup of cleanups.reverse()) await cleanup();
 		}
 	});
 
