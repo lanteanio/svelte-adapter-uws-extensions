@@ -48,7 +48,7 @@ export const EXTRA_FILES = ['README.md', 'MIGRATION.md', 'CHANGELOG.md', 'CONTRI
 
 const SKIP_SEGMENTS = new Set([
 	'node_modules', '.git', 'coverage', 'dist', 'build', '.svelte-kit',
-	'source', 'audits', '.cross-repo-gate', 'dst-goldens'
+	'source', 'audits', '.cross-repo-gate'
 ]);
 
 const SCAN_EXT = /\.(js|mjs|cjs|ts|d\.ts|md|yml|yaml)$/;

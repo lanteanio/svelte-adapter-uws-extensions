@@ -13,6 +13,9 @@ not count as hook failures. Repeated failures of the same hook on that instance
 count once. `replayRedisSim` and `replayPgSim` can reproduce a failure as
 faithfully as a successful run.
 
+To confirm that a set of seeds is reproducible, pass `checkRatio: 1` to
+`runRedisSimSwarm` or `runPgSimSwarm` and check each run's `reproduced` flag.
+
 ```js
 import { mockRedisClient, mockPlatform, mockWs } from 'svelte-adapter-uws-extensions/testing';
 import { createPresence } from 'svelte-adapter-uws-extensions/redis/presence';
