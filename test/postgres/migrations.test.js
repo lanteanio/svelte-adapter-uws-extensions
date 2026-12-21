@@ -24,7 +24,8 @@ describe('PostgreSQL migration contracts', () => {
 	});
 	it('adds monotonic fence_seq to tasks as version 9 without changing earlier versions', () => {
 		const versions = postgresMigrations({ store: 'tasks' });
-		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+		expect(versions[9].statements[0]).toContain("target, 'svti_tasks_admit'");
 		expect(versions[8].statements).toEqual([
 			'ALTER TABLE svti_tasks ADD COLUMN IF NOT EXISTS fence_seq BIGINT NOT NULL DEFAULT 0',
 			'DO $migration$ BEGIN ALTER TABLE svti_tasks ADD CONSTRAINT chk_svti_tasks_fence_seq CHECK (fence_seq >= 0) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $migration$',

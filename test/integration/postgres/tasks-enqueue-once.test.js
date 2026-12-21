@@ -13,6 +13,7 @@ const RECEIPTS = TABLE + '_receipts';
 const quiet = { table: TABLE, recoveryInterval: 0, cleanupInterval: 0, dispatchInterval: 0 };
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const forgetIdentity = (input) => input?.owner ?? null;
+const isReceiptAdmission = config => config?.name === 'tasks_admit_' + TABLE && typeof config.values[0] === 'string';
 
 let client, strict;
 const runners = [];
@@ -24,7 +25,9 @@ function runner(options = {}, pg = client) {
 const count = async (table) => (await client.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n;
 async function waitFor(check, timeout = 5000) {
 	const start = Date.now();
-	while (!(await check())) {
+	for (;;) {
+		const value = await check();
+		if (value) return value;
 		if (Date.now() - start > timeout) throw new Error('condition not reached');
 		await wait(20);
 	}
@@ -35,22 +38,32 @@ async function blockedBy(holder) {
 	return rows[0]?.pid;
 }
 
+async function releaseBlocker(blocker, ...pending) {
+	let rollbackError;
+	try { await blocker.query('ROLLBACK'); }
+	catch (error) { rollbackError = error; }
+	finally { blocker.release(Boolean(rollbackError)); }
+	await Promise.allSettled(pending);
+	if (rollbackError) throw rollbackError;
+}
+
+async function clear() {
+	while (runners.length) runners.pop().destroy();
+	await client.query(`DROP TABLE IF EXISTS ${TABLE}, ${RECEIPTS}, ${TABLE}_pending, ${TABLE}_sampler`);
+	await client.query(`DROP FUNCTION IF EXISTS ${TABLE}_pending_sync(), ${TABLE}_pending_release(), ${TABLE}_admit`);
+	await forgetFixtureMigrations(client, [TABLE]);
+}
+
 beforeAll(() => {
 	client = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
 	strict = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, options: { options: '-c default_transaction_isolation=repeatable\\ read' } });
 });
 beforeEach(async () => {
-	while (runners.length) runners.pop().destroy();
-	await client.query(`DROP TABLE IF EXISTS ${TABLE}, ${RECEIPTS}, ${TABLE}_pending`);
-	await client.query(`DROP FUNCTION IF EXISTS ${TABLE}_pending_sync(), ${TABLE}_pending_release()`);
-	await forgetFixtureMigrations(client, [TABLE]);
+	await clear();
 	await migrate(client, { store: 'tasks', table: TABLE });
 });
 afterAll(async () => {
-	while (runners.length) runners.pop().destroy();
-	await client.query(`DROP TABLE IF EXISTS ${TABLE}, ${RECEIPTS}, ${TABLE}_pending`);
-	await client.query(`DROP FUNCTION IF EXISTS ${TABLE}_pending_sync(), ${TABLE}_pending_release()`);
-	await forgetFixtureMigrations(client, [TABLE]);
+	await clear();
 	await Promise.all([client.end(), strict.end()]);
 });
 
@@ -103,14 +116,13 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 			await wait(ttl + 20);
 			beforeRelease = Number((await blocker.query('SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')).rows[0].ms);
 		} finally {
-			let rollbackError;
-			try { await blocker.query('ROLLBACK'); }
-			catch (error) { rollbackError = error; }
-			finally { blocker.release(Boolean(rollbackError)); }
-			await Promise.allSettled([pending]);
+			await releaseBlocker(blocker, pending);
 		}
 		const receipt = await pending;
-		expect(receipt.dedupExpiresAt).toBeGreaterThanOrEqual(beforeRelease + ttl);
+		const { rows: [stored] } = await client.query(`SELECT created_at, dedup_expires_at FROM ${RECEIPTS} WHERE svti_tasks_id = $1`, [receipt.taskId]);
+		expect(Number(stored.created_at)).toBeGreaterThanOrEqual(beforeRelease);
+		expect(Number(stored.dedup_expires_at)).toBe(Number(stored.created_at) + ttl);
+		expect(receipt.dedupExpiresAt).toBe(Number(stored.dedup_expires_at));
 		expect(await count(TABLE)).toBe(1);
 	});
 
@@ -144,52 +156,78 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 		expect(await count(TABLE)).toBe(1);
 	});
 
-	it('returns the committed receipt when the reply to a committed statement is lost', async () => {
+	it('recovers the committed receipt when the admission statement reply is lost', async () => {
 		const lossy = Object.create(client);
+		let dropped = 0;
 		lossy.connect = async () => {
 			const tx = await client.connect();
+			return {
+				...tx,
+				async query(config, ...rest) {
+					const result = await tx.query(config, ...rest);
+					if (isReceiptAdmission(config)) {
+						dropped++;
+						throw new Error('Connection terminated unexpectedly');
+					}
+					return result;
+				}
+			};
+		};
+		const r = runner({}, lossy);
+		const options = { tenantId: null, idempotencyKey: 'k' };
+		const receipt = await r.enqueueOnce('send', options);
+		expect(dropped).toBe(1);
+		expect(await r.lookupEnqueueReceipt('send', options)).toEqual(receipt);
+		const { rows } = await client.query(`SELECT svti_tasks_id FROM ${TABLE}`);
+		expect(rows).toEqual([{ svti_tasks_id: receipt.taskId }]);
+	});
+
+	it('recovers the receipt after losing the fallback COMMIT reply under repeatable read', async () => {
+		const lossy = Object.create(strict);
+		let dropped = 0;
+		lossy.connect = async () => {
+			const tx = await strict.connect();
 			const query = tx.query.bind(tx);
 			let receipt = false;
 			return {
 				...tx,
 				async query(config, ...rest) {
 					const result = await query(config, ...rest);
-					if (config?.name?.startsWith('tasks_receipt_')) receipt = true;
-					if (receipt && config === 'COMMIT') throw new Error('Connection terminated unexpectedly');
+					if (isReceiptAdmission(config)) receipt = true;
+					if (receipt && config === 'COMMIT') {
+						dropped++;
+						throw new Error('Connection terminated unexpectedly');
+					}
 					return result;
 				}
 			};
 		};
-		const r = runner({}, lossy);
+		const r = runner({ autoMigrate: false }, lossy);
 		const receipt = await r.enqueueOnce('send', { tenantId: null, idempotencyKey: 'k' });
+		expect(dropped).toBe(1);
 		const { rows } = await client.query(`SELECT svti_tasks_id FROM ${TABLE}`);
 		expect(rows).toEqual([{ svti_tasks_id: receipt.taskId }]);
 	});
 
 	it('reports an unknown outcome when the connection dies mid-statement, and the same retry then settles it', async () => {
 		const r = runner({ forgetIdentity });
+		await r.ready();
 		const submission = { tenantId: 'ta', idempotencyKey: 'k', input: { owner: { tenantId: 'ta', userId: 'u' } } };
 		const holder = await client.connect();
 		let attempt;
 		try {
 			await holder.query('BEGIN');
 			// An erasure of the identity in flight holds the statement at its shared lock.
-			await holder.query(`SELECT pg_advisory_xact_lock(hashtextextended($1::regclass::oid::text || ':' || $2::text, 0))`, [TABLE, JSON.stringify(['ta', 'u'])]);
+			const { rows: [lock] } = await holder.query(`SELECT pg_backend_pid() AS pid, pg_advisory_xact_lock(hashtextextended($1::regclass::oid::text || ':' || $2::text, 0))`, [TABLE, JSON.stringify(['ta', 'u'])]);
 			attempt = r.enqueueOnce('send', submission).catch((error) => error);
-			let pid;
-			await waitFor(async () => {
-				const { rows } = await client.query(`SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT pg_advisory_xact_lock_shared(%' AND pid <> pg_backend_pid()`);
-				pid = rows[0]?.pid;
-				return pid !== undefined;
-			});
-			await client.query('SELECT pg_terminate_backend($1)', [pid]);
+			const pid = await waitFor(() => blockedBy(lock.pid));
+			expect((await client.query('SELECT pg_terminate_backend($1) AS killed', [pid])).rows[0].killed).toBe(true);
 			const error = await attempt;
 			expect(error).toBeInstanceOf(TaskEnqueueOutcomeUnknownError);
 			expect(error).toMatchObject({ tenantId: 'ta', taskName: 'send', idempotencyKey: 'k' });
 			expect(error.taskId).toBeUndefined();
-			await holder.query('COMMIT');
 		} finally {
-			holder.release();
+			await releaseBlocker(holder, attempt);
 		}
 		expect(await count(RECEIPTS)).toBe(0);
 		const receipt = await r.enqueueOnce('send', submission);
@@ -197,8 +235,11 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 		expect(await count(TABLE)).toBe(1);
 	});
 
-	it('keeps live receipts through task cleanup and removes only expired ones', async () => {
-		const r = runner({ rowTtl: 1, cleanupInterval: 50 });
+	it('keeps live receipts through task cleanup and removes only expired ones', async ({ onTestFinished }) => {
+		const pg = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
+		const r = createTaskRunner(pg, { ...quiet, rowTtl: 1, cleanupInterval: 50 });
+		// Wait for any checked-out cleanup transaction before the next test drops the tables.
+		onTestFinished(async () => { r.destroy(); await pg.end(); });
 		const live = await r.enqueueOnce('send', { tenantId: null, idempotencyKey: 'live' });
 		await client.query(`UPDATE ${TABLE} SET status = 'committed', result = '"ok"', updated_at = now() - interval '1 hour'`);
 		await client.query(`INSERT INTO ${RECEIPTS} (scope, svti_tasks_id, input, created_at, dedup_expires_at) VALUES ('["x","send","old"]', gen_random_uuid(), 'null', 1, 2)`);
@@ -243,16 +284,11 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 			await blocker.query(`INSERT INTO ${RECEIPTS} (scope, svti_tasks_id, input, created_at, dedup_expires_at) VALUES ($1, gen_random_uuid(), 'null', 1, 2)`, [JSON.stringify(['ta', 'send', 'k'])]);
 			enqueued = r.enqueueOnce('send', submission);
 			const holderPid = (await blocker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
-			let producerPid;
-			await waitFor(async () => Boolean(producerPid = await blockedBy(holderPid)));
+			const producerPid = await waitFor(() => blockedBy(holderPid));
 			purged = eraser.purgeUser('ta', 'u');
 			await waitFor(() => blockedBy(producerPid));
 		} finally {
-			let rollbackError;
-			try { await blocker.query('ROLLBACK'); }
-			catch (error) { rollbackError = error; }
-			finally { blocker.release(Boolean(rollbackError)); }
-			await Promise.allSettled([enqueued, purged]);
+			await releaseBlocker(blocker, enqueued, purged);
 		}
 		const receipt = await enqueued;
 		expect(await purged).toBe(2);
@@ -264,23 +300,98 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 		expect((await r.enqueueOnce('send', submission)).taskId).not.toBe(receipt.taskId);
 	});
 
-	it('holds a stamped enqueueOnce until an erasure in flight commits, then inserts', async () => {
-		const r = runner({ forgetIdentity });
+	it('leaves a checkout available to other users while a producer waits behind erasure', async () => {
+		const limited = createPgClient({
+			connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, maxInFlight: 1
+		});
+		const r = runner({ forgetIdentity, autoMigrate: false }, limited);
+		const submit = userId => r.enqueue('send', { input: { owner: { tenantId: 'ta', userId } } });
 		const holder = await client.connect();
-		let enqueued;
+		let pending;
 		try {
+			await r.ready();
 			await holder.query('BEGIN');
-			await holder.query(`SELECT pg_advisory_xact_lock(hashtextextended($1::regclass::oid::text || ':' || $2::text, 0))`, [TABLE, JSON.stringify(['ta', 'u'])]);
-			let settled = false;
-			enqueued = r.enqueueOnce('send', { tenantId: 'ta', idempotencyKey: 'k', input: { owner: { tenantId: 'ta', userId: 'u' } } }).finally(() => { settled = true; });
-			await r.enqueueOnce('send', { tenantId: 'tb', idempotencyKey: 'k', input: { owner: { tenantId: 'tb', userId: 'u' } } });
-			await wait(200);
-			expect(settled).toBe(false);
-			await holder.query('COMMIT');
+			const { rows: [lock] } = await holder.query(
+				"SELECT pg_backend_pid() AS pid, pg_advisory_xact_lock(hashtextextended($1::regclass::oid::text || ':' || $2, 0))",
+				[TABLE, JSON.stringify(['ta', 'u'])]
+			);
+			pending = submit('u');
+			await waitFor(() => blockedBy(lock.pid));
+			await submit('v');
+			expect(await count(TABLE)).toBe(1);
 		} finally {
-			holder.release();
+			await releaseBlocker(holder, pending);
+			r.destroy();
+			await limited.end();
 		}
-		await enqueued;
-		expect(await count(RECEIPTS)).toBe(2);
+		await pending;
+	});
+
+	it('keeps the counter available to other users after an erasure deletes its rows', async () => {
+		const service = runner({ forgetIdentity, maxPending: 2 });
+		const submit = userId => service.enqueue('send', { input: { owner: { tenantId: 'ta', userId } } });
+		await submit('u');
+		const deleting = Object.create(client);
+		let release, deleted;
+		const paused = new Promise(resolve => { deleted = resolve; });
+		const resume = new Promise(resolve => { release = resolve; });
+		deleting.connect = async () => {
+			const tx = await client.connect();
+			return {
+				...tx,
+				async query(config, ...args) {
+					const result = await tx.query(config, ...args);
+					if (config?.name === 'tasks_del_ident_' + TABLE) {
+						deleted();
+						await resume;
+					}
+					return result;
+				}
+			};
+		};
+		const eraser = runner({ autoMigrate: false, forgetIdentity }, deleting);
+		await eraser.ready();
+		const purge = eraser.purgeUser('ta', 'u');
+		let other;
+		try {
+			await Promise.race([paused, purge.then(() => { throw new Error('delete was not observed'); })]);
+			other = submit('v');
+			await waitFor(async () => (await count(TABLE)) === 2);
+			await expect(submit('w')).rejects.toMatchObject({ limit: 'maxPending' });
+		} finally {
+			release();
+			await Promise.allSettled([purge, other]);
+		}
+		expect(await purge).toBe(1);
+		await other;
+		await submit('w');
+		expect(await service.pendingStats()).toMatchObject({ pending: 2 });
+	});
+
+	it.each(['enqueue', 'enqueueOnce'])('lets another user %s while an erasure blocks the first producer', async (method) => {
+		const r = runner({ forgetIdentity });
+		const input = userId => ({ owner: { tenantId: 'ta', userId } });
+		const submit = userId => r[method]('send', { tenantId: 'ta', idempotencyKey: userId, input: input(userId) });
+		const old = await r.enqueue('send', { input: input('u') });
+		const blocker = await client.connect();
+		let purged, enqueued, other;
+		try {
+			await blocker.query('BEGIN');
+			// Stop the DELETE after purgeUser has taken the exclusive identity lock.
+			const { rows: [lock] } = await blocker.query(`SELECT pg_backend_pid() AS pid FROM ${TABLE} WHERE svti_tasks_id = $1 FOR UPDATE`, [old]);
+			purged = r.purgeUser('ta', 'u');
+			const eraser = await waitFor(() => blockedBy(lock.pid));
+			enqueued = submit('u');
+			const producer = await waitFor(() => blockedBy(eraser));
+			other = submit('v');
+			await waitFor(async () => (await client.query(`SELECT 1 FROM ${TABLE} WHERE user_id = 'v'`)).rowCount);
+			expect(await blockedBy(eraser)).toBe(producer);
+		} finally {
+			await releaseBlocker(blocker, purged, enqueued, other);
+		}
+		expect(await purged).toBe(1);
+		await Promise.all([enqueued, other]);
+		expect((await client.query(`SELECT user_id FROM ${TABLE} ORDER BY user_id`)).rows).toEqual([{ user_id: 'u' }, { user_id: 'v' }]);
+		expect(await count(RECEIPTS)).toBe(method === 'enqueueOnce' ? 2 : 0);
 	});
 });

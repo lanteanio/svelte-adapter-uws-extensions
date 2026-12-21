@@ -149,8 +149,8 @@ async function exerciseAllStores(table) {
 	await taskSql.readRow('00000000-0000-4000-8000-000000000001');
 	await taskSql.pendingStats();
 	await taskSql.expireFence('00000000-0000-4000-8000-000000000003');
-	await taskSql.insertReceiptTask('s1', '00000000-0000-4000-8000-000000000007', 'job', '{}', 'ik1', null, legacyStamp, null, 60000);
-	await taskSql.insertReceiptTask('s2', '00000000-0000-4000-8000-000000000008', 'job', '{}', 'ik2', null, fencedStamp, trace, 60000);
+	await taskSql.admit('s1', '00000000-0000-4000-8000-000000000007', 'job', '{}', 'ik1', null, legacyStamp, null, 60000);
+	await taskSql.admit('s2', '00000000-0000-4000-8000-000000000008', 'job', '{}', 'ik2', null, fencedStamp, trace, 60000);
 	await taskSql.readReceipt('s1');
 	await taskSql.claimPending(5, ['job']);
 	await taskSql.reclaimStuck(5, ['job']);

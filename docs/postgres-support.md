@@ -189,7 +189,7 @@ server for every store.
 | Replay | Adds event `user_id`, unique identity and retention indexes, sequence `epoch` with default 0 (the store writes a random value per seq space), sequence `last_used_at`, `vacant_until` for vacant topic generations, and `caller_floor` plus `<table>_next_seq` for caller-numbered topics. | First store operation or `ready()`. | Await `store.ready()`. |
 | Idempotency | Adds `user_id`, `tenant_id`, `owner_token` and tenant/user index. | Starts at construction. | Await `store.ready()`. |
 | Jobs | Adds nullable trace columns, nonnegative attempts, consistent claim timestamps and the version 3 `claim_token`. Stop workers of an earlier release before version 3. | First store operation or `ready()`. | Await `queue.ready()`. |
-| Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, the `<table>_receipts` table for `enqueueOnce()` receipts, and `<table>_pending` with statement triggers and the deferred release trigger for atomic queue limits under concurrent claims. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
+| Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, the `<table>_receipts` table for `enqueueOnce()` receipts, and `<table>_pending` with statement triggers and the deferred release trigger for atomic queue limits under concurrent claims. Version 10 installs `<table>_admit` for pending tasks. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
 | Dead letter | New PostgreSQL store in this release series. | First store operation or `ready()`. | Await `store.ready()`. |
 | Alarms | New PostgreSQL store in this release series. | Starts at construction. | Await `store.ready()` before scheduling. |
 | Erasure jobs | Stores durable erasure intents and progress. | First store operation or `ready()`. | Await `store.ready()`. |
@@ -286,7 +286,7 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 | Aggregate counters `svti_aggregate_generations` and marks `svti_aggregate_generations_marks` | SELECT, INSERT, UPDATE |
 | Erasure intents `svti_forget_jobs` | SELECT, INSERT, UPDATE, DELETE |
 | Cluster worker ownership `svti_forget_cluster` and requests `svti_forget_cluster_requests` | SELECT, INSERT, UPDATE |
-| Tasks `svti_tasks`, enqueue receipts `svti_tasks_receipts`, capacity counters `svti_tasks_pending` and sampler `svti_tasks_sampler` | SELECT, INSERT, UPDATE, DELETE |
+| Tasks `svti_tasks`, enqueue receipts `svti_tasks_receipts`, capacity counters `svti_tasks_pending` and sampler `svti_tasks_sampler` | SELECT, INSERT, UPDATE, DELETE and EXECUTE on `svti_tasks_admit` |
 | Idempotency `svti_idempotency` | SELECT, INSERT, UPDATE, DELETE |
 | Dead letters `svti_dead_letter`, erasure fences `svti_dead_letter_purges`, scope counts `svti_dead_letter_scopes` and sampler `svti_dead_letter_sampler` | SELECT, INSERT, UPDATE, DELETE |
 | Dead-letter page cursors `svti_dead_letter_pages` | SELECT |
@@ -332,6 +332,13 @@ vacant topic generations; version 5 adds `caller_floor` and `<table>_next_seq`
 for caller-numbered topics.
 
 Tasks version 3 creates the partial pending-task creation-time index concurrently.
+Version 10 installs `<table>_admit`, which runs with the rights of its caller.
+`enqueue()` and `enqueueOnce()` call it once to take the producer locks, check
+the limits and insert, so no producer holds the table lock while it waits for its
+client. If the server or role defaults to another isolation level than READ
+COMMITTED, the function changes nothing and the runner repeats the call in a READ
+COMMITTED transaction. An erasure gives its pending capacity back at commit and
+does not hold up producers for other users before that.
 If you disable automatic migrations, apply the full migration before runtime
 readiness. Earlier migration checksums stay valid.
 

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { alarmCapacitySchema, compactAlarmHistory } from './_alarm-capacity.js';
-import { taskCapacitySchema } from './_task-capacity.js';
+import { taskAdmission, taskCapacitySchema } from './_task-capacity.js';
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 
 const defaults = { replay: 'svti_replay', idempotency: 'svti_idempotency', jobs: 'svti_jobs', tasks: 'svti_tasks', 'dead-letter': 'svti_dead_letter', 'alarm-store': 'svti_alarms', 'forget-jobs': 'svti_forget_jobs', 'forget-cluster': 'svti_forget_cluster', 'aggregate-generations': 'svti_aggregate_generations' };
@@ -466,6 +466,12 @@ END` };
 			`DO $migration$ BEGIN ALTER TABLE ${table} ADD CONSTRAINT ${fenceSeqCheck.name} CHECK (${fenceSeqCheck.expression}) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $migration$`,
 			`ALTER TABLE ${table} VALIDATE CONSTRAINT ${fenceSeqCheck.name}`
 		]);
+		schema.checkpoints[versions.length] = schema.tables;
+		// Version 10: run admission under the producer locks on the server.
+		const admission = taskAdmission(table);
+		const accounting = taskCapacitySchema(table, true, true);
+		schema.tables = schema.tables.map(relation => relation.name === table ? { ...relation, admission, triggers: accounting.triggers } : relation);
+		versions.push([admission.statement, accounting.replaceSync]);
 		schema.checkpoints[versions.length] = schema.tables;
 	}
 	for (const [offset, statements] of versions.entries()) {

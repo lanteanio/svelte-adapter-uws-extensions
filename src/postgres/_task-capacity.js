@@ -24,7 +24,7 @@ export function pendingCounts(relation) {
 		+ " WHERE p.status='pending' AND s.scope IS NOT NULL GROUP BY s.scope ORDER BY (s.scope <> 'g'), s.scope";
 }
 
-export function taskCapacitySchema(table, deferClaims = false) {
+export function taskCapacitySchema(table, deferClaims = false, deferDeletes = false) {
 	const name = table + '_pending', fn = table + '_pending_sync';
 	const target = `@S@."${name}"`;
 	// Every batch locks the global row first and retains it even at zero.
@@ -32,16 +32,21 @@ export function taskCapacitySchema(table, deferClaims = false) {
 	// A claim may keep its task-row locks while a second dispatcher skips them.
 	// Its debits belong to the transaction until commit, so it never pins a
 	// shared quota row while application code is holding that transaction.
-	const stagedDebits = [
-		`IF TG_OP = 'UPDATE' THEN IF NOT EXISTS (SELECT 1 FROM added WHERE status='pending') THEN`,
+	const stage = [
 		`FOR d IN ${pendingCounts('removed')} LOOP INSERT INTO ${target} AS c (scope,records,input_bytes)`,
 		`VALUES (pg_current_xact_id()::text || '/' || d.scope,d.n,d.bytes) ON CONFLICT (scope) DO UPDATE SET records=c.records+EXCLUDED.records, input_bytes=c.input_bytes+EXCLUDED.input_bytes;`,
-		'END LOOP; RETURN NULL; END IF; END IF;'
+		'END LOOP; RETURN NULL;'
 	];
 	const source = [
 		' DECLARE d record; BEGIN',
 		`IF TG_OP = 'TRUNCATE' THEN DELETE FROM ${target} WHERE scope <> 'g'; UPDATE ${target} SET records=0, input_bytes=0 WHERE scope='g'; RETURN NULL; END IF;`,
-		...(deferClaims ? stagedDebits : []),
+		...(deferClaims ? [
+			"IF TG_OP = 'UPDATE' THEN IF NOT EXISTS (SELECT 1 FROM added WHERE status='pending') THEN",
+			...stage, 'END IF; END IF;'
+		] : []),
+		// Erasure also has a round trip before COMMIT. Keep its debits private
+		// until then, so an unrelated producer can update the global count.
+		...(deferDeletes ? ["IF TG_OP = 'DELETE' THEN", ...stage, 'END IF;'] : []),
 		`IF TG_OP <> 'INSERT' THEN FOR d IN ${pendingCounts('removed')} LOOP`,
 		`UPDATE ${target} SET records=records-d.n, input_bytes=input_bytes-d.bytes WHERE scope=d.scope;`,
 		`IF d.scope <> 'g' THEN DELETE FROM ${target} WHERE scope=d.scope AND records=0; END IF; END LOOP; END IF;`,
@@ -70,8 +75,13 @@ export function taskCapacitySchema(table, deferClaims = false) {
 		+ ` EXECUTE format('CREATE OR REPLACE FUNCTION %s.%I() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS %L', target, '${releaseName}', replace($sync$${debitSource}$sync$, '@S@', target));`
 		+ ` EXECUTE format('DROP TRIGGER IF EXISTS %I ON %s.%I', '${releaseName}', target, '${name}');`
 		+ ` EXECUTE format('CREATE CONSTRAINT TRIGGER %I AFTER INSERT ON %s.%I DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION %s.%I()', '${releaseName}', target, '${name}', target, '${releaseName}'); END $migration$`;
+	// Replacing only the function needs no table lock, so running producers
+	// can neither wait for the migration nor deadlock with it.
+	const replaceSync = `DO $migration$ DECLARE target text; BEGIN`
+		+ ` SELECT '"' || replace(n.nspname, '"', '""') || '"' INTO target FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid='${table}'::regclass;`
+		+ ` EXECUTE format('CREATE OR REPLACE FUNCTION %s.%I() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS %L', target, '${fn}', replace($sync$${source}$sync$, '@S@', target)); END $migration$`;
 	return {
-		triggers, releaseTrigger, upgrade,
+		triggers, releaseTrigger, upgrade, replaceSync,
 		relation: { name, columns: [['scope','text',true], ['records','bigint',true], ['input_bytes','bigint',true]],
 			primary: ['scope'], indexes: [], checks: [], additions: [], privileges: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] },
 		statements: [
@@ -84,4 +94,92 @@ export function taskCapacitySchema(table, deferClaims = false) {
 				+ ` INSERT INTO ${name} (scope,records,input_bytes) VALUES ('g',0,0) ON CONFLICT (scope) DO NOTHING; END $migration$`
 		]
 	};
+}
+
+const admissionParams = [
+	'p_scope text', 'p_id uuid', 'p_input text', 'p_version integer', 'p_tenant text', 'p_user text',
+	'p_ttl bigint', 'p_name text', 'p_key text', 'p_request text', 'p_parent text', 'p_state text',
+	'p_stored text', 'p_bytes bigint', 'p_identity text', 'p_global_limit bigint', 'p_tenant_limit bigint', 'p_user_limit bigint', 'p_byte_limit bigint'
+];
+export const admissionTypes = admissionParams.map(param => param.split(' ')[1]);
+
+// The lock and the counter read must be different commands at READ COMMITTED.
+// VOLATILE takes a fresh snapshot after each wait, including the first insert
+// for an identity with no count row yet.
+export function taskAdmission(table) {
+	const name = table + '_admit';
+	const row = `@S@."${table}"`, pending = `@S@."${table}_pending"`, receipts = `@S@."${table}_receipts"`;
+	const scope = capacityScopes('p_version', 'p_tenant', 'p_user');
+	const body = `DECLARE
+  relation oid;
+  now_ms bigint;
+  payload jsonb;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    refused := 'isolation';
+    RETURN NEXT;
+    RETURN;
+  END IF;
+  payload := coalesce(p_stored, p_input)::jsonb;
+  SELECT typrelid INTO relation FROM pg_type WHERE oid = pg_typeof(NULL::${row});
+  IF p_version = 1 AND p_user IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended(relation::text || ':' || p_identity, 0));
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('svti:tasks:pending:' || relation::text, 0));
+
+  SELECT CASE WHEN g.scope IS NULL THEN 'missing'
+    WHEN g.records >= p_global_limit THEN 'maxPending'
+    WHEN t.records >= p_tenant_limit THEN 'maxPendingPerTenant'
+    WHEN u.records >= p_user_limit THEN 'maxPendingPerUser'
+    WHEN g.input_bytes > p_byte_limit - p_bytes THEN 'maxPendingBytes'
+    END INTO refused FROM (SELECT 1) anchor
+    LEFT JOIN ${pending} g ON g.scope='g'
+    LEFT JOIN ${pending} t ON t.scope=${scope.tenant}
+    LEFT JOIN ${pending} u ON u.scope=${scope.user};
+
+  IF p_scope IS NOT NULL AND refused IS DISTINCT FROM 'missing' THEN
+    now_ms := floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint;
+    SELECT r.svti_tasks_id, r.dedup_expires_at::text,
+           r.input COLLATE "C" = p_input AND r.identity_version IS NOT DISTINCT FROM p_version
+           AND r.tenant_id COLLATE "C" IS NOT DISTINCT FROM p_tenant
+           AND r.user_id COLLATE "C" IS NOT DISTINCT FROM p_user
+      INTO id, expires, matched FROM ${receipts} r
+     WHERE r.scope = p_scope AND r.dedup_expires_at > now_ms;
+    IF FOUND THEN
+      refused := NULL;
+      RETURN NEXT;
+      RETURN;
+    END IF;
+  END IF;
+  IF refused IS NOT NULL THEN
+    RETURN NEXT;
+    RETURN;
+  END IF;
+
+  IF p_scope IS NOT NULL THEN
+    INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
+    VALUES (p_scope, p_id, p_input, p_version, p_tenant, p_user, now_ms, now_ms + p_ttl)
+    ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id, input = EXCLUDED.input,
+      identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id, user_id = EXCLUDED.user_id,
+      created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
+    WHERE r.dedup_expires_at <= EXCLUDED.created_at;
+    IF NOT FOUND THEN RETURN; END IF;
+    expires := (now_ms + p_ttl)::text;
+  END IF;
+  INSERT INTO ${row} (svti_tasks_id, name, input, svti_idempotency_key, request_id, user_id, traceparent, tracestate,
+    status, fence, fence_expires_at, attempts, identity_version, tenant_id, pending_input_bytes)
+  VALUES (p_id, p_name, payload, p_key, p_request, p_user, p_parent, p_state,
+    'pending', gen_random_uuid(), now(), 0, p_version, p_tenant, p_bytes);
+  id := p_id;
+  RETURN NEXT;
+END`.replace(/\s+/g, ' ');
+	const statement = `DO $migration$ DECLARE target text; BEGIN
+		SELECT '"' || replace(n.nspname, '"', '""') || '"' INTO target
+		  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid='${table}'::regclass;
+		EXECUTE format('CREATE OR REPLACE FUNCTION %s.%I(${admissionParams.join(', ')})
+			RETURNS TABLE(id uuid, expires text, refused text, matched boolean)
+			LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS %L',
+			target, '${name}', replace($admit$${body}$admit$, '@S@', target));
+	END $migration$`.replace(/\s+/g, ' ');
+	return { name, body, arguments: admissionParams.map(param => param.split(' ')[0]), signature: name + '(' + admissionTypes.join(',') + ')', statement };
 }

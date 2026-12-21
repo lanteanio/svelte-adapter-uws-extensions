@@ -12,7 +12,7 @@
  * @module svelte-adapter-uws-extensions/postgres/_tasks-sql
  */
 
-import { capacityScopes, DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
+import { admissionTypes, DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
 import { displayText, encodeErrorJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { serialiseError, unserialisableErrorShape } from './_tasks-errors.js';
@@ -653,125 +653,49 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		return res.rows[0] ? res.rows[0].fence : null;
 	}
 
-	/** Same already-encoded contract as insertAttempt(), for enqueue(). */
-	// Acquire the producer lock in its own READ COMMITTED statement. The
-	// admission/insert statement then sees the preceding producer's committed
-	// counters even when this connection waited for that producer.
-	function admittedQuery(statement, stamp, transactionScope) {
-		return withTransaction(client, async tx => {
-			// An erasure waiting on one principal must leave other producers free.
-			if (stamp.version === 1 && stamp.userId !== null) {
-				await tx.query(`SELECT pg_advisory_xact_lock_shared(${FENCE_KEY(1)})`, [table, JSON.stringify([stamp.tenantId, stamp.userId])]);
-			}
-			await tx.query("SELECT pg_advisory_xact_lock(hashtextextended('svti:tasks:pending:' || $1::regclass::oid::text,0))", [table]);
-			return tx.query(statement);
-		}, { isolation: 'read committed' }, transactionScope);
-	}
-
-	function capacityGate(values, stamp, encodedInput) {
-		const add = value => '$' + values.push(value);
-		const version = add(stamp.version) + '::integer';
-		const tenant = add(stamp.tenantId) + '::text', user = add(stamp.userId) + '::text';
-		const scope = capacityScopes(version, tenant, user);
-		const bound = value => add(value === Infinity ? null : value) + '::bigint';
-		const bytes = add(Buffer.byteLength(encodedInput)) + '::bigint';
-		return `gate AS MATERIALIZED (SELECT CASE WHEN g.scope IS NULL THEN 'missing'
-			WHEN g.records-coalesce(dg.records,0) >= ${bound(capacity.maxPending)} THEN 'maxPending'
-			WHEN coalesce(t.records,0)-coalesce(dt.records,0) >= ${bound(capacity.maxPendingPerTenant)} THEN 'maxPendingPerTenant'
-			WHEN u.records-coalesce(du.records,0) >= ${bound(capacity.maxPendingPerUser)} THEN 'maxPendingPerUser'
-			WHEN g.input_bytes-coalesce(dg.input_bytes,0) > ${bound(capacity.maxPendingBytes)} - ${bytes} THEN 'maxPendingBytes'
-			END AS refused, ${bytes} AS input_bytes FROM (SELECT 1) anchor
-			LEFT JOIN ${table}_pending g ON g.scope='g'
-			LEFT JOIN ${table}_pending t ON t.scope=${scope.tenant}
-			LEFT JOIN ${table}_pending u ON u.scope=${scope.user}
-			LEFT JOIN ${table}_pending dg ON dg.scope=pg_current_xact_id_if_assigned()::text || '/g'
-			LEFT JOIN ${table}_pending dt ON dt.scope=pg_current_xact_id_if_assigned()::text || '/' || t.scope
-			LEFT JOIN ${table}_pending du ON du.scope=pg_current_xact_id_if_assigned()::text || '/' || u.scope)`;
-	}
-
-	function refusal(row) {
-		if (row?.refused === 'missing') throw new Error('postgres tasks: pending capacity accounting is missing');
-		return row?.refused ?? null;
-	}
-
-	async function insertPending(taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, transactionScope) {
-		const columns = ['svti_tasks_id', 'name', 'input', 'svti_idempotency_key', 'request_id', 'user_id'];
-		const expressions = ['$1', '$2', '$3::jsonb', '$4', '$5', '$6'];
-		const values = [taskId, name, encodeJsonb(encodedInput), idempotencyKey ?? null, requestId ?? null, stamp.userId];
-		if (traceContext != null) {
-			columns.push('traceparent', 'tracestate');
-			expressions.push('$7', '$8');
-			values.push(traceContext.traceparent, traceContext.tracestate ?? null);
-		}
-		columns.push('status', 'fence', 'fence_expires_at', 'attempts', 'identity_version', 'tenant_id');
-		expressions.push("'pending'", 'gen_random_uuid()', 'now()', '0', '$' + (values.length + 1), '$' + (values.length + 2));
-		values.push(stamp.version, stamp.tenantId);
-		columns.push('pending_input_bytes');
-		expressions.push('(SELECT input_bytes FROM gate)');
-		const stmt = insertStatement(traceContext != null ? 'tasks_enqueue_trace_' : 'tasks_enqueue_', columns, expressions, values, stamp, 'WHERE (SELECT refused IS NULL FROM gate)');
-		const gate = capacityGate(stmt.values, stamp, encodedInput);
-		stmt.text = `WITH ${gate}, inserted AS (${stmt.text} RETURNING 1) SELECT refused FROM gate`;
-		return refusal((await admittedQuery(stmt, stamp, transactionScope)).rows[0]);
-	}
-
-	/*
-	 * Durable enqueue receipts. One statement either inserts the receipt for
-	 * a free (or expired) scope together with its pending task row, or
-	 * changes nothing: the task insert reads its id from the receipt CTE's
-	 * RETURNING, so a conflict that keeps a live receipt inserts no task, and
-	 * a failure of either insert rolls back both. Concurrent producers of one
-	 * scope serialize on the receipts primary key. An expired receipt is
-	 * replaced in place by the ON CONFLICT update under the same row lock.
-	 * Receipt lifetimes start when the admission statement runs after the producer locks.
-	 */
 	const receipts = table + '_receipts';
 	const NOW_MS = 'floor(extract(epoch FROM now()) * 1000)::bigint';
-	const ADMISSION_MS = 'floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint';
 	// A handler can outlive both its cache lease and its receipt deadline.
 	// Count the original retention period from commit. Older receipts were
 	// written after commit and already carry the final deadline.
 	const LIVE_RUN = `(t.status = 'running' OR (t.status = 'committed' AND r.dedup_expires_at <> 0
 		AND greatest(r.created_at, floor(extract(epoch FROM t.updated_at) * 1000)::bigint)
 		    + (r.dedup_expires_at - r.created_at) > ${NOW_MS}))`;
+	const admissionSql = 'SELECT * FROM ' + table + '_admit(' + admissionTypes.map((type, i) => '$' + (i + 1) + '::' + type).join(', ') + ')';
+	const limits = [capacity.maxPending, capacity.maxPendingPerTenant, capacity.maxPendingPerUser, capacity.maxPendingBytes]
+		.map(limit => limit === Infinity ? null : limit);
 
-	async function insertReceiptTask(scope, taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, ttlMs, transactionScope) {
-		const fenced = stamp.version === 1 && stamp.userId !== null;
-		// Keep $3 for exact receipt comparisons. Only send the jsonb text
+	// The function does no work at a stronger default isolation level. Only
+	// those connections need a second call inside a pinned transaction.
+	async function admit(scope, taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, ttlMs, transactionScope) {
+		// Receipts compare the original text. Only send the jsonb text
 		// separately if it differs. Capacity uses the original byte count.
 		const stored = encodeJsonb(encodedInput);
-		const values = [scope, taskId, receiptInput(encodedInput), stamp.version, stamp.tenantId, stamp.userId,
-			ttlMs, name, idempotencyKey, requestId ?? null, traceContext?.traceparent ?? null,
-			traceContext?.tracestate ?? null, stored === encodedInput ? null : stored];
-		const gate = capacityGate(values, stamp, encodedInput);
-		const res = await admittedQuery({
-			name: (fenced ? 'tasks_receipt_fenced_' : 'tasks_receipt_') + table,
-			text: `WITH ${gate}, receipt AS (
-			         INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
-			         SELECT $1::text, $2::uuid, $3::text, $4::integer, $5::text, $6::text, c.now_ms, c.now_ms + $7::bigint
-			           FROM (SELECT ${ADMISSION_MS} AS now_ms) AS c
-			          WHERE (SELECT refused IS NULL FROM gate)
-			         ON CONFLICT (scope) DO UPDATE
-			            SET svti_tasks_id = EXCLUDED.svti_tasks_id, input = EXCLUDED.input,
-			                identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id, user_id = EXCLUDED.user_id,
-			                created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
-			          WHERE r.dedup_expires_at <= EXCLUDED.created_at
-			      RETURNING r.svti_tasks_id, r.dedup_expires_at
-			       ), task AS (
-			         INSERT INTO ${table} (svti_tasks_id, name, input, svti_idempotency_key, request_id, user_id, traceparent, tracestate,
-			                               status, fence, fence_expires_at, attempts, identity_version, tenant_id, pending_input_bytes)
-			         SELECT receipt.svti_tasks_id, $8::text, coalesce($13::text, $3::text)::jsonb, $9::text, $10::text, $6::text, $11::text, $12::text,
-			                'pending', gen_random_uuid(), now(), 0, $4::integer, $5::text, (SELECT input_bytes FROM gate)
-			           FROM receipt
-			       )
-			       SELECT svti_tasks_id AS id, dedup_expires_at::text AS expires, NULL::text AS refused FROM receipt
-			       UNION ALL SELECT NULL::uuid, NULL::text, gate.refused FROM gate WHERE gate.refused IS NOT NULL
-			         AND (gate.refused='missing' OR NOT EXISTS (SELECT 1 FROM ${receipts} WHERE scope=$1 AND dedup_expires_at > ${ADMISSION_MS}))`,
-			values
-		}, stamp, transactionScope);
-		const row = res.rows[0];
-		const refused = refusal(row);
-		if (refused) return { refused };
-		return row ? { taskId: row.id, dedupExpiresAt: Number(row.expires) } : null;
+		const statement = {
+			name: 'tasks_admit_' + table,
+			text: admissionSql,
+			values: [scope, taskId, receiptInput(encodedInput), stamp.version, stamp.tenantId, stamp.userId, ttlMs, name,
+				idempotencyKey ?? null, requestId ?? null, traceContext?.traceparent ?? null, traceContext?.tracestate ?? null,
+				stored === encodedInput ? null : stored, Buffer.byteLength(encodedInput),
+				JSON.stringify([stamp.tenantId, stamp.userId]), ...limits]
+		};
+		// As for other task writes, maxInFlight bounds waiting checkouts.
+		// A producer waiting on its user lock must not consume an extra slot.
+		const { rows: [row] } = await withTransaction(client, tx => tx.query(statement), {
+			isolation: 'read committed',
+			tryAutocommit: async tx => {
+				const result = await tx.query(statement);
+				return result.rows[0]?.refused === 'isolation' ? undefined : result;
+			}
+		}, transactionScope);
+		if (row?.refused === 'isolation') throw new Error('postgres tasks: admission requires READ COMMITTED');
+		if (row?.refused === 'missing') throw new Error('postgres tasks: pending capacity accounting is missing');
+		return row;
+	}
+
+	async function insertPending(taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, transactionScope) {
+		const row = await admit(null, taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, null, transactionScope);
+		return row.refused;
 	}
 
 	// The scope's mapping as the primary sees it now, live or not.
@@ -1121,7 +1045,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		deleteOldTerminal,
 		deleteByUser,
 		deleteByIdentity,
-		insertReceiptTask,
+		admit,
 		readReceipt,
 		deleteExpiredReceipts
 	};

@@ -9,7 +9,7 @@ afterEach(() => { for (const runner of runners.splice(0)) runner.destroy(); vi.u
 function create(client, options = {}) {
 	const runner = createTaskRunner(client, { recoveryInterval: 0, cleanupInterval: 0, dispatchInterval: 0, ...options }); runners.push(runner); return runner;
 }
-const receiptStatement = config => config?.name?.startsWith('tasks_receipt_') && !receiptRead(config);
+const receiptStatement = config => config?.name?.startsWith('tasks_admit_') && config.values[0] !== null;
 const receiptRead = config => config?.name?.startsWith('tasks_receipt_read_');
 function observeQueries(client, observe) {
 	const connect = client.connect.bind(client), query = client.query.bind(client);
@@ -132,11 +132,15 @@ describe('enqueueOnce', () => {
 		const runner = create(client);
 		await runner.ready();
 		const old = await runner.enqueueOnce('send', { tenantId: null, idempotencyKey: 'k', input: 'old', dedupTtlMs: 1000 });
-		observeQueries(client, async (config, execute) => {
-			const result = await execute();
-			// The expiry passes between the blocked insert and its read.
-			if (receiptStatement(config) && result.rows.length === 0) vi.setSystemTime(5_000_000 + 1000);
-			return result;
+		let blocked = false;
+		observeQueries(client, (config, execute) => {
+			// A concurrent writer won the upsert, then its receipt expired.
+			if (!blocked && receiptStatement(config)) {
+				blocked = true;
+				vi.setSystemTime(5_000_000 + 1000);
+				return { rows: [], rowCount: 0 };
+			}
+			return execute();
 		});
 		const fresh = await runner.enqueueOnce('send', { tenantId: null, idempotencyKey: 'k', input: 'new' });
 		expect(fresh.taskId).not.toBe(old.taskId);
@@ -347,7 +351,7 @@ describe('enqueueOnce reply loss', () => {
 describe('enqueue receipt schema', () => {
 	it('adds the receipts table, its checks and indexes as tasks version 5 without changing versions 1 to 4', () => {
 		const versions = postgresMigrations({ store: 'tasks' });
-		expect(versions.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+		expect(versions.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 		expect(versions[4].statements[0]).toBe('CREATE TABLE IF NOT EXISTS svti_tasks_receipts (scope TEXT NOT NULL, svti_tasks_id UUID NOT NULL, input TEXT NOT NULL, identity_version INTEGER, tenant_id TEXT, user_id TEXT, created_at BIGINT NOT NULL, dedup_expires_at BIGINT NOT NULL, PRIMARY KEY (scope))');
 		expect(versions[4].statements.slice(-2)).toEqual([
 			'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_tasks_rcpt_expiry ON svti_tasks_receipts (dedup_expires_at)',

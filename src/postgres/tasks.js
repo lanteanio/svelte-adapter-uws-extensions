@@ -1594,7 +1594,7 @@ export function createTaskRunner(client, options = {}) {
 				try {
 					receipt = await runTraceOperation(tracePlatform, 'postgres.tasks.enqueue', 'producer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
 						traceContext = currentTraceContext;
-						return withBreaker(b, transactionScope => sql.insertReceiptTask(scope, taskId, name, encodedInput, key, requestId, stamp, traceContext, ttlMs, transactionScope));
+						return withBreaker(b, transactionScope => sql.admit(scope, taskId, name, encodedInput, key, requestId, stamp, traceContext, ttlMs, transactionScope));
 					});
 				} catch (error) {
 					if (definiteFailure(error)) throw error;
@@ -1609,8 +1609,9 @@ export function createTaskRunner(client, options = {}) {
 					throw new TaskEnqueueOutcomeUnknownError(tenantId, name, key, error);
 				}
 				if (receipt?.refused) rejectCapacity(receipt.refused);
-				if (receipt) return inserted(receipt);
-				// A live receipt holds the scope. This statement inserted nothing.
+				if (receipt?.matched === false) throw new TaskEnqueueConflictError(tenantId, name, key);
+				if (receipt) return receipt.matched ? receiptOf(receipt) : inserted(receiptOf(receipt));
+				// Another writer won the scope between the check and the upsert.
 				const row = await withBreaker(b, () => sql.readReceipt(scope));
 				if (row?.live) {
 					if (sameSubmission(row, encodedInput, stamp)) return receiptOf(row);

@@ -78,6 +78,8 @@ export function mockPgSchema() {
 			if (match && !checks.has(match[2])) checks.set(match[2], { table: match[1], name: match[2], expression: match[3], valid: false });
 			// Every relation of this double lives in "public"; the migration
 			// substitutes that schema for @S@ in the function body.
+			const admission = /target, '(\w+_admit)', replace\(\$admit\$(.*?)\$admit\$/.exec(sql);
+			if (admission) functions.set(admission[1], { source: admission[2].replaceAll('@S@', '"public"') });
 			for (const fn of sql.matchAll(/EXECUTE format\('CREATE OR REPLACE FUNCTION %s\.%I\(\) RETURNS trigger LANGUAGE plpgsql SET (search_path = [^A]+?) AS %L', target, '(\w+)', replace\(\$sync\$([\s\S]*?)\$sync\$, '@S@', target\)\);/g)) {
 				functions.set(fn[2], { source: fn[3].replaceAll('@S@', '"public"'), config: [fn[1].replace(' = ', '=')] });
 			}
@@ -97,7 +99,7 @@ export function mockPgSchema() {
 		if (sql.includes('FROM pg_proc p JOIN pg_language l')) {
 			const name = values[0].split('(')[0];
 			const fn = functions.get(name);
-			return result(fn ? [{ body: fn.source, allowed: true, compatible: true }] : []);
+			return result(fn ? [{ body: fn.source, schema: 'public', allowed: true, compatible: true }] : []);
 		}
 		if (sql.includes('FROM pg_trigger t')) {
 			return result([...triggers.values()].filter(entry => entry.table === values[0]).map(({ table, ...entry }) => ({ deferrable: false, initially_deferred: false, unconditional: true, ...entry, source: functions.get(entry.function)?.source ?? null, config: functions.get(entry.function)?.config ?? null, schema: 'public', function_schema: 'public' })));

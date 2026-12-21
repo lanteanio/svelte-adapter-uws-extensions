@@ -279,7 +279,9 @@ export function mockPgClient(options = {}) {
 	}
 
 	function capacityRefusal(values) {
-		const [version, tenant, user, bytes, globalLimit, tenantLimit, userLimit, byteLimit] = values.slice(-8);
+		const [, , , version, tenant, user] = values;
+		const bytes = values[13];
+		const [globalLimit, tenantLimit, userLimit, byteLimit] = values.slice(-4);
 		const pending = pendingRows();
 		const tenantRows = pending.filter(row => version === 1 ? row.identity_version === 1 && row.tenant_id === tenant : row.identity_version !== 1);
 		if (globalLimit != null && pending.length >= globalLimit) return 'maxPending';
@@ -399,14 +401,16 @@ export function mockPgClient(options = {}) {
 			if (acquired && txState?.inTx) transactionLocks.set(key, connId);
 			return { rows: [{ acquired }], rowCount: 1 };
 		}
-		// ----- Durable enqueue receipts (marker: `dedup_expires_at`). One
-		// statement inserts or replaces an expired receipt together with its
-		// pending task row, or changes nothing while a live receipt holds the
-		// scope.
-		if (sql.startsWith('WITH gate AS MATERIALIZED') && sql.includes('dedup_expires_at')) {
+		// Admission either returns the existing live receipt or checks capacity
+		// and adds the pending row with its optional receipt.
+		if (sql.startsWith('SELECT * FROM ') && sql.includes('_admit(')) {
 			const ts = Math.floor(now());
 			const existing = receiptRows.get(values[0]);
-			if (existing && existing.dedup_expires_at > ts) return { rows: [], rowCount: 0 };
+			if (existing && existing.dedup_expires_at > ts) {
+				const matched = existing.input === values[2] && existing.identity_version === values[3]
+					&& existing.tenant_id === values[4] && existing.user_id === values[5];
+				return { rows: [{ id: existing.id, expires: String(existing.dedup_expires_at), matched }], rowCount: 1 };
+			}
 			const refused = capacityRefusal(values);
 			if (refused) return { rows: [{ refused }], rowCount: 1 };
 			const input = parseJsonb(values[12] ?? values[2]);
@@ -414,9 +418,9 @@ export function mockPgClient(options = {}) {
 				id: values[1], input: values[2], identity_version: values[3] ?? null, tenant_id: values[4] ?? null,
 				user_id: values[5] ?? null, created_at: ts, dedup_expires_at: ts + Number(values[6])
 			};
-			receiptRows.set(values[0], receipt);
+			if (values[0] !== null) receiptRows.set(values[0], receipt);
 			taskRows.set(values[1], {
-				id: values[1], name: values[7], input, pending_input_bytes: values.at(-5), idempotency_key: values[8],
+				id: values[1], name: values[7], input, pending_input_bytes: values[13], idempotency_key: values[8],
 				request_id: values[9] ?? null, traceparent: values[10] ?? null, tracestate: values[11] ?? null,
 				user_id: values[5] ?? null, identity_version: values[3] ?? null, tenant_id: values[4] ?? null,
 				status: 'pending', result: null, error: null, fence: randomUuid(), fence_expires_at: ts, attempts: 0, fence_seq: 0,
@@ -819,45 +823,6 @@ export function mockPgClient(options = {}) {
 			if (receipt && txState?.inTx) txState.reserveRun = insert;
 			else insert();
 			return { rows: reserving ? [{ id: values[0], status: 'started', result: null }] : [], rowCount: 1 };
-		}
-
-		// Task INSERT (enqueue path): status='pending', server-generated fence, attempts=0
-		if (
-			sql.startsWith('WITH gate AS MATERIALIZED') &&
-			sql.includes('svti_tasks_id') &&
-			sql.includes('fence_expires_at') &&
-			sql.includes('svti_idempotency_key') &&
-			sql.includes("'pending'") &&
-			sql.includes('gen_random_uuid()')
-		) {
-			const refused = capacityRefusal(values);
-			if (refused) return { rows: [{ refused }], rowCount: 1 };
-			const ts = now();
-			const traced = sql.includes('traceparent');
-			taskRows.set(values[0], {
-				id: values[0],
-				name: values[1],
-				input: parseJsonb(values[2]),
-				idempotency_key: values[3],
-				request_id: values[4] ?? null,
-				traceparent: traced ? values[6] ?? null : null,
-				tracestate: traced ? values[7] ?? null : null,
-				user_id: values[5] ?? null,
-				identity_version: values[traced ? 8 : 6] ?? null,
-				tenant_id: values[traced ? 9 : 7] ?? null,
-				status: 'pending',
-				pending_input_bytes: values.at(-5),
-				result: null,
-				error: null,
-				fence: randomUuid(),
-				fence_expires_at: ts,
-				attempts: 0,
-				fence_seq: 0,
-				created_at: ts,
-				updated_at: ts,
-				_ins: taskInsSeq++
-			});
-			return { rows: [{ refused: null }], rowCount: 1 };
 		}
 
 		if (sql.startsWith('SELECT records AS pending, input_bytes,') || sql.startsWith('SELECT g.records-coalesce(d.records,0) AS pending, g.input_bytes-coalesce(d.input_bytes,0) AS input_bytes,')) {

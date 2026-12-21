@@ -477,6 +477,20 @@ async function validateCatalog(client, schema, known = schema) {
 			const expression = schemaExpression(actual.expression);
 			if (!expected || expression === null || expression !== schemaExpression(expected.expression)) throw new SchemaDifference(`postgres schema: unexpected or incompatible check ${actual.name}`);
 		}
+		if (relation.admission) {
+			const fn = relation.admission;
+			const result = await client.query(`SELECT p.prosrc AS body, n.nspname AS schema,
+				has_function_privilege(p.oid, 'EXECUTE') AS allowed,
+				p.prorettype = 'record'::regtype AND p.proretset AND l.lanname = 'plpgsql' AND p.provolatile = 'v'
+				  AND p.proargnames = $3::text[] AND p.proallargtypes[p.pronargs + 1:] = ARRAY['uuid','text','text','boolean']::regtype[]::oid[]
+				  AND NOT p.proisstrict AND NOT p.prosecdef AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AS compatible
+				FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang JOIN pg_namespace n ON n.oid = p.pronamespace
+				WHERE p.oid = to_regprocedure($1) AND p.pronamespace = (SELECT relnamespace FROM pg_class WHERE oid = to_regclass($2))`,
+			[fn.signature, relation.name, [...fn.arguments, 'id', 'expires', 'refused', 'matched']]);
+			const row = result.rows[0];
+			if (!row?.compatible || row.body !== fn.body.replaceAll('@S@', () => '"' + row.schema.replaceAll('"', '""') + '"')) throw new SchemaDifference(`postgres schema: missing or incompatible function ${fn.name}`);
+			if (!row.allowed) throw new SchemaDifference(`postgres schema: missing EXECUTE privilege on ${fn.name}`);
+		}
 		if (relation.replayGuard) {
 			const guard = relation.replayGuard;
 			const result = await client.query(`SELECT p.prosrc AS body,

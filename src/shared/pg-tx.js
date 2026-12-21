@@ -26,6 +26,7 @@
  */
 
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
+import { rejectedStatement } from '../postgres/_pool-operations.js';
 import { emitRegisteredFailure } from './diagnostic.js';
 
 /**
@@ -46,7 +47,9 @@ import { emitRegisteredFailure } from './diagnostic.js';
  * @template T
  * @param {import('../postgres/index.js').PgClient} client
  * @param {(tx: PgTxClient) => Promise<T>} fn
- * @param {{ isolation?: 'read committed' }} [options]
+ * @param {{ isolation?: 'read committed', tryAutocommit?: (tx: PgTxClient) => Promise<T | undefined> }} [options]
+ *   An optional single statement may finish on the checkout before BEGIN.
+ *   Only return undefined if it made no changes and needs a transaction.
  * @param {{ unsafe: boolean }} [transactionScope] - Marked when the connection cannot be trusted afterwards.
  * @returns {Promise<T>}
  */
@@ -75,6 +78,16 @@ export async function withTransaction(client, fn, options, transactionScope) {
 	};
 	try {
 		if (typeof pgClient.on === 'function') pgClient.on('error', onError);
+		if (options?.tryAutocommit) {
+			try {
+				const result = await options.tryAutocommit(pgClient);
+				if (result !== undefined) return result;
+			} catch (err) {
+				// The server already rolled back a statement it refused.
+				if (!rejectedStatement(err)) unsafe = err;
+				throw err;
+			}
+		}
 		try {
 			await pgClient.query(begin);
 		} catch (err) {

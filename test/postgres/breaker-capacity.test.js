@@ -97,14 +97,17 @@ it.each(['replay', 'dead-letter', 'tasks enqueue', 'tasks receipt', 'tasks erasu
 		async connect() { return {
 			async query(sql) {
 				const text = typeof sql === 'string' ? sql : sql.text;
-				if (text.startsWith('BEGIN')) return { rows: [], rowCount: 0 };
+				if (text.startsWith('BEGIN')) { began = true; return { rows: [], rowCount: 0 }; }
 				if (text === 'ROLLBACK') throw lost;
+				// Another isolation level sends the admission into a transaction.
+				if (!began) return { rows: [{ refused: 'isolation' }], rowCount: 1 };
 				throw original;
 			},
 			release(error) { released = error; }
 		}; }
 	};
 	const breaker = createCircuitBreaker({ failureThreshold: 1 });
+	let began = false;
 	let operation, destroy;
 	if (kind === 'replay') {
 		const store = createReplay(client, { autoMigrate: false, cleanupInterval: 0, breaker });
@@ -129,6 +132,34 @@ it.each(['replay', 'dead-letter', 'tasks enqueue', 'tasks receipt', 'tasks erasu
 	await expect(operation()).rejects.toBe(original);
 	expect(released).toBe(lost);
 	expect(breaker.state).toBe('broken');
+});
+
+it.each([
+	['enqueue', 'keeps', { severity: 'ERROR', code: '22P02' }, 'healthy'],
+	['enqueueOnce', 'keeps', { severity: 'FEHLER', code: '22P02' }, 'healthy'],
+	['enqueue', 'keeps', { severity: 'ERROR', code: '42501' }, 'broken'],
+	['enqueue', 'discards', { severity: 'FATAL', code: '57P01' }, 'broken'],
+	['enqueue', 'discards', { code: 'ECONNRESET' }, 'broken'],
+	['enqueueOnce', 'discards', { code: 'ECONNRESET' }, 'broken']
+])('%s %s the connection after its one statement failed with %o', async (method, action, fields, state) => {
+	const original = Object.freeze(Object.assign(new Error('failed'), fields));
+	const sent = [];
+	let released;
+	const client = {
+		async query() { return { rows: [], rowCount: 0 }; },
+		async connect() { return {
+			async query(statement) { sent.push(statement.name); throw original; },
+			release(error) { released = { error }; }
+		}; }
+	};
+	const breaker = createCircuitBreaker({ failureThreshold: 1 });
+	const store = createTaskRunner(client, { autoMigrate: false, cleanupInterval: 0, recoveryInterval: 0, dispatchInterval: 0, breaker });
+	cleanup.push(async () => { await store.destroy(); await breaker.destroy(); });
+	const error = await store[method]('work', { tenantId: null, idempotencyKey: 'key' }).catch(error => error);
+	expect(error.cause ?? error).toBe(original);
+	expect(sent).toEqual(['tasks_admit_svti_tasks']);
+	expect(released).toEqual({ error: action === 'keeps' ? undefined : original });
+	expect(breaker.state).toBe(state);
 });
 
 it.each([[false, 'healthy', 0], [true, 'broken', 1]])('settles a refused task reservation by its rollback (lost: %s)', async (lost, state, failures) => {
