@@ -78,14 +78,16 @@ it.runIf(hashFieldTtl)('keeps only an expiring receipt through which another wor
 		await expect(original.purgeUser(null, 'survivor')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 1 });
 		expect(await issuer.redis.hget(roster, 'survivor')).toBeNull();
 		const fields = await issuer.redis.hgetall(pending);
-		expect(Object.keys(fields)).toHaveLength(1);
+		// The topic's leave watermark stays beside the receipt and names nobody.
+		const { '__conn:left': watermark, ...receipt } = fields;
+		expect(Object.values(receipt)).toEqual([watermark]);
 		expect(JSON.stringify(fields)).not.toContain('survivor');
-		const [ttl] = await issuer.redis.hpttl(pending, 'FIELDS', 1, Object.keys(fields)[0]);
-		expect(ttl).toBeGreaterThan(0);
+		const ttls = await issuer.redis.hpttl(pending, 'FIELDS', 2, ...Object.keys(fields));
+		expect(Math.min(...ttls)).toBeGreaterThan(0);
 		expect(heard).toEqual([]);
 		expect(await retry.purgeUser(null, 'survivor')).toBe(0);
 		await expect.poll(() => heard).toEqual([expect.objectContaining({
-			event: 'leave', payload: { key: 'survivor', data: null, erased: Number(Object.values(fields)[0]) }
+			event: 'leave', payload: { key: 'survivor', data: null, erased: Number(watermark) }
 		})]);
 		// The receipt outlives the announcement, for workers that missed it.
 		expect(await issuer.redis.hgetall(pending)).toEqual(fields);
