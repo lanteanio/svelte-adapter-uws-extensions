@@ -1,6 +1,6 @@
 # Redis identity revocation
 
-A worker creates one registry for each identity namespace. Use this when logout, a ban or erasure must close an authenticated user's sockets across replicas. The adapter supplies the local revocation rules. Redis retains a digest and reason for each command until every registered worker has acknowledged it and the late-open window has elapsed.
+A worker creates one registry for each identity namespace. Use this when logout, a ban or erasure must close an authenticated user's sockets across replicas. The adapter's worker-local `createRevocation` (`svelte-adapter-uws/plugins/revocation`) supplies the local revocation rules; `svelte-adapter-uws-extensions/redis/revocation` distributes commands across workers. Redis retains a digest and reason for each command until every registered worker has acknowledged it and the late-open window has elapsed.
 
 ```js
 import { createRevocation } from 'svelte-adapter-uws-extensions/redis/revocation';
@@ -34,6 +34,8 @@ async function revokeAccess(identity, caller) {
 Generate at least 32 cryptographically random secret bytes and distribute the same secret to all workers. The synchronous selector reads authenticated upgrade data. Returning null or undefined opts a socket out. A reason must be an adapter revocation token. Each matching socket receives close code 4403. The optional keep socket stays open on the origin so it can return a response. The application must restrict its remaining actions.
 
 Awaiting `revoke` confirms local close requests and Redis acceptance. Its result counts local sockets. Other workers receive commands on their next poll or reconnect. If erasure requires synchronous access denial, invalidate credentials and gate subsequent operations before starting it. Set `windowMs` at least as long as your maximum upgrade-to-open interval. A disconnected worker refuses new authenticated opens until it has caught up. Anonymous opens continue. A delayed command still closes existing sockets. Fresh opens use the remaining interval measured on Redis at the last read, with a conservative allowance for delivery of that reply.
+
+With `svelte-realtime`, `createRevocation` is a separate registry rather than a transport for `live.revoke` (`realtime({ revocation: { transport } })`): `live.revoke` supports user, session and tenant targets with `excludeSessionId` over a best-effort transport, whereas `createRevocation` revokes one identity per socket with durable stream catch-up, a late-open window and a `keep` socket, so wiring both runs two registries that each close matching sockets with 4403.
 
 ## Erasure and revocation
 
