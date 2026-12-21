@@ -1,5 +1,6 @@
 import { scanEach, escapeScanLiteral } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
+import { isTenantId } from '../shared/forget-identity.js';
 import { incompleteReplayErasure } from '../shared/replay-helpers.js';
 import { eraseReplayMembers } from './_replay-sequence.js';
 
@@ -41,6 +42,9 @@ async function* erasurePages(redis, key, stream) {
 }
 
 export async function eraseReplayUser(client, tenantId, userId, forgetUserId, inputDropped, vacantKey, stream, decode) {
+	if (!isTenantId(tenantId)) {
+		throw new TypeError('redis replay: purgeUser tenant id must be null or 1-64 characters of [a-zA-Z0-9_.:-]');
+	}
 	if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
 	let removed = 0, incomplete = false;
 	const failure = reason => { incomplete = true; inputDropped(reason, 'erase'); };

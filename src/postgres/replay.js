@@ -60,6 +60,7 @@ import { ReplayStorageError, ReplaySerializationError, createResumeHook } from '
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
 import { tenantTopicSql } from '../shared/tenant-topic.js';
+import { isTenantId } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
@@ -1097,6 +1098,9 @@ export function createReplay(client, options = {}) {
 		 * @returns {Promise<number>} buffered events removed
 		 */
 		async purgeUser(tenantId, userId) {
+			if (!isTenantId(tenantId)) {
+				throw new TypeError('postgres replay: purgeUser tenant id must be null or 1-64 characters of [a-zA-Z0-9_.:-]');
+			}
 			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
 			// Scoped by the topic's tenant namespace, the same rule the room-owner
 			// and presence-roster legs of the SAME purge already apply. Deleting

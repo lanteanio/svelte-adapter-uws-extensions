@@ -150,14 +150,58 @@ describe('postgres right-to-erasure (purgeUser, integration)', () => {
 		afterAll(drop);
 
 		it('deletes the buffered messages the forgetUserId extractor maps to the user', async () => {
-			const store = createReplay(client, { table: TABLE, forgetUserId: ({ data }) => data && data.user });
-			await store.publish(platform, 'room', 'msg', { user: 'alice', n: 1 });
-			await store.publish(platform, 'room', 'msg', { user: 'bob', n: 2 });
-			await store.publish(platform, 'room', 'msg', { user: 'alice', n: 3 });
+			const store = createReplay(client, { table: TABLE, cleanupInterval: 0, forgetUserId: ({ data }) => data && data.user });
+			try {
+				await store.publish(platform, 'room', 'msg', { user: 'alice', n: 1 });
+				await store.publish(platform, 'room', 'msg', { user: 'bob', n: 2 });
+				await store.publish(platform, 'room', 'msg', { user: 'alice', n: 3 });
 
-			expect(await store.purgeUser(null, 'alice')).toBe(2);
-			const left = await store.since('room', 0);
-			expect(left.map((m) => m.data.user)).toEqual(['bob']);
+				expect(await store.purgeUser(null, 'alice')).toBe(2);
+				const left = await store.since('room', 0);
+				expect(left.map((m) => m.data.user)).toEqual(['bob']);
+			} finally { store.destroy(); }
+		});
+
+		it('refuses invalid tenantIds without erasing any topic and erases exact valid scopes', async () => {
+			const store = createReplay(client, { table: TABLE, cleanupInterval: 0, forgetUserId: ({ data }) => data && data.user });
+			const withoutExtractor = createReplay(client, { table: TABLE, cleanupInterval: 0, ttlSeconds: 60 });
+			const topics = ['lobby', '@t/a/b/x', '@t/5/room', '@t/acme/room', '@t/acme.com/room', '@t/acme:eu/room'];
+			try {
+				for (const topic of topics) {
+					await store.publish(platform, topic, 'msg', { user: 'alice', topic });
+				}
+				await store.publish(platform, 'lobby', 'msg', { user: 'bob' });
+				await store.publish(platform, '@t/acme/room', 'msg', { user: 'bob' });
+
+				for (const bad of ['', undefined, 5, 'a/b', 'a'.repeat(65)]) {
+					await expect(store.purgeUser(bad, 'alice')).rejects.toThrow(TypeError);
+					await expect(withoutExtractor.purgeUser(bad, 'alice')).rejects.toThrow(TypeError);
+				}
+				for (const topic of topics) {
+					expect((await store.since(topic, 0)).map((m) => m.data.user)).toContain('alice');
+				}
+
+				expect(await store.purgeUser(null, 'alice')).toBe(1);
+				expect((await store.since('lobby', 0)).map((m) => m.data.user)).toEqual(['bob']);
+				for (const topic of topics.slice(1)) {
+					expect((await store.since(topic, 0)).map((m) => m.data.user)).toContain('alice');
+				}
+
+				expect(await store.purgeUser('acme', 'alice')).toBe(1);
+				expect((await store.since('@t/acme/room', 0)).map((m) => m.data.user)).toEqual(['bob']);
+
+				expect(await store.purgeUser('acme.com', 'alice')).toBe(1);
+				expect(await store.since('@t/acme.com/room', 0)).toEqual([]);
+
+				expect(await store.purgeUser('acme:eu', 'alice')).toBe(1);
+				expect(await store.since('@t/acme:eu/room', 0)).toEqual([]);
+
+				expect((await store.since('@t/a/b/x', 0)).map((m) => m.data.user)).toEqual(['alice']);
+				expect((await store.since('@t/5/room', 0)).map((m) => m.data.user)).toEqual(['alice']);
+			} finally {
+				store.destroy();
+				withoutExtractor.destroy();
+			}
 		});
 	});
 

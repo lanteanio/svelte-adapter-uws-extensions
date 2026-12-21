@@ -64,6 +64,7 @@ import {
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { escapeScanLiteral, scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
+import { isTenantId } from '../shared/forget-identity.js';
 import { execMultiSlot, execMultiSlotNow, firstCommandError, coalescedByOwner, isCluster, usesReplicaReads } from '../shared/cluster.js';
 import { coalescedWork } from '../shared/coalesced-work.js';
 import { MAX_PROJECTION_DEPTH, exceedsDepth } from '../shared/sensitive-names.js';
@@ -2586,6 +2587,9 @@ export function createPresence(client, options = {}) {
 		 * @returns {Promise<number>} topics the user was removed from
 		 */
 		async purgeUser(tenantId, userId) {
+			if (!isTenantId(tenantId)) {
+				throw new TypeError('redis presence: purgeUser tenant id must be null or 1-64 characters of [a-zA-Z0-9_.:-]');
+			}
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
 			// Both SCAN patterns escape the entire suffix, including the user id.
 			if (userId.includes('\0')) throw new TypeError('redis presence: purgeUser user id must not contain NUL');

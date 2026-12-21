@@ -116,6 +116,12 @@ stored is lost.
       on `ws` or store them in `ws.getUserData()`).
     - Named webhook control keys must be strings (numeric keys throw).
       `attachClockFence` refuses a sampler created without `fence`.
+    - Direct `purgeUser(tenantId, userId)` calls on Redis presence, Redis
+      cursor, Redis replay (sorted-set and stream), and PostgreSQL replay now
+      require `null` (for the untenanted scope) or 1-64 characters of
+      `[a-zA-Z0-9_.:-]` and reject `''`, `undefined`, non-strings, `/`, and
+      longer values with `TypeError`. See
+      [Direct `purgeUser` tenant validation](#direct-purgeuser-tenant-validation).
     - Prometheus async `gauge.collect()` keeps samples set before the first
       `await` and omits the gauge with a diagnostic otherwise;
       `upgrade_bucket_rejected_total` stays unlabelled and
@@ -1221,6 +1227,26 @@ versions/checksums. Await this gate before serving traffic.
 
 ## 3. Fails on a call that used to succeed
 
+### Direct `purgeUser` tenant validation
+
+**Symptom.** Direct `purgeUser(tenantId, userId)` calls on Redis presence,
+Redis cursor, Redis replay (sorted-set and stream), and PostgreSQL replay now
+reject with `TypeError` when `tenantId` is `''`, `undefined`, a non-string,
+longer than 64 characters, or contains characters outside `[a-zA-Z0-9_.:-]`
+(such as `/`).
+
+**Why.** Those stores previously checked `if (tenantId)` on the unvalidated
+argument, so a missing or empty tenant erased the untenanted scope instead of
+failing, a number was coerced to a string tenant, and a tenant containing `/`
+matched another tenant's topic namespace. They now enforce the same tenant
+identifier rule as `createForgetStore` and both dead-letter stores.
+
+**Action.** Pass `null` explicitly for the untenanted scope instead of `''` or
+`undefined`, and pass validated tenant strings (`1-64` characters of
+`[a-zA-Z0-9_.:-]`, so values such as `acme.com` and `acme:eu` continue to
+work). Callers going through `createForgetStore` or `live.forget` already
+validated `tenantId` and need no change.
+
 ### Database error codes
 
 Redis and PostgreSQL operations report terminal connection failures as `CONNECTION_FAILED` and deadlines as `OPERATION_TIMEOUT`. If you matched a driver's error name, message or SQLSTATE for these failures, branch on the wrapper's `code` and inspect `error.cause` for the redacted driver failure. A PostgreSQL statement timeout moves SQLSTATE `57014` to the cause. An explicit cancellation keeps `57014` on the original error. Caller-provided abort signals still reject with the caller's reason.
@@ -1628,11 +1654,14 @@ presence: purgeUser user id must not contain NUL or glob metacharacters`, or
 nominally tenant-scoped call.
 
 **Action.** Call `clear()` with no argument for the deliberate global sweep.
-`createForgetStore` and direct dead-letter purges accept `null` or 1 to 64
-characters from `[a-zA-Z0-9_.:-]`. For svelte-realtime tenant resolution,
-use only letters, digits, `_` and `-`. If a Redis or PostgreSQL dead-letter
-caller passed `purgeUser('', userId)` for the untenanted scope, change it to
-`purgeUser(null, userId)`. An empty tenant id now throws a `TypeError`.
+`createForgetStore` and direct `purgeUser` calls on Redis presence, Redis
+cursor, Redis/PostgreSQL replay, and dead-letter stores accept `null` or 1 to
+64 characters from `[a-zA-Z0-9_.:-]`. For svelte-realtime tenant resolution,
+use only letters, digits, `_` and `-`. If a direct caller passed
+`purgeUser('', userId)` or `purgeUser(undefined, userId)` for the untenanted
+scope, change it to `purgeUser(null, userId)`. An empty or invalid tenant id
+now throws a `TypeError`. See
+[Direct `purgeUser` tenant validation](#direct-purgeuser-tenant-validation).
 
 ### Postgres boundary inputs are bounded
 

@@ -251,7 +251,8 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	/**
 	 * Right-to-erasure: delete a user's buffered events from every topic (needs
 	 * `forgetUserId`). Leaves the seq space intact (holes read as truncation on
-	 * resume). A no-op without the extractor.
+	 * resume). A no-op without the extractor. Rejects with `TypeError` when
+	 * `tenantId` is neither `null` nor 1-64 characters of `[a-zA-Z0-9_.:-]`.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 

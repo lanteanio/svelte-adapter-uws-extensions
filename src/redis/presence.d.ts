@@ -329,7 +329,8 @@ export interface RedisPresenceTracker {
 	 * Failed removals and leave announcements reject with `ERASURE_INCOMPLETE`
 	 * and the confirmed count in `removed`.
 	 * A tenant matches only `@t/<tenantId>/` topics; null matches only topics
-	 * outside the tenant namespace.
+	 * outside the tenant namespace. Rejects with `TypeError` when `tenantId` is
+	 * neither `null` nor 1-64 characters of `[a-zA-Z0-9_.:-]`.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 

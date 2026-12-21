@@ -289,6 +289,8 @@ export interface RedisCursorTracker {
 	 * finish a pending deletion while the circuit is open.
 	 * A failed scan, deletion or relay rejects with code ERASURE_INCOMPLETE and
 	 * a removed count for confirmed deliveries. Retry with the same identity.
+	 * Rejects with `TypeError` when `tenantId` is neither `null` nor 1-64
+	 * characters of `[a-zA-Z0-9_.:-]`.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 

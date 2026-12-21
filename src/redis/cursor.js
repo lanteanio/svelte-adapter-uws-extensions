@@ -57,6 +57,7 @@ import { evalCached } from '../shared/eval-cached.js';
 import { READ_REDIS_NOW } from '../shared/scripts.js';
 import { escapeScanLiteral, scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
+import { isTenantId } from '../shared/forget-identity.js';
 import { MAX_CURSOR_WS, MAX_CURSOR_TOPICS } from '../shared/caps.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { WsClosedError, SubscribeDeniedError, operationError } from '../shared/errors.js';
@@ -1782,6 +1783,9 @@ export function createCursor(client, options = {}) {
 		 * @returns {Promise<number>} cursor entries removed
 		 */
 		async purgeUser(tenantId, userId) {
+			if (!isTenantId(tenantId)) {
+				throw new TypeError('redis cursor: purgeUser tenant id must be null or 1-64 characters of [a-zA-Z0-9_.:-]');
+			}
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
 			const selected = new Map();
 			const states = new Map();
