@@ -106,8 +106,8 @@ describe('redis presence subscriber reconnect and keyspace keyPrefix handling', 
 		const platform = mockPlatform();
 		const tracker = createTracked(wrappedClient, { grace: 60_000 });
 
-		const wsActive = mockWs({ id: 'a1', name: 'A1' });
-		const wsGrace = mockWs({ id: 'g1', name: 'G1' });
+		const wsActive = mockWs({ id: 'active', name: 'Active' });
+		const wsGrace = mockWs({ id: 'grace', name: 'Grace' });
 		await tracker.join(wsActive, 'active-room', platform);
 		await tracker.join(wsGrace, 'grace-only-room', platform);
 		// Close wsGrace with a grace-eligible code: channel stays subscribed for grace hold, but hasRecipients is false.
