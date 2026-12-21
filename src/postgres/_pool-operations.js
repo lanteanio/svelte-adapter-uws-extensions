@@ -7,6 +7,9 @@ const poolCollectors = new WeakMap();
 const atCapacity = Symbol.for('svti.pg.atCapacity');
 const capacityRefusal = Symbol.for('svti.pg.capacityRefusal');
 
+// A replay call reserves one of the same slots as query() and connect().
+export const replayAdmission = new WeakMap();
+
 export function poolAtCapacity(client) {
 	return client.query[atCapacity]?.() ?? false;
 }
@@ -81,13 +84,32 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 		Object.defineProperty(error, capacityRefusal, { value: true });
 		return error;
 	}
+	// A slot can cover startup, a grouped write and a single retry in turn.
+	// If a deadline wins, the last driver operation still owns the slot
+	// until it settles. Only this pool can issue a reservation it accepts.
+	class Reservation {
+		active = false;
+		released = false;
+
+		release() {
+			if (this.released) return;
+			this.released = true;
+			if (!this.active) inFlight--;
+		}
+	}
+	function reserve(operation = 'query') {
+		if (inFlight >= maxInFlight) throw capacityError(operation);
+		inFlight++;
+		return new Reservation();
+	}
+
 	// Shared settlement callbacks keep the normal bounded path allocation-free
 	// apart from the promise reaction already needed for error redaction.
 	function settled(value) { inFlight--; return value; }
 	function failed(error) { inFlight--; throw redactError(error); }
 	function rethrow(error) { throw redactError(error); }
 
-	function run(operation, text, values, signal) {
+	function run(operation, text, values, signal, slot) {
 		if (signal !== undefined && (!signal || typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function' || typeof signal.aborted !== 'boolean')) {
 			return Promise.reject(new TypeError('signal must be an AbortSignal'));
 		}
@@ -95,13 +117,23 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			rejected?.inc(operationLabels[operation].aborted);
 			return Promise.reject(signal.reason === undefined ? new DOMException('PostgreSQL operation aborted', 'AbortError') : signal.reason);
 		}
-		if (maxInFlight && inFlight >= maxInFlight) return Promise.reject(capacityError(operation));
-		inFlight++;
+		const reserved = slot instanceof Reservation && !slot.active && !slot.released;
+		if (reserved) slot.active = true;
+		else {
+			if (maxInFlight && inFlight >= maxInFlight) return Promise.reject(capacityError(operation));
+			inFlight++;
+		}
+		function free() {
+			if (reserved) slot.active = false;
+			if (!reserved || slot.released) inFlight--;
+		}
 		if (!signal && !metrics) {
 			try {
-				return (operation === 'query' ? pool.query(text, values) : pool.connect()).then(settled, failed);
+				const pending = operation === 'query' ? pool.query(text, values) : pool.connect();
+				if (!reserved) return pending.then(settled, failed);
+				return pending.then(value => { free(); return value; }, error => { free(); throw redactError(error); });
 			} catch (error) {
-				inFlight--;
+				free();
 				return Promise.reject(redactError(error));
 			}
 		}
@@ -113,7 +145,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 		function finish(error, rejectedOperation = false) {
 			finished = true;
 			if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch { /* foreign signal cleanup */ } }
-			inFlight--;
+			free();
 			active?.dec(operationLabels[operation].active);
 			const timeout = isPgTimeout(error);
 			if (timeout) timeouts?.inc(operationLabels[operation].active);
@@ -147,9 +179,10 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 	}
 
 	const operations = {
+		replay: reserve,
 		query(text, values, options) {
 			const input = preparedStatements ? text : stripPreparedName(text);
-			if (!metrics && options?.signal === undefined) {
+			if (!metrics && options?.signal === undefined && !options?.slot) {
 				// pg-pool throws synchronously when it cannot build a client,
 				// for one when the parser refuses the connection string.
 				if (!maxInFlight) {
@@ -161,14 +194,14 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 				try { return pool.query(input, values).then(settled, failed); }
 				catch (error) { inFlight--; return Promise.reject(redactError(error)); }
 			}
-			return run('query', input, values, options?.signal);
+			return run('query', input, values, options?.signal, options?.slot);
 		},
 		connect(options) {
 			if (!maxInFlight && !metrics && options?.signal === undefined) {
 				try { return pool.connect().catch(rethrow); }
 				catch (error) { return Promise.reject(redactError(error)); }
 			}
-			return run('connect', undefined, undefined, options?.signal);
+			return run('connect', undefined, undefined, options?.signal, options?.slot);
 		}
 	};
 	if (maxInFlight) Object.defineProperty(operations.query, atCapacity, { value: () => inFlight >= maxInFlight });

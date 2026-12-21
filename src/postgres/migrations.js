@@ -212,6 +212,10 @@ export function postgresMigrations(options) {
 
 /** Apply resumable migrations using a schema-owner connection. Existing data is never repaired or discarded. */
 export async function migrate(client, options) {
+	return applyMigrations(client, options);
+}
+
+async function applyMigrations(client, options, slot) {
 	options = validateMigrateOptions(options);
 	const schema = schemaFor(options);
 	const statementTimeoutMs = options.statementTimeoutMs ?? 30000;
@@ -226,7 +230,7 @@ export async function migrate(client, options) {
 			attributes: { indicator: poolerIndicator, store: schema.store }
 		});
 	}
-	const connection = await withTimeoutSignal(10000, signal => client.connect({ signal }));
+	const connection = await withTimeoutSignal(10000, signal => client.connect(slot ? { signal, slot } : { signal }));
 	let disconnected = null;
 	const onError = error => { disconnected = error; };
 	connection.on?.('error', onError);
@@ -537,7 +541,7 @@ export async function postgresReadiness(client, components = [], { recheck = fal
 	}
 }
 
-export function createStoreSchema(client, store, table, automatic) {
+export function createStoreSchema(client, store, table, automatic, reserve) {
 	const retryable = error => !(error && typeof error === 'object' && boundedDdl.has(error)) && (error?.code === 'PG_CAPACITY_EXCEEDED'
 		|| error?.code === 'CONNECTION_FAILED'
 		|| error?.name === 'TimeoutError'
@@ -546,6 +550,15 @@ export function createStoreSchema(client, store, table, automatic) {
 		|| ['55P03', '57014', '57P01', '57P02', '57P03', 'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH', 'EAI_AGAIN'].includes(error?.code));
 	let state = 'idle', failure = null, pending = null, complete = false, retryAt = 0, retryDelay = 0;
 	let observation = null, checkingCatalog = null;
+	// If ready() starts first, its checkout and the first queued write
+	// can use the same slot in turn, even with maxInFlight set to one.
+	let startupSlot;
+	function reserveWrite() {
+		if (!startupSlot) return reserve();
+		const slot = startupSlot;
+		startupSlot = undefined;
+		return slot;
+	}
 	const status = () => observation ? { ...observation } : { state, error: failure };
 
 	function recheck() {
@@ -565,31 +578,40 @@ export function createStoreSchema(client, store, table, automatic) {
 		}).finally(() => { checkingCatalog = null; });
 		return checkingCatalog;
 	}
-	function ready() {
+	function ready(slot) {
 		if (complete) return Promise.resolve();
 		if (pending) return pending;
-		if (checkingCatalog) return checkingCatalog.then(ready, ready);
+		if (checkingCatalog) return checkingCatalog.then(() => ready(slot), () => ready(slot));
+		if (automatic && reserve && !slot) {
+			try { slot = startupSlot = reserve('connect'); }
+			catch (error) { return Promise.reject(error); }
+		}
 		observation = null;
 		state = 'checking'; failure = null;
 		pending = Promise.resolve().then(async () => {
 			const delay = retryAt - monotonicNow();
 			if (delay > 0) await new Promise(resolve => setTimer(resolve, delay));
-			return automatic ? migrate(client, { store, table }) : validateSchema(client, { store, table });
+			return automatic ? applyMigrations(client, { store, table }, slot) : validateSchema(client, { store, table });
 		})
 			.then(() => { complete = true; state = 'ready'; }, error => {
 				state = retryable(error) ? 'idle' : 'failed'; failure = error;
 				if (state === 'idle') { retryDelay = Math.min(retryDelay ? retryDelay * 2 : 100, 5000); retryAt = monotonicNow() + retryDelay; }
 				throw error;
 			})
-			.finally(() => { pending = null; });
+			.finally(() => {
+				pending = null;
+				startupSlot?.release();
+				startupSlot = undefined;
+			});
 		return pending;
 	}
 	return {
 		// Schema/data/privilege errors and DDL statement deadlines need explicit
 		// repair. Transient connection, admission and lock failures retry on the
 		// next ordinary operation.
-		ensure: automatic ? () => state === 'failed' ? Promise.reject(failure) : ready() : () => Promise.resolve(),
-		ready,
+		ensure: automatic ? slot => state === 'failed' ? Promise.reject(failure) : ready(slot) : () => Promise.resolve(),
+		reserve: reserve && reserveWrite,
+		ready: () => ready(),
 		recheck,
 		status
 	};

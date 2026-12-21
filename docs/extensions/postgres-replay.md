@@ -4,6 +4,12 @@
 
 The Redis replay buffer's methods, backed by a Postgres table, with three differences: it adds `publishBatch(platform, messages)`, which stores a burst of counter-numbered messages for one or more topics in a single round trip, and the store lifecycle `ready()` / `status()` / `destroy()`; it has no `publishIdempotent`; and it has no `durability` option. The `_seq` table updates a topic's sequence in the same statement that inserts its event. Concurrent counter-numbered publishes have no gaps or duplicates. `publish(..., { seq })` can write a higher caller-owned sequence with gaps, as on Redis.
 
+On one store instance, events published to the same topic are stored and handed to the platform in call order, even when the caller does not await them. This includes calls to `publishBatch()` mixed with `publish()`. A batch keeps its place on every topic it touches and commits as a unit. Across instances or processes, PostgreSQL assigns sequences in the order it locks the topic row. Independent platforms can receive their replies at different times.
+
+[Waiting publishes](../replay-topics.md#waits) can share a statement. Each single publish keeps its own outcome and calls its platform in the originating request context. The order includes unsequenced fallback delivery. Delivery promises and retention work can finish in a different order.
+
+On the same instance, `clearTopic()` runs after earlier writes to its topic and before later ones, and `clear()` does the same for every topic. `purgeUser()` runs after all earlier writes but does not hold up later ones, so an event of that user published before the call resolves can be erased too. Await erasure to confirm that it succeeded.
+
 Await `publish()` and check its [outcome](../replay-publish-outcomes.md). A lost reply can leave the commit unknown. A live delivery or trim failure after persistence includes the stored sequence. Retrying an ordinary publish can duplicate an event.
 
 `publishBatch()` keeps its boolean result. With `localFanoutOnStorageFailure: true`, a batch that was provably not stored is delivered live without sequence numbers, as for `publish()`. When the reply was lost the batch may be stored: it is not delivered, and the call rejects with `ReplayStorageError`. Without the option every storage failure rejects. Use single publishes when you need to tell a rejected write from an unknown commit.

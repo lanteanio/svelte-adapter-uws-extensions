@@ -88,7 +88,7 @@ it('counts a failed rollback after local admission refuses work inside the trans
 	expect(breaker.state).toBe('broken');
 });
 
-it.each(['replay', 'dead-letter', 'tasks enqueue', 'tasks receipt', 'tasks erasure', 'alarms'])('forwards a failed rollback through the %s operation', async kind => {
+it.each(['replay clear', 'replay topic clear', 'dead-letter', 'tasks enqueue', 'tasks receipt', 'tasks erasure', 'alarms'])('forwards a failed rollback through the %s operation', async kind => {
 	const original = Object.freeze(Object.assign(new Error('bad input'), { severity: 'ERROR', code: '22P02' }));
 	const lost = Object.assign(new Error('connection lost'), { code: 'ECONNRESET' });
 	let released;
@@ -109,9 +109,9 @@ it.each(['replay', 'dead-letter', 'tasks enqueue', 'tasks receipt', 'tasks erasu
 	const breaker = createCircuitBreaker({ failureThreshold: 1 });
 	let began = false;
 	let operation, destroy;
-	if (kind === 'replay') {
+	if (kind.startsWith('replay')) {
 		const store = createReplay(client, { autoMigrate: false, cleanupInterval: 0, breaker });
-		operation = () => store.clear(); destroy = () => store.destroy();
+		operation = () => kind === 'replay clear' ? store.clear() : store.clearTopic('room'); destroy = () => store.destroy();
 	} else if (kind === 'dead-letter') {
 		const store = createDeadLetter(client, { autoMigrate: false, cleanupInterval: 0, breaker });
 		operation = () => store.clear(); destroy = () => store.destroy();

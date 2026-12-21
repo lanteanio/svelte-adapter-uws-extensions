@@ -10,12 +10,12 @@
 import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboard.js';
 import pg from 'pg';
 import { registerPgLifecycle, settlePgWork } from './_client-lifecycle.js';
-import { createPoolOperations, isPgTimeout, stripPreparedName } from './_pool-operations.js';
+import { createPoolOperations, isPgTimeout, replayAdmission, stripPreparedName } from './_pool-operations.js';
 import { withTimeoutSignal } from './_timeout-signal.js';
 import { ConnectionError, TimeoutError, isNetworkFailure, nameAndCodeOnly } from '../shared/errors.js';
 import { redactConnectionUrl } from '../shared/sensitive.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
-import { monotonicNow } from '../shared/runtime.js';
+import { clearTimer, monotonicNow, setTimer } from '../shared/runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { credential, defineOptions, option } from '../shared/options.js';
 import { POOLER_INDICATOR, detectTransactionPooler } from './migrations.js';
@@ -26,7 +26,7 @@ const { Pool, Client } = pg;
 /**
  * @typedef {Object} PgClientOptions
  * @property {string} [connectionString] - Postgres connection string. Required UNLESS `pool` is provided.
- * @property {import('pg').Pool} [pool] - An existing `pg.Pool` to wrap instead of constructing a new one. Use when your app already maintains a pool (raw `pg` use elsewhere, another framework integration) and you want a single connection footprint against the database. When provided, `autoShutdown` defaults to `false` (the caller owns the pool's lifecycle); `end()` waits up to five seconds for destroyed task runners to return unstarted claims and never closes the pool.
+ * @property {import('pg').Pool} [pool] - An existing `pg.Pool` to wrap instead of constructing a new one. Use when your app already maintains a pool (raw `pg` use elsewhere, another framework integration) and you want a single connection footprint against the database. When provided, `autoShutdown` defaults to `false` (the caller owns the pool's lifecycle); `end()` waits up to five seconds for replay writes and unstarted claim returns and never closes the pool.
  * @property {boolean} [autoShutdown=true] - Call `end()` on `sveltekit:shutdown`; only an owned pool is closed. Defaults to `false` when `pool` is provided.
  * @property {import('pg').PoolConfig} [options] - Extra pg Pool options. Owned defaults: 10s checkout, 30s query and statement deadlines; each accepts 0 to disable. Does not reconfigure an external pool; still configures standalone createClient() sessions when connectionString is supplied.
  * @property {number} [maxInFlight] - Maximum unsettled query/connect operations (100 owned, 0 external). 0 disables admission bounds.
@@ -39,7 +39,7 @@ const { Pool, Client } = pg;
  * @property {import('pg').Pool} pool - The underlying pg Pool
  * @property {boolean} preparedStatements - Whether named prepared statements are sent to PostgreSQL
  * @property {(text: string | import('pg').QueryConfig, values?: any[], options?: { signal?: AbortSignal }) => Promise<import('pg').QueryResult>} query - Run a query
- * @property {() => Promise<void>} end - Stop registered notification bridges and task runners, wait up to five seconds for unstarted claims to return, close owned standalone sessions, then close the pool and remove the `sveltekit:shutdown` listener. When the pool was provided externally, waits for destroyed task runners to return unstarted claims and leaves the pool, live runners and standalone sessions open.
+ * @property {() => Promise<void>} end - Stop registered notification bridges and task runners, drain replay writes on owned pools, wait up to five seconds for unstarted claims to return, close owned standalone sessions, then close the pool and remove the `sveltekit:shutdown` listener. When the pool was provided externally, waits up to five seconds for replay writes and unstarted claim returns and leaves the pool, live runners and standalone sessions open.
  */
 
 const validateOptions = defineOptions({
@@ -64,18 +64,17 @@ const validateOptions = defineOptions({
  * Two construction modes:
  *
  *   1. Pass `connectionString`: a fresh `pg.Pool` is created and owned by
- *      this client. `end()` stops notification bridges and task runners, waits
- *      up to five seconds for unstarted claims to return, and closes standalone
- *      sessions before the pool; `autoShutdown` (default `true`) attaches a
- *      `sveltekit:shutdown` listener.
+ *      this client. `end()` stops notification bridges and task runners, drains
+ *      replay writes, waits up to five seconds for unstarted claim returns and
+ *      closes standalone sessions before the pool. `autoShutdown` (default
+ *      `true`) attaches a `sveltekit:shutdown` listener.
  *
  *   2. Pass `pool` (an existing `pg.Pool`): the client wraps the provided
  *      pool without constructing its own. `autoShutdown` defaults to `false`
- *      and `end()` waits for destroyed task runners to return unstarted claims
- *      without closing the pool - the caller is responsible for closing the
- *      pool. Use this when your app already maintains a pool (e.g. shared
- *      with raw `pg` use elsewhere) and wants a single connection footprint
- *      against the database.
+ *      and `end()` waits up to five seconds for replay writes and unstarted
+ *      claim returns. The caller closes the pool. Use this when your app
+ *      already maintains a pool (e.g. shared with raw `pg` use elsewhere)
+ *      and wants a single connection footprint against the database.
  *
  * `connectionString` and `pool` are mutually exclusive in spirit, but you may
  * pass `connectionString` alongside `pool` to enable `createClient()` (a
@@ -107,6 +106,24 @@ export function createPgClient(opts) {
 			if (poolOptions[name] === undefined) poolOptions[name] = fallback;
 			if (!Number.isSafeInteger(poolOptions[name]) || poolOptions[name] < 0 || poolOptions[name] > 2147483647) throw new TypeError('postgres: options.' + name + ' must be an integer between 0 and 2147483647');
 		}
+	}
+	if (ownedPool && typeof poolOptions.onConnect === 'function' && poolOptions.connectionTimeoutMillis) {
+		// pg stops its connection timer before this hook. Rejecting the
+		// hook lets pg discard the connection and finish pool.end().
+		const hook = poolOptions.onConnect;
+		const ms = poolOptions.connectionTimeoutMillis;
+		poolOptions.onConnect = async function (client) {
+			let timer;
+			try {
+				return await Promise.race([
+					new Promise((_, reject) => {
+						timer = setTimer(() => reject(new TimeoutError('postgres', 'connection hook', ms)), ms);
+						timer?.unref?.();
+					}),
+					hook.call(this, client)
+				]);
+			} finally { clearTimer(timer); }
+		};
 	}
 	// Default: auto-shutdown the pool we own. Caller-owned pools default to
 	// no auto-shutdown (the caller drives the lifecycle), but the option is
@@ -318,6 +335,7 @@ export function createPgClient(opts) {
 	if (poolerIndicator) {
 		Object.defineProperty(api, POOLER_INDICATOR, { value: poolerIndicator, enumerable: false, configurable: false });
 	}
+	if (maxInFlight) replayAdmission.set(api, operations.replay);
 	if (ownedPool) registerPgLifecycle(api, lifecycle);
 	return api;
 }

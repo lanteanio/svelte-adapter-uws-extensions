@@ -23,7 +23,7 @@ export type PgClientOptions = ({ connectionString: string | undefined } | { pool
 	/** Owned pools default to connectionTimeoutMillis: 10000, query_timeout: 30000,
 	 * statement_timeout: 30000. Override each with 0 to disable it. Does not reconfigure an external pool; still configures createClient() when connectionString is supplied. */
 	options?: PoolConfig;
-	/** Maximum unsettled wrapper query/connect operations; 0 disables. @default 100 for owned pools, 0 for external pools */
+	/** Maximum unsettled wrapper queries and checkouts, including queued replay writes. Set to 0 to disable. @default 100 for owned pools, 0 for external pools */
 	maxInFlight?: number;
 	/** Optional bounded-label admission, duration, timeout and driver waiter metrics. */
 	metrics?: MetricsRegistry;
@@ -69,10 +69,12 @@ export interface PgClient {
 	 */
 	createClient(): Client;
 	/**
-	 * Stop registered notification bridges and task runners, close owned standalone sessions,
+	 * Stop registered notification bridges and task runners, drain pending replay writes
+	 * on an owned client, close owned standalone sessions,
 	 * then close the pool, and remove the `sveltekit:shutdown` listener. Leaves an
 	 * externally-provided pool, its sessions and its runners open (the caller owns that lifecycle).
-	 * Waits up to five seconds until destroyed task runners have returned unstarted claims.
+	 * Waits up to five seconds for destroyed task runners to return unstarted claims.
+	 * On an external pool the same grace period covers pending replay writes.
 	 */
 	end(): Promise<void>;
 }

@@ -46,7 +46,7 @@ export const pg = createPgClient({ pool, connectionString });
 | `pg.query(textOrConfig, values?, { signal }?)` | Run a query. An optional signal cancels the caller wait; SQL can still execute. |
 | `pg.connect({ signal }?)` | Acquire a dedicated pooled connection with error redaction on checkout and query. Call `release()` as usual. With `preparedStatements: false`, release restores statement naming before returning the client to the pool. |
 | `pg.createClient()` | New standalone pg.Client. With an owned or supplied pool, standalone connections default to `keepAlive: true` and `keepAliveInitialDelayMillis: 30000` unless overridden. Throws when only `pool` was provided - pass `connectionString` alongside `pool` to enable this path. |
-| `pg.end()` | Wait up to five seconds for task runners to return unstarted claims, close the pool and remove the `sveltekit:shutdown` listener. An externally-provided pool stays open. |
+| `pg.end()` | Drain accepted [replay writes](../replay-topics.md#waits) before closing an owned pool and remove the `sveltekit:shutdown` listener. Allow up to five seconds for task runners to return unstarted claims. With an external pool, the same five-second grace period covers pending replay writes and the pool stays open. |
 
 ### Schema conventions
 

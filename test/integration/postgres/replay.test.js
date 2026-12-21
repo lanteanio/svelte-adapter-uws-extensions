@@ -289,8 +289,7 @@ describe('postgres replay (integration)', () => {
 				);
 
 				const all = await r.since('chat', 0);
-				const seqs = all.map((m) => m.seq).sort((a, b) => a - b);
-				expect(seqs).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+				expect(all.map(m => [m.seq, m.data.i])).toEqual(Array.from({ length: 20 }, (_, i) => [i + 1, i]));
 				expect(await r.seq('chat')).toBe(20);
 			} finally {
 				r.destroy();

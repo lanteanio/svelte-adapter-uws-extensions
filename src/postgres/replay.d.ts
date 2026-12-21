@@ -151,6 +151,8 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	readonly features: typeof features;
 	recheck(): Promise<PostgresStoreStatus>;
 	/**
+	 * On one store instance, publish and publishBatch store events and call
+	 * the platform in call order per topic, even without awaiting each call.
 	 * Report storage, retention and live delivery independently. Caller-input
 	 * errors reject. Check the outcome before retrying a failed publish.
 	 * The first publish selects the generation's numbering. Mixing modes rejects

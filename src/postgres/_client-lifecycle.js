@@ -40,6 +40,10 @@ export function registerPgLifecycle(client, lifecycle) {
 	lifecycles.set(client, lifecycle);
 }
 
+export function ownsPgPool(client) {
+	return lifecycles.has(client);
+}
+
 export function assertPgOpen(client) {
 	if (lifecycles.get(client)?.closing) throw operationError('PG_CLIENT_CLOSING', 'postgres client is closing');
 }

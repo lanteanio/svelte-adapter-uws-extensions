@@ -51,7 +51,8 @@ function drawEpoch() {
 }
 import { createLruMap } from '../shared/lru-map.js';
 import { withBreaker, pgFailure } from './_breaker.js';
-import { poolAtCapacity, refusedBeforeAdmission, rejectedStatement } from './_pool-operations.js';
+import { poolAtCapacity, replayAdmission } from './_pool-operations.js';
+import { createReplayQueue } from './_replay-queue.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { withTransaction } from '../shared/pg-tx.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
@@ -238,21 +239,23 @@ export function createReplay(client, options = {}) {
 		? m?.counter('replay_storage_fallbacks_total', 'Publishes that fell back to local fanout when storage failed', ['topic'])
 		: null;
 
-	const schema = createStoreSchema(client, 'replay', table, autoMigrate);
+	const schema = createStoreSchema(client, 'replay', table, autoMigrate, replayAdmission.get(client));
 	// The first operation after the schema is ready also counts the topic rows
-	// once to report a store already over the cap. If the count took the
-	// last pool slot, let it finish before admitting the caller's query.
-	async function ensureTable() {
-		await schema.ensure();
-		const count = reportTopicCount();
-		if (count && poolAtCapacity(client)) await count;
+	// once to report a store already over the cap. On a bounded client
+	// finish the count before sending the first operation, including
+	// reads. Otherwise one caller can displace an unrelated publish.
+	async function ensureTable(slot) {
+		await schema.ensure(slot);
+		if (!topicCountReported) {
+			const count = reportTopicCount(slot);
+			if (replayAdmission.has(client) || poolAtCapacity(client)) await count;
+		}
 	}
 
 	let topicCountReported = false;
-	function reportTopicCount() {
-		if (topicCountReported) return;
+	function reportTopicCount(slot) {
 		topicCountReported = true;
-		return client.query({ text: `SELECT count(*)::bigint AS n FROM ${seqTable} WHERE vacant_until IS NULL` }).then((res) => {
+		return client.query({ text: `SELECT count(*)::bigint AS n FROM ${seqTable} WHERE vacant_until IS NULL` }, undefined, slot && { slot }).then((res) => {
 			const topics = Number(res.rows[0]?.n);
 			if (topics > maxTopics && firstReportInProcess(EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_TOPICS_OVER_CAP)) {
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_TOPICS_OVER_CAP, { attributes: { topics, maxTopics } });
@@ -652,13 +655,13 @@ export function createReplay(client, options = {}) {
 	// Enforce maxTopics after a publish created a topic row. Like the trim, a
 	// failure must not fail the publish that already committed: the cleanup
 	// pass and the next creation evict again.
-	async function enforceMaxTopics() {
+	async function enforceMaxTopics(slot) {
 		try {
 			const res = await client.query({
 				name: 'replay_evict_' + table,
 				text: evictSql,
 				values: [maxTopics, CREATE_EVICTION_TOPICS]
-			});
+			}, undefined, slot && { slot });
 			for (const row of res.rows) epochCache.delete(row.topic);
 			if (res.rows.length > 0) mEvictions?.inc(res.rows.length);
 		} catch (error) {
@@ -667,19 +670,13 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
-	// Whether a failed INSERT cannot have stored anything: its parameters were
-	// never read for sending, or PostgreSQL rolled the statement back.
-	function writeRefused(bound, err) {
-		return !bound || refusedBeforeAdmission(err) || rejectedStatement(err);
-	}
-
 	// Only the two SQLSTATEs emitted by migration 5 are caller refusals.
 	// Their detail is the decimal sequence of the tuple locked by the upsert.
-	async function publishQuery(statement) {
+	async function publishQuery(statement, slot) {
 		// Avoid cloning a lazy bind list before pool checkout.
 		if (client.preparedStatements === false) delete statement.name;
 		try {
-			return await client.query(statement);
+			return await client.query(statement, undefined, slot && { slot });
 		} catch (error) {
 			if ((error?.code === 'P0RS1' || error?.code === 'P0RS2') && /^[0-9]+$/.test(error.detail)) {
 				return { rows: [{ refusal: error.code === 'P0RS1' ? 'mode' : 'order', seq: error.detail }] };
@@ -754,36 +751,10 @@ export function createReplay(client, options = {}) {
 		return currentSeq >= sinceSeq ? sinceSeq : undefined;
 	}
 
-	const tracker = {
-		get features() { return features; },
-		ready: schema.ready,
-		status: schema.status,
-		recheck: schema.recheck,
-		async publish(platform, topic, event, data, options) {
-			const given = publishSeq(options);
-			assertPublishNames(topic, event);
-			// Serialize and size-check before the storage try-block. Caller-input
-			// failures must not enter the breaker or trigger local fan-out.
-			const payload = encodeReplayPayload(data, 'publish', maxDataBytes);
-			const publish = replayPublisher(platform);
-			markReplayPlatform(platform);
-			let userId = null;
-			if (forgetUserId) {
-				try { const u = forgetUserId({ topic, event, data }); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
-			}
-			let res;
-			let bound = false;
-			try {
-				res = await withBreaker(b, async () => {
-					await ensureTable();
-					// An existing topic takes the UPDATE branch, which also
-					// stamps its last use; only a new topic reaches the INSERT,
-					// so the drawn epoch ($5) is stored only when a seq space starts.
-					// ON CONFLICT covers a concurrent first publish of the topic.
-					const values = [topic, event, payload, userId, drawEpoch(), given ?? null];
-					return publishQuery({
-						name: 'replay_publish_' + table,
-						text: `WITH bumped AS (
+	// Keep the statement text and prepared names independent of group size.
+	// An existing topic takes the UPDATE branch. Only a new sequence
+	// space uses the drawn epoch.
+	const singleSql = `WITH bumped AS (
 							UPDATE ${seqTable} SET seq = ${table}_next_seq(seq, caller_floor, $6, 1),
 							       caller_floor = CASE WHEN seq = 0 THEN $6::bigint - 1 ELSE caller_floor END, last_used_at = now(),
 							       epoch = CASE WHEN vacant_until <= now() THEN CASE WHEN epoch = $5 THEN $5 % 4294967295 + 1 ELSE $5 END ELSE epoch END,
@@ -807,101 +778,11 @@ export function createReplay(client, options = {}) {
 						INSERT INTO ${table} (topic, seq, event, data, user_id)
 						SELECT $1, new_seq.seq, $2, $3, $4
 						  FROM new_seq
-						RETURNING seq, (SELECT epoch FROM new_seq) AS epoch, (SELECT created FROM new_seq) AS created`,
-						// pg-pool checks out a connection before pg reads the bind
-						// parameters. No driver can send this INSERT without them.
-						// A wrapper copying the statement early is conservative:
-						// after any read a lost reply must stay indeterminate.
-						get values() { bound = true; return values; }
-					});
-				});
-			} catch (err) {
-				const rejected = writeRefused(bound, err);
-				if (!rejected || !localFanoutOnStorageFailure) return storageOutcome(err, rejected);
-				mStorageFallbacks?.inc(topicLabels(mt(topic)));
-				warnStorageFallbackOnce(platform, err);
-				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
-			}
-			if (!res?.rows?.[0]) return storageOutcome(new Error('Missing PostgreSQL replay publish acknowledgement'), false);
-			if (res.rows[0].refusal) publishedSeq([res.rows[0].refusal, res.rows[0].seq], given);
-			const seq = Number(res.rows[0].seq);
-			if (!Number.isSafeInteger(seq) || seq < 1) return storageOutcome(new Error('Invalid PostgreSQL replay publish acknowledgement'), false);
-			// Cache the epoch the CTE returned so cachedEpoch is fresh for the
-			// synchronous ack carrier without a follow-up read. A new topic takes
-			// the next generation; an existing one carries its epoch forward.
-			if (res.rows[0].epoch != null) epochCacheSet(topic, parseInt(res.rows[0].epoch, 10));
-			mPublishes?.inc(topicLabels(mt(topic)));
-			const delivery = numberedReplayOptions(seq, res.rows[0].epoch);
-			const result = await reportedFanout(platform, publish, topic, event, data, delivery, seq);
-			let eviction, trim;
-			if (res.rows[0].created === true) eviction = await enforceMaxTopics();
-			if (given !== undefined) trim = await trimCallerTopic(topic);
-			else if (seq > maxSize) trim = await trimTopicsTo([topic], [seq - maxSize], [res.rows[0].epoch]);
-			if (trim || eviction) {
-				const errors = [result, eviction, trim].filter(value => value && 'error' in value).map(value => value.error);
-				const error = errors.length === 1 ? errors[0] : new AggregateError(errors, 'Replay fan-out or retention failed');
-				return { outcome: 'retention-failed', persisted: true, broadcasted: result.broadcasted, phase: 'retention', seq, error };
-			}
-			return result;
-		},
+						RETURNING seq, (SELECT epoch FROM new_seq) AS epoch, (SELECT created FROM new_seq) AS created`;
 
-		async publishBatch(platform, messages) {
-			if (!Array.isArray(messages)) {
-				throw new Error('postgres replay: publishBatch expects an array of { topic, event, data } messages');
-			}
-			if (messages.length === 0) return true;
-			markReplayPlatform(platform);
-
-			// Fail-closed: validate and serialize EVERY message before the
-			// storage try-block. One bad payload rejects the whole batch with
-			// nothing persisted - mirroring publish(), a caller-input bug must
-			// not trigger the localFanoutOnStorageFailure durability fallback.
-			const topics = new Array(messages.length);
-			const events = new Array(messages.length);
-			const payloads = new Array(messages.length);
-			const userIds = new Array(messages.length);
-			// One drawn epoch per topic, used only if the batch creates it.
-			const epochs = new Array(messages.length);
-			const drawn = new Map();
-			for (let i = 0; i < messages.length; i++) {
-				const msg = messages[i];
-				if (!msg || typeof msg.topic !== 'string' || msg.topic.length === 0 || typeof msg.event !== 'string') {
-					throw new Error('postgres replay: publishBatch messages need a non-empty string topic and a string event');
-				}
-				// Same one-pass serialization and bound as publish().
-				payloads[i] = encodeReplayPayload(msg.data, 'publishBatch', maxDataBytes);
-				topics[i] = msg.topic;
-				events[i] = msg.event;
-				let userId = null;
-				if (forgetUserId) {
-					try { const u = forgetUserId({ topic: msg.topic, event: msg.event, data: msg.data }); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
-				}
-				userIds[i] = userId;
-				if (!drawn.has(msg.topic)) drawn.set(msg.topic, drawEpoch());
-				epochs[i] = drawn.get(msg.topic);
-			}
-
-			let res;
-			let bound = false;
-			try {
-				res = await withBreaker(b, async () => {
-					await ensureTable();
-					// One statement, so it is atomic on its own (no transaction
-					// wrapper): the per-topic seq bumps and the multi-row insert
-					// commit or roll back together, and concurrent instances
-					// serialize on the seq-table row locks, keeping each batch's
-					// per-topic seq run contiguous. UNNEST arrays keep the
-					// statement text N-invariant so the prepared-statement cache
-					// holds exactly one entry regardless of batch size. Per-topic
-					// seq order follows caller order via WITH ORDINALITY +
-					// row_number(); the seq-table branches mirror the single
-					// path exactly (existing topic: UPDATE seq+=n, epoch carried,
-					// last use stamped; new topic: INSERT seq=n with the next
-					// generation).
-					const values = [topics, events, payloads, userIds, epochs];
-					return publishQuery({
-						name: 'replay_publishbatch_' + table,
-						text: `WITH input AS (
+	// UNNEST with ordinality assigns each topic a contiguous run in input
+	// order. Lock the topics in SQL order across concurrent stores.
+	const batchSql = `WITH input AS (
 							SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[])
 							  WITH ORDINALITY AS t(topic, event, data, user_id, epoch, ord)
 						), counts AS MATERIALIZED (
@@ -928,87 +809,232 @@ export function createReplay(client, options = {}) {
 							RETURNING topic, seq
 						)
 						SELECT b.topic, b.new_high, b.epoch, (b.new_high = c.n) AS created
-						  FROM bumped b JOIN counts c ON c.topic = b.topic`,
-						// As in publish(): read only once a connection is there.
-						get values() { bound = true; return values; }
-					});
-				});
-			} catch (err) {
-				// After a lost reply the batch may be stored, and a replay would
-				// deliver it a second time.
-				if (localFanoutOnStorageFailure && writeRefused(bound, err)) {
-					for (const topic of topics) mStorageFallbacks?.inc(topicLabels(mt(topic)));
-					warnStorageFallbackOnce(platform, err);
-					// Degraded fan-out: no authoritative seq, so seq: false
-					// (as on the single path's fallback).
-					if (typeof platform.publishBatched === 'function') {
-						return platform.publishBatched(messages.map((msg) => ({
-							topic: msg.topic, event: msg.event, data: msg.data, options: UNSEQUENCED_PUBLISH
-						}))) ?? true;
-					}
-					let ok = true;
-					for (const msg of messages) {
-						if (platform.publish(msg.topic, msg.event, msg.data, UNSEQUENCED_PUBLISH) === false) ok = false;
-					}
-					return ok;
-				}
-				throw new ReplayStorageError('publishBatch', err);
-			}
-			if (res.rows[0]?.refusal) publishedSeq([res.rows[0].refusal, res.rows[0].seq], undefined);
+						  FROM bumped b JOIN counts c ON c.topic = b.topic`;
 
-			// Reconstruct each message's authoritative seq from the per-topic
-			// highs: this batch's run per topic is (new_high - n + 1) .. new_high
-			// in caller order - the same contiguous seq space the table stores.
-			const highs = new Map();
-			const committedEpochs = new Map();
-			let created = false;
-			for (const row of res.rows) {
-				const high = parseInt(row.new_high, 10);
-				highs.set(row.topic, high);
-				committedEpochs.set(row.topic, row.epoch);
-				if (row.epoch != null) epochCacheSet(row.topic, parseInt(row.epoch, 10));
-				if (row.created === true) created = true;
+	function groupValues(entries) {
+		const epoch = drawEpoch();
+		return [
+			entries.map(e => e.topic), entries.map(e => e.event),
+			entries.map(e => e.payload), entries.map(e => e.userId),
+			new Array(entries.length).fill(epoch)
+		];
+	}
+
+	function send(entries, binding, ms) {
+		const first = entries[0];
+		const multiple = first.batch || entries.length > 1;
+		const values = first.batch ? first.values : multiple ? groupValues(entries) :
+			[first.topic, first.event, first.payload, first.userId, drawEpoch(), first.given ?? null];
+		return publishQuery({
+			name: (multiple ? 'replay_publishbatch_' : 'replay_publish_') + table,
+			text: multiple ? batchSql : singleSql,
+			// pg reads the parameters after checkout. A late checkout must
+			// never send an expired statement behind its successor.
+			query_timeout: Math.min(client.pool?.options?.query_timeout || ms, ms),
+			get values() {
+				if (binding.expired) throw binding.expired;
+				binding.bound = true;
+				return values;
 			}
-			const counts = new Map();
-			for (const topic of topics) counts.set(topic, (counts.get(topic) || 0) + 1);
-			const nextSeq = new Map();
-			for (const [topic, n] of counts) {
+		}, first.slot);
+	}
+
+	function committed(entries, res) {
+		const first = entries[0];
+		const multiple = entries.length > 1;
+		const row = res?.rows?.[0];
+		if (row?.refusal) publishedSeq([row.refusal, row.seq], first.given);
+		if (first.batch) {
+			first.resolve(deliverBatch(first, res));
+			return;
+		}
+		const high = Number(multiple ? row?.new_high : row?.seq);
+		if (!Number.isSafeInteger(high) || high < entries.length || (multiple && row.topic !== first.topic)) {
+			const error = new Error('Invalid PostgreSQL replay publish acknowledgement');
+			for (const entry of entries) entry.resolve(storageOutcome(error, false));
+			return;
+		}
+		if (row.epoch != null) epochCacheSet(first.topic, parseInt(row.epoch, 10));
+		let trim;
+		function trimRun() {
+			return trim ??= trimTopicsTo([first.topic], [high - maxSize], [row.epoch]);
+		}
+		for (let i = 0; i < entries.length; i++) {
+			const seq = high - entries.length + 1 + i;
+			const entry = entries[i];
+			entry.resolve(entry.run(deliver, entry, seq, row.epoch, i === 0 && row.created === true, trimRun));
+		}
+	}
+
+	async function refused(entry, error, rejected) {
+		const { platform, topic, event, data, publish } = entry;
+		if (!rejected || !localFanoutOnStorageFailure) {
+			if (entry.batch) throw new ReplayStorageError('publishBatch', error);
+			return storageOutcome(error, rejected);
+		}
+		if (entry.batch) {
+			const [topics, events] = entry.values;
+			for (const name of topics) mStorageFallbacks?.inc(topicLabels(mt(name)));
+			warnStorageFallbackOnce(platform, error);
+			if (typeof platform.publishBatched === 'function') {
+				return platform.publishBatched(topics.map((name, i) => ({
+					topic: name, event: events[i], data: data[i], options: UNSEQUENCED_PUBLISH
+				}))) ?? true;
+			}
+			let ok = true;
+			for (let i = 0; i < topics.length; i++) {
+				if (platform.publish(topics[i], events[i], data[i], UNSEQUENCED_PUBLISH) === false) ok = false;
+			}
+			return ok;
+		}
+		mStorageFallbacks?.inc(topicLabels(mt(topic)));
+		warnStorageFallbackOnce(platform, error);
+		return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, error);
+	}
+
+	async function deliver(entry, seq, epoch, created, trimRun) {
+		const { platform, publish, topic, event, data, given } = entry;
+		mPublishes?.inc(topicLabels(mt(topic)));
+		const delivery = numberedReplayOptions(seq, epoch);
+		const result = await reportedFanout(platform, publish, topic, event, data, delivery, seq);
+		let eviction, trim;
+		if (created) eviction = await enforceMaxTopics();
+		if (given !== undefined) trim = await trimCallerTopic(topic);
+		else if (seq > maxSize) trim = await trimRun();
+		if (trim || eviction) {
+			const errors = [result, eviction, trim].filter(value => value && 'error' in value).map(value => value.error);
+			const error = errors.length === 1 ? errors[0] : new AggregateError(errors, 'Replay fan-out or retention failed');
+			return { outcome: 'retention-failed', persisted: true, broadcasted: result.broadcasted, phase: 'retention', seq, error };
+		}
+		return result;
+	}
+
+	async function deliverBatch({ platform, values: [topics, events], data }, res) {
+		// Reconstruct each message's authoritative seq from the per-topic
+		// highs: this batch's run per topic is (new_high - n + 1) .. new_high
+		// in caller order - the same contiguous seq space the table stores.
+		const highs = new Map();
+		const committedEpochs = new Map();
+		let created = false;
+		for (const row of res.rows) {
+			const high = parseInt(row.new_high, 10);
+			highs.set(row.topic, high);
+			committedEpochs.set(row.topic, row.epoch);
+			if (row.epoch != null) epochCacheSet(row.topic, parseInt(row.epoch, 10));
+			if (row.created === true) created = true;
+		}
+		const counts = new Map();
+		for (const topic of topics) counts.set(topic, (counts.get(topic) || 0) + 1);
+		const nextSeq = new Map();
+		for (const [topic, n] of counts) {
+			const high = highs.get(topic);
+			nextSeq.set(topic, Number.isInteger(high) ? high - n + 1 : NaN);
+		}
+		const batch = new Array(topics.length);
+		for (let i = 0; i < topics.length; i++) {
+			const topic = topics[i];
+			const seq = nextSeq.get(topic);
+			nextSeq.set(topic, seq + 1);
+			mPublishes?.inc(topicLabels(mt(topic)));
+			batch[i] = { topic, event: events[i], data: data[i], options: Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, committedEpochs.get(topic)) : UNSEQUENCED_PUBLISH };
+		}
+
+		// Deliver the committed batch before waiting for retention.
+		try {
+			let delivered = true;
+			if (typeof platform.publishBatched === 'function') {
+				delivered = platform.publishBatched(batch) ?? true;
+			} else {
+				for (const msg of batch) {
+					if (platform.publish(msg.topic, msg.event, msg.data, msg.options) === false) delivered = false;
+				}
+			}
+			return await delivered;
+		} finally {
+			if (created) await enforceMaxTopics();
+			const trimTopics = [], cutoffs = [], trimEpochs = [];
+			for (const { topic, epoch } of res.rows) {
 				const high = highs.get(topic);
-				nextSeq.set(topic, Number.isInteger(high) ? high - n + 1 : NaN);
+				if (high > maxSize) {
+					trimTopics.push(topic);
+					cutoffs.push(high - maxSize);
+					trimEpochs.push(epoch);
+				}
 			}
-			const batch = new Array(messages.length);
-			for (let i = 0; i < messages.length; i++) {
-				const topic = topics[i];
-				const seq = nextSeq.get(topic);
-				nextSeq.set(topic, seq + 1);
-				mPublishes?.inc(topicLabels(mt(topic)));
-				batch[i] = { topic, event: events[i], data: messages[i].data, options: Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, committedEpochs.get(topic)) : UNSEQUENCED_PUBLISH };
-			}
+			if (trimTopics.length) await trimTopicsTo(trimTopics, cutoffs, trimEpochs);
+		}
+	}
 
-			// Deliver the committed batch before waiting for retention.
-			try {
-				let delivered = true;
-				if (typeof platform.publishBatched === 'function') {
-					delivered = platform.publishBatched(batch) ?? true;
-				} else {
-					for (const msg of batch) {
-						if (platform.publish(msg.topic, msg.event, msg.data, msg.options) === false) delivered = false;
-					}
-				}
-				return delivered;
-			} finally {
-				if (created) await enforceMaxTopics();
-				const trimTopics = [], cutoffs = [], trimEpochs = [];
-				for (const { topic, epoch } of res.rows) {
-					const high = highs.get(topic);
-					if (high > maxSize) {
-						trimTopics.push(topic);
-						cutoffs.push(high - maxSize);
-						trimEpochs.push(epoch);
-					}
-				}
-				if (trimTopics.length) await trimTopicsTo(trimTopics, cutoffs, trimEpochs);
+	const { enqueue, erase, erasePast } = createReplayQueue(client, {
+		breaker: b, ensure: ensureTable, reserve: schema.reserve, send, committed, refused, fallback: localFanoutOnStorageFailure
+	});
+
+	// Use the erasure's reserved checkout even if later publishes have
+	// occupied all remaining slots while waiting behind it.
+	function transactionClient(slot) {
+		return slot ? { connect: () => client.connect({ slot }) } : client;
+	}
+
+	const tracker = {
+		get features() { return features; },
+		ready: schema.ready,
+		status: schema.status,
+		recheck: schema.recheck,
+		async publish(platform, topic, event, data, options) {
+			const given = publishSeq(options);
+			assertPublishNames(topic, event);
+			// Serialize and size-check before the storage try-block. Caller-input
+			// failures must not enter the breaker or trigger local fan-out.
+			const payload = encodeReplayPayload(data, 'publish', maxDataBytes);
+			const publish = replayPublisher(platform);
+			markReplayPlatform(platform);
+			let userId = null;
+			if (forgetUserId) {
+				try { const u = forgetUserId({ topic, event, data }); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
 			}
+			return enqueue({ platform, topic, event, data, given, payload, publish, userId });
+		},
+
+		async publishBatch(platform, messages) {
+			if (!Array.isArray(messages)) {
+				throw new Error('postgres replay: publishBatch expects an array of { topic, event, data } messages');
+			}
+			if (messages.length === 0) return true;
+			markReplayPlatform(platform);
+
+			// Fail-closed: validate and serialize EVERY message before the
+			// storage try-block. One bad payload rejects the whole batch with
+			// nothing persisted - mirroring publish(), a caller-input bug must
+			// not trigger the localFanoutOnStorageFailure durability fallback.
+			const topics = new Array(messages.length);
+			const events = new Array(messages.length);
+			const data = new Array(messages.length);
+			const payloads = new Array(messages.length);
+			const userIds = new Array(messages.length);
+			// One drawn epoch per topic, used only if the batch creates it.
+			const epochs = new Array(messages.length);
+			const drawn = new Map();
+			for (let i = 0; i < messages.length; i++) {
+				const msg = messages[i];
+				const topic = msg?.topic;
+				const event = msg?.event;
+				if (typeof topic !== 'string' || topic.length === 0 || typeof event !== 'string') {
+					throw new Error('postgres replay: publishBatch messages need a non-empty string topic and a string event');
+				}
+				// Same one-pass serialization and bound as publish().
+				data[i] = msg.data;
+				payloads[i] = encodeReplayPayload(data[i], 'publishBatch', maxDataBytes);
+				topics[i] = topic;
+				events[i] = event;
+				let userId = null;
+				if (forgetUserId) {
+					try { const u = forgetUserId({ topic, event, data: data[i] }); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
+				}
+				userIds[i] = userId;
+				if (!drawn.has(topic)) drawn.set(topic, drawEpoch());
+				epochs[i] = drawn.get(topic);
+			}
+			return enqueue({ batch: true, platform, data, values: [topics, events, payloads, userIds, epochs] }, [...drawn.keys()]);
 		},
 
 		async seq(topic) {
@@ -1112,8 +1138,10 @@ export function createReplay(client, options = {}) {
 			// scope still matches all of them.
 			const scope = tenantTopicSql(tenantId, 2);
 			const scopedOnR = scope.sql.replace(/\btopic\b/g, 'r.topic');
-			return withBreaker(b, async () => {
-				await ensureTable();
+			// Deleting one user's events can take a while on a full store. Only
+			// the writes made before this call have to come first.
+			return erasePast(slot => withBreaker(b, async () => {
+				await ensureTable(slot);
 				// Lock every affected topic's sequence row in deterministic topic order
 				// before deleting event rows, matching publish and trimCallerTopic so
 				// concurrent caller-numbered publishes and erasures cannot deadlock.
@@ -1133,15 +1161,15 @@ export function createReplay(client, options = {}) {
 						        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
 						 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
 					) SELECT count(*)::bigint AS removed FROM removed_replay`,
-					[userId, scope.value]
+					[userId, scope.value], slot && { slot }
 				);
 				return Number(res.rows[0]?.removed) || 0;
-			});
+			}));
 		},
 
 		async clear() {
-			await withBreaker(b, async transactionScope => {
-				await ensureTable();
+			await erase(slot => withBreaker(b, async transactionScope => {
+				await ensureTable(slot);
 				// Delete every seq-table row and every data row. A republished
 				// topic draws a new random epoch, so a long-lived client holding
 				// a pre-clear epoch mismatches and rehydrates. Run both in a
@@ -1149,7 +1177,7 @@ export function createReplay(client, options = {}) {
 				// the seq counters remain. A pooled-connection BEGIN/COMMIT is
 				// required because the default `client.query()` may check out a
 				// different connection per call.
-				await withTransaction(client, async (tx) => {
+				await withTransaction(transactionClient(slot), async (tx) => {
 					// Lock/delete every seq-counter row FIRST in deterministic topic
 					// order - the same order used by `publishBatch` and `purgeUser`.
 					// Deleting the data first left the counter unlocked, so a publish
@@ -1163,16 +1191,14 @@ export function createReplay(client, options = {}) {
 					) DELETE FROM ${seqTable} s USING locked l WHERE s.topic = l.topic`);
 					await tx.query(`DELETE FROM ${table}`);
 				}, undefined, transactionScope);
-			});
-			// Drop the in-process cache so cachedEpoch does not serve a stale
-			// value; the next currentEpoch read-through repopulates it.
-			epochCache.clear();
+				epochCache.clear();
+			}));
 		},
 
 		async clearTopic(topic) {
-			await withBreaker(b, async transactionScope => {
-				await ensureTable();
-				const res = await withTransaction(client, async (tx) => {
+			await erase(slot => withBreaker(b, async transactionScope => {
+				await ensureTable(slot);
+				const res = await withTransaction(transactionClient(slot), async (tx) => {
 					// Lock/reset the seq-table row FIRST - the same row a publish to
 					// this topic contends on. Keep the row with seq reset to 0 and a
 					// newly drawn epoch (never the one it replaces), so the next publish
@@ -1198,8 +1224,8 @@ export function createReplay(client, options = {}) {
 					return r;
 				}, undefined, transactionScope);
 				if (res.rows.length > 0) epochCacheSet(topic, parseInt(res.rows[0].epoch, 10));
-				if (res.rows[0]?.created === true) await enforceMaxTopics();
-			});
+				if (res.rows[0]?.created === true) await enforceMaxTopics(slot);
+			}), [topic]);
 		},
 
 		destroy() {
