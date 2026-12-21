@@ -2152,5 +2152,82 @@ ${LEAVE_SCRIPT}`;
 			const entries = await presenceA.list(room);
 			expect(entries).toContainEqual({ id: 'alice', name: 'Alice', status: 'focused' });
 		});
+
+		it.each(['default hooks', 'deny-list subscribe wrapper', 'grant-gated message hook'])(
+			'refuses presence-snapshot for an unjoined topic without subscribing Redis or registering an observer (%s)',
+			async (mode) => {
+				const room = 'unjoined-' + randomUUID();
+				const presence = makeTracker({ heartbeat: 60000, binary: false, topicThrottle: 0, snapshotRateLimit: false });
+				const message = (ws, ctx) => {
+					const handled = presence.hooks.message(ws, ctx);
+					if (ctx.msg?.type === 'ping') ctx.platform.send(ws, 'control', 'pong', { ref: ctx.msg.ref });
+					return handled;
+				};
+				const handler = mode === 'default hooks'
+					? {
+						...presence.hooks,
+						message,
+						upgrade: ({ headers }) => ({ id: headers['x-id'], name: headers['x-id'] })
+					}
+					: mode === 'deny-list subscribe wrapper'
+						? {
+							...presence.hooks,
+							message,
+							upgrade: ({ headers }) => ({ id: headers['x-id'], name: headers['x-id'] }),
+							subscribe(ws, topic, ctx) {
+								if (topic === 'secret') return 'FORBIDDEN';
+								return presence.hooks.subscribe(ws, topic, ctx);
+							}
+						}
+						: {
+							message,
+							unsubscribe: presence.hooks.unsubscribe,
+							close: presence.hooks.close,
+							upgrade: ({ headers }) => ({ id: headers['x-id'], name: headers['x-id'] })
+						};
+				const server = await createTestServer({ handler });
+				servers.push(server);
+				if (mode === 'grant-gated message hook') server.platform.authorizeWireSubscribe();
+				const outsider = await connectWs(server, 'outsider');
+				const ws = [...server.wsConnections].find((s) => s.getUserData().id === 'outsider');
+				const channel = client.key('presence:events:' + room);
+				const numsub = async () => {
+					const nodes = typeof client.redis.nodes === 'function' ? client.redis.nodes('all') : [client.redis];
+					const replies = await Promise.all(nodes.map((node) => node.pubsub('NUMSUB', channel)));
+					return replies.reduce((sum, reply) => sum + Number(reply[1]), 0);
+				};
+
+				// Send presence-snapshot followed by a ping on the same socket so the
+				// pong proves the server processed the snapshot frame in FIFO order.
+				const pingRef = randomUUID();
+				outsider.socket.send(JSON.stringify({ type: 'presence-snapshot', topic: room }));
+				outsider.socket.send(JSON.stringify({ type: 'ping', ref: pingRef }));
+				await vi.waitFor(
+					() => expect(outsider.frames.some((f) => f.event === 'pong' && f.data?.ref === pingRef)).toBe(true),
+					{ timeout: 5000 }
+				);
+				await new Promise((r) => setTimeout(r, 80));
+
+				expect(await numsub()).toBe(0);
+				expect(ws.isSubscribed('__presence:' + room)).toBe(false);
+				expect(outsider.frames.filter((f) => f.topic === '__presence:' + room && f.event === 'state')).toEqual([]);
+
+				// Positive control: once the socket holds a grant/subscription to room,
+				// presence-snapshot subscribes Redis and delivers the state frame.
+				if (mode === 'grant-gated message hook') {
+					expect(await server.platform.subscribe(ws, room)).toBeNull();
+				} else {
+					await subscribeWs(outsider, room);
+				}
+				outsider.frames.length = 0;
+				outsider.socket.send(JSON.stringify({ type: 'presence-snapshot', topic: room }));
+				await vi.waitFor(
+					() => expect(outsider.frames.some((f) => f.topic === '__presence:' + room && f.event === 'state')).toBe(true),
+					{ timeout: 5000 }
+				);
+				expect(await numsub()).toBe(1);
+				expect(ws.isSubscribed('__presence:' + room)).toBe(true);
+			}
+		);
 	});
 });
