@@ -341,34 +341,40 @@ Errors thrown by the handler are reconstructed from the stored row (`name`, `mes
 
 By default the handler runs in the current process. For CPU-bound work that would otherwise block the event loop - image resize, hashing, large JSON parse, anything that genuinely consumes a CPU core for long enough to matter - you can opt in to running the handler in a worker thread.
 
-The handler lives in a separate file whose default export is the handler. Pass the handler's file URL to `worker.path`, either as a `URL` object or as its `file://` href. To use a filesystem path, convert it with Node's `pathToFileURL`. The runner spawns a thread pool per task; each thread imports the handler file once at startup and reuses the import across runs. Database and Redis clients cannot be shared across worker threads (native handles do not cross thread boundaries), so the worker file boots its own.
+The handler lives in a separate file whose default export is the handler. Pass the handler's file URL to `worker.path`, either as a `URL` object or as its `file://` href. To use a filesystem path, convert it with Node's `pathToFileURL`. The runner spawns a thread pool per task; each thread imports the handler file once at startup and reuses the import across runs. Database and Redis clients cannot be shared across worker threads (native handles do not cross thread boundaries), so the worker file boots its own. Worker input and output go through the task row as JSON, within `maxPayloadBytes`. Pass and return references such as object-store keys, not a `Buffer`.
 
 ```js
 // src/lib/server/workers/resize.js
 import sharp from 'sharp';
+import { readObject, writeObject } from '../storage.js';
 
 export default async function resize({ input, signal }) {
-  return await sharp(input.imageBuffer, { signal })
+  const image = await readObject(input.key);
+  const thumbnail = await sharp(image)
     .resize(input.width, input.height)
     .toBuffer();
+  signal.throwIfAborted();
+  const key = 'thumbs/' + input.key;
+  await writeObject(key, thumbnail);
+  return { key };
 }
 ```
 
 ```js
-// src/lib/server/tasks.js
+// src/lib/server/thumbnails.js
 import { tasks } from './tasks.js';
 
 tasks.register('resize-image', null, {
-  worker: new URL('./workers/resize.js', import.meta.url)
-});
-
-// Or with explicit pool config:
-tasks.register('resize-image', null, {
   worker: {
     path: new URL('./workers/resize.js', import.meta.url),
-    pool: { size: 4, idleTimeout: 30000 }
+    pool: { size: 4, idleTimeout: 30000 }  // optional: `worker` also takes the URL itself
   }
 });
+
+/** Resolves to { key: 'thumbs/uploads/123.jpg' } for the upload 'uploads/123.jpg'. */
+export function createThumbnail(key) {
+  return tasks.run('resize-image', { input: { key, width: 320, height: 320 } });
+}
 ```
 
 When `worker` is set, the `handler` argument to `register` must be `null` or omitted - the handler argument exists in the worker file, not at the registration site. Pool defaults: `size: 1`, `idleTimeout: 30000` ms (set to `0` to keep workers warm forever). Workers spawn lazily on first run; idle workers past `idleTimeout` are terminated. Admission has finite job/byte limits and a 30-second queue deadline; saturated inline calls reject before insertion, while durable sweeps wait for capacity. See [task worker admission](../task-workers.md) for cancellation, retries and metrics.

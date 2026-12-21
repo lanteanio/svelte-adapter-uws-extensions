@@ -15,15 +15,17 @@ export function docExample(page, marker, language = 'js') {
 /**
  * Load the one js block of a page that contains `marker` and return what it
  * exports. Each import resolves from `modules` by its specifier; `globals`
- * supplies the names the surrounding application would define.
+ * supplies the names the surrounding application would define and `url` the
+ * example's `import.meta.url`.
  *
  * @param {string} page path from the repository root
  * @param {string} marker
- * @param {{ modules?: Record<string, object>, globals?: Record<string, unknown> }} [context]
+ * @param {{ modules?: Record<string, object>, globals?: Record<string, unknown>, url?: string | URL }} [context]
  */
-export async function loadDocExample(page, marker, { modules = {}, globals = {} } = {}) {
+export async function loadDocExample(page, marker, { modules = {}, globals = {}, url } = {}) {
 	const exported = [];
 	const body = docExample(page, marker)
+		.replaceAll('import.meta.url', JSON.stringify(url))
 		.replace(/^import \{([^}]+)\} from '([^']+)';$/gm, (_line, names, from) => {
 			if (!modules[from]) throw new Error(`${page}: no module given for ${from}`);
 			return `const {${names.replaceAll(' as ', ': ')}} = modules[${JSON.stringify(from)}];`;

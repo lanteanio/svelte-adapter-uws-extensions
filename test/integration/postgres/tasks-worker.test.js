@@ -11,10 +11,15 @@
  * covers the joint behavior with real DB transitions.
  */
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { BroadcastChannel } from 'node:worker_threads';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
+import { docExample, loadDocExample } from '../../helpers/doc-example.js';
 import { runTogether } from '../../helpers/workers/overlap.js';
 
 const echoUrl = new URL('../../helpers/workers/echo.js', import.meta.url);
@@ -62,6 +67,49 @@ describe('postgres tasks worker-thread mode (integration)', () => {
 
 	afterAll(async () => {
 		await client.end();
+	});
+
+	it('runs the documented resize worker on object keys through run() and enqueue()', async () => {
+		const page = 'docs/extensions/tasks.md';
+		const dir = mkdtempSync(join(tmpdir(), 'resize-example-'));
+		const base = pathToFileURL(dir + sep);
+		const write = (path, content) => {
+			mkdirSync(new URL('.', new URL(path, base)), { recursive: true });
+			writeFileSync(new URL(path, base), content);
+		};
+		write('package.json', '{"type":"module"}');
+		write('workers/resize.js', docExample(page, 'export default async function resize'));
+		write('storage.js', `import { mkdir, readFile, writeFile } from 'node:fs/promises';
+			const file = key => new URL('objects/' + key, import.meta.url);
+			export const readObject = key => readFile(file(key));
+			export async function writeObject(key, bytes) {
+				await mkdir(new URL('.', file(key)), { recursive: true });
+				await writeFile(file(key), bytes);
+			}`);
+		// Like the real one it takes image bytes only. The result exceeds what a task row may hold as JSON.
+		write('node_modules/sharp/package.json', '{"type":"module","exports":"./index.js"}');
+		write('node_modules/sharp/index.js', `export default function sharp(image) {
+			if (!Buffer.isBuffer(image)) throw new TypeError('Unsupported input');
+			return { resize: (width, height) => ({ toBuffer: async () => Buffer.alloc(300_000, image + width + 'x' + height) }) };
+		}`);
+		runner = createTaskRunner(client, { recoveryInterval: 0, cleanupInterval: 0, dispatchInterval: 50, awaitPollInterval: 50 });
+		try {
+			const { createThumbnail } = await loadDocExample(page, 'function createThumbnail', {
+				modules: { './tasks.js': { tasks: runner } }, url: new URL('thumbnails.js', base)
+			});
+			write('objects/uploads/123.jpg', 'first');
+			expect(await createThumbnail('uploads/123.jpg')).toEqual({ key: 'thumbs/uploads/123.jpg' });
+			expect(readFileSync(new URL('objects/thumbs/uploads/123.jpg', base), 'utf8')).toMatch(/^first320x320first/);
+
+			write('objects/uploads/456.jpg', 'second');
+			const id = await runner.enqueue('resize-image', { input: { key: 'uploads/456.jpg', width: 16, height: 9 } });
+			expect(await runner.await(id)).toEqual({ key: 'thumbs/uploads/456.jpg' });
+			expect(readFileSync(new URL('objects/thumbs/uploads/456.jpg', base), 'utf8')).toMatch(/^second16x9second/);
+			await expect(createThumbnail('uploads/missing.jpg')).rejects.toMatchObject({ code: 'ENOENT' });
+		} finally {
+			runner.destroy();
+			rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+		}
 	});
 
 	it('runs a worker-thread handler and round-trips the result through Postgres', async () => {
