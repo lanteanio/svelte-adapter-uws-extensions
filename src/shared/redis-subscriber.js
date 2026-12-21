@@ -385,11 +385,105 @@ export function clearSocketTimeout(conn) {
  * @param {any} conn
  */
 export function closeConnection(conn) {
-	const betweenAttempts = conn.status === 'reconnecting';
+	const status = conn.status;
+	if (status === 'end') return;
+	if (isCluster(conn)) {
+		closeCluster(conn, () => conn.disconnect());
+		return;
+	}
+	// A handshake has its own command queue. The previous socket's queue
+	// will never drain if shutdown interrupts the handshake.
+	if (conn.prevCommandQueue && conn.prevCommandQueue !== conn.commandQueue) rejectPrevious(conn);
 	conn.disconnect();
 	dropSocket(conn);
 	clearSocketTimeout(conn);
-	if (betweenAttempts && conn.status === 'reconnecting') endBetweenAttempts(conn);
+	if (status === 'reconnecting' && conn.status === 'reconnecting') endBetweenAttempts(conn);
+}
+
+// Capture the pool before disconnect empties it. Nodes waiting between
+// attempts have no socket left to produce the end event that drains the pool.
+export function closeCluster(conn, close) {
+	keepClusterEnded(conn);
+	const status = conn.status;
+	const nodes = conn.nodes();
+	// Change the Cluster's status first. Rejecting commands while the
+	// Cluster still looks ready schedules failover retries on other nodes.
+	const result = close();
+	for (const node of nodes) {
+		if (node.status === 'reconnecting') closeConnection(node);
+		else if (node.prevCommandQueue && node.prevCommandQueue !== node.commandQueue) rejectPrevious(node);
+	}
+	if (!nodes.length && (status === 'connecting' || status === 'reconnecting') && conn.status === 'disconnecting') {
+		endIdleCluster(conn, status === 'connecting');
+	}
+	return result;
+}
+
+// disconnect() empties the pool before its nodes end, so ioredis reports a
+// drained pool once per node. The first report ends the Cluster. Another one
+// would set it back to close, where new commands wait forever.
+const ENDED_GUARD = Symbol.for('svti.redis.endedCluster');
+function keepClusterEnded(conn) {
+	if (conn[ENDED_GUARD] || typeof conn.setStatus !== 'function') return;
+	conn[ENDED_GUARD] = true;
+	const { setStatus } = conn;
+	conn.setStatus = function (status) {
+		if (status !== 'close' || this.status !== 'end') setStatus.apply(this, arguments);
+	};
+}
+
+// Pipelines without a slot map wait separately from offline commands.
+// Both queues are private to ioredis, as in endBetweenAttempts below.
+function endIdleCluster(conn, starting) {
+	if (typeof conn.setStatus !== 'function' || typeof conn.flushQueue !== 'function') return;
+	if (starting) guardCancelledLookup(conn);
+	// No pool drain will consume the flag. The next explicit connect must
+	// be able to apply its own retry strategy to a new lookup failure.
+	conn.manuallyClosing = false;
+	const error = operationError('REDIS_CONNECTION_CLOSED', CLOSED);
+	conn.setStatus('end');
+	conn.flushQueue(error);
+	conn.invokeReadyDelayedCallbacks?.(error);
+}
+
+// ioredis checks connectionEpoch on lookup success only. Its rejection
+// path calls setStatus('close'), handleCloseEvent(error) and then fails
+// delayed pipelines, even if a different connection now owns the pool.
+const LOOKUP_GUARD = Symbol.for('svti.redis.cancelledLookup');
+function guardCancelledLookup(conn) {
+	if (conn[LOOKUP_GUARD] || !conn.connectionPool?.prependListener) return;
+	conn[LOOKUP_GUARD] = true;
+	const { setStatus, handleCloseEvent, invokeReadyDelayedCallbacks, resolveStartupNodeHostnames } = conn;
+	const failures = new Map();
+	conn.resolveStartupNodeHostnames = function () {
+		const epoch = this.connectionEpoch;
+		return resolveStartupNodeHostnames.call(this).catch(error => {
+			failures.set(error, epoch);
+			throw error;
+		});
+	};
+	// Pool drains use the same status, followed by an asynchronous close
+	// event. Leave them alone. A lookup reports its reason synchronously.
+	let draining = false;
+	conn.connectionPool.prependListener('drain', () => { draining = true; });
+	conn.setStatus = function (status) {
+		if (status !== 'close' || draining) {
+			draining = false;
+			return setStatus.apply(this, arguments);
+		}
+		this.handleCloseEvent = function (error) {
+			this.handleCloseEvent = handleCloseEvent;
+			const epoch = failures.get(error);
+			failures.delete(error);
+			if (epoch === this.connectionEpoch && this.status === 'connecting') {
+				setStatus.call(this, 'close');
+				return handleCloseEvent.call(this, error);
+			}
+			this.invokeReadyDelayedCallbacks = function () {
+				this.invokeReadyDelayedCallbacks = invokeReadyDelayedCallbacks;
+			};
+		};
+	};
 }
 
 /**
@@ -426,12 +520,17 @@ function endBetweenAttempts(conn) {
 	conn.setStatus('end');
 	const error = operationError('REDIS_CONNECTION_CLOSED', CLOSED);
 	conn.flushQueue(error);
+	rejectPrevious(conn);
+}
+
+function rejectPrevious(conn) {
 	// Commands written to a connection that then closed, kept to be sent again
 	// on the next one. A connection that closed while it was ready shares this
 	// with its command queue, flushed above; a later attempt that also failed
 	// replaced the command queue.
 	const prev = conn.prevCommandQueue;
 	if (prev && prev !== conn.commandQueue) {
+		const error = operationError('REDIS_CONNECTION_CLOSED', CLOSED);
 		let item;
 		while ((item = prev.shift())) item.command.reject(error);
 	}

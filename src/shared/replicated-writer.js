@@ -29,7 +29,8 @@ import { emitRegisteredFailure } from './diagnostic.js';
 import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { ReplicationTimeoutError } from './replay-helpers.js';
 import { closeConnection } from './redis-subscriber.js';
-import { followQueued } from './script-write.js';
+import { followQueued, writesClosed } from './script-write.js';
+import { watchWriterShutdown } from './redis-write-lifecycle.js';
 
 /** A redirect or a transient Cluster state: the script did not run. */
 const REDIRECT = /^(MOVED|ASK|TRYAGAIN|CLUSTERDOWN)\b/;
@@ -113,6 +114,7 @@ function commandDeadline(err) {
  * @property {Array<string | number>} args
  * @property {boolean} body - Send the script text (EVAL) rather than its digest.
  * @property {number} attempts - Sends that came back redirected.
+ * @property {boolean} [cancelled] - The connection closed during this write.
  * @property {import('./script-write.js').ScriptWrite | undefined} follow
  * @property {string | null} ask - The node an ASK redirect named, for the next send.
  * @property {(outcome: { reply: any, ack: number, waitError: any }) => void} resolve
@@ -159,6 +161,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 
 	/** @type {any} */
 	let own = null;
+	let unwatch;
 	let destroyed = false;
 	let connectionFailing = false;
 	/** @type {Map<string, any>} host:port -> connection for ASK redirects to that node */
@@ -214,12 +217,24 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	// the writer duplicates the Cluster itself with node options of its own and
 	// closes that connection when the client it came from ends.
 	function closeOwned() {
+		unwatch?.();
+		unwatch = null;
+		const error = destroyed ? stoppedError() : new ConnectionError('redis', 'client is shut down');
+		for (const group of groups.values()) {
+			for (const write of group.queue) write.reject(error);
+			group.queue.length = 0;
+			for (const write of group.active ?? []) {
+				// A redirect or script reload can still complete after reconnect.
+				write.cancelled = true;
+				write.reject(error);
+			}
+		}
+		groups.clear();
 		const conn = own;
 		own = null;
 		closeAskConnections();
 		if (conn) releaseConnection(conn);
 	}
-	if (onCluster) shared.once?.('end', closeOwned);
 
 	function stoppedError() {
 		return new ConnectionError('redis', 'replicated writer is destroyed');
@@ -227,10 +242,10 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 
 	function connection() {
 		if (destroyed) throw stoppedError();
-		if (own === null || own.status === 'end') {
+		if (writesClosed(shared)) throw new ConnectionError('redis', 'client is shut down');
+		if (own === null || writesClosed(own)) {
 			let conn;
 			if (onCluster) {
-				if (shared.status === 'end') throw new ConnectionError('redis', 'client is shut down');
 				closeAskConnections();
 				// ioredis can redirect a single EVAL out of its pipeline. Its
 				// original WAIT would then confirm the wrong master's offset.
@@ -247,6 +262,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			} else {
 				conn = client.duplicate(connectionOptions);
 			}
+			unwatch ??= watchWriterShutdown(shared, closeOwned);
 			// A client the application built may open the duplicate itself.
 			keepCommandDataOutOfErrors(conn);
 			conn.on('error', reportConnectionError);
@@ -304,6 +320,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	 * @param {boolean} [first] - queue ahead of the writes waiting already
 	 */
 	function enqueue(write, first = false) {
+		if (write.cancelled) return;
 		if (destroyed) { write.reject(stoppedError()); return; }
 		let id;
 		try {
@@ -455,10 +472,12 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			}
 			pipe.wait(minReplicas, timeoutMs);
 			results = await pipe.exec();
+			if (batch[0].cancelled) return;
 			if (!Array.isArray(results)) throw new Error('the pipeline returned no replies');
 			if (ask !== null) results = results.slice(1);
 			else if (!scripts) scripts = scriptsFor(conn, batch[0].slot);
 		} catch (err) {
+			if (batch[0].cancelled) return;
 			if (transport && commandDeadline(err)) retireWriterConnection(transport);
 			// The slot map moved between grouping and sending; nothing was
 			// written, so group each write again on the new map.
@@ -526,14 +545,6 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
-			if (onCluster) shared.removeListener?.('end', closeOwned);
-			const err = stoppedError();
-			for (const group of groups.values()) {
-				for (const write of group.queue) write.reject(err);
-				group.queue.length = 0;
-				if (group.active) for (const write of group.active) write.reject(err);
-			}
-			groups.clear();
 			closeOwned();
 		},
 

@@ -150,8 +150,13 @@ export function createRedisClient(options = {}) {
 					const stopRetry = () => closeConnection(connection);
 					connection.once('reconnecting', stopRetry);
 					try { await connection.quit(); }
-					catch { closeConnection(connection); }
-					finally { connection.removeListener('reconnecting', stopRetry); }
+					catch { /* closed below */ }
+					finally {
+						connection.removeListener('reconnecting', stopRetry);
+						// QUIT may resolve before the peer's FIN arrives. Make the
+						// retiring socket unwritable before returning to the caller.
+						if (connection.status !== 'end') closeConnection(connection);
+					}
 				}));
 				duplicates.clear();
 			} finally {

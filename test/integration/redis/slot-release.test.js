@@ -121,7 +121,7 @@ describe.runIf(isClusterBackend())('a repeated command', () => {
 	afterEach(() => writer.redis.disconnect());
 
 	it.each([0, 5000])('still takes the lock it already holds, waiting up to %i ms', async maxWaitMs => {
-		proxy.loseOneReplyTo('lock:again');
+		proxy.loseOneReply('lock:again');
 		const locks = createDistributedLock(writer, { maxWaitMs });
 		expect(await locks.withLock('again', () => 'ran')).toBe('ran');
 		expect(proxy.lost).toBe(1);
@@ -129,7 +129,7 @@ describe.runIf(isClusterBackend())('a repeated command', () => {
 	});
 
 	it.each([undefined, { user: 'one' }])('still takes the slot it already holds, owner %j', async meta => {
-		proxy.loseOneReplyTo('\r\n__idem_pending__\r\n');
+		proxy.loseOneReply('\r\n__idem_pending__\r\n');
 		const slot = await createIdempotencyStore(writer).acquire('again', 60, meta);
 		expect(proxy.lost).toBe(1);
 		expect(slot.acquired).toBe(true);

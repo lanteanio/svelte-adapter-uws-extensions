@@ -34,7 +34,7 @@
 
 import { types as utilTypes } from 'node:util';
 import { redactConnectionUrl } from './sensitive.js';
-import { ANSWERED_WITH_ERROR } from './script-write.js';
+import { ANSWERED_WITH_ERROR, lostWriteReply } from './script-write.js';
 
 // ioredis reports a reply that matches no queued command as "Command queue
 // state error. ... Last reply: <the reply>" (or "Last error: <its text>"),
@@ -283,8 +283,17 @@ export function keepCommandDataOutOfErrors(redis) {
 			if (status === 'close') {
 				for (const queue of [this.commandQueue, this.offlineQueue]) {
 					if (typeof queue?.peekAt !== 'function') continue;
-					for (let i = 0; i < queue.length; i++) {
+					for (let i = queue.length - 1; i >= 0; i--) {
 						const command = queue.peekAt(i)?.command;
+						// Retire unanswered writes before a reconnect can strand or
+						// resend them. Keep pipeline slots for unrelated commands.
+						// Non-retrying Cluster nodes flush their queue here. Let the
+						// Cluster refresh its slots and block any resend in ScriptWrite.
+						if (queue === this.commandQueue && command?.[ANSWERED_WITH_ERROR] && this.options.retryStrategy) {
+							if (command.pipelineIndex === undefined) queue.remove(i, 1);
+							command.reject(lostWriteReply());
+							continue;
+						}
 						if (typeof command?.reject !== 'function' || cleaning.has(command)) continue;
 						cleaning.add(command);
 						const reject = command.reject;

@@ -1,12 +1,11 @@
 /**
  * Whether a failed script call can have changed the server.
  *
- * ioredis may send one command several times (an unanswered command resent
- * after a reconnect, a Cluster redirect or failover retry, `reconnectOnError`
+ * ioredis may retry a command (a Cluster redirect or failover, `reconnectOnError`
  * answering 2) and reports the last failure only, often with one error shared
  * by commands that were sent and commands that were not. So the error cannot
  * answer the question. A {@link ScriptWrite} follows its own commands instead:
- * it notes each time one is written to a socket and each error reply to it.
+ * it allows another attempt only after an error reply to the last one.
  * A call that was never written, or whose every attempt was answered with an
  * error, did nothing. Other commands are not touched.
  *
@@ -16,6 +15,15 @@
  */
 
 import { evalCachedName } from './eval-cached.js';
+import { ConnectionError } from './errors.js';
+
+export const WRITE_SHUTDOWN = Symbol.for('svti.redis.writeShutdown');
+
+export function writesClosed(redis) {
+	const shutdown = redis[WRITE_SHUTDOWN];
+	return redis.status === 'end' || redis.status === 'disconnecting' ||
+		(shutdown !== undefined && shutdown.epoch === redis.connectionEpoch);
+}
 
 /**
  * Method a followed command carries for the connection to call on an error
@@ -28,6 +36,12 @@ export const ANSWERED_WITH_ERROR = Symbol.for('svti.redis.answeredWithError');
 export const FOLLOWS_WRITES = Symbol.for('svti.redis.followsWrites');
 
 const NOTHING_TO_DO = '*1\r\n$4\r\nPING\r\n';
+
+// Use a distinct error. Cluster treats ioredis's generic connection closed
+// message as permission to try the command on another node.
+export function lostWriteReply() {
+	return new ConnectionError('redis', 'connection closed before the write reply');
+}
 
 const REFUSAL = /^(?:OOM|READONLY|NOPERM|NOAUTH|LOADING|MISCONF|NOREPLICAS|BUSY|CLUSTERDOWN|TRYAGAIN|MOVED|ASK|WRONGTYPE|CROSSSLOT)\b|^ERR (?:ACL failure in script|The user executing the script can't run this command)\b/;
 
@@ -45,17 +59,15 @@ function answersScript(error) {
 export class ScriptWrite {
 	// The latest attempt went out and no error reply to it was seen.
 	#open = false;
-	// An earlier attempt was still open when the command went out again.
-	#lost = false;
 	#withdrawn = false;
 
 	sent() {
-		if (this.#open) this.#lost = true;
 		this.#open = true;
 	}
 
 	refused() {
-		this.#open = false;
+		// A refused placeholder cannot answer the original write.
+		if (!this.#withdrawn) this.#open = false;
 	}
 
 	/** Follow an ioredis command this package created. */
@@ -67,6 +79,14 @@ export class ScriptWrite {
 			// sends it after the reconnect. The caller was already told that
 			// nothing was stored, so only keep the reply order intact.
 			if (write.#withdrawn) return NOTHING_TO_DO;
+			// A retained pipeline or Cluster failover needs a reply slot.
+			// Reject immediately and permanently retire the script before
+			// giving the driver bytes for that slot.
+			if (write.#open) {
+				write.#withdrawn = true;
+				this.reject(lostWriteReply());
+				return NOTHING_TO_DO;
+			}
 			const encoded = toWritable.apply(this, arguments);
 			write.sent();
 			return encoded;
@@ -83,10 +103,9 @@ export class ScriptWrite {
 	 * @param {any} error
 	 */
 	failedUnapplied(error) {
-		if (answersScript(error)) this.#open = false;
-		if (this.#open || this.#lost) return false;
+		if (answersScript(error)) this.refused();
 		this.#withdrawn = true;
-		return true;
+		return !this.#open;
 	}
 }
 
@@ -137,6 +156,11 @@ function takesWrites(redis, name) {
  * @returns {Promise<any>} the script's reply
  */
 export function evalWrite(redis, write, script, numKeys, ...args) {
+	// QUIT can resolve before the driver observes the socket close. Reject
+	// before toWritable marks a command as sent on the retiring connection.
+	if (writesClosed(redis)) {
+		return Promise.reject(new ConnectionError('redis', 'connection closed'));
+	}
 	const name = evalCachedName(redis, script);
 	if (takesWrites(redis, name)) return redis[name](numKeys, ...args, write);
 	// Nothing is known about this client, so a lost reply is possible.

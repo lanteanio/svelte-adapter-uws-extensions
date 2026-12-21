@@ -159,6 +159,105 @@ describe('closeConnection between two reconnect attempts', () => {
 	});
 });
 
+describe('closeConnection during Cluster startup and retry', () => {
+	function cluster(host, port, dnsLookup) {
+		const conn = new Redis.Cluster([{ host, port }], {
+			lazyConnect: true,
+			clusterRetryStrategy: () => 60000,
+			...(dnsLookup && { dnsLookup })
+		});
+		conn.on('error', () => {});
+		cleanup.push(() => { if (conn.status !== 'end') conn.disconnect(); });
+		return conn;
+	}
+
+	async function closeQueued(conn) {
+		const command = settled(conn.get('key'));
+		const pipeline = settled(conn.pipeline().get('key').exec());
+		expect(conn.offlineQueue.length).toBe(1);
+		expect(conn._readyDelayedCallbacks).toHaveLength(1);
+		const ended = new Promise(resolve => conn.once('end', resolve));
+		closeConnection(conn);
+		expect(await within(Promise.all([command, pipeline, ended]))).toEqual([
+			'rejected: Connection is closed.', 'rejected: Connection is closed.', undefined
+		]);
+		expect(conn.status).toBe('end');
+		expect(conn.offlineQueue.length).toBe(0);
+		expect(conn._readyDelayedCallbacks).toHaveLength(0);
+		expect(conn.reconnectTimeout).toBeFalsy();
+	}
+
+	it('rejects a queued command and a delayed pipeline between retries', async () => {
+		const conn = cluster('127.0.0.1', await closedPort());
+		await settled(conn.connect());
+		await until(() => conn.status === 'reconnecting');
+		await closeQueued(conn);
+	});
+
+	it('lets the driver close a startup node that is already in the pool', async () => {
+		const conn = cluster('127.0.0.1', await closedPort());
+		const added = new Promise(resolve => conn.once('+node', resolve));
+		const connecting = settled(conn.connect());
+		await added;
+		expect(conn.nodes()).toHaveLength(1);
+		const pipeline = settled(conn.pipeline().get('key').exec());
+		const ended = new Promise(resolve => conn.once('end', resolve));
+		closeConnection(conn);
+		expect(conn.status).toBe('disconnecting');
+		expect(await within(ended)).toBeUndefined();
+		expect(await within(connecting)).toMatch(/^rejected: /);
+		expect(await within(pipeline)).toMatch(/^rejected: /);
+		expect(conn.status).toBe('end');
+	});
+
+	it('retries a new DNS failure once even when the previous lookup also fails', async () => {
+		const lookups = [];
+		const conn = cluster('redis.test', await closedPort(), (_, callback) => lookups.push(callback));
+		const retries = [];
+		conn.options.clusterRetryStrategy = (_, error) => {
+			retries.push(error.message);
+			return 60000;
+		};
+		const first = settled(conn.connect());
+		await closeQueued(conn);
+		const next = settled(conn.connect());
+		lookups[1](new Error('new failure'));
+		expect(await within(next)).toBe('rejected: new failure');
+		lookups[0](new Error('old failure'));
+		expect(await within(first)).toBe('rejected: old failure');
+		await new Promise(resolve => setImmediate(resolve));
+		expect(retries).toEqual(['new failure']);
+		expect(conn.status).toBe('reconnecting');
+		await closeQueued(conn);
+	});
+
+	it.each(['success', 'failure'])('ends before DNS resolves and ignores late %s', async result => {
+		let answer;
+		const conn = cluster('redis.test', await closedPort(), (_, callback) => { answer = callback; });
+		const events = [];
+		for (const event of ['end', 'reconnecting', '+node']) conn.on(event, () => events.push(event));
+		const connecting = settled(conn.connect());
+		expect(conn.status).toBe('connecting');
+		await closeQueued(conn);
+		closeConnection(conn);
+		if (result === 'failure') answer(new Error('lookup failed'));
+		else answer(null, '127.0.0.1');
+		expect(await within(connecting)).toMatch(/^rejected: /);
+		await new Promise(resolve => setImmediate(resolve));
+		expect(events).toEqual(['end']);
+		expect(conn.status).toBe('end');
+		expect(conn.reconnectTimeout).toBeFalsy();
+
+		// A new attempt still reports its own terminal failure.
+		conn.options.clusterRetryStrategy = () => null;
+		const retry = settled(conn.connect());
+		answer(new Error('second lookup failed'));
+		expect(await within(retry)).toBe('rejected: second lookup failed');
+		await new Promise(resolve => setImmediate(resolve));
+		expect(events).toEqual(['end', 'end']);
+	});
+});
+
 describe('bus deactivate() while the subscriber waits to reconnect', () => {
 	it('pub/sub bus: the activation rejects and redis.quit() settles', async () => {
 		const { client, dups } = trackedClient(await closedPort());

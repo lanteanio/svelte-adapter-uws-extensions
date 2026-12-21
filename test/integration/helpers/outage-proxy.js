@@ -15,20 +15,34 @@ export async function outageProxy(target, listenPort = 0) {
 	const sockets = new Set();
 	let marker = null;
 	let disconnect = null;
-	let once = false;
 	let offline = false;
 	let hold = null;
 	const paused = new Set();
 	let seen = 0;
+	let takeReply;
+	let holdNext = false;
+	let delayFin = false;
 	const server = createServer(inbound => {
 		if (offline) return inbound.destroy();
+		if (holdNext) {
+			sockets.add(inbound);
+			inbound.on('error', () => {});
+			inbound.on('close', () => sockets.delete(inbound));
+			return;
+		}
 		const outbound = connect(target.port, target.host);
 		let silent = false;
+		let dropReply = false;
 		let tail = Buffer.alloc(0);
 		for (const socket of [inbound, outbound]) {
 			sockets.add(socket);
 			socket.on('error', () => {});
-			socket.on('close', () => { sockets.delete(socket); inbound.destroy(); outbound.destroy(); });
+			socket.on('close', () => {
+				sockets.delete(socket);
+				if (socket === outbound && delayFin) return;
+				inbound.destroy();
+				outbound.destroy();
+			});
 		}
 		inbound.on('data', chunk => {
 			if (disconnect !== null && chunk.includes(disconnect)) {
@@ -41,16 +55,19 @@ export async function outageProxy(target, listenPort = 0) {
 				paused.add(outbound);
 				outbound.pause();
 			}
-			if (!silent && marker !== null && chunk.includes(marker)) {
-				if (once) marker = null;
+			if (!silent && marker !== null && chunk.includes(marker) && (!takeReply || takeReply())) {
 				seen++;
 				silent = true;
-				if (!target.postgres) setTimeout(() => inbound.destroy(), 150);
+				if (takeReply) {
+					marker = null;
+					dropReply = true;
+				} else if (!target.postgres) setTimeout(() => inbound.destroy(), 150);
 			}
-			outbound.write(chunk);
+			if (!outbound.destroyed) outbound.write(chunk);
 		});
 		outbound.on('data', chunk => {
 			if (!silent) inbound.write(chunk);
+			else if (dropReply) inbound.destroy();
 			else if (target.postgres) {
 				// Notices can arrive before commit and the final reply can span reads.
 				tail = Buffer.concat([tail, chunk]).subarray(-pgIdle.length);
@@ -76,15 +93,17 @@ export async function outageProxy(target, listenPort = 0) {
 			paused.clear();
 		},
 		/** Forward a request containing `text`, then drop its connection instead of answering. */
-		loseRepliesTo(text) { marker = text; once = false; },
-		/** The same for the first such request only, so that the driver can repeat it. */
-		loseOneReplyTo(text) { marker = text; once = true; },
+		loseRepliesTo(text) { marker = text; takeReply = undefined; },
 		/** Drop every connection and refuse new ones until `restore()`. */
 		cut() {
 			offline = true;
 			for (const socket of sockets) socket.destroy();
 		},
 		restore() { offline = false; marker = null; },
+		/** Drop the first matching Redis reply and let subsequent requests through. */
+		loseOneReply(text, take = () => true) { marker = text; takeReply = take; },
+		holdNewConnections() { holdNext = true; },
+		delayFin() { delayFin = true; },
 		/** Refuse every connection from now on. */
 		async down() {
 			if (!server.listening) return;

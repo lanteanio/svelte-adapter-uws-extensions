@@ -25,6 +25,7 @@ import { escapeScanLiteral, scanUnlinkExcept } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, CREATED_EPOCH } from './_replay-topics.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { ScriptWrite, evalWrite } from '../shared/script-write.js';
+import { trackWriteShutdown } from '../shared/redis-write-lifecycle.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, SERVER_NOW, STAMP_REPLAY } from './_replay-sequence.js';
@@ -336,6 +337,7 @@ export function createStreamReplay(client, options = {}) {
 	// `live.forget` can XDEL the user's stream entries. Unset => not purgeable.
 	const forgetUserId = options.forgetUserId;
 	const redis = client.redis;
+	trackWriteShutdown(redis);
 	const tagRequired = needsClusterTag(client);
 	const outerPrefix = redis.options?.keyPrefix || '';
 	if (ttl === 0 && !forgetUserId && firstReportInProcess(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STREAM_RETENTION_UNBOUNDED)) {

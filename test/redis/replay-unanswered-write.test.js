@@ -9,6 +9,7 @@ import Redis from 'ioredis';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRedisClient } from '../../src/redis/index.js';
 import { createReplay } from '../../src/redis/replay.js';
+import { untilReady } from '../helpers/redis-ready.js';
 
 const STORED = '*2\r\n:1\r\n$1\r\n7\r\n';
 const closers = [];
@@ -44,7 +45,7 @@ function requests(text) {
  */
 async function scriptServer(...answers) {
 	const sockets = new Set();
-	const state = { ran: 0, calls: 0, refuseConnections: false };
+	const state = { ran: 0, calls: 0, refuseConnections: false, pong: '+PONG\r\n', bye: '+OK\r\n', sockets, sent: [], silent: false };
 	let port = 0;
 	const server = createServer(socket => {
 		socket.on('error', () => {});
@@ -55,10 +56,12 @@ async function scriptServer(...answers) {
 		socket.on('data', chunk => {
 			const [found, rest] = requests(buffered + chunk.toString('latin1'));
 			buffered = rest;
+			if (state.silent) return;
 			for (const [name, ...args] of found) {
 				const command = name.toLowerCase();
 				if (command === 'eval' || command === 'evalsha') {
 					state.calls++;
+					state.sent.push(command);
 					const answer = answers.length > 1 ? answers.shift() : answers[0];
 					if (!answer.startsWith('-')) state.ran++;
 					if (answer === 'lose') { socket.destroy(); return; }
@@ -70,7 +73,7 @@ async function scriptServer(...answers) {
 					socket.write('$16\r\ncluster_state:ok\r\n');
 				} else if (command === 'wait') {
 					socket.write(':1\r\n');
-				} else socket.write(command === 'ping' ? '+PONG\r\n' : '+OK\r\n');
+				} else socket.write(command === 'ping' ? state.pong : command === 'quit' ? state.bye : '+OK\r\n');
 			}
 		});
 	});
@@ -130,9 +133,55 @@ function buffer(client, options) {
 	return { live, publish: data => store.publish(platform, 'room', 'msg', data) };
 }
 
-const untilReady = redis => redis.status === 'ready' ? null : new Promise(resolve => redis.once('ready', resolve));
 const DEGRADED = { outcome: 'degraded', persisted: false, broadcasted: true };
 const UNKNOWN = { outcome: 'indeterminate', phase: 'storage', persisted: null, broadcasted: false };
+
+it('stops waiting for readiness if Cluster startup fails', async () => {
+	const server = await scriptServer();
+	await server.stop();
+	const { redis } = cluster(server.port, { clusterRetryStrategy: () => null });
+	await expect(untilReady(redis)).rejects.toThrow('ended before ready');
+	expect(redis.listenerCount('ready')).toBe(0);
+	await expect(untilReady(redis)).rejects.toThrow('ended before ready');
+});
+
+it('settles an unanswered command when a Cluster quits during a node handshake', async () => {
+	const server = await scriptServer(STORED);
+	const { redis } = cluster(server.port, { clusterNodeRetryStrategy: () => 10 });
+	await untilReady(redis);
+	buffer({ redis, keyPrefix: '', key: key => key }, {});
+	const [node] = redis.nodes('master');
+	server.silent = true;
+	const pending = redis.get('room').catch(error => error);
+	await vi.waitFor(() => expect(node.commandQueue.length).toBe(1));
+	node.stream.destroy();
+	await vi.waitFor(() => expect(node.status).toBe('connect'));
+	expect(node.prevCommandQueue.length).toBe(1);
+	redis.disconnect();
+	await expect(pending).resolves.toBeInstanceOf(Error);
+});
+
+it('sends every script text again on the next writer connection to a Cluster', async () => {
+	const server = await scriptServer(STORED);
+	const client = cluster(server.port);
+	await untilReady(client.redis);
+	const store = createReplay(client, { storage: 'stream', durability: 'replicated' });
+	closers.push(() => store.destroy());
+	const platform = { publish: () => true };
+	async function useBoth() {
+		await store.publish(platform, 'room', 'msg', 1);
+		await store.publishIdempotent(platform, 'room', 'msg', 2, { producerId: 'pub', requestId: 'once' });
+	}
+	await useBoth();
+	client.redis.disconnect();
+	await vi.waitFor(() => expect(client.redis.status).toBe('end'));
+	// The primary may have restarted without its scripts in the meantime.
+	await client.redis.connect();
+	await useBoth();
+	expect(server.sent).toEqual(['eval', 'eval', 'eval', 'eval']);
+	await useBoth();
+	expect(server.sent.slice(4)).toEqual(['evalsha', 'evalsha']);
+});
 
 describe.each(['sortedset', 'stream'])('%s', storage => {
 	describe.each([
@@ -191,6 +240,32 @@ describe.each(['sortedset', 'stream'])('%s', storage => {
 		expect(live).toHaveLength(1);
 	}, 15_000);
 
+	it('settles a queued publish when the shared Cluster ends before the writer retries', async () => {
+		const server = await scriptServer(STORED, 'lose', STORED, 'lose');
+		const client = cluster(server.port, { clusterRetryStrategy: () => 60000 });
+		await untilReady(client.redis);
+		const duplicate = vi.spyOn(client.redis, 'duplicate');
+		const { live, publish } = buffer(client, { storage, durability: 'replicated' });
+		for (let cycle = 0; cycle < 2; cycle++) {
+			if (cycle) await client.redis.connect();
+			await expect(publish('stored')).resolves.toMatchObject({ outcome: 'committed' });
+			const writer = duplicate.mock.results[cycle].value;
+			live.length = 0;
+			await expect(publish('lost')).resolves.toMatchObject(UNKNOWN);
+			await vi.waitFor(() => expect(writer.status).toBe('reconnecting'));
+			const pending = publish('closing');
+			// The node left with its connection, so its script cache no longer counts.
+			await vi.waitFor(() => expect(writer.offlineQueue.toArray().map(item => item.command.name)).toEqual(['eval', 'wait']));
+			client.redis.disconnect();
+			await vi.waitFor(() => expect(client.redis.status).toBe('end'));
+			await vi.waitFor(() => expect(writer.status).toBe('end'));
+			await expect(pending).resolves.toMatchObject(DEGRADED);
+			expect(writer.offlineQueue.length).toBe(0);
+			expect(live).toEqual([['room', 'msg', 'closing', { seq: false }]]);
+		}
+		expect(server.ran).toBe(4);
+	});
+
 	it('delivers after a Cluster refused every attempt and the redirections ran out', async () => {
 		const server = await scriptServer('-CLUSTERDOWN Hash slot not served\r\n');
 		const { live, publish } = buffer(cluster(server.port), { storage });
@@ -214,14 +289,44 @@ describe.each(['sortedset', 'stream'])('%s', storage => {
 	it.each([
 		['Cluster', cluster, {}, '-CLUSTERDOWN Hash slot not served\r\n'],
 		['resending client', wrapped, { autoResendUnfulfilledCommands: true, retryStrategy: () => 20 }, '-READONLY replica\r\n']
-	])('does not take the refusal of a repeated attempt for an answer to the one before it (%s)', async (name, connect, options, refusal) => {
+	])('does not repeat an unanswered write on recovery (%s)', async (name, connect, options, refusal) => {
 		const server = await scriptServer('lose', refusal);
 		const client = connect(server.port, options);
 		await untilReady(client.redis);
 		const { live, publish } = buffer(client, { storage });
 		await expect(publish('once')).resolves.toMatchObject(UNKNOWN);
+		await untilReady(client.redis);
+		await expect(client.redis.ping()).resolves.toBe('PONG');
 		expect(server.ran).toBe(1);
-		expect(server.calls).toBeGreaterThan(1);
+		expect(server.calls).toBe(1);
+		expect(live).toEqual([]);
+	}, 15_000);
+
+	it('settles a lost write while the server stays away', async () => {
+		const server = await scriptServer(STORED, 'vanish');
+		const client = standalone(server.port, { maxRetriesPerRequest: null });
+		await untilReady(client.redis);
+		const { live, publish } = buffer(client, { storage });
+		await publish('stored');
+		live.length = 0;
+		await expect(publish('lost')).resolves.toMatchObject(UNKNOWN);
+		expect(client.redis.status).not.toBe('ready');
+		expect(live).toEqual([]);
+	});
+
+	it('keeps a lost write unknown when the server refuses what fills its pipeline slot', async () => {
+		const server = await scriptServer(STORED, 'lose');
+		const client = standalone(server.port, { enableAutoPipelining: true });
+		await untilReady(client.redis);
+		const { live, publish } = buffer(client, { storage });
+		await publish('stored');
+		live.length = 0;
+		server.pong = '-LOADING Redis is loading the dataset in memory\r\n';
+		// The pipeline settles after the second command, which goes out again.
+		const lost = publish('lost'), other = client.redis.get('other');
+		await expect(lost).resolves.toMatchObject(UNKNOWN);
+		await expect(other).resolves.toBe('OK');
+		expect(server.ran).toBe(2);
 		expect(live).toEqual([]);
 	}, 15_000);
 
@@ -252,5 +357,49 @@ describe.each(['sortedset', 'stream'])('%s', storage => {
 		expect(client.redis.offlineQueue.length).toBe(0);
 		expect(server.ran).toBe(2);
 		expect(live.map(args => args[2])).toEqual(['timed out offline', 'after']);
+	}, 15_000);
+
+	it('queues a publish while the application restarts the connection', async () => {
+		const server = await scriptServer(STORED);
+		const client = standalone(server.port);
+		await untilReady(client.redis);
+		const { publish } = buffer(client, { storage });
+		client.redis.disconnect(true);
+		await expect(publish('queued')).resolves.toMatchObject({ outcome: 'committed' });
+		expect(server.ran).toBe(1);
+	});
+
+	it('keeps storing after the server refused QUIT', async () => {
+		const server = await scriptServer(STORED);
+		const { redis } = standalone(server.port);
+		await untilReady(redis);
+		const { live, publish } = buffer({ redis, keyPrefix: '', key: key => key }, { storage });
+		server.bye = '-NOPERM this user has no permissions to run the quit command\r\n';
+		await expect(redis.quit()).rejects.toThrow('NOPERM');
+		await expect(publish('usable')).resolves.toMatchObject({ outcome: 'committed' });
+		expect(live).toHaveLength(1);
+		expect(server.ran).toBe(1);
+	});
+
+	it.each([
+		['standalone', wrapped, {}],
+		['replicated', wrapped, { durability: 'replicated' }],
+		['replicated Cluster', cluster, { durability: 'replicated' }]
+	])('delivers locally immediately after quit (%s)', async (name, connect, options) => {
+		const server = await scriptServer(STORED);
+		const client = connect(server.port);
+		await untilReady(client.redis);
+		const { live, publish } = buffer(client, { storage, ...options });
+		await expect(publish('before-quit')).resolves.toMatchObject({ outcome: 'committed' });
+		live.length = 0;
+
+		if (client.quit) await client.quit();
+		else await client.redis.quit();
+		// This server acknowledges QUIT and leaves the socket to the client.
+		// An application Cluster keeps its own node socket until the server ends it.
+		await vi.waitFor(() => expect(server.sockets.size).toBe(name === 'replicated Cluster' ? 1 : 0));
+		await expect(publish('after-quit')).resolves.toMatchObject(DEGRADED);
+		expect(server.ran).toBe(1);
+		expect(live).toEqual([['room', 'msg', 'after-quit', { seq: false }]]);
 	}, 15_000);
 });
