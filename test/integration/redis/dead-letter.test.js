@@ -126,6 +126,22 @@ describe('redis dead-letter (integration)', () => {
 		expect(await client.redis.pttl(client.key('dlq:order:{dlq}'))).toBe(-1);
 	});
 
+	it('keeps records, ids and open cursors past the old expiry once ttlMs is turned off', async () => {
+		const collection = ['seq', 'recs', 'order', 'tenant', 'tenant-order', 'tenant-size', 'tenant-rank', 'capture',
+			'capture-owner', 'bytes', 'page', 'topic-page', 'page-member', 'page-generation', 'page-seq'];
+		const now = await redisNowMs(client);
+		expect(await createDeadLetter(client, { ttlMs: 1500 }).add(rec({ key: 'k1', failedAt: now }))).toBe('1');
+		for (const name of collection) expect(await client.redis.pttl(client.key(`dlq:${name}:{dlq}`)), name).toBeGreaterThan(0);
+		const dlq = createDeadLetter(client);
+		expect(await dlq.add(rec({ topic: '@t/b/orders', failedAt: now }))).toBe('2');
+		for (const name of collection) expect(await client.redis.pttl(client.key(`dlq:${name}:{dlq}`)), name).toBe(-1);
+		const first = await dlq.page({ limit: 1 });
+		await waitRedisMs(client, 1700);
+		expect(await dlq.count()).toBe(2);
+		expect((await dlq.page({ limit: 1, after: first.next })).records.map((r) => r.id)).toEqual(['1']);
+		expect(await dlq.add(rec({ failedAt: now }))).toBe('3');
+	});
+
 	it('forget tombstone drops a delivery that raced the purge (real PX, within the window)', async () => {
 		const dlq = createDeadLetter(client, { forgetUserId: byAuthor, forgetTombstoneMs: 60_000 });
 		const startedAt = monotonicNow();               // delivery already in flight

@@ -54,6 +54,7 @@
  * healthy records nor pin its own forever. With `ttlMs` set, each add also
  * re-arms a PEXPIRE on every key as a quiet-queue backstop, so an idle
  * DLQ self-cleans within `ttlMs` instead of retaining payloads indefinitely.
+ * A write with `ttlMs: 0` removes the backstop an earlier setting left behind.
  *
  * Reads apply the same server-clock cutoff, so with `ttlMs` set an expired
  * record is never returned, counted or summarized, even before the next add
@@ -183,6 +184,12 @@ local function scope_of(json)
 	if stop and stop > 4 then return string.sub(topic, 4, stop - 1) end
 	return ''
 end
+-- Every key: one that emptied and was created again has no TTL while the
+-- others keep theirs. KEYS[15] is the repair token and has to expire.
+local function persist_backstop()
+	for i = 1, 14 do redis.call('PERSIST', KEYS[i]) end
+	redis.call('PERSIST', KEYS[16])
+end
 `;
 
 // Read the clock on the node owning the fence. A purge also installs its
@@ -212,7 +219,10 @@ local function needs_repair()
 		or redis.call('ZCARD', KEYS[7]) ~= redis.call('ZCARD', KEYS[6])
 end
 local function rearm_accounting(ttl)
-	if ttl <= 0 then return end
+	if ttl <= 0 then
+		persist_backstop()
+		return
+	end
 	local remaining = redis.call('PTTL', KEYS[3])
 	if remaining < 0 then remaining = ttl end
 	for i = 4, 7 do
@@ -296,6 +306,7 @@ if ARGV[6] ~= '' then
 	local holder = redis.call('HGET', KEYS[8], ARGV[6])
 	if holder then
 		if redis.call('HEXISTS', KEYS[2], holder) == 1 then
+			if ttl <= 0 then persist_backstop() end
 			return { holder, 0, 2 }
 		end
 		redis.call('HDEL', KEYS[8], ARGV[6])
@@ -380,6 +391,8 @@ end)
 if ttl > 0 then
 	for i = 1, 14 do redis.call('PEXPIRE', KEYS[i], ttl) end
 	redis.call('PEXPIRE', KEYS[16], ttl)
+else
+	persist_backstop()
 end
 return { id, evicted, 1 }
 `;
@@ -391,7 +404,11 @@ ${PRELUDE}
 local removed = 0
 for i = 2, #ARGV do removed = removed + drop(ARGV[i]) end
 local ttl = tonumber(ARGV[1])
-if ttl > 0 and redis.call('PTTL', KEYS[7]) == -1 then redis.call('PEXPIRE', KEYS[7], ttl) end
+if ttl > 0 then
+	if redis.call('PTTL', KEYS[7]) == -1 then redis.call('PEXPIRE', KEYS[7], ttl) end
+else
+	persist_backstop()
+end
 return removed
 `;
 

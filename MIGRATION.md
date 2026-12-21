@@ -598,7 +598,7 @@ until no unprefixed `__live-room-owner:*` or `__live-presence:*` keys remain.
 
 **Symptom.** Capture or repair can fail with `NOPERM` under a restrictive Redis ACL.
 
-**Action.** Deployments with narrow ACLs must permit the temporary string key `dlq:repair:{dlq}` and the page index sequence key `dlq:page-seq:{dlq}` under the configured prefix, and the `HSCAN`, `ZSCAN` and `UNLINK` commands on the dead-letter collection. Existing `dlq:*` grants cover the new keys. Logical backups can exclude the repair token. The next capture reconstructs incomplete tenant indexes in batches.
+**Action.** Deployments with narrow ACLs must permit the temporary string key `dlq:repair:{dlq}` and the page index sequence key `dlq:page-seq:{dlq}` under the configured prefix, and the `HSCAN`, `ZSCAN` and `UNLINK` commands on the dead-letter collection, with `ttlMs: 0` (the default) also `PERSIST`. Existing `dlq:*` grants cover the new keys. Logical backups can exclude the repair token. The next capture reconstructs incomplete tenant indexes in batches.
 
 ### Redis alarm clear permissions
 

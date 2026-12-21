@@ -74,6 +74,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Turning off `ttlMs` on a Redis dead-letter queue keeps its records. The expiry of the earlier setting stayed on the keys, so the whole queue and its ID sequence were gone one `ttlMs` later. The first write with [`ttlMs: 0`](docs/extensions/dead-letter.md#redis-options) now removes it and needs the `PERSIST` permission.
 - Redis groups free the slot of a join that `leave()` or `destroy()` cancels while the member list is being sent. `join()` used to return `true` and the entry stayed in Redis until `memberTtl`. A join cancelled after its join event now also sends a leave event and calls `onLeave`, so member lists on other instances no longer keep a member who is gone. A socket that leaves during its own join stops receiving group messages at once. See [leaving and destroying](docs/extensions/groups.md#leaving-and-destroying).
 - On Redis Cluster, group events reach the other instances in the order they were sent. A leave could overtake its join and leave a member in the list for good.
 - One visitor can no longer turn a flood of smooth commands for a room into the same number of Redis messages. A server that does not own the room forwards up to 256 command batches per player and room every 400 ms, about ten times the default client rate, and drops the rest with [`EXTENSIONS-ERR-SMOOTH-COMMANDS-DROPPED`](docs/errors.md#extensions-err-smooth-commands-dropped).

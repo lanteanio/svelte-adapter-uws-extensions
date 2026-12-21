@@ -80,7 +80,7 @@ capture keys for distinct shared deliveries across all participants.
 | Option | Default | Description |
 | --- | --- | --- |
 | `max` | `1000` | Max retained records. Above it the oldest record of the tenant holding the most records is evicted, so no tenant's failures can evict another tenant's share (see below). |
-| `ttlMs` | `0` | Drop records older than this many ms (0 = no TTL). Enforced on each write against the **server clock**, with a key-TTL backstop so an idle queue still self-cleans within `ttlMs` of its last write. Reads exclude expired records immediately. |
+| `ttlMs` | `0` | Drop records older than this many ms (0 = no TTL). Enforced on each write against the **server clock**, with a key-TTL backstop so an idle queue still self-cleans within `ttlMs` of its last write. Reads exclude expired records immediately. After a change to `0` the first write removes the backstop. Until then the queue still expires, and while workers with both settings write, the last write decides. |
 | `forgetUserId` | Optional | Supply `(record) => userId` to enable erasure. |
 | `forgetTenantId` | Optional | Supply the tenant of a shared event alongside `forgetUserId`. |
 | `forgetTombstoneMs` | `600000` | Keep the erasure window longer than the longest delivery retry budget. |
@@ -117,6 +117,9 @@ up to 100 removals when expiry or a lower cap creates a backlog.
 When a capture encounters old records without tenant accounting, it rebuilds
 their scopes from the stored topics. It uses cursor pages and a short-lived
 repair token so interrupted work can resume and concurrent removals hold.
+
+With `ttlMs: 0`, captures and removals run `PERSIST`. A restricted Redis user
+needs it besides the [other maintenance commands](../../MIGRATION.md#redis-dead-letter-maintenance).
 
 Retention never trusts the producer's `failedAt` stamp: eviction clocks off Redis's own `TIME`, and an implausible stamp (missing, zero, or in the server's future) is stored as the server's now. A producer with a skewed clock can neither mass-evict healthy records nor pin its own past the window - undelivered payloads can carry user data, so `ttlMs` is a real retention bound, not advisory.
 

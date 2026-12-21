@@ -869,3 +869,35 @@ describe('redis dead-letter purgeUser failure handling and chunking', () => {
 		}
 	});
 });
+
+describe('redis dead-letter ttlMs turned off', () => {
+	const COLLECTION = ['seq', 'recs', 'order', 'tenant', 'tenant-order', 'tenant-size', 'tenant-rank', 'capture',
+		'capture-owner', 'bytes', 'page', 'topic-page', 'page-member', 'page-generation', 'page-seq'];
+	const forgetUserId = ({ data }) => data.author;
+	const from = (author) => rec({ key: author, data: { author }, failedAt: Date.now() });
+
+	it.each([
+		['a new capture', (dlq) => dlq.add(from('u9'))],
+		['a repeated capture', (dlq) => dlq.add(from('u1'))],
+		['remove', (dlq) => dlq.remove('1')],
+		['purgeUser', (dlq) => dlq.purgeUser(null, 'u1')]
+	])('%s with ttlMs 0 removes the expiry of the earlier setting', async (_, write) => {
+		const client = mockRedisClient('dlq:');
+		const key = (name) => client.key(`dlq:${name}:{dlq}`);
+		const before = createDeadLetter(client, { ttlMs: 3000, forgetUserId });
+		for (const user of ['u1', 'u2', 'u3']) await before.add(from(user));
+		for (const name of COLLECTION) expect(await client.redis.pttl(key(name)), name).toBeGreaterThan(0);
+		// A key that emptied and was created again has no expiry, the others do.
+		await client.redis.persist(key('order'));
+		await write(createDeadLetter(client, { forgetUserId }));
+		for (const name of COLLECTION) expect(await client.redis.pttl(key(name)), name).toBe(-1);
+	});
+
+	it('keeps the expiry of the repair token', async () => {
+		const client = mockRedisClient('dlq:');
+		const token = client.key('dlq:repair:{dlq}');
+		await client.redis.set(token, 'token', 'PX', 60000);
+		await createDeadLetter(client).remove('1');
+		expect(await client.redis.pttl(token)).toBeGreaterThan(0);
+	});
+});
