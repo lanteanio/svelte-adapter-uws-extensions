@@ -83,6 +83,7 @@ links to individual options and examples.
 - A client can no longer keep Redis and every instance busy by leaving and joining a large presence room in turn. `snapshotRateLimit` of Redis presence now also paces the joins of `presence.hooks.subscribe` and subscribes to `__presence:<topic>`: a second join of a topic within 250 ms [waits for that time](docs/extensions/presence.md#repeated-joins), and the fields that are set for it meanwhile wait with it.
 - Redis groups pace the joins of `group.hooks.subscribe` in the same way. A client that left the group and subscribes again within 250 ms [joins when that time is over](docs/extensions/groups.md#ready-made-hooks), and gets `RATE_LIMITED` when it leaves before that. One that `group.leave()` takes out meanwhile is refused and stays out. A direct `join()` is not paced.
 - Updated the development toolchain to Vite 8.3.7 and semver 7.8.6. Runtime dependencies are unchanged.
+- Updated the development dependency parse5 to 8.1.1 so HTML parsing no longer throws on two consecutive low surrogates. Runtime dependencies are unchanged.
 - The PostgreSQL notification bridge honors stream projection and redaction when the platform provides the hook. Subscribers, effects, derived streams and aggregates receive projected rows. See [the upgrade instructions](docs/extensions/notify.md#stream-projections) before switching a trigger that already transforms data.
 
 ### Fixed
