@@ -76,25 +76,29 @@ Valid reason strings: `'NONE'`, `'SUBSCRIBERS'`, `'PUBLISH_RATE'`, `'PSI'`, `'CP
 
 Admission control and the circuit breaker check independent signals. Use them together:
 
-<!-- doc-code: ambient names="CircuitBrokenError,ac,data,replay" -->
+<!-- doc-code: ambient names="ac,replay" -->
 ```js
 export async function POST({ platform, request }) {
   // Local pressure check first - cheaper, no Redis call.
   if (!ac.shouldAccept('normal', platform)) {
     return new Response('busy', { status: 503 });
   }
-  // Then attempt the backend call. CircuitBrokenError surfaces if the
-  // breaker is open.
-  try {
-    await replay.publish(platform, 'chat', 'msg', data);
-  } catch (err) {
-    if (err instanceof CircuitBrokenError) {
-      return new Response('backend unavailable', { status: 503 });
-    }
-    throw err;
+  const data = await request.json();
+  // Then attempt the backend call. When the breaker is open,
+  // replay.publish() resolves 'storage-rejected' instead of throwing.
+  const result = await replay.publish(platform, 'chat', 'msg', data);
+  if (result.outcome === 'storage-rejected') {
+    return new Response('backend unavailable', { status: 503 });
   }
+  if (result.outcome !== 'committed') {
+    console.warn('Replay publish', result.outcome, result.phase, result.persisted);
+    return new Response('publish not confirmed', { status: 500 });
+  }
+  return new Response(null, { status: 204 });
 }
 ```
+
+Only `storage-rejected` proves the write was not persisted and no live delivery was issued, so it is safe to answer `503` and let callers retry. Other non-committed outcomes (`indeterminate`, `fanout-failed`, `retention-failed`, `degraded`) mean the write may already have persisted or been delivered locally; do not retry them blindly or answer `503` as if nothing happened. See the [replay publish outcomes](../replay-publish-outcomes.md) table for the caller action on each outcome.
 
 The two layers complement each other: admission control prevents new work from piling up under server-local pressure; the breaker prevents thundering-herd retries against a dead backend.
 

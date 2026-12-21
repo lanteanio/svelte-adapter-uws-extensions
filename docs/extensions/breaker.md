@@ -76,7 +76,7 @@ the replacement probe. A timeout does not cancel the underlying work.
 
 ### How extensions use it
 
-Gated operations such as group joins call `guard()` before contacting the backend. When the circuit is broken, `guard()` throws `CircuitBrokenError` and the operation stops there.
+Gated operations such as group joins call `guard()` before contacting the backend. When the circuit is broken, `guard()` throws `CircuitBrokenError` and the operation stops there. Replay `publish()` does not throw it: it returns a [publish outcome](../replay-publish-outcomes.md) such as `storage-rejected`.
 
 Redis sessions, distributed locks, leader election, clock samples, skew checks and publish-rate broadcasts keep running even when a different store trips the breaker. These operations only report `success()` or `failure()` for an admission they still hold. A refused call still reaches Redis and can encounter a driver timeout, but its result cannot settle another caller's probe. Owned lease renewals and releases and session disconnect writes always run without a verdict.
 

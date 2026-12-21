@@ -22,4 +22,4 @@ The modules publish their own frames with a declared choice and need nothing fro
 
 A cursor that only watches opens its Redis relay when it attaches, and retries it while a connection there uses the cursor. The bus's `degraded` / `recovered` frames go to the subscribers of the worker whose breaker changed. A notify bridge delivers notifications unsequenced.
 
-Replay frames carry the buffer's seq, so on a multi-worker adapter pass the bus-wrapped platform to `replay.publish`: the bus is what fans those frames out to the other workers. On the bare platform the adapter refuses the live frame after the buffer has stored the event, so the publish rejects and clients receive the event when they next resume.
+Replay frames carry the buffer's seq, so on a multi-worker adapter pass the bus-wrapped platform to `replay.publish`: the bus is what fans those frames out to the other workers. On the bare platform the adapter refuses the live frame after the buffer has stored the event, so `replay.publish` resolves a `fanout-failed` [publish outcome](replay-publish-outcomes.md) and clients receive the event when they next resume.
