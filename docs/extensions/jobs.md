@@ -16,7 +16,7 @@ import { pg } from './pg.js';
 import { createJobQueue } from 'svelte-adapter-uws-extensions/postgres/jobs';
 
 export const jobs = createJobQueue(pg, {
-  visibilityTimeout: 60000  // 60s default; per-call override on claim()
+  visibilityTimeout: 30000  // the 30 s default; per-call override on claim()
 });
 ```
 
@@ -46,35 +46,53 @@ claimed, so a worker can correlate logs and continue the distributed trace.
 <!-- doc-code: ambient names="jobs,logToDeadLetter,running,sendEmail" -->
 ```js
 // In a separate worker process or background loop:
-async function workerLoop() {
+export async function workerLoop() {
   while (running) {
-    const batch = await jobs.claim('email', { batchSize: 5, visibilityTimeoutMs: 30000 });
-    if (batch.length === 0) {
-      await new Promise((r) => setTimeout(r, 1000));
-      continue;
-    }
-    for (const job of batch) {
-      try {
-        await sendEmail(job.payload);
-        await jobs.complete(job);
-      } catch (err) {
-        if (job.attempts >= 5) {
-          await jobs.complete(job);  // give up after 5 tries
-          await logToDeadLetter(job, err);
-        } else {
-          await jobs.fail(job);  // release for retry
-        }
+    try {
+      const [job] = await jobs.claim('email', { visibilityTimeoutMs: 30000 });
+      if (!job) {
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
       }
+      try {
+        await sendEmail(job.payload, { idempotencyKey: String(job.id) });
+      } catch (err) {
+        if (job.attempts < 5) {
+          // Keep the claim, so the retry waits for the timeout plus this time.
+          await jobs.extend(job, job.attempts * 5000);
+          continue;
+        }
+        await logToDeadLetter(job, err);  // archive first: complete() deletes the job
+      }
+      await jobs.complete(job);
+    } catch (err) {
+      console.error('email worker', err);
+      await new Promise((r) => setTimeout(r, 1000));
     }
   }
 }
 ```
+
+When the database or the archive fails, the loop logs the error, pauses and goes on. The job stays claimed and comes back after its visibility timeout. `jobs.fail(job)` would release it for an immediate retry instead. The loop claims one job at a time because the jobs of a batch share one timeout; run several loops for more throughput.
 
 Every claim writes a new opaque `claimToken` on the row, and `complete`, `fail` and `extend` take the claimed job (or `{ id, claimToken }`, or an array of them) and act only on rows whose current token matches. A worker whose visibility timeout ran out and whose job another worker claimed since therefore changes nothing: each method resolves the number of rows it changed, and `0` means the job was completed, released or claimed again.
 
 Expiry alone does not revoke a token; until another claim replaces it, the late worker can still complete or release its job. In a bulk call, each handle must pair the job's id with its current token. Repeated matches count once. A bare id throws.
 
 For long-running jobs that need more visibility headroom, call `jobs.extend(job, additionalMs)` periodically while processing. A job it extends is held until at least `additionalMs` past the moment the statement read its row; a longer wait on another transaction's row lock can leave that deadline already past when the call resolves. When it resolves `0`, stop work that depends on holding the job.
+
+Each call adds to the later of the current deadline and now, so the amounts add up. Pass the time since the last call, not the visibility timeout. A crashed worker's job is then free again within one visibility timeout.
+
+<!-- doc-code: ambient names="job,jobs" -->
+```js
+let last = performance.now();  // right after the claim
+
+export async function extendClaim() {  // call it every few seconds while working
+  const now = performance.now();
+  if (await jobs.extend(job, now - last) === 0) throw new Error('claim lost');
+  last = now;
+}
+```
 
 The token fences queue rows only: a handler can run again after its claim expired, so key external side effects on the stable `job.id`, never on the token, which changes on every claim.
 

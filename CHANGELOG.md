@@ -66,6 +66,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The [job queue worker loop](docs/extensions/jobs.md#consumer-worker-loop) keeps running after a database or archive error and pauses before the next claim. The previous loop ended on the first dropped connection, deleted a dead letter before archiving it and ran all five attempts back to back. The page also shows how to extend a claim without moving its deadline further ahead on every call. Check your code if you copied the loop.
 - The cluster delivery check reports the native Valkey version even when Redis compatibility information comes first.
 - TypeScript now finds the installed adapter when only ws or Bunserve is present. With several installed, use the same [adapter selection](docs/setup.md#multiple-adapters) for TypeScript and the server.
 - The [task usage example](docs/extensions/tasks.md#usage) keys a payment by its order. The previous key read an `idempotency-key` header that a form post never sends, so with an idempotency store every later payment of a user returned the first one's result without charging. Check your code if you copied it.
