@@ -204,22 +204,48 @@ A changed fence still directs the caller to the winning worker's outcome.
 
 The runner owns every state-machine transition; expose what it knows via the `onStateChange` callback or read directly with `list()` / `counts()`. Both work without standing up `postgres/notify`.
 
-<!-- doc-code: ambient names="bus,createTaskRunner,metrics,pg" -->
 ```js
-const tasks = createTaskRunner(pg, {
+// src/lib/server/tasks.js
+import { pg } from './pg.js';
+import { metrics } from './metrics.js';
+import { createTaskRunner } from 'svelte-adapter-uws-extensions/postgres/tasks';
+
+const transitions = metrics.counter('tasks_transitions_total', 'Task state transitions', ['name', 'status']);
+let realtime;
+
+export function publishTasksTo(platform) {
+  realtime = platform;
+}
+
+export const tasks = createTaskRunner(pg, {
   onStateChange(event) {
     // event.{ taskId, name, oldStatus, newStatus, attempt, requestId, traceContext, result?, error? }
-    metrics.inc(`tasks.${event.name}.${event.newStatus}`);
+    transitions.inc({ name: event.name, status: event.newStatus });
     if (event.newStatus === 'committed') {
-      bus.publish(`task:${event.taskId}`, 'committed', { result: event.result });
+      realtime?.publish(`task:${event.taskId}`, 'committed', { result: event.result }, { seq: false });
     }
   }
 });
+```
 
-// Wait for migration before polling.
-await tasks.ready();
+The callback fires on the worker that ran the transition. Give it the [bus-wrapped platform](pubsub.md) so that subscribers on every instance receive the event:
 
-// Dashboard / admin polling tick.
+```js
+// src/hooks.ws.js
+import { bus } from '#lib/server/bus.js';
+import { publishTasksTo, tasks } from '#lib/server/tasks.js';
+
+export async function init({ platform }) {
+  await bus.activate(platform);
+  publishTasksTo(bus.wrap(platform));
+  await tasks.ready();
+}
+```
+
+A dashboard or admin endpoint can poll instead:
+
+<!-- doc-code: ambient names="tasks" -->
+```js
 const recent = await tasks.list({ limit: 30 });
 const summary = await tasks.counts({ name: 'charge-customer' });
 // summary = { pending, running, committed, failed, total }
@@ -237,7 +263,7 @@ Transitions fired:
 
 Errors thrown from the callback (sync or via promise rejection) are caught and `console.warn`ed; they do NOT roll back the state machine. Listeners run on the same tick as the SQL commit but are awaited fire-and-forget; the runner never blocks on them.
 
-Cluster-wide fan-out is a separate concern: `onStateChange` fires on the worker that performed the transition, not across the cluster. Use `postgres/notify` if every instance needs to react.
+The callback itself does not run on other instances. Use `postgres/notify` if every instance needs to react.
 
 ### Operator force-takeover
 

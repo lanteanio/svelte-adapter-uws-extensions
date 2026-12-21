@@ -66,6 +66,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The [task observer example](docs/extensions/tasks.md#live-observation) counts transitions with a registered counter and publishes results through the bus-wrapped platform. The previous one called `metrics.inc()` and `bus.publish()`, which do not exist, so it published nothing and logged a warning on every transition.
 - The [worker thread example](docs/extensions/tasks.md#worker-thread-execution) passes and returns object-store keys. The previous one passed a `Buffer`, which reaches a worker as JSON, so every run failed. Check your code if you copied it.
 - The [single-listener example](docs/extensions/notify.md#single-listener-mode) parses the payload of the page's trigger and names its topic in `gapTopics`. Without the parser every notification was dropped without a log line. Check your code if you copied it.
 - The [job queue worker loop](docs/extensions/jobs.md#consumer-worker-loop) keeps running after a database or archive error and pauses before the next claim. The previous loop ended on the first dropped connection, deleted a dead letter before archiving it and ran all five attempts back to back. The page also shows how to extend a claim without moving its deadline further ahead on every call. Check your code if you copied the loop.

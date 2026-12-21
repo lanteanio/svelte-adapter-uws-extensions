@@ -3,6 +3,10 @@ import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
 import { captureRegistered } from '../../helpers/diagnostic-line.js';
 import { loadDocExample } from '../../helpers/doc-example.js';
+import { mockPlatform } from '../../helpers/mock-platform.js';
+import { mockRedisClient } from '../../helpers/mock-redis.js';
+import { createMetrics } from '../../../src/prometheus/index.js';
+import { createPubSubBus } from '../../../src/redis/pubsub.js';
 /**
  * Integration tests for postgres/tasks against a real Postgres 16 server.
  *
@@ -12,7 +16,7 @@ import { loadDocExample } from '../../helpers/doc-example.js';
  * The mock-based suite at test/postgres/tasks.test.js stays alive and
  * covers pure JS validation; this file covers what the mock cannot fake.
  */
-import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createTaskRunner, UnknownTaskError, TaskInFlightError } from '../../../src/postgres/tasks.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
@@ -1172,6 +1176,54 @@ describe('postgres tasks core (integration)', () => {
 				expect((await pay(fields)).status).toBe(400);
 			}
 			expect(charged).toEqual([1500, 2500]);
+		});
+
+		it('counts every transition and publishes committed results in the documented observer', async () => {
+			const page = 'docs/extensions/tasks.md';
+			const redis = mockRedisClient('task-observer:');
+			const bus = createPubSubBus(redis), peerBus = createPubSubBus(redis);
+			const peer = mockPlatform(), platform = mockPlatform();
+			// Several workers per process: the adapter refuses its own counter.
+			const publish = platform.publish;
+			platform.publish = (topic, event, data, options) => {
+				if (options?.seq === undefined) throw new Error('clustered publish requires { seq: false }');
+				return publish.call(platform, topic, event, data, options);
+			};
+			const metrics = createMetrics();
+			const captured = captureRegistered();
+			try {
+				const example = await loadDocExample(page, 'function publishTasksTo', { modules: {
+					'./pg.js': { pg: client }, './metrics.js': { metrics },
+					'svelte-adapter-uws-extensions/postgres/tasks': { createTaskRunner: (pg, options) =>
+						createTaskRunner(pg, { ...options, metrics, recoveryInterval: 0, cleanupInterval: 0, dispatchInterval: 0 }) }
+				} });
+				runner = example.tasks;
+				runner.register('charge-customer', async ({ input }) => {
+					if (!input.cents) throw new Error('declined');
+					return { paid: input.cents };
+				});
+				await runner.run('charge-customer', { input: { cents: 1 } }); // before startup finished
+				const { init } = await loadDocExample(page, 'publishTasksTo(bus.wrap(platform))', { modules: {
+					'#lib/server/bus.js': { bus }, '#lib/server/tasks.js': example
+				} });
+				await peerBus.activate(peer);
+				await init({ platform });
+				await runner.run('charge-customer', { input: { cents: 999 } });
+				await expect(runner.run('charge-customer', { input: {} })).rejects.toThrow('declined');
+
+				const [{ id }] = await runner.list({ status: 'committed', limit: 1 });
+				await vi.waitFor(() => expect(peer.published.map(({ topic, event, data }) => [topic, event, data]))
+					.toEqual([['task:' + id, 'committed', { result: { paid: 999 } }]]));
+				const text = metrics.serialize();
+				for (const [status, count] of [['running', 3], ['committed', 2], ['failed', 1]]) {
+					expect(text).toContain(`tasks_transitions_total{name="charge-customer",status="${status}"} ${count}`);
+				}
+				expect(captured.records.filter(record => record.event === 'postgres.tasks.state-listener.failed')).toEqual([]);
+			} finally {
+				captured.stop();
+				await bus.deactivate();
+				await peerBus.deactivate();
+			}
 		});
 	});
 });
