@@ -2,18 +2,39 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
-A server-side handler that fetches a user-supplied URL -- an outbound webhook, a link preview, an avatar-from-URL import -- is a classic server-side request forgery (SSRF) target. An attacker submits a URL that points back inside the trust boundary: the cloud instance-metadata endpoint (`169.254.169.254`, which hands out IAM credentials), a loopback admin panel, or an RFC1918 service. `isSafeUrl` in [`shared/safe-url.js`](../../src/shared/safe-url.js) (re-exported from `svelte-adapter-uws-extensions/safe-url`) answers "is it safe to fetch this URL" with a single boolean, with a zero-config strict default.
+A server-side handler that fetches a user-supplied URL -- an outbound webhook, a link preview, an avatar-from-URL import -- is a classic server-side request forgery (SSRF) target. An attacker submits a URL that points back inside the trust boundary: the cloud instance-metadata endpoint (`169.254.169.254`, which hands out IAM credentials), a loopback admin panel, or an RFC1918 service. `isSafeUrl` and `checkUrl` in [`shared/safe-url.js`](../../src/shared/safe-url.js) (re-exported from `svelte-adapter-uws-extensions/safe-url`) provide a synchronous literal-host pre-filter with a zero-config strict default. Before making an outbound request, resolve DNS with `checkUrlResolved` and pin the approved addresses with `createPinnedLookup` so a hostname cannot resolve or rebind to an internal IP.
 
 <!-- doc-code: ambient names="userWebhookUrl" -->
 ```js
-import { isSafeUrl } from 'svelte-adapter-uws-extensions/safe-url';
+import { isSafeUrl, checkUrlResolved, createPinnedLookup } from 'svelte-adapter-uws-extensions/safe-url';
+import { lookup } from 'node:dns/promises';
+import { get } from 'node:https';
 
-// Zero-config: strict mode. false for loopback, link-local, RFC1918,
-// IPv6 ULA/link-local, and the cloud-metadata IP.
+// Optional synchronous pre-filter (e.g. at registration time). Inspects the
+// literal URL host only -- it does NOT resolve DNS and cannot block hostnames
+// that resolve to loopback, RFC1918, or cloud-metadata addresses.
 if (!isSafeUrl(userWebhookUrl)) {
 	throw new Error('Webhook URL is not allowed');
 }
-await fetch(userWebhookUrl);
+
+// Before making the request, resolve DNS, verify every returned address,
+// and pin the approved addresses onto a fresh connection.
+const resolve = (host) => lookup(host, { all: true });
+const checked = await checkUrlResolved(userWebhookUrl, { resolve });
+if (!checked.safe || !checked.addresses || !checked.hostname) {
+	throw new Error('Webhook URL is not allowed');
+}
+const url = new URL(userWebhookUrl);
+if (url.protocol !== 'https:') {
+	throw new Error('HTTPS required');
+}
+const pin = createPinnedLookup(checked.addresses, { hostname: checked.hostname });
+await new Promise((done, reject) => {
+	get(url, { lookup: pin, agent: false }, (response) => {
+		response.on('error', reject).on('end', () => done(undefined));
+		response.resume();
+	}).on('error', reject);
+});
 ```
 
 ## What strict mode blocks

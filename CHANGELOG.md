@@ -63,6 +63,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The first URL safety example in `docs/extensions/safe-url.md` now labels `isSafeUrl` as a synchronous literal-host pre-filter that does not resolve DNS and performs the outbound request through `checkUrlResolved` and `createPinnedLookup` instead of calling `fetch()` after a literal-host check alone.
 - PostgreSQL tasks reserve retry receipts per cache and owner before dispatch. A retry can recover a lost task commit reply. Forwarding wrappers preserve ownership checks, and switching identity extractors keeps the same untenanted user's reservation.
 - PostgreSQL tasks expire a skipped receipt deletion with the cache write. If a separate cache write cannot be confirmed, a miss returns TASK_IN_FLIGHT until erasure or task expiry. Live receipts without a cache namespace also block misses during upgrades.
 - PostgreSQL dispatch and recovery keep a turn for each busy worker pool within the sweep's original batch limit. A sweep that runs out of slots no longer holds up the next worker claim.
