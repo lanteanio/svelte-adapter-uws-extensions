@@ -74,22 +74,32 @@ tasks.register('charge-customer', async ({ input, idempotencyKey, requestId, tra
 
 ### Usage
 
+The `idempotencyKey` must be unique per payment and stable across retries of that payment. Here it comes from the order, which the checkout form names in a hidden `orderId` field:
+
 ```js
-// In a form action, RPC handler, anywhere with an awaited result
+// src/routes/checkout/+page.server.js
+import { fail } from '@sveltejs/kit';
+import { getOrder } from '#lib/server/orders.js';
 import { tasks } from '#lib/server/tasks.js';
 
 export const actions = {
   pay: async ({ request, locals, platform }) => {
-    const { amount } = Object.fromEntries(await request.formData());
+    const orderId = (await request.formData()).get('orderId');
+    // Returns the order only if it belongs to this user.
+    const order = orderId && await getOrder(orderId, locals.user.id);
+    if (!order) return fail(400, { message: 'Unknown order' });
+
     const result = await tasks.run('charge-customer', {
-      input: { amount, customerId: locals.user.stripeCustomerId },
-      idempotencyKey: `charge-${locals.user.id}-${request.headers.get('idempotency-key')}`,
+      input: { amount: order.amount, customerId: locals.user.stripeCustomerId },
+      idempotencyKey: `charge:${locals.user.id}:${order.id}`,
       platform   // captures requestId + live trace context onto the durable row
     });
     return { success: true, paymentIntentId: result.id };
   }
 };
 ```
+
+The amount is read from the order, not from the form. Do not build the key from a request header: a form post sends no custom headers, so every payment of a user would get the same key and return the first payment's result.
 
 Pass `platform` (the SvelteKit `event.platform`) to capture the
 originating request id and live W3C trace context automatically. They land on the durable task row and surface as `ctx.requestId` and

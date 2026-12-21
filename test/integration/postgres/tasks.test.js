@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
 import { captureRegistered } from '../../helpers/diagnostic-line.js';
+import { loadDocExample } from '../../helpers/doc-example.js';
 /**
  * Integration tests for postgres/tasks against a real Postgres 16 server.
  *
@@ -1139,6 +1140,38 @@ describe('postgres tasks core (integration)', () => {
 				.rejects.toThrow(/at most 256/);
 			await expect(runner.enqueue('echo', { input: null, idempotencyKey: longKey }))
 				.rejects.toThrow(/at most 256/);
+		});
+
+		it('charges each order of the documented form action once', async () => {
+			const store = createIdempotencyStore(client, { cleanupInterval: 0 });
+			runner = createTaskRunner(client, { idempotency: store, recoveryInterval: 0, cleanupInterval: 0, dispatchInterval: 0 });
+			const charged = [];
+			runner.register('charge-customer', async ({ input, idempotencyKey }) => {
+				charged.push(input.amount);
+				return { id: 'payment for ' + idempotencyKey };
+			});
+			const userId = randomUUID();
+			const orders = { first: { id: 'first', owner: userId, amount: 1500 }, second: { id: 'second', owner: userId, amount: 2500 }, foreign: { id: 'foreign', owner: 'someone else', amount: 9 } };
+			const { actions } = await loadDocExample('docs/extensions/tasks.md', 'export const actions', { modules: {
+				'@sveltejs/kit': await import('@sveltejs/kit'),
+				'#lib/server/orders.js': { getOrder: async (id, user) => orders[id]?.owner === user ? orders[id] : null },
+				'#lib/server/tasks.js': { tasks: runner }
+			} });
+			// A browser posts the form without any custom header.
+			const pay = fields => actions.pay({
+				request: new Request('https://shop.example/checkout?/pay', { method: 'POST', body: new URLSearchParams(fields) }),
+				locals: { user: { id: userId, stripeCustomerId: 'cus_1' } }
+			});
+
+			const first = await pay({ orderId: 'first', amount: '1' });
+			const second = await pay({ orderId: 'second' });
+			expect(first.success && second.success).toBe(true);
+			expect(second.paymentIntentId).not.toBe(first.paymentIntentId);
+			expect(await pay({ orderId: 'first' })).toEqual(first);
+			for (const fields of [{}, { orderId: '' }, { orderId: 'unknown' }, { orderId: 'foreign' }]) {
+				expect((await pay(fields)).status).toBe(400);
+			}
+			expect(charged).toEqual([1500, 2500]);
 		});
 	});
 });
