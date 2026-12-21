@@ -619,7 +619,7 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 			const last = viewer.message(f => f.payload?.key === 'end' + pass);
 			for (let i = 0; i < 4100; i++) {
 				const change = kind === 'members'
-					? { event: 'leave', payload: { key: 'gone' + i, data: {} } }
+					? { event: 'leave', payload: { key: 'gone' + pass + '-' + i, data: {} } }
 					: { event: 'fields', payload: { key: 'one', durable: { ['v' + i]: i }, transient: {} } };
 				pipe.publish(keyPrefix + 'presence:events:room', JSON.stringify({ instanceId: 'publisher', topic: 'room', ...change }));
 			}
