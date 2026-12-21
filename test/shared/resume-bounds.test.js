@@ -223,6 +223,7 @@ describe('resume topic bound', () => {
 				const client = mockRedisClient();
 				const replay = createReplay(client, { breaker });
 				await replay.publish(mockPlatform(), 'room', 'msg', { a: 1 });
+				await new Promise(resolve => setImmediate(resolve)); // finish seeding before refusing reads
 				const err = new Error('READONLY You can\'t write against a read only replica');
 				client.redis.eval = () => Promise.reject(err);
 				client.redis.evalsha = () => Promise.reject(err);

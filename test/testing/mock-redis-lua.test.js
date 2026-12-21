@@ -21,6 +21,11 @@ it('matches Redis cjson precision and surrogate handling in keys and values', as
 		.toEqual({ ...good, n: 9007199254741000, d: 0.12345678901235, a: {} });
 });
 
+it('answers redis.sha1hex like the server', async () => {
+	const { redis } = mockRedisClient();
+	expect(await redis.eval('return redis.sha1hex(ARGV[1])', 0, 'abc')).toBe('a9993e364706816aba3e25717850c26c9cd0d89d');
+});
+
 it('executes a changed Lua body through EVAL, EVALSHA and a defined command', async () => {
 	const { redis } = mockRedisClient();
 	const script = "local n = tonumber(ARGV[1]) * 2; redis.call('SET', KEYS[1], n); return n";
@@ -158,8 +163,9 @@ it('executes registry reserve, guarded eviction and orphan probe from the produc
 	const script = capture(client);
 	const topics = createReplayTopics(client, { maxTopics: 1 });
 	await client.redis.set(topics.keys.seq('prior'), '1');
-	await topics.reserve('first');
-	await topics.reserve('second');
+	await topics.register('first');
+	await new Promise(resolve => setImmediate(resolve));
+	await topics.register('second');
 	const [reserve] = script('REPLAY_TOPIC_RESERVE');
 	const [evict] = script('REPLAY_TOPIC_EVICT');
 	const [probe] = script('REPLAY_SEED_PROBE');

@@ -4,10 +4,11 @@
  * state, and the epoch every new seq space is given.
  *
  * Epochs. As in the adapter, an epoch is an opaque random 32-bit integer,
- * compared only for equality: it is drawn from the runtime RNG when a topic's
- * seq space is created or recreated and stored with it, and carries no time
- * and no count. A recreated topic draws again, and the creating script makes
- * sure the draw differs from the epoch still stored for the topic, if any.
+ * compared only for equality: it comes from the runtime RNG when a topic's
+ * seq space is created or recreated and is stored with it. A recreated topic
+ * takes a new one, and the creating script makes sure it differs from the
+ * epoch still stored for the topic, if any. The appends of a store share one
+ * draw until a topic was created with it (see CREATED_EPOCH).
  * The accepted failure is a 2^-32 collision with an epoch the topic had before
  * and no longer stores: one missed reset, never corruption.
  *
@@ -31,19 +32,21 @@
  * no seq key has no seq space; the scan deletes those leftovers instead of
  * enrolling them. One instance holds a lease and scans; the
  * cursor is kept in `replay:seed:{replay-topics}`, so a pass that fails resumes
- * where it stopped, and other instances do not scan. A topic created before
- * the deployment is seeded waits for the scan at most SEED_WAIT_MS.
+ * where it stopped, and other instances do not scan. New topics enter the
+ * registry immediately. Only eviction waits for the scan.
  *
  * @module svelte-adapter-uws-extensions/redis/_replay-topics
  */
 
+import { guardRedisConnection, reportRedisErrors } from '../shared/redis-connection.js';
+import { closeConnection } from '../shared/redis-subscriber.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { clusterTag, execMultiSlot, needsClusterTag } from '../shared/cluster.js';
 import { escapeScanLiteral, scanNodes } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
-import { monotonicNow, randomUuid, randomU32, setTimer, clearTimer } from '../shared/runtime.js';
+import { monotonicNow, randomUuid, randomU32 } from '../shared/runtime.js';
 import { describeValue } from '../shared/options.js';
 
 /** Registry entries checked per eviction round. */
@@ -55,12 +58,6 @@ const EVICTION_BATCH = 16;
  * next lowest are checked.
  */
 const EVICTION_ROUNDS = 4;
-
-/**
- * How long a topic creation in an unseeded deployment waits for the seed scan,
- * so the cap counts the existing topics; it then goes on without them.
- */
-const SEED_WAIT_MS = 2_000;
 
 /** Seed lease; extended on every scanned batch. */
 const SEED_LEASE_MS = 30_000;
@@ -79,6 +76,22 @@ local function freshEpoch(epochKey, drawn)
     return string.format('%.0f', tonumber(drawn) % 4294967295 + 1)
   end
   return drawn
+end
+`;
+
+/**
+ * The epoch of a seq space created by an append. The appends sent before the
+ * reply to a creation share its draw, and the topic can be evicted and
+ * created again among them, so the draw is hashed with the server's time in
+ * microseconds. Goes into the creating branch: an append to an existing topic
+ * does not need the functions.
+ */
+export const CREATED_EPOCH = `
+${FRESH_EPOCH}
+local function createdEpoch(epochKey, drawn)
+  local t = redis.call('time')
+  local hash = redis.sha1hex(drawn .. ':' .. t[1] .. ':' .. t[2])
+  return freshEpoch(epochKey, string.format('%.0f', tonumber(string.sub(hash, 1, 8), 16) % 4294967295 + 1))
 end
 `;
 
@@ -140,7 +153,7 @@ local nowMs = tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]
  * tie the lowest one, and skipping it then would leave the store over the cap.
  *
  * KEYS[1] = seed state hash, KEYS[2] = registry
- * ARGV[1] = topic, ARGV[2] = maxTopics, ARGV[3] = batch
+ * ARGV[1] = topic, ARGV[2] = maxTopics, ARGV[3] = batch, rest = missed registrations
  */
 const RESERVE_SCRIPT = `
 -- REPLAY_TOPIC_RESERVE
@@ -157,7 +170,20 @@ ${NOW_MS}
 local seeded = 0
 if redis.call('hget', seedKey, 'seeded') == '1' then
   seeded = 1
+else
+  -- Another instance can own the scan. Tell it which creation to protect.
+  redis.call('hset', seedKey, 'latest', topic)
 end
+-- Invalidate any outstanding settlement, even if Redis TIME has not
+-- advanced since the eviction. A missed reply might be for an existing
+-- topic, or for a write that never reached Redis. Check its use stamp
+-- before evicting any older entry for it.
+for i = 4, #ARGV do
+  local prior = tonumber(redis.call('zscore', registryKey, ARGV[i]))
+  redis.call('zadd', registryKey, prior and prior + 1 or 0, ARGV[i])
+end
+local prior = tonumber(redis.call('zscore', registryKey, topic))
+if prior and prior >= nowMs then nowMs = prior + 1 end
 redis.call('zadd', registryKey, nowMs, topic)
 local over = redis.call('zcard', registryKey) - maxTopics
 local reply = {seeded}
@@ -368,7 +394,7 @@ return 1
 
 /**
  * Finish seeding: mark the deployment seeded and drop the scan state. Returns
- * the registry size, or -1 when the lease is no longer this token's.
+ * the registry size and latest creation, or an empty reply on lease loss.
  *
  * KEYS[1] = seed state hash, KEYS[2] = registry
  * ARGV[1] = token
@@ -377,11 +403,12 @@ const SEED_FINISH_SCRIPT = `
 -- REPLAY_SEED_FINISH
 local seedKey = KEYS[1]
 if redis.call('hget', seedKey, 'lease') ~= ARGV[1] then
-  return -1
+  return {}
 end
+local latest = redis.call('hget', seedKey, 'latest')
 redis.call('del', seedKey)
 redis.call('hset', seedKey, 'seeded', '1')
-return redis.call('zcard', KEYS[2])
+return {redis.call('zcard', KEYS[2]), latest}
 `;
 
 /**
@@ -481,17 +508,37 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 		return (randomU32() % 4294967295) + 1;
 	}
 
+	// The draw every append carries. Only a creating append uses it, and a new
+	// value per publish would be formatted, sent and stored for nothing.
+	let appendDraw = '';
+	function appendEpoch() {
+		return appendDraw ||= String(drawEpoch());
+	}
+
 	// Last read stamp this process sent per topic, bounded like the epoch cache.
 	const readStamps = createLruMap(MAX_REPLAY_EPOCH_CACHE_TOPICS);
 
+	let scanner = null;
+	let stopped = false;
+	function destroy() {
+		stopped = true;
+		if (scanner) closeConnection(scanner);
+	}
+
 	let seedRun = null;
 	let seedTriedAt = -Infinity;
-	function kickSeed() {
-		if (seedRun) return seedRun;
-		if (monotonicNow() - seedTriedAt < SEED_RETRY_MS) return Promise.resolve();
+	let scanFailed = false;
+	function kickSeed(breaker) {
+		if (stopped || seedRun || monotonicNow() - seedTriedAt < SEED_RETRY_MS) return;
 		seedTriedAt = monotonicNow();
-		seedRun = withBreaker(b, runSeed).catch(() => {}).finally(() => { seedRun = null; });
-		return seedRun;
+		seedRun = withBreaker(breaker, runSeed).catch(async () => {
+			if (stopped) return;
+			// A refused scan must not disable the cap on newly registered
+			// topics. Retry the scan later and trim what is already known.
+			scanFailed = true;
+			const latest = await redis.hget(seedKey, 'latest');
+			await trimRegistry(latest, await redis.zcard(registryKey));
+		}).catch(() => {}).finally(() => { seedRun = null; });
 	}
 
 	async function runSeed() {
@@ -503,45 +550,74 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 			const node = nodes[index];
 			const name = nodeName(redis, node, index);
 			let cursor = (await redis.hget(seedKey, 'cursor:' + name)) ?? '0';
-			while (cursor !== 'done') {
-				const [next, found] = await node.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
-				const topics = new Set();
-				for (const key of found) {
-					if (!key.endsWith('}')) continue;
-					if (key.startsWith(seqPrefix)) topics.add(key.slice(seqPrefix.length, -1));
-					else if (key.startsWith(epochPrefix)) topics.add(key.slice(epochPrefix.length, -1));
-					else if (key.startsWith(statePrefix)) topics.add(key.slice(statePrefix.length, -1));
-				}
-				const list = [...topics].filter((t) => !tagRequired || (t !== '' && t[0] !== '}'));
-				const pairs = [];
-				if (list.length > 0) {
-					const probe = evalCachedName(redis, SEED_PROBE_SCRIPT);
-					const results = await execMultiSlot(redis, list.map((t) =>
-						[probe, 6, keys.seq(t), keys.buf(t), keys.streambuf(t), keys.epoch(t), keys.used(t), keys.vacant(t)]));
-					for (let i = 0; i < list.length; i++) {
-						const [err, pttl] = results[i];
-						if (err) throw err;
-						const left = Number(pttl);
-						// No seq key: a dead leftover, removed by the probe.
-						if (left === -2) continue;
-						// With a ttl every publish resets the key's expiry, so its
-						// remaining TTL tells how long ago the topic was published.
-						pairs.push(list[i], ttl > 0 && left > 0 ? Math.max(0, ttl * 1000 - left) : -1);
+			if (cursor === 'done') continue;
+			if (stopped) return;
+			// Redis replies in connection order. A delayed SCAN reply must
+			// not hold up an append on the command connection. Only the
+			// lease holder opens a scan connection, one primary at a time.
+			scanner = node.duplicate({ enableOfflineQueue: true });
+			try {
+				guardRedisConnection(scanner, false);
+				reportRedisErrors(scanner);
+				while (cursor !== 'done') {
+					if (stopped) return;
+					const [next, found] = await scanner.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+					const topics = new Set();
+					for (const key of found) {
+						if (!key.endsWith('}')) continue;
+						if (key.startsWith(seqPrefix)) topics.add(key.slice(seqPrefix.length, -1));
+						else if (key.startsWith(epochPrefix)) topics.add(key.slice(epochPrefix.length, -1));
+						else if (key.startsWith(statePrefix)) topics.add(key.slice(statePrefix.length, -1));
 					}
+					const list = [...topics].filter((t) => !tagRequired || (t !== '' && t[0] !== '}'));
+					const pairs = [];
+					if (list.length > 0) {
+						const probe = evalCachedName(redis, SEED_PROBE_SCRIPT);
+						const results = await execMultiSlot(redis, list.map((t) =>
+							[probe, 6, keys.seq(t), keys.buf(t), keys.streambuf(t), keys.epoch(t), keys.used(t), keys.vacant(t)]));
+						for (let i = 0; i < list.length; i++) {
+							const [err, pttl] = results[i];
+							if (err) throw err;
+							const left = Number(pttl);
+							// No seq key: a dead leftover, removed by the probe.
+							if (left === -2) continue;
+							// With a ttl every publish resets the key's expiry, so its
+							// remaining TTL tells how long ago the topic was published.
+							pairs.push(list[i], ttl > 0 && left > 0 ? Math.max(0, ttl * 1000 - left) : -1);
+						}
+					}
+					const nextCursor = String(next) === '0' ? 'done' : String(next);
+					const kept = await evalCached(redis, SEED_PROGRESS_SCRIPT, 2, seedKey, registryKey,
+						token, SEED_LEASE_MS, name, nextCursor, ...pairs);
+					if (Number(kept) !== 1) return;
+					cursor = nextCursor;
 				}
-				const nextCursor = String(next) === '0' ? 'done' : String(next);
-				const kept = await evalCached(redis, SEED_PROGRESS_SCRIPT, 2, seedKey, registryKey,
-					token, SEED_LEASE_MS, name, nextCursor, ...pairs);
-				if (Number(kept) !== 1) return;
-				cursor = nextCursor;
+			} finally {
+				if (!stopped) closeConnection(scanner);
+				scanner = null;
 			}
 		}
-		const enrolled = Number(await evalCached(redis, SEED_FINISH_SCRIPT, 2, seedKey, registryKey, token));
-		if (enrolled >= 0) onSeeded?.(enrolled);
+		const [count, latest] = await evalCached(redis, SEED_FINISH_SCRIPT, 2, seedKey, registryKey, token);
+		if (count == null) return;
+		scanFailed = false;
+		onSeeded?.(Number(count));
+		await trimRegistry(latest, Number(count));
 	}
 
-	async function evict(flat, topic) {
-		for (let round = 0; round < EVICTION_ROUNDS; round++) {
+	async function trimRegistry(topic, count) {
+		if (count <= maxTopics || topic == null) return;
+		// In the worst case every candidate was used more recently than
+		// its score. Allow a promotion and a removal per entry, without
+		// chasing concurrent activity indefinitely.
+		const flat = await evalCached(redis, CANDIDATES_SCRIPT, 1, registryKey, maxTopics, EVICTION_BATCH, topic);
+		await evict(flat, topic, count);
+	}
+
+	let trimming = null;
+	async function evict(flat, topic, count = 0) {
+		const rounds = count ? count * 2 : EVICTION_ROUNDS;
+		for (let round = 0; round < rounds; round++) {
+			if (stopped) return;
 			const candidates = [];
 			for (let i = 0; i + 1 < flat.length; i += 2) {
 				const candidate = String(flat[i]);
@@ -570,16 +646,62 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 					moved = true;
 				}
 			}
-			if (settle.length > 0) await evalCached(redis, SETTLE_SCRIPT, 1, registryKey, ...settle);
-			if (!moved) return;
+			if (!settle.length) return;
+			const removed = await evalCached(redis, SETTLE_SCRIPT, 1, registryKey, ...settle);
+			// A newer reservation may have invalidated this settlement.
+			// Let its own pass choose candidates, protecting its new topic.
+			if (!count && !moved && removed < EVICTION_BATCH) return;
 			flat = await evalCached(redis, CANDIDATES_SCRIPT, 1, registryKey, maxTopics, EVICTION_BATCH, topic);
+		}
+		// All of the first candidates may have newer use stamps. Keep the
+		// foreground limit, then finish a bounded pass in the background,
+		// even if no more topics are created. Share one pass per store.
+		if (!count && flat.length && !trimming && !stopped) {
+			trimming = redis.zcard(registryKey).then(size => trimRegistry(topic, size))
+				.catch(() => {}).finally(() => { trimming = null; });
 		}
 	}
 
-	function boundedWait(promise, ms) {
-		let timer;
-		const timeout = new Promise((resolve) => { timer = setTimer(resolve, ms); timer?.unref?.(); });
-		return Promise.race([promise, timeout]).finally(() => clearTimer(timer));
+	// Retry a failed registration on the next creation. A hot topic never
+	// touches this set or the registry after its first successful append.
+	let missing = new Set();
+	function remember(topic, pending = missing) {
+		appendDraw = '';
+		if (pending.has(topic)) return;
+		if (pending.size >= maxTopics) pending.delete(pending.values().next().value);
+		pending.add(topic);
+	}
+
+	async function register(topic, breaker = b) {
+		appendDraw = '';
+		if (breaker === null && b && !b.isHealthy) {
+			remember(topic);
+			return;
+		}
+		const pending = missing;
+		pending.delete(topic);
+		const retries = [];
+		for (const name of pending) {
+			pending.delete(name);
+			retries.push(name);
+			if (retries.length === EVICTION_BATCH) break;
+		}
+		try {
+			await reserve(topic, retries, breaker);
+			return null;
+		} catch (error) {
+			for (const name of [...retries, topic]) remember(name, pending);
+			return { error };
+		}
+	}
+
+	async function registerDelivery(topic, delivery) {
+		const [admission, result] = await Promise.all([register(topic), delivery]);
+		if (!admission) return result;
+		const error = 'error' in result
+			? new AggregateError([result.error, admission.error], 'Replay fan-out and registration failed')
+			: admission.error;
+		return { outcome: 'retention-failed', persisted: true, broadcasted: result.broadcasted, phase: 'retention', seq: result.seq, error };
 	}
 
 	/**
@@ -590,21 +712,18 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	 * @param {string} topic
 	 * @returns {Promise<void>}
 	 */
-	async function reserve(topic) {
+	async function reserve(topic, retries = [], breaker = b) {
 		clusterTag(topic, tagRequired);
-		const reply = await withBreaker(b, () =>
-			evalCached(redis, RESERVE_SCRIPT, 2, seedKey, registryKey, topic, maxTopics, EVICTION_BATCH));
-		let candidates = reply.slice(1);
+		const reply = await withBreaker(breaker, () =>
+			evalCached(redis, RESERVE_SCRIPT, 2, seedKey, registryKey, topic, maxTopics, EVICTION_BATCH, ...retries));
 		if (Number(reply[0]) !== 1) {
-			// Not seeded: give the scan a bounded head start so the existing
-			// topics count toward the cap, then read the candidates again.
-			await boundedWait(kickSeed(), SEED_WAIT_MS);
-			candidates = await withBreaker(b, () =>
-				evalCached(redis, CANDIDATES_SCRIPT, 1, registryKey, maxTopics, EVICTION_BATCH, topic));
+			kickSeed(breaker);
+			if (!scanFailed) return;
 		}
+		const candidates = reply.slice(1);
 		if (candidates.length > 0) {
 			try {
-				await withBreaker(b, () => evict(candidates, topic));
+				await withBreaker(breaker, () => evict(candidates, topic));
 			} catch {
 				// Over the cap until the next creation evicts.
 			}
@@ -644,8 +763,15 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 			sk, bufKey, ek, uk, vk, drawEpoch(), ttl)));
 	}
 
+	function reset() {
+		missing = new Set();
+		appendDraw = '';
+		// The scan lease and cursors survive clear(), but topic names must not.
+		return withBreaker(b, () => redis.hdel(seedKey, 'latest'));
+	}
+
 	return {
-		keys, seedKey, registryKey, reserve, clearTopic, readStampDue, drawEpoch,
+		keys, seedKey, registryKey, remember, register, registerDelivery, reset, destroy, clearTopic, readStampDue, drawEpoch, appendEpoch,
 		touchCommand: () => evalCachedName(redis, TOUCH_SCRIPT)
 	};
 }

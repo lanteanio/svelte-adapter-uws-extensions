@@ -133,6 +133,10 @@ describe.each(['sortedset', 'stream'])('%s', storage => {
 		reader = createReplay(admin, { storage });
 		// The topic has a sequence, so each publish below is one write.
 		await reader.publish({ publish: () => true }, 'room', 'msg', 'first');
+		// Finish the initial scan before changing permissions, memory or the
+		// server role. The refusal must apply to the measured append alone.
+		const key = admin.key('replay:seed:{replay-topics}');
+		await expect.poll(() => admin.redis.hget(key, 'seeded')).toBe('1');
 	});
 
 	it.each([

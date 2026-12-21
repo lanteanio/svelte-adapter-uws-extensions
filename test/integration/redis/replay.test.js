@@ -13,6 +13,7 @@ import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { waitRedisMs } from '../helpers/backend-clock.js';
 import { createReplay } from '../../../src/redis/replay.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+import { checkReplayOrder } from '../helpers/replay-call-order.js';
 
 // Runs against both standalone and cluster backends. The seq and buf keys
 // share a {topic} hash tag so the 2-key publish eval and the per-topic
@@ -60,6 +61,67 @@ describeIntegration('redis replay (integration)', () => {
 	afterAll(async () => {
 		await client.quit();
 	});
+
+	it.each(['sorted-set', 'stream'])('gives a topic deleted between two pending appends another epoch (%s)', async storage => {
+		const store = createReplay(client, storage === 'stream' ? { storage } : {});
+		const keys = ['seq', 'buf', 'streambuf', 'epoch', 'used', 'vacant'].map(kind => client.key('replay:' + kind + ':{chat}'));
+		try {
+			await Promise.all([1, 2, 3].flatMap(n => [store.publish(platform, 'chat', 'msg', n), client.redis.unlink(...keys)]));
+			expect(platform.published.map(frame => frame.options.seq)).toEqual([1, 1, 1]);
+			expect(new Set(platform.published.map(frame => frame.options.epoch)).size).toBe(3);
+		} finally { store.destroy(); }
+	});
+
+	it.each(['sorted-set', 'stream'])('retries registration after a stored and delivered append (%s)', async storage => {
+		const store = createReplay(client, storage === 'stream' ? { storage } : {});
+		const registry = client.key('replay:topics:{replay-topics}');
+		await client.redis.hset(client.key('replay:seed:{replay-topics}'), 'seeded', '1');
+		await client.redis.set(registry, 'wrong type');
+		const sent = [];
+		platform.publish = (...args) => { sent.push(args[2]); return true; };
+		try {
+			const first = await store.publish(platform, 'first', 'step', 1);
+			expect(first).toMatchObject({ outcome: 'retention-failed', persisted: true, broadcasted: true, seq: 1 });
+			expect((await store.since('first', 0)).map(event => event.data)).toEqual([1]);
+			const names = ['first', 'second'];
+			if (storage === 'stream') {
+				const ids = { producerId: 'publisher', requestId: 'one' };
+				expect(await store.publishIdempotent(platform, 'unique', 'step', 3, ids)).toEqual({ seq: 1, isDuplicate: false });
+				expect(await store.publishIdempotent(platform, 'unique', 'step', 3, ids)).toEqual({ seq: 1, isDuplicate: true });
+				names.push('unique');
+			}
+			await client.redis.del(registry);
+			await store.publish(platform, 'second', 'step', 2);
+			expect((await client.redis.zrange(registry, 0, -1)).sort()).toEqual(names);
+			expect(sent).toEqual(storage === 'stream' ? [1, 3, 2] : [1, 2]);
+		} finally { store.destroy(); }
+	});
+
+	it('orders ordinary and idempotent stream writes on the first probe and afterwards', async () => {
+		const connection = createBackendClient({ keyPrefix: client.keyPrefix });
+		const store = createReplay(connection, { storage: 'stream' });
+		try {
+			for (const i of [1, 3]) {
+				await Promise.all([
+					store.publishIdempotent(platform, 'room', 'step', i, { producerId: 'pub', requestId: String(i) }),
+					store.publish(platform, 'room', 'step', i + 1)
+				]);
+			}
+			expect((await store.since('room', 0)).map(row => row.data)).toEqual([1, 2, 3, 4]);
+			expect(platform.published.map(row => row.data)).toEqual([1, 2, 3, 4]);
+		} finally {
+			store.destroy();
+			await connection.quit();
+		}
+	});
+
+	it.each(['sorted-set', 'stream'])('stores quick events in order past the default cap (%s)', async storage => {
+		const store = createReplay(client, storage === 'stream' ? { storage } : {});
+		try {
+			await checkReplayOrder(store, platform, { topics: 200, events: 2, gapMs: 1 });
+			await expect.poll(() => client.redis.zcard(client.key('replay:topics:{replay-topics}'))).toBe(100);
+		} finally { store.destroy(); }
+	}, 60000);
 
 	it('reports a hole inside the replayed range as truncated', async () => {
 		for (let n = 1; n <= 4; n++) await replay.publish(platform, 'holes', 'change', { n });
@@ -449,9 +511,9 @@ describeIntegration('redis replay (integration)', () => {
 				const r = createReplay(client, { storage, size: 5, maxTopics: 1 });
 
 				await r.publish(platform, 'fresh', 'created', { id: 1 });
-				expect(await client.redis.hget(client.key('replay:seed:{replay-topics}'), 'seeded')).toBe('1');
-				// Never used since the upgrade, so evicted first.
-				expect(await r.seq('room')).toBe(0);
+				await expect.poll(() => client.redis.hget(client.key('replay:seed:{replay-topics}'), 'seeded')).toBe('1');
+				// Observe the eviction without stamping the room as used.
+				await expect.poll(() => client.redis.exists(client.key('replay:seq:{room}'))).toBe(0);
 
 				await r.publish(platform, 'room', 'created', { id: 1 });
 				const epoch = await r.currentEpoch('room');
@@ -469,7 +531,7 @@ describeIntegration('redis replay (integration)', () => {
 				const r = createReplay(client, { storage, size: 5, maxTopics: 2 });
 				await r.since('recent', 0);
 				await r.publish(platform, 'fresh', 'created', { id: 1 });
-				expect(await r.seq('stale')).toBe(0);
+				await expect.poll(() => client.redis.exists(client.key('replay:seq:{stale}'))).toBe(0);
 				expect(await r.seq('recent')).toBe(3);
 			});
 
@@ -483,6 +545,7 @@ describeIntegration('redis replay (integration)', () => {
 				await client.redis.set(client.key('replay:vacant:{waiting}'), '27', 'EX', 30);
 				const r = createReplay(client, { storage, size: 5, maxTopics: 2, ttlSeconds: 600 });
 				await r.publish(platform, 'fresh', 'created', { id: 1 });
+				await expect.poll(() => client.redis.exists(client.key('replay:seq:{zzz}'))).toBe(0);
 				expect(await client.redis.exists(client.key('replay:epoch:{dead}'), client.key('replay:used:{dead}'))).toBe(0);
 				expect(await client.redis.zrange(client.key('replay:topics:{replay-topics}'), 0, -1)).not.toContain('dead');
 				expect(await client.redis.get(client.key('replay:vacant:{lost-caller}'))).toBeNull();
@@ -524,6 +587,7 @@ describeIntegration('redis replay (integration)', () => {
 			expect(await r.publishIdempotent(platform, 'room', 'created', { id: 1 }, { producerId: 'p', requestId: 'r1' }))
 				.toEqual({ seq: 1, isDuplicate: true });
 			await r.publish(platform, 'other', 'created', { id: 1 });
+			await expect.poll(() => client.redis.exists(client.key('replay:seq:{room}'))).toBe(0);
 			// room was evicted: the retry is published into the new seq space.
 			const retry = await r.publishIdempotent(platform, 'room', 'created', { id: 1 }, { producerId: 'p', requestId: 'r1' });
 			expect(retry).toEqual({ seq: 1, isDuplicate: false });

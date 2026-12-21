@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
@@ -41,7 +41,100 @@ for (const backend of BACKENDS) {
 		async function publishAt(replay, ms, topic, n = 1) {
 			clock = ms;
 			for (let i = 0; i < n; i++) await replay.publish(platform, topic, 'msg', { i });
+			// Let the in-memory scan and its eviction finish before inspecting the registry.
+			await new Promise(resolve => setImmediate(resolve));
 		}
+
+		it('keeps the first append ahead of the second while eviction waits', async () => {
+			const replay = create({ maxTopics: 1 });
+			await publishAt(replay, 1000, 'old');
+			const seen = Promise.withResolvers(), release = Promise.withResolvers();
+			const evaluate = client.redis.eval.bind(client.redis);
+			let held = false;
+			client.redis.eval = async (script, ...args) => {
+				const result = await evaluate(script, ...args);
+				if (!held && script.includes('REPLAY_TOPIC_RESERVE')) {
+					held = true;
+					seen.resolve();
+					await release.promise;
+				}
+				return result;
+			};
+			clock = 2000;
+			const first = replay.publish(platform, 'new', 'msg', 1);
+			await seen.promise;
+			try {
+				await replay.publish(platform, 'new', 'msg', 2);
+				expect(platform.published.filter(f => f.topic === 'new').map(f => f.data)).toEqual([1, 2]);
+			} finally { release.resolve(); await first; }
+			expect((await replay.since('new', 0)).map(row => row.data)).toEqual([1, 2]);
+			expect(await replay.seq('old')).toBe(0);
+		});
+
+		it('writes through a burst on a fresh topic without a second trip for its first events', async () => {
+			const replay = create();
+			const evaluate = client.redis.eval.bind(client.redis);
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			try {
+				client.redis.eval = async (...args) => {
+					await new Promise(resolve => setTimeout(resolve, 10));
+					const result = await evaluate(...args);
+					await new Promise(resolve => setTimeout(resolve, 10));
+					return result;
+				};
+				const writes = [];
+				const values = Array.from({ length: 12 }, (_, i) => i);
+				for (const i of values) {
+					writes.push(replay.publish(platform, 'burst', 'msg', i));
+					await vi.advanceTimersByTimeAsync(10);
+				}
+				await vi.runAllTimersAsync();
+				await Promise.all(writes);
+				client.redis.eval = evaluate;
+				expect((await replay.since('burst', 0)).map(row => row.data)).toEqual(values);
+				expect(platform.published.map(f => f.data)).toEqual(values);
+			} finally { vi.useRealTimers(); }
+		});
+
+		it('completes appends during the initial scan and evicts after the scan', async () => {
+			const reader = client.redis.duplicate();
+			client.redis.duplicate = () => reader;
+			const scan = reader.scan.bind(reader);
+			const held = Promise.withResolvers(), started = Promise.withResolvers();
+			reader.scan = async (...args) => { started.resolve(); await held.promise; return scan(...args); };
+			const store = create({ maxTopics: 1 });
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			try {
+				const first = store.publish(platform, 'first', 'msg', 1);
+				await started.promise;
+				const next = store.publish(platform, 'second', 'msg', 2);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(platform.published.map(f => f.data)).toEqual([1, 2]);
+				await Promise.all([first, next]);
+				await vi.advanceTimersByTimeAsync(2100);
+				await store.publish(platform, 'second', 'msg', 3);
+				expect(platform.published.map(f => f.data)).toEqual([1, 2, 3]);
+			} finally { held.resolve(); vi.useRealTimers(); }
+			await expect.poll(() => client.redis.zrange(registryKey(), 0, -1)).toEqual(['second']);
+		});
+
+		it('retains the fan-out result and retries a refused registration on the next creation', async () => {
+			const replay = create();
+			await client.redis.hset(client.key('replay:seed:{replay-topics}'), 'seeded', '1');
+			const evaluate = client.redis.eval.bind(client.redis);
+			client.redis.eval = (script, ...args) => {
+				if (script.includes('REPLAY_TOPIC_RESERVE')) throw new Error('registration down');
+				return evaluate(script, ...args);
+			};
+			platform.publish = (...args) => { platform.published.push(args); return true; };
+			const result = await replay.publish(platform, 'first', 'msg', 1);
+			expect(result).toMatchObject({ outcome: 'retention-failed', persisted: true, broadcasted: true, seq: 1 });
+			expect(await replay.seq('first')).toBe(1);
+			client.redis.eval = evaluate;
+			await replay.publish(platform, 'second', 'msg', 2);
+			expect((await client.redis.zrange(registryKey(), 0, -1)).sort()).toEqual(['first', 'second']);
+			expect(platform.published.map(f => f[2])).toEqual([1, 2]);
+		});
 
 		it('validates maxTopics like the in-memory plugin', () => {
 			for (const maxTopics of [0, -1, 1.5, '5', NaN]) {
@@ -99,34 +192,46 @@ for (const backend of BACKENDS) {
 				const opts = { producerId: 'p', requestId: 'r1' };
 				expect(await replay.publishIdempotent(platform, 'room', 'msg', { id: 1 }, opts)).toEqual({ seq: 1, isDuplicate: false });
 				expect(await replay.publishIdempotent(platform, 'room', 'msg', { id: 1 }, opts)).toEqual({ seq: 1, isDuplicate: true });
+				await new Promise(resolve => setImmediate(resolve));
 				await replay.publish(platform, 'other', 'msg', { id: 1 });
 				expect(await replay.publishIdempotent(platform, 'room', 'msg', { id: 1 }, opts)).toEqual({ seq: 1, isDuplicate: false });
 			});
 		}
 
-		it('draws an opaque epoch from the runtime RNG, not from time or a count', async () => {
-			setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock, monotonic: () => clock }, rng: { u32: () => 41 } });
-			const replay = create({ maxTopics: 10 });
-			await publishAt(replay, 1000, 'a');
-			expect(await replay.currentEpoch('a')).toBe(42);
+		const drawing = u32 => setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock, monotonic: () => clock }, rng: { u32: () => u32 } });
+
+		it('takes an epoch from the runtime RNG and separates creations that share a draw', async () => {
+			const epochs = [];
+			for (const [draw, at] of [[41, 1000], [42, 1000], [41, 1001]]) {
+				drawing(draw);
+				const replay = create({ maxTopics: 10 });
+				await publishAt(replay, at, 'a');
+				epochs.push(await replay.currentEpoch('a'));
+				await replay.clear();
+			}
+			expect(new Set(epochs).size).toBe(3);
+			for (const epoch of epochs) {
+				expect(Number.isInteger(epoch) && epoch >= 1 && epoch <= 4294967295).toBe(true);
+			}
 		});
 
 		it('a recreated topic never takes the epoch still stored for it', async () => {
-			setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock, monotonic: () => clock }, rng: { u32: () => 41 } });
+			drawing(41);
 			const replay = create({ maxTopics: 10 });
 			await publishAt(replay, 1000, 'a');
-			expect(await replay.currentEpoch('a')).toBe(42);
+			const first = await replay.currentEpoch('a');
 			// The counter is lost but the epoch survives; the same draw comes up.
 			await client.redis.del(key('seq', 'a'));
-			await publishAt(replay, 2000, 'a');
-			expect(await replay.currentEpoch('a')).toBe(43);
+			await publishAt(replay, 1000, 'a');
+			expect(await replay.currentEpoch('a')).toBe(first + 1);
 			await replay.clearTopic('a');
 			expect(await replay.currentEpoch('a')).toBe(42);
 		});
 
 		it('wraps a drawn epoch within 1 .. 2^32 - 1', async () => {
-			setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock, monotonic: () => clock }, rng: { u32: () => 4294967295 } });
+			drawing(4294967295);
 			const replay = create({ maxTopics: 10 });
+			expect(await replay.currentEpoch('a')).toBe(1);
 			await publishAt(replay, 1000, 'a');
 			expect(await replay.currentEpoch('a')).toBe(1);
 			await replay.clearTopic('a');
@@ -134,18 +239,16 @@ for (const backend of BACKENDS) {
 		});
 
 		it('scans for existing topics in one instance only', async () => {
-			let scans = 0;
-			const scan = client.redis.scan;
-			client.redis.scan = (...args) => { scans++; return scan.apply(client.redis, args); };
-			try {
-				await create({ maxTopics: 10 }).publish(platform, 'a', 'msg', 1);
-				const first = scans;
-				expect(first).toBeGreaterThan(0);
-				await create({ maxTopics: 10 }).publish(platform, 'b', 'msg', 1);
-				expect(scans).toBe(first);
-			} finally {
-				client.redis.scan = scan;
-			}
+			const reader = client.redis.duplicate();
+			const scan = vi.spyOn(reader, 'scan');
+			const disconnect = vi.spyOn(reader, 'disconnect');
+			client.redis.duplicate = () => reader;
+			await publishAt(create({ maxTopics: 10 }), 1000, 'a');
+			const first = scan.mock.calls.length;
+			expect(first).toBeGreaterThan(0);
+			expect(disconnect).toHaveBeenCalledOnce();
+			await publishAt(create({ maxTopics: 10 }), 2000, 'b');
+			expect(scan).toHaveBeenCalledTimes(first);
 		});
 
 		it('creates a topic within a bounded wait while another instance holds the seed lease', async () => {
@@ -297,13 +400,13 @@ for (const backend of BACKENDS) {
 			expect(await client.redis.zrange(registryKey(), 0, -1)).toEqual(registry);
 		});
 
-		it('creates a topic in three round trips while the registry is under the cap', async () => {
+		it('creates a topic in two round trips while the registry is under the cap', async () => {
 			const meter = countRedisIO(client);
 			const replay = createReplay(meter.client, { ...backend.options, maxTopics: 10 });
 			await publishAt(replay, 1000, 'first');
 			meter.reset();
 			await publishAt(replay, 2000, 'second');
-			expect(meter.read()).toBe(3);
+			expect(meter.read()).toBe(2);
 		});
 
 		for (const kind of ['seq', 'since', 'gap', 'replay']) {
@@ -384,10 +487,12 @@ for (const backend of BACKENDS) {
 			const two = create({ maxTopics: 10 });
 			await Promise.all([
 				one.publish(platform, 'room', 'msg', { n: 1 }),
-				two.publish(platform, 'room', 'msg', { n: 2 })
+				two.publish(platform, 'room', 'msg', { n: 2 }),
+				one.publish(platform, 'room', 'msg', { n: 3 }),
+				two.publish(platform, 'room', 'msg', { n: 4 })
 			]);
-			expect(await one.seq('room')).toBe(2);
-			expect((await one.since('room', 0)).map((m) => m.seq)).toEqual([1, 2]);
+			expect(await one.seq('room')).toBe(4);
+			expect((await one.since('room', 0)).map(m => [m.seq, m.data.n])).toEqual([[1, 1], [2, 2], [3, 3], [4, 4]]);
 			expect(await one.currentEpoch('room')).toBeGreaterThan(0);
 		});
 

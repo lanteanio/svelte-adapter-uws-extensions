@@ -17,6 +17,8 @@ export async function outageProxy(target, listenPort = 0) {
 	let disconnect = null;
 	let once = false;
 	let offline = false;
+	let hold = null;
+	const paused = new Set();
 	let seen = 0;
 	const server = createServer(inbound => {
 		if (offline) return inbound.destroy();
@@ -34,6 +36,10 @@ export async function outageProxy(target, listenPort = 0) {
 				silent = true;
 				inbound.end();
 				return;
+			}
+			if (hold !== null && chunk.includes(hold)) {
+				paused.add(outbound);
+				outbound.pause();
 			}
 			if (!silent && marker !== null && chunk.includes(marker)) {
 				if (once) marker = null;
@@ -61,6 +67,14 @@ export async function outageProxy(target, listenPort = 0) {
 		disconnectOn(text) { disconnect = text; },
 		/** Requests dropped or forwarded without passing the answer back. */
 		get lost() { return seen; },
+		get paused() { return paused.size; },
+		/** Hold replies in TCP order until resume(), including later replies on the same connection. */
+		pauseRepliesTo(text) { hold = text; },
+		resume() {
+			hold = null;
+			for (const socket of paused) socket.resume();
+			paused.clear();
+		},
 		/** Forward a request containing `text`, then drop its connection instead of answering. */
 		loseRepliesTo(text) { marker = text; once = false; },
 		/** The same for the first such request only, so that the driver can repeat it. */

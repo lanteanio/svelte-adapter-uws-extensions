@@ -33,7 +33,7 @@ import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { ScriptWrite, evalWrite } from '../shared/script-write.js';
 import { escapeScanLiteral, scanUnlinkExcept } from '../shared/redis-scan.js';
-import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
+import { createReplayTopics, parseMaxTopics, CREATED_EPOCH } from './_replay-topics.js';
 import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
@@ -53,8 +53,8 @@ import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 export { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError };
 
-/** A publish script reply of -1 means it wrote nothing (fresh seq space, no epoch yet). */
-const wroteSeq = (reply) => Array.isArray(reply) ? typeof reply[0] === 'number' : Number(reply) !== -1;
+/** A mode or ordering refusal returns its name in place of a number. */
+const wroteSeq = reply => typeof reply?.[0] === 'number';
 export { migrateReplayToStream } from './replay-migrate.js';
 
 /**
@@ -94,10 +94,9 @@ export { migrateReplayToStream } from './replay-migrate.js';
  * ARGV[2] = data (JSON-encoded)
  * ARGV[3] = maxSize
  * ARGV[4] = ttl (seconds, 0 = no expiry)
- * ARGV[5] = drawn epoch for a fresh seq space (0 = none yet)
+ * ARGV[5] = random draw for the epoch of a fresh seq space
  *
- * Returns the new sequence number, or -1 without writing anything when the
- * seq space is fresh and no epoch was passed.
+ * Returns the sequence, epoch and an optional creation marker.
  *
  * The stored member is a VERSIONED envelope `{"v":1,"seq":N,"event":..,"data":..}`.
  * The topic is NOT stored: it is the per-topic buffer key, so writing it into
@@ -132,13 +131,9 @@ local drawn = tonumber(ARGV[5])
 if maxSize == nil or ttl == nil or drawn == nil then
   return redis.error_reply('REPLAY_PUBLISH: maxSize/ttl/epoch must be numeric')
 end
-${FRESH_EPOCH}
 ${CALLER_FLOOR}
 ${CHECK_SEQUENCE}
 if not current then
-  if drawn == 0 then
-    return -1
-  end
   redis.call('unlink', bufKey)
   -- The new seq space adopts the topic's vacant generation, so a cursor read
   -- while it was empty stays current.
@@ -146,7 +141,8 @@ if not current then
   if adopted then
     redis.call('set', epochKey, adopted)
   else
-    redis.call('set', epochKey, freshEpoch(epochKey, ARGV[5]))
+    ${CREATED_EPOCH}
+    redis.call('set', epochKey, createdEpoch(epochKey, ARGV[5]))
   end
 end
 ${ALLOCATE_SEQUENCE}
@@ -176,7 +172,7 @@ if ttl > 0 then
   redis.call('expire', stateKey, ttl)
 end
 
-return {seqNum, redis.call('get', epochKey) or '0'}
+return {seqNum, redis.call('get', epochKey) or '0', not current and 'created' or nil}
 `;
 const PUBLISH_SCRIPT = `${WRITE_EVENT}
 local function maintain()
@@ -186,7 +182,7 @@ local ok, result = pcall(maintain)
 if ok then return result end
 -- The append already completed inside this atomic script. No live frame has
 -- been sent. Preserve this distinction even when a retention command fails.
-return {seqNum, '0', 'retention', tostring(result)}
+return {seqNum, '0', 'retention', tostring(result), not current and 'created' or nil}
 `;
 
 
@@ -419,7 +415,7 @@ export function createReplay(client, options = {}) {
 
 	const tracker = {
 		get features() { return features; },
-		destroy() { writer?.destroy(); },
+		destroy() { topics.destroy(); writer?.destroy(); },
 		async publish(platform, topic, event, data, options) {
 			const given = publishSeq(options);
 			assertPublishNames(topic, event);
@@ -453,45 +449,26 @@ export function createReplay(client, options = {}) {
 			const publish = replayPublisher(platform);
 			markReplayPlatform(platform);
 			let seq;
-			let reserving = false;
-			let write = new ScriptWrite();
+			const write = new ScriptWrite();
 			/** @type {import('../shared/replicated-writer.js').ReplicatedOutcome | null} */
 			let replication = null;
 			try {
-				// One round trip for a topic that already has a seq space. A
-				// fresh one answers -1 without writing; the topic is then
-				// registered (and may evict another topic past maxTopics) and
-				// the write is retried with a drawn epoch.
+				// Send every append in call order. Only the script knows whether
+				// this is the first event of a new generation.
+				const drawn = topics.appendEpoch();
 				if (writer) {
-					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [event, payload, maxSize, ttl, 0, seqArg], wroteSeq, write);
+					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [event, payload, maxSize, ttl, drawn, seqArg], wroteSeq, write);
 					seq = replication.reply;
-					if (seq === -1) {
-						reserving = true;
-						await topics.reserve(topic);
-						reserving = false;
-						write = new ScriptWrite();
-						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [event, payload, maxSize, ttl, topics.drawEpoch(), seqArg], wroteSeq, write);
-						seq = replication.reply;
-					}
 				} else {
 					seq = await withBreaker(b, () =>
-						evalWrite(redis, write, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), event, payload, maxSize, ttl, 0, seqArg)
+						evalWrite(redis, write, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), event, payload, maxSize, ttl, drawn, seqArg)
 					);
-					if (seq === -1) {
-						reserving = true;
-						await topics.reserve(topic);
-						reserving = false;
-						write = new ScriptWrite();
-						const epoch = topics.drawEpoch();
-						seq = await withBreaker(b, () =>
-							evalWrite(redis, write, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), event, payload, maxSize, ttl, epoch, seqArg)
-						);
-					}
 				}
 			} catch (err) {
 				// Neither append script has a command after its ZADD or XADD that
 				// can fail it, so an error reply means the event was not stored.
-				const rejected = reserving || write.failedUnapplied(err);
+				const rejected = write.failedUnapplied(err);
+				if (!rejected) topics.remember(topic);
 				if (!rejected || !localFanoutOnStorageFailure || err?.code === REPLICATION_CAPACITY) return storageOutcome(err, rejected);
 				mStorageFallbacks?.inc(topicLabels(mt(topic)));
 				if (!warnedStorageFallback) {
@@ -505,6 +482,7 @@ export function createReplay(client, options = {}) {
 				}
 				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
 			}
+			const created = seq?.[2] === 'created' || seq?.[4] === 'created';
 			const retentionError = Array.isArray(seq) && seq[2] === 'retention' ? new Error(seq[3]) : null;
 			const epoch = Array.isArray(seq) ? seq[1] : null;
 			seq = publishedSeq(seq, given);
@@ -517,11 +495,16 @@ export function createReplay(client, options = {}) {
 			if (replication !== null) {
 				try { writer.confirm(replication, mReplications, mReplicationTimeouts); }
 				catch (error) {
+					if (created) await topics.register(topic, null);
 					return { outcome: 'indeterminate', persisted: true, broadcasted: false, phase: 'storage', seq, error };
 				}
 			}
-			if (retentionError) return { outcome: 'retention-failed', persisted: true, broadcasted: false, phase: 'retention', seq, error: retentionError };
-			return reportedFanout(platform, publish, topic, event, data, numberedReplayOptions(seq, epoch), seq);
+			if (retentionError) {
+				if (created) await topics.register(topic);
+				return { outcome: 'retention-failed', persisted: true, broadcasted: false, phase: 'retention', seq, error: retentionError };
+			}
+			const result = reportedFanout(platform, publish, topic, event, data, numberedReplayOptions(seq, epoch), seq);
+			return created ? topics.registerDelivery(topic, result) : result;
 		},
 
 		async seq(topic) {
@@ -600,6 +583,7 @@ export function createReplay(client, options = {}) {
 			// The in-process epoch cache backs the synchronous ack carrier; drop it
 			// so a read after the clear reflects the dropped epochs.
 			epochCache.clear();
+			await topics.reset();
 		},
 
 		async clearTopic(topic) {

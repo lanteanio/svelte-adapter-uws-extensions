@@ -22,7 +22,7 @@ Check `buffer.features?.callerSeq === true` on the installed buffer before suppl
 | `retention-failed` | Storage committed. Retention maintenance failed. The result carries the known live-delivery status. | Retry maintenance and retain the sequence for recovery. |
 | `indeterminate` | A storage acknowledgement, replication confirmation, or fallback delivery result could not be established. | Reconcile the application event id or persisted history before retrying. |
 
-The result includes `phase`, `persisted` and `broadcasted`. A null value means that fact is unknown. A failed replication confirmation following an acknowledged Redis write reports `persisted: true`, the primary sequence, and `broadcasted: false`. When PostgreSQL retention and live transport both fail, the result reports `retention-failed`, `broadcasted: null`, and includes both errors in an `AggregateError`.
+The result includes `phase`, `persisted` and `broadcasted`. A null value means that fact is unknown. A failed replication confirmation following an acknowledged Redis write reports `persisted: true`, the primary sequence, and `broadcasted: false`. When Redis topic registration or PostgreSQL retention fails together with live transport, the result reports `retention-failed`, `broadcasted: null`, and includes both errors in an `AggregateError`.
 
 Durability-first is the default. With `localFanoutOnStorageFailure: true`, the buffer publishes the event once on the platform with `{ seq: false }` after a confirmed storage rejection. On a [bus-wrapped platform](extensions/pubsub.md) that also reaches the other instances, as long as the Redis server of the bus answers. Replication capacity refusals never trigger this fallback.
 

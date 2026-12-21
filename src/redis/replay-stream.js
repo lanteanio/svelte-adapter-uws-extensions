@@ -22,7 +22,7 @@
 import { needsClusterTag, clusterTag, keySlot } from '../shared/cluster.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { escapeScanLiteral, scanUnlinkExcept } from '../shared/redis-scan.js';
-import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
+import { createReplayTopics, parseMaxTopics, CREATED_EPOCH } from './_replay-topics.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { ScriptWrite, evalWrite } from '../shared/script-write.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
@@ -46,11 +46,11 @@ import { createInputDropReporter } from '../shared/input-drops.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 
-/** A publish script reply of -1 means it wrote nothing (fresh seq space, no epoch yet). */
-const wroteSeq = (reply) => Array.isArray(reply) ? typeof reply[0] === 'number' : Number(reply) !== -1;
+/** A mode or ordering refusal returns its name in place of a number. */
+const wroteSeq = reply => typeof reply?.[0] === 'number';
 
 /** The idempotent script writes on a fresh entry and, when confirming, on a duplicate. */
-const wroteIdempotent = (reply) => reply?.[0] !== 'mode' && Number(reply?.[0]) !== -1;
+const wroteIdempotent = (reply) => reply?.[0] !== 'mode';
 
 /**
  * Lua script for atomic idempotent publish.
@@ -67,12 +67,11 @@ const wroteIdempotent = (reply) => reply?.[0] !== 'mode' && Number(reply?.[0]) !
  * ARGV[5] = event
  * ARGV[6] = data (JSON-encoded)
  * ARGV[7] = hashFieldTTL supported (1 = per-field HPEXPIRE, 0 = whole-hash EXPIRE)
- * ARGV[8] = drawn epoch for a fresh seq space (0 = none yet)
+ * ARGV[8] = random draw for the epoch of a fresh seq space
  * ARGV[9] = '1' to write the seq counter back unchanged on a duplicate, so a
  *           WAIT behind this call covers the entry the dedup cache answers
  *
- * Returns {isDuplicate (1|0), seq}, or {-1, 0} without writing anything when
- * the seq space is fresh and no epoch was passed.
+ * Returns the duplicate flag, sequence, epoch and optional creation marker.
  *
  * The entry stores `event`, `data`, and a `v` version discriminator. The topic
  * is NOT stored: it is already encoded in the per-topic stream key, so writing
@@ -94,7 +93,7 @@ const wroteIdempotent = (reply) => reply?.[0] !== 'mode' && Number(reply?.[0]) !
  * the whole hash's TTL sliding forever; older servers fall back to the
  * whole-hash EXPIRE (no per-field bound, but no regression).
  *
- * A fresh seq space takes the drawn epoch (see
+ * A fresh seq space takes a new epoch (see
  * PUBLISH_SCRIPT below for the rationale).
  */
 const IDMP_PUBLISH_SCRIPT = `
@@ -117,7 +116,6 @@ local confirm = ARGV[9] == '1'
 if maxSize == nil or ttl == nil or idmpTtl == nil or drawn == nil then
   return redis.error_reply('REPLAY_IDMP_PUBLISH: maxSize/ttl/idmpTtl/epoch must be numeric')
 end
-${FRESH_EPOCH}
 
 ${CALLER_FLOOR}
 local live = redis.call('exists', seqKey) == 1
@@ -148,12 +146,17 @@ if cached and live then
   end
 end
 
+local serverTime = redis.call('time')
+local now = tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]) / 1000)
+-- Check the absolute field expiry before any write, including XADD.
+if hexpire and idmpTtl * 1000 + now > 70368744177663 then
+  return redis.error_reply('REPLAY_IDMP_PUBLISH: idempotencyTtl exceeds the hash field expiry range')
+end
+
 if not live then
-  if drawn == 0 then
-    return {-1, 0}
-  end
+  ${CREATED_EPOCH}
   redis.call('unlink', bufKey)
-  epochText = (tonumber(state) and state) or freshEpoch(epochKey, ARGV[8])
+  epochText = (tonumber(state) and state) or createdEpoch(epochKey, ARGV[8])
   redis.call('set', epochKey, epochText)
 end
 if state ~= 'c' then redis.call('set', vacantKey, 'c') end
@@ -170,8 +173,7 @@ if idmpTtl > 0 then
   end
 end
 
-local serverTime = redis.call('time')
-redis.call('set', usedKey, tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]) / 1000))
+redis.call('set', usedKey, now)
 if ttl > 0 then
   redis.call('expire', seqKey, ttl)
   redis.call('expire', bufKey, ttl)
@@ -180,7 +182,7 @@ if ttl > 0 then
   redis.call('expire', vacantKey, ttl)
 end
 
-return {0, seq, epochText}
+return {0, seq, epochText, not live and 'created' or nil}
 `;
 
 /**
@@ -195,10 +197,9 @@ return {0, seq, epochText}
  * ARGV[2] = ttl seconds (0 = no expiry)
  * ARGV[3] = event
  * ARGV[4] = data (JSON-encoded)
- * ARGV[5] = drawn epoch for a fresh seq space (0 = none yet)
+ * ARGV[5] = random draw for the epoch of a fresh seq space
  *
- * Returns the new sequence number, or -1 without writing anything when the
- * seq space is fresh and no epoch was passed.
+ * Returns the sequence, epoch and an optional creation marker.
  *
  * The entry stores `event`, `data`, and a `v` version discriminator; the topic
  * lives in the per-topic stream key, so storing it per entry is a redundant
@@ -207,7 +208,7 @@ return {0, seq, epochText}
  *
  * A missing seq key means the seq space is fresh (brand-new topic, or one
  * whose keys expired or were evicted), so the numbering restarts: the topic
- * takes the drawn epoch in the same atomic script, an opaque random value
+ * takes a new epoch in the same atomic script, an opaque random value
  * different from the epoch still stored for the topic. A resuming client holding an earlier epoch
  * then mismatches and re-reads instead of trusting an offset into the
  * restarted numbering. A stale stream left in the slot is dropped first; its
@@ -228,13 +229,9 @@ local drawn = tonumber(ARGV[5])
 if maxSize == nil or ttl == nil or drawn == nil then
   return redis.error_reply('REPLAY_PUBLISH: maxSize/ttl/epoch must be numeric')
 end
-${FRESH_EPOCH}
 ${CALLER_FLOOR}
 ${CHECK_SEQUENCE}
 if not current then
-  if drawn == 0 then
-    return -1
-  end
   redis.call('unlink', bufKey)
   -- The new seq space adopts the topic's vacant generation, so a cursor read
   -- while it was empty stays current.
@@ -242,7 +239,8 @@ if not current then
   if adopted then
     redis.call('set', epochKey, adopted)
   else
-    redis.call('set', epochKey, freshEpoch(epochKey, ARGV[5]))
+    ${CREATED_EPOCH}
+    redis.call('set', epochKey, createdEpoch(epochKey, ARGV[5]))
   end
 end
 ${ALLOCATE_SEQUENCE}
@@ -274,7 +272,7 @@ if ttl > 0 then
   redis.call('expire', stateKey, ttl)
 end
 
-return {seqNum, redis.call('get', epochKey) or '0'}
+return {seqNum, redis.call('get', epochKey) or '0', not current and 'created' or nil}
 `;
 const PUBLISH_SCRIPT = `${WRITE_EVENT}
 local function maintain()
@@ -284,7 +282,7 @@ local ok, result = pcall(maintain)
 if ok then return result end
 -- The append already completed inside this atomic script. No live frame has
 -- been sent. Preserve this distinction even when a retention command fails.
-return {seqNum, '0', 'retention', tostring(result)}
+return {seqNum, '0', 'retention', tostring(result), not current and 'created' or nil}
 `;
 
 
@@ -297,6 +295,15 @@ function fieldsToObject(arr) {
 function seqFromId(id) {
 	const dash = id.indexOf('-');
 	return dash === -1 ? parseInt(id, 10) : parseInt(id.slice(0, dash), 10);
+}
+
+// Redis hash-field expiration times use 46 bits, in milliseconds.
+const MAX_IDEMPOTENCY_TTL = Math.floor((2 ** 46 - 1) / 1000);
+
+function checkIdempotencyTtl(value) {
+	if (!Number.isInteger(value) || value < 0 || value > MAX_IDEMPOTENCY_TTL) {
+		throw new Error(`redis stream replay: idempotencyTtl must be a non-negative integer up to ${MAX_IDEMPOTENCY_TTL}, got ${describeValue(value)}`);
+	}
 }
 
 const validateOptions = defineOptions({
@@ -339,9 +346,7 @@ export function createStreamReplay(client, options = {}) {
 	const defaultIdempotencyTtl = options.idempotencyTtl !== undefined
 		? options.idempotencyTtl
 		: 48 * 60 * 60;
-	if (typeof defaultIdempotencyTtl !== 'number' || !Number.isInteger(defaultIdempotencyTtl) || defaultIdempotencyTtl < 0) {
-		throw new Error(`redis stream replay: idempotencyTtl must be a non-negative integer, got ${describeValue(defaultIdempotencyTtl)}`);
-	}
+	checkIdempotencyTtl(defaultIdempotencyTtl);
 	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
 		throw new Error('redis stream replay: forgetUserId must be a function ({ topic, event, data }) => userId');
 	}
@@ -361,6 +366,12 @@ export function createStreamReplay(client, options = {}) {
 	// forever; older servers keep the whole-hash EXPIRE fallback. Probed once,
 	// awaited on the publish path (resolved after first use), never throws.
 	const hexpireProbe = createHashFieldTTLProbe(redis);
+	const pendingProbes = new Map();
+	// Keep the gate until the last waiter sends its append. A publish from
+	// another microtask can arrive between any two resumed waiters.
+	function releaseProbe(topic, gate) {
+		if (--gate.waiters === 0) pendingProbes.delete(topic);
+	}
 
 	const b = options.breaker;
 	const m = options.metrics;
@@ -531,7 +542,7 @@ export function createStreamReplay(client, options = {}) {
 
 	const tracker = {
 		get features() { return features; },
-		destroy() { writer?.destroy(); },
+		destroy() { topics.destroy(); writer?.destroy(); },
 		async publishIdempotent(platform, topic, event, data, opts) {
 			assertPublishNames(topic, event);
 			if (!opts || typeof opts !== 'object') {
@@ -545,9 +556,7 @@ export function createStreamReplay(client, options = {}) {
 				throw new Error('redis stream replay: requestId must be a non-empty string');
 			}
 			const idmpTtl = opts.idempotencyTtl !== undefined ? opts.idempotencyTtl : defaultIdempotencyTtl;
-			if (typeof idmpTtl !== 'number' || !Number.isInteger(idmpTtl) || idmpTtl < 0) {
-				throw new Error(`redis stream replay: idempotencyTtl must be a non-negative integer, got ${describeValue(idmpTtl)}`);
-			}
+			checkIdempotencyTtl(idmpTtl);
 
 			const ik = idmpKey(producerId, topic);
 			const sk = seqKey(topic);
@@ -574,7 +583,19 @@ export function createStreamReplay(client, options = {}) {
 			// the resolved value). Passed into the Lua so the dedup field gets an
 			// HPEXPIRE where supported and a whole-hash EXPIRE fallback otherwise.
 			markReplayPlatform(platform);
-			const hexOk = await hexpireProbe.ready();
+			// An ordinary append must not pass a pending idempotent append
+			// while the connection learns its field-expiry capability.
+			let hexOk = hexpireProbe.known();
+			let gate = pendingProbes.get(topic);
+			if (hexOk === null || gate) {
+				if (!gate) {
+					gate = { ready: hexpireProbe.ready(), waiters: 0 };
+					pendingProbes.set(topic, gate);
+				}
+				gate.waiters++;
+				try { hexOk = await gate.ready; }
+				finally { releaseProbe(topic, gate); }
+			}
 
 			let result;
 			/** @type {import('../shared/replicated-writer.js').ReplicatedOutcome | null} */
@@ -586,32 +607,17 @@ export function createStreamReplay(client, options = {}) {
 					// rather than nothing.
 					const keys = [ik, sk, bk, ek, uk, vacantKey(topic)];
 					replication = await writer.run(b, IDMP_PUBLISH_SCRIPT, keys,
-						[requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', 0, '1'], wroteIdempotent);
+						[requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', topics.appendEpoch(), '1'], wroteIdempotent);
 					result = replication.reply;
-					if (Number(result[0]) === -1) {
-						await topics.reserve(topic);
-						replication = await writer.run(b, IDMP_PUBLISH_SCRIPT, keys,
-							[requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', topics.drawEpoch(), '1'], wroteIdempotent);
-						result = replication.reply;
-					}
 				} else {
 					result = await withBreaker(b, () =>
 						evalCached(redis, IDMP_PUBLISH_SCRIPT, 6, ik, sk, bk, ek, uk, vacantKey(topic),
-							requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', 0, '0')
+							requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', topics.appendEpoch(), '0')
 					);
-					// A fresh seq space answers -1 without writing; register the
-					// topic (see publish below) and retry with a drawn epoch.
-					if (Number(result[0]) === -1) {
-						await topics.reserve(topic);
-						const epoch = topics.drawEpoch();
-						result = await withBreaker(b, () =>
-							evalCached(redis, IDMP_PUBLISH_SCRIPT, 6, ik, sk, bk, ek, uk, vacantKey(topic),
-								requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', epoch, '0')
-						);
-					}
 				}
 			} catch (err) {
 				if (err?.code === REPLICATION_CAPACITY) throw err;
+				topics.remember(topic);
 				throw new ReplayStorageError('publishIdempotent', err);
 			}
 			if (result[0] === 'mode') publishedSeq(result, undefined);
@@ -629,14 +635,24 @@ export function createStreamReplay(client, options = {}) {
 			}
 			// A retry answered from the dedup cache is confirmed like a fresh
 			// write: the caller is told it published only once replicas hold it.
-			if (replication !== null) writer.confirm(replication, mReplications, mReplicationTimeouts);
+			const created = result[3] === 'created';
+			if (replication !== null) {
+				try { writer.confirm(replication, mReplications, mReplicationTimeouts); }
+				catch (error) {
+					if (created) await topics.register(topic, null);
+					throw error;
+				}
+			}
 			if (isDuplicate) return { seq, isDuplicate: true };
-
-			// Thread the authoritative stream seq onto the live frame (see the
-			// sortedset replay for the full rationale) so a resuming client dedups
-			// against the same seq space the buffer stores. seq comes from the Lua
-			// INCR, so it is a valid positive integer; guarded for safety.
-			await platform.publish(topic, event, data, Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, result[2]) : UNSEQUENCED_PUBLISH);
+			let delivery;
+			try {
+				delivery = platform.publish(topic, event, data, Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, result[2]) : UNSEQUENCED_PUBLISH);
+			} catch (error) {
+				if (created) await topics.register(topic);
+				throw error;
+			}
+			if (created) await Promise.all([delivery, topics.register(topic)]);
+			else await delivery;
 			return { seq, isDuplicate: false };
 		},
 
@@ -666,45 +682,32 @@ export function createStreamReplay(client, options = {}) {
 			const publish = replayPublisher(platform);
 			markReplayPlatform(platform);
 			let seq;
-			let reserving = false;
-			let write = new ScriptWrite();
+			const write = new ScriptWrite();
 			/** @type {import('../shared/replicated-writer.js').ReplicatedOutcome | null} */
 			let replication = null;
 			try {
-				// One round trip for a topic that already has a seq space. A
-				// fresh one answers -1 without writing; the topic is then
-				// registered (and may evict another topic past maxTopics) and
-				// the write is retried with a drawn epoch.
+				// Send every append in call order. Only the script knows whether
+				// this is the first event of a new generation.
+				const gate = pendingProbes.get(topic);
+				if (gate) {
+					gate.waiters++;
+					try { await gate.ready; }
+					finally { releaseProbe(topic, gate); }
+				}
+				const drawn = topics.appendEpoch();
 				if (writer) {
-					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, 0, seqArg], wroteSeq, write);
+					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, drawn, seqArg], wroteSeq, write);
 					seq = replication.reply;
-					if (seq === -1) {
-						reserving = true;
-						await topics.reserve(topic);
-						reserving = false;
-						write = new ScriptWrite();
-						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, topics.drawEpoch(), seqArg], wroteSeq, write);
-						seq = replication.reply;
-					}
 				} else {
 					seq = await withBreaker(b, () =>
-						evalWrite(redis, write, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, 0, seqArg)
+						evalWrite(redis, write, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, drawn, seqArg)
 					);
-					if (seq === -1) {
-						reserving = true;
-						await topics.reserve(topic);
-						reserving = false;
-						write = new ScriptWrite();
-						const epoch = topics.drawEpoch();
-						seq = await withBreaker(b, () =>
-							evalWrite(redis, write, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, epoch, seqArg)
-						);
-					}
 				}
 			} catch (err) {
 				// Neither append script has a command after its ZADD or XADD that
 				// can fail it, so an error reply means the event was not stored.
-				const rejected = reserving || write.failedUnapplied(err);
+				const rejected = write.failedUnapplied(err);
+				if (!rejected) topics.remember(topic);
 				if (!rejected || !localFanoutOnStorageFailure || err?.code === REPLICATION_CAPACITY) return storageOutcome(err, rejected);
 				mStorageFallbacks?.inc({ topic: mt(topic) });
 				if (!warnedStorageFallback) {
@@ -718,6 +721,7 @@ export function createStreamReplay(client, options = {}) {
 				}
 				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
 			}
+			const created = seq?.[2] === 'created' || seq?.[4] === 'created';
 			const retentionError = Array.isArray(seq) && seq[2] === 'retention' ? new Error(seq[3]) : null;
 			const epoch = Array.isArray(seq) ? seq[1] : null;
 			seq = publishedSeq(seq, given);
@@ -730,11 +734,16 @@ export function createStreamReplay(client, options = {}) {
 			if (replication !== null) {
 				try { writer.confirm(replication, mReplications, mReplicationTimeouts); }
 				catch (error) {
+					if (created) await topics.register(topic, null);
 					return { outcome: 'indeterminate', persisted: true, broadcasted: false, phase: 'storage', seq, error };
 				}
 			}
-			if (retentionError) return { outcome: 'retention-failed', persisted: true, broadcasted: false, phase: 'retention', seq, error: retentionError };
-			return reportedFanout(platform, publish, topic, event, data, numberedReplayOptions(seq, epoch), seq);
+			if (retentionError) {
+				if (created) await topics.register(topic);
+				return { outcome: 'retention-failed', persisted: true, broadcasted: false, phase: 'retention', seq, error: retentionError };
+			}
+			const result = reportedFanout(platform, publish, topic, event, data, numberedReplayOptions(seq, epoch), seq);
+			return created ? topics.registerDelivery(topic, result) : result;
 		},
 
 		async seq(topic) {
@@ -811,6 +820,7 @@ export function createStreamReplay(client, options = {}) {
 				async () => {}
 			));
 			epochCache.clear();
+			await topics.reset();
 		},
 
 		async clearTopic(topic) {

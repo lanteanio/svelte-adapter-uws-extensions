@@ -1186,14 +1186,14 @@ describe('redis replay', () => {
 			client.redis.wait = async (n) => { sharedWaits++; return Number(n); };
 			const r = createReplay(client, { durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 500 });
 
-			await r.publish(platform, 'chat', 'created', { id: 1 }); // fresh topic: a probe, then the write
+			await r.publish(platform, 'chat', 'created', { id: 1 });
 			await r.publish(platform, 'chat', 'created', { id: 2 });
 
 			expect(sharedWaits).toBe(0);
 			expect(conns.connections).toHaveLength(1);
 			expect(conns.connections[0].overrides.commandTimeout).toBeGreaterThan(500);
 			// The first send of the script carries its text; later ones its digest.
-			expect(conns.pipelines).toEqual([['eval', 'wait'], ['evalsha', 'wait'], ['evalsha', 'wait']]);
+			expect(conns.pipelines).toEqual([['eval', 'wait'], ['evalsha', 'wait']]);
 			const epoch = await r.currentEpoch('chat');
 			expect(platform.published.map((p) => p.options)).toEqual([{ seq: 1, epoch }, { seq: 2, epoch }]);
 		});
@@ -1439,6 +1439,7 @@ describe('redis replay', () => {
 				breaker
 			});
 			await r.publish(platform, 'chat', 'created', { id: 0 });
+			await new Promise(resolve => setImmediate(resolve)); // let the background scan settle
 			reports.length = 0;
 			conns.error = new Error('connection lost');
 

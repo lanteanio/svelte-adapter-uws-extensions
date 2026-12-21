@@ -994,7 +994,8 @@ nonzero position on a topic with no seq space reports truncation. For the wire
 reply, see [Replay publish validation and caller numbering](#replay-publish-validation-and-caller-numbering).
 On Redis one instance scans the `replay:*` keys once per deployment
 under a lease, resuming from its stored cursor after a failure, to enroll the
-existing topics; a topic created meanwhile waits for it at most two seconds.
+existing topics. Publishing never waits for the scan. Until it finishes the store
+can hold more than `maxTopics` topics, and it evicts the surplus afterwards.
 Postgres version 3 adds `last_used_at TIMESTAMPTZ NOT NULL DEFAULT now()` to
 `svti_replay_seq`, seeded from each topic's newest event. `migrate()` now checks
 the columns of a manually provisioned schema against every version's
@@ -1002,8 +1003,8 @@ definitions before it runs any DDL.
 
 **Action.** With the default `autoMigrate: true` version 3 is applied on first
 use. With `autoMigrate: false`, apply it (`postgresMigrations({ store: 'replay' })`)
-before writers of this release start. The Redis user needs the `SCAN` and `TIME`
-commands, for example `+scan +time`, and the `replay:seed:{replay-topics}`,
+before writers of this release start. The Redis user needs the `SCAN`, `TIME` and
+`HDEL` commands, for example `+scan +time +hdel`, and the `replay:seed:{replay-topics}`,
 `replay:topics:{replay-topics}` and `replay:used:{*}` keys where replay keys are
 listed explicitly; with `SCAN` denied the existing topics are never enrolled.
 Back up and restore a topic's epoch with its sequence and buffer.

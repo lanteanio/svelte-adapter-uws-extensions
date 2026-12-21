@@ -6,6 +6,10 @@ Redis-backed counterpart to the core `createReplay` plugin. Storage operations s
 
 Sequence numbers are incremented atomically via a Lua script (`INCR` + `ZADD` + trim in a single `EVAL`), so concurrent publishes from multiple instances produce strictly ordered, gap-free sequences per topic. When the buffer exceeds `size`, the oldest entries are removed inside the same Lua script - no second round trip required.
 
+For a single store instance, successful publishes to one topic are stored and handed to the platform in call order, even when the caller does not await them. This includes the first events after expiry or eviction. For several instances, Redis assigns sequences in the order it receives the appends. Live delivery across processes can reach a subscriber in a different order.
+
+The guarantee assumes a working connection and no command retries. During a Cluster slot move (`MOVED`, `ASK`, `TRYAGAIN`) or after `SCRIPT FLUSH`, the driver can resend a refused command behind a later event. Check the sequence and use [replay recovery](../replay-topics.md) to fill gaps.
+
 ### Detecting missing history
 
 On a counter-numbered topic, a replay needs every sequence after the
@@ -211,6 +215,8 @@ A run that crashes mid-topic leaves a partial target stream; re-run with `force`
 
 ### Idempotent publish (stream backend only)
 
+The first `publishIdempotent` after a connection opens or reconnects can wait for an `INFO` probe for hash field expiry. Later writes to the same topic wait behind that probe. Once the capability is known the store sends the append directly.
+
 For producers that need at-most-once semantics under retry, the stream backend exposes `publishIdempotent`:
 
 <!-- doc-code: ambient names="createReplay,order,platform,redis" -->
@@ -225,7 +231,7 @@ const { seq, isDuplicate } = await replay.publishIdempotent(platform, 'orders', 
 
 On a fresh `(producerId, requestId)` tuple, the call performs the same INCR + XADD + broadcast as `publish()` and stashes `seq` in a per-(producer, topic) dedup hash. On a repeat tuple within `idempotencyTtl` (default 48 hours), the call returns the cached seq, skips the XADD, and skips the local broadcast - the original publish already broadcast to live consumers, and reconnecting consumers pick the entry up via `replay()` from the buffer. The `seq` counter only advances on fresh writes, so duplicate retries do not introduce gaps that would trigger false-positive truncation events on consumers.
 
-The dedup cache key is `{prefix}replay:idmp:<producerId>:{<topic>}`. The braces around the topic are literal. When a producer ID containing `{` would route that hash to another Cluster slot, Redis uses `{prefix}replay:idmp2:{<topic>}:<pair>` instead. The suffix is `JSON.stringify([topic, producerId])`. Include both forms in exact-key ACLs. The same `requestId` can be reused across topics. Override the TTL per call via `opts.idempotencyTtl`, or globally via `idempotencyTtl` on `createReplay`.
+The dedup cache key is `{prefix}replay:idmp:<producerId>:{<topic>}`. The braces around the topic are literal. When a producer ID containing `{` would route that hash to another Cluster slot, Redis uses `{prefix}replay:idmp2:{<topic>}:<pair>` instead. The suffix is `JSON.stringify([topic, producerId])`. Include both forms in exact-key ACLs. The same `requestId` can be reused across topics. Override the TTL per call via `opts.idempotencyTtl`, or globally via `idempotencyTtl` on `createReplay`. The duration in seconds must fit within 70,368,744,177 seconds. With field expiry the absolute deadline must also fit in 46 bits of Unix time in milliseconds. The store rejects an excessive deadline before appending.
 
 On Redis 7.4+ / Valkey 9.0+ each dedup entry carries its own per-field TTL (`HPEXPIRE`), so the cache's memory bound is per entry - a busy producer's old request ids age out individually. On older servers the store detects this once and falls back to a whole-key sliding `EXPIRE`: still correct dedup, but the hash is then bounded by "time since that producer's last publish" rather than per entry.
 

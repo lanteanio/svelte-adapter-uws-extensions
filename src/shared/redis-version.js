@@ -98,7 +98,7 @@ const probeStates = new WeakMap();
  * @param {any} redis an ioredis Redis / Cluster instance (or the test double)
  * @param {{ timeoutMs?: number }} [options] `timeoutMs` caps how long `ready()`
  *   waits for the probe INFO before returning the safe fallback (default 1000).
- * @returns {{ supported: () => boolean, ready: () => Promise<boolean>, invalidate: () => void }}
+ * @returns {{ supported: () => boolean, known: () => boolean | null, ready: () => Promise<boolean>, invalidate: () => void }}
  */
 export function createHashFieldTTLProbe(redis, options = {}) {
 	const timeoutMs = options.timeoutMs ?? DEFAULT_HEXPIRE_PROBE_TIMEOUT_MS;
@@ -108,6 +108,7 @@ export function createHashFieldTTLProbe(redis, options = {}) {
 		probeStates.set(redis, state);
 	}
 	return {
+		known() { return state.known; },
 		supported() { state.trigger(); return state.known === true; },
 		async ready() {
 			state.trigger();

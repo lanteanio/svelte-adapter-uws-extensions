@@ -59,7 +59,8 @@ export interface RedisReplayOptions {
 	/**
 	 * Default TTL in seconds for the dedup cache used by
 	 * `publishIdempotent` (stream backend only). `0` disables expiry.
-	 * Per-call override via the `idempotencyTtl` option.
+	 * Per-call override via the `idempotencyTtl` option. The deadline must
+	 * fit the Redis 46-bit millisecond range for hash field expiry.
 	 * @default 172800 (48 hours)
 	 */
 	idempotencyTtl?: number;
@@ -215,7 +216,7 @@ export type ResumeHook = (
 export interface RedisReplayBuffer {
 	/** Only expose this capability on wrappers that forward the sequence option. */
 	readonly features: typeof features;
-	/** Release owned replication sockets and reject outstanding replicated writes. Idempotent. */
+	/** Release owned scan and replication sockets and reject outstanding replicated writes. Idempotent. */
 	destroy(): void;
 	/**
 	 * Report storage, retention and live delivery independently. Caller-input

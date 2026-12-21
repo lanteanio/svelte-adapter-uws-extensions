@@ -620,7 +620,7 @@ describe('redis replay (stream backend)', () => {
 
 			expect(sharedWaits).toBe(0);
 			expect(conns.connections).toHaveLength(1);
-			expect(conns.pipelines).toEqual([['eval', 'wait'], ['evalsha', 'wait'], ['evalsha', 'wait']]);
+			expect(conns.pipelines).toEqual([['eval', 'wait'], ['evalsha', 'wait']]);
 			const epoch = await r.currentEpoch('chat');
 			expect(platform.published.map((p) => p.options)).toEqual([{ seq: 1, epoch }, { seq: 2, epoch }]);
 		});

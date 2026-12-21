@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -122,6 +123,7 @@ export function createMockLua(command) {
 	}), true));
 	expose('_encode', () => push(JSON.stringify(read(1, true), (_, value) =>
 		typeof value === 'number' ? Number(value.toPrecision(14)) : value).replace(/\x7f/g, '\\u007f')));
+	expose('_sha1', () => push(createHash('sha1').update(lua.lua_tojsstring(L, 1)).digest('hex')));
 	lua.lua_pushlightuserdata(L, jsonNull);
 	lua.lua_setglobal(L, bytes('_null'));
 
@@ -149,7 +151,7 @@ export function createMockLua(command) {
 		end}
 		cjson = {decode = _decode, encode = _encode, null = _null}
 		redis = {
-			call = _command, error_reply = function(e) return {err = e} end,
+			call = _command, sha1hex = _sha1, error_reply = function(e) return {err = e} end,
 			status_reply = function(s) return {ok = s} end,
 			pcall = function(...) local ok, r = pcall(_command, ...); if ok then return r else return {err = r} end end
 		}

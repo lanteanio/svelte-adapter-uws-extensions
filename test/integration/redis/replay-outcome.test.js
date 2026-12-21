@@ -120,5 +120,8 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 		expect(outcome.error.message).toMatch(/WRONGTYPE/i);
 		expect(platform.publish).not.toHaveBeenCalled();
 		expect((await store.read('a', 0)).events).toHaveLength(1);
+		// The stored topic still counts toward maxTopics.
+		const [client] = clients;
+		expect(await client.redis.zscore(client.key('replay:topics:{replay-topics}'), 'a')).not.toBeNull();
 	});
 });

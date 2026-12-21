@@ -13,6 +13,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { finishSlotMigration, importSlotKeys } from '../helpers/cluster-reshard.js';
+import { checkReplayOrder } from '../helpers/replay-call-order.js';
 import { clusterClient } from '../helpers/cluster-client.js';
 import { createReplay, ReplicationTimeoutError } from '../../../src/redis/replay.js';
 import { keySlot } from '../../../src/shared/cluster.js';
@@ -345,4 +346,8 @@ describe.each([
 		const stored = await replay.since(src.topic, initialSeq);
 		expect(stored.map(event => event.data)).toEqual([{ held: true }, { asked: true }, { moved: true }]);
 	}, 30000);
+
+	it('keeps quick replicated appends in call order past the default cap', async () => {
+		await checkReplayOrder(replay, platform, { topics: 200, events: 2, gapMs: 1 });
+	}, 60000);
 });
