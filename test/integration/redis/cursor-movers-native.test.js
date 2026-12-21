@@ -8,10 +8,12 @@ import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createCursor } from '../../../src/redis/cursor.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
 
-const sockets = [], servers = [], trackers = [], clients = [];
+const sockets = [], servers = [], trackers = [], clients = [], removals = [];
 afterEach(async () => {
 	for (const socket of sockets.splice(0)) socket.terminate();
 	const results = await Promise.allSettled(servers.splice(0).map(server => server.close()));
+	// Socket teardown starts the async close hooks. Drain their Redis writes before quitting.
+	results.push(...await Promise.allSettled(removals.splice(0)));
 	for (const tracker of trackers.splice(0)) tracker.destroy();
 	resetRuntimeEnv();
 	for (const client of clients.splice(0)) {
@@ -84,10 +86,14 @@ it.runIf(nativeTestServer)('bounds a receiver to 64 local and Redis peer movers 
 			async open(ws, { platform }) { await tracker.attach(ws, topic, platform); platform.send(ws, topic, 'attached', { id: ws.getUserData().id }); },
 			message(ws, context) {
 				if (context.msg?.type !== 'cursor') return;
-				tracker.hooks.message(ws, { ...context, data: context.msg });
+				tracker.hooks.message(ws, context);
 				context.platform.send(ws, topic, 'input-fence', { ref: context.msg.ref });
 			},
-			close: tracker.hooks.close
+			close(ws, context) {
+				const removal = tracker.hooks.close(ws, context);
+				removals.push(removal);
+				return removal;
+			}
 		} }); servers.push(server);
 		const connect = async id => {
 			const socket = server.track(new WebSocket(server.wsUrl, { headers: { 'x-id': id } })); sockets.push(socket);

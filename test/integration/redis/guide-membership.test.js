@@ -24,17 +24,18 @@ afterEach(resetRuntimeEnv);
 const poll = read => expect.poll(read, { timeout: 5000, interval: 25 });
 
 // Run the fenced modules, resolving their application imports in memory.
-function example(name, plugin, section, client) {
+function example(name, plugin, sections, client, extra) {
 	const guide = readFileSync(new URL('../../../docs/extensions/' + name + '.md', import.meta.url), 'utf8');
 	const imports = {
 		'./redis.js': { redis: client },
+		...extra?.(client),
 		['svelte-adapter-uws-extensions/redis/' + name]: plugin
 	};
 	const app = {};
 	for (const { language, content, section: heading } of inventoryMarkdown(guide)) {
 		if (language !== 'js') continue;
 		const setup = heading.endsWith(' > Setup');
-		if (!setup && !heading.endsWith(' > ' + section)) continue;
+		if (!setup && !sections.some(section => heading.endsWith(' > ' + section))) continue;
 		const code = ts.transpile(content, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ESNext });
 		const exports = {};
 		new Function('require', 'exports', code)(id => imports[id], exports);
@@ -49,12 +50,12 @@ function example(name, plugin, section, client) {
 	return app;
 }
 
-async function start(name, plugin, section = 'Usage', keyPrefix = 'guide:' + randomUUID() + ':') {
+async function start(name, plugin, sections = ['Usage'], keyPrefix = 'guide:' + randomUUID() + ':', extra) {
 	const client = createBackendClient({ keyPrefix });
 	onTestFinished(async () => {
 		try { await resetBackendKeys(client); } finally { await client.quit(); }
 	});
-	const app = example(name, plugin, section, client);
+	const app = example(name, plugin, sections, client, extra);
 	const server = await createTestServer({ handler: {
 		upgrade: ({ headers }) => ({
 			id: headers['x-id'],
@@ -171,7 +172,7 @@ function presenceSubscriptions(client) {
 it.runIf(nativeTestServer && hashFieldTtl).each(['Usage', 'Zero-config hooks'])('leaves one presence room with its observer role and keeps the other (%s)', async section => {
 	const { presence, connect, client, platform } = await start('presence', {
 		createPresence: (client, options) => createPresence(client, { ...options, heartbeat: 100 })
-	}, section);
+	}, [section]);
 	const subscriptions = presenceSubscriptions(client);
 	if (section === 'Zero-config hooks') {
 		const guest = await connect('guest');
@@ -206,7 +207,7 @@ async function cursorRoom() {
 	// Shorten the renewal delay only. Redis time and socket delivery stay live.
 	setRuntimeEnv({ timers: { set: (fn, ms, ...args) => setTimeout(fn, ms === 30000 ? 150 : ms, ...args) } });
 	const local = await start('cursor', { createCursor });
-	const peer = await start('cursor', { createCursor }, 'Usage', local.client.keyPrefix);
+	const peer = await start('cursor', { createCursor }, ['Usage'], local.client.keyPrefix);
 	const mover = await local.connect('mover'), viewer = await peer.connect('viewer');
 	const { platform } = local;
 	for (const topic of ['a', 'b']) {
@@ -238,6 +239,28 @@ it.runIf(nativeTestServer)('withdraws the cursor on a room unsubscribe while ano
 	expect(mover.ws.isSubscribed('__cursor:a')).toBe(false);
 	expect(mover.ws.isSubscribed('__cursor:b')).toBe(true);
 	expect(await peer.cursors.list('b')).toHaveLength(1);
+});
+
+it.runIf(nativeTestServer && hashFieldTtl)('shares one set of hooks between cursors and presence', async () => {
+	let presence;
+	const { cursors, joinBoard, connect, platform } = await start('cursor', { createCursor }, ['Usage', 'Together with presence'], undefined, client => {
+		presence = createPresence(client, { key: 'id' });
+		onTestFinished(() => presence.destroy());
+		return { '#lib/server/presence.js': { presence } };
+	});
+	const member = await connect('member');
+	await member.subscribe('a');
+	await joinBoard(member.ws, { topic: 'a', platform });
+	member.frames.length = 0;
+	member.send('cursor', 'a', { x: 1, y: 0 });
+	member.send('presence-snapshot', 'a');
+	await poll(() => cursors.list('a')).toMatchObject([{ user: { id: 'member' }, data: { x: 1 } }]);
+	await poll(() => member.frames.find(f => f.topic === '__presence:a' && f.event === 'state')?.data).toEqual({ member: { id: 'member' } });
+	member.send('unsubscribe', 'a');
+	await poll(() => cursors.list('a')).toEqual([]);
+	await poll(() => presence.count('a')).toBe(0);
+	expect(member.ws.isSubscribed('__cursor:a')).toBe(false);
+	expect(member.ws.isSubscribed('__presence:a')).toBe(false);
 });
 
 it.runIf(nativeTestServer)('withdraws just the departed cursor from peer snapshots and roster renewals', async () => {

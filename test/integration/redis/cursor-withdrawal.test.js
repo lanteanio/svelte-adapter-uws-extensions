@@ -89,7 +89,7 @@ async function fixture() {
 			},
 			async message(ws, context) {
 				const data = context.msg;
-				if (data?.type !== 'cursor-control') { cursor.hooks.message(ws, { ...context, data }); return; }
+				if (data?.type !== 'cursor-control') return cursor.hooks.message(ws, context);
 				const { platform } = context;
 				try {
 					if (data.action === 'raw-unsubscribe') ws.unsubscribe('__cursor:' + topic);

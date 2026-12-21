@@ -218,6 +218,12 @@ cursor.viewport(socket, 'room', { x: 0, y: 0, w: 100, h: 100 });
 cursor.viewport(socket, 'room', { x: 0, y: 0, w: 100, h: 100, zoom: 2 });
 const rect: { x: number; y: number; w: number; h: number; zoom: number } | null = cursor.viewportFor(socket, 'room');
 declare const liveSocket: WebSocket<{ id: string }>;
+const frame = { type: 'cursor', topic: 'room', data: { x: 1 } };
+const handled: true | undefined = cursor.hooks.message(liveSocket, { msg: frame, platform: nativePlatform });
+cursor.hooks.message(liveSocket, { data: frame, platform: nativePlatform });
+cursor.hooks.message(liveSocket, { data: new ArrayBuffer(0), msg: frame, platform: nativePlatform });
+// @ts-expect-error A message needs either msg or data.
+cursor.hooks.message(liveSocket, { platform: nativePlatform });
 const mockSocket: WebSocket<{ id: string }> = socket;
 const presence = createPresence(redis);
 const group = createGroup(redis, 'room');

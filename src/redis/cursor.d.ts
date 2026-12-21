@@ -369,7 +369,13 @@ export interface RedisCursorTracker {
 	/**
 	 * Ready-made WebSocket hooks for cursor tracking.
 	 *
-	 * `message` handles incoming `{ type: 'cursor', topic, data }` messages.
+	 * Pass the adapter context unchanged. A parsed object in `ctx.msg`
+	 * takes precedence and needs no `ctx.data`. Otherwise pass a parsed
+	 * object or UTF-8 JSON bytes (ArrayBuffer or Uint8Array) in `ctx.data`.
+	 * `message` returns `true` for `cursor`, `cursor-snapshot` and
+	 * `cursor-viewport` frames, even when access is denied, and `undefined`
+	 * for other messages. Moves and viewport reports require a live cursor
+	 * subscription. A snapshot checks read access without granting membership.
 	 * `close` removes the connection's cursors from all topics.
 	 *
 	 * `subscribe` fires for an inbound `__cursor:*` subscribe frame only where
@@ -395,10 +401,15 @@ export interface RedisCursorTracker {
 	 * import { cursors } from '#lib/server/cursors.js';
 	 * export const { message, close } = cursors.hooks;
 	 * ```
+	 *
+	 * When chaining handlers, use `if (cursors.hooks.message(ws, ctx)) return;`
+	 * before passing `ctx` to the next handler.
 	 */
 	hooks: {
 		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<string | undefined>;
-		message(ws: WebSocket<any>, ctx: { data: any; platform: Platform }): void;
+		message(ws: WebSocket<any>, ctx: { platform: Platform } & (
+			{ data: any; msg?: any } | { msg: object; data?: any }
+		)): true | undefined;
 		close(ws: WebSocket<any>, ctx: { platform: Platform }): Promise<void>;
 	};
 }

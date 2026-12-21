@@ -748,28 +748,27 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
-		it('hooks.message dev-warns once when called with raw ArrayBuffer (canonical onUnhandled-bug shape)', () => {
+		it('hooks.message ignores unrelated frames and warns once for unsupported arguments', () => {
 			const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			try {
-				const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 				const ws = mockWs({ id: '1' });
-
-				// Wire pattern that produces the silent-failure bug: raw ArrayBuffer
-				// from createMessage({onUnhandled}) passed straight into the hook.
-				const buf = new TextEncoder().encode('{"type":"cursor","topic":"x","data":{"y":1}}').buffer;
-				c.hooks.message(ws, { data: /** @type {any} */ (buf), platform });
-
-				const warns = warnSpy.mock.calls.filter(
-					(call) => typeof call[0] === 'string' && call[0].includes('ArrayBuffer')
-				);
-				// Warning is dedup'd to once per process. Other tests in this suite
-				// may have already tripped the flag, so accept 0 or 1.
-				expect(warns.length).toBeLessThanOrEqual(1);
-				if (warns.length === 1) {
-					expect(warns[0][0]).toContain('createMessage({onUnhandled})');
-					expect(warns[0][0]).toContain('onJsonMessage');
+				const { message } = cursors.hooks;
+				for (const text of ['{', 'null', 'true', '0', '"cursor"', '[]', '{}', '{"type":"chat"}']) {
+					const bytes = new TextEncoder().encode(text);
+					expect(message(ws, { data: bytes.buffer, platform })).toBeUndefined();
+					expect(message(ws, { data: bytes, platform })).toBeUndefined();
 				}
-				c.destroy();
+				const data = { type: 'cursor', topic: 'room', data: { x: 1 } };
+				expect(message(ws, { msg: { type: 'chat' }, data, platform })).toBeUndefined();
+				expect(message(ws, { msg: data, get data() { throw new Error('unexpected read'); }, platform })).toBe(true);
+				expect(warnSpy).not.toHaveBeenCalled();
+
+				for (const invalid of ['private text', 1, null, undefined, Object.assign([], data)]) {
+					expect(message(ws, { data: invalid, platform })).toBeUndefined();
+				}
+				expect(warnSpy).toHaveBeenCalledTimes(1);
+				expect(warnSpy.mock.calls[0][0]).toContain('adapter context');
+				expect(warnSpy.mock.calls[0][0]).not.toContain('private text');
 			} finally {
 				warnSpy.mockRestore();
 			}
@@ -3146,7 +3145,7 @@ describe('redis cursor: wire cursor-snapshot rate limiting', () => {
 		cursors.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas-1' }, platform });
 		for (let i = 0; i < 5; i++) {
 			mono += 20;
-			cursors.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas-1' }, platform });
+			expect(cursors.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas-1' }, platform })).toBe(true);
 		}
 		await new Promise((r) => setTimeout(r, 20));
 		expect(hgetallSpy).toHaveBeenCalledTimes(1);

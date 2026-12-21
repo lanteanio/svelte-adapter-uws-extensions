@@ -80,23 +80,43 @@ closing the connection. A new move in the room replaces it.
 import { cursors } from '#lib/server/cursors.js';
 import { leaveBoard } from '#lib/server/rpc.js';
 
+export const { message, close } = cursors.hooks;
+
 export async function unsubscribe(ws, topic, { platform }) {
   await leaveBoard(ws, { topic, platform });
 }
+```
 
-export function message(ws, { data, platform }) {
-  const msg = JSON.parse(Buffer.from(data).toString());
-  // Route the frame through the plugin's own handler. That is where the
-  // membership gate lives: it drops a `cursor` / `cursor-viewport` frame
-  // for a topic this socket never attached to. Calling `cursors.update()`
-  // directly skips the gate, and any connected socket can then write its
-  // identity and position into any room. It also handles the client's
-  // `cursor-snapshot` reconnect frame for free.
-  cursors.hooks.message(ws, { data: msg, platform });
+The message hook takes the adapter's context as it is and reads the frame the
+adapter already parsed. It returns `true` for `cursor`, `cursor-snapshot` and
+`cursor-viewport` frames, also for one it refuses, and `undefined` for
+everything else, so other hooks can follow it. A handler that parsed the
+frame itself can pass the object as `msg` or `data`.
+
+#### Together with presence
+
+```js
+// src/hooks.ws.js
+import { cursors } from '#lib/server/cursors.js';
+import { presence } from '#lib/server/presence.js';
+import { leaveBoard } from '#lib/server/rpc.js';
+
+export const { subscribe } = presence.hooks;
+
+export function message(ws, ctx) {
+  if (cursors.hooks.message(ws, ctx)) return;
+  return presence.hooks.message(ws, ctx);
 }
 
-export async function close(ws, { platform }) {
-  await cursors.remove(ws, platform); // every room; uWS releases the subscriptions itself
+export async function unsubscribe(ws, topic, ctx) {
+  await Promise.all([
+    leaveBoard(ws, { topic, platform: ctx.platform }),
+    presence.hooks.unsubscribe(ws, topic, ctx)
+  ]);
+}
+
+export async function close(ws, ctx) {
+  await Promise.all([cursors.hooks.close(ws, ctx), presence.hooks.close(ws, ctx)]);
 }
 ```
 

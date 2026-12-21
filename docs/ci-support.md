@@ -55,9 +55,9 @@ server uses uWebSockets.js, which runs on Node only, so Bun skips the cases
 that connect real WebSocket clients:
 
 - all of Redis `coalesced-native`, `combined-hooks-example`,
-  `cursor-movers-native`, `cursor-withdrawal`, `gap-notices`,
-  `guide-membership`, `platform-inventory`, `presence-observers`,
-  `smooth-stalls`, `system-envelope` and
+  `cursor-message-native`, `cursor-movers-native`, `cursor-withdrawal`,
+  `gap-notices`, `guide-membership`, `platform-inventory`,
+  `presence-observers`, `smooth-stalls`, `system-envelope` and
   `upgrade-admission-examples`;
 - single cases of Redis `breaker-compatibility`, `cursor-purge-native`,
   `presence`, `presence-recovery`, `relay-queue`, `replay`, `replay-stream`,

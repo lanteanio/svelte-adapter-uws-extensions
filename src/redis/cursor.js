@@ -87,6 +87,27 @@ export { WsClosedError, SubscribeDeniedError };
 // emit()'s options: a worker-local frame with no seq (see emit).
 const WIRE_OPTIONS = Object.freeze({ relay: false, seq: false });
 const JSON_OPTIONS = Object.freeze({ relay: false, compress: false, seq: false });
+const MESSAGE_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function isEnvelope(value) {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function cursorEnvelope(ctx) {
+	// Reading ctx.data materializes JSON for an already decoded cursor.move:1.
+	const msg = ctx.msg;
+	if (isEnvelope(msg)) return msg;
+	const data = ctx.data;
+	if (types.isArrayBuffer(data) || ArrayBuffer.isView(data)) {
+		// Other protocols pass through here when the app chains message hooks.
+		let parsed;
+		try { parsed = JSON.parse(MESSAGE_DECODER.decode(data)); } catch { return; }
+		if (isEnvelope(parsed)) return parsed;
+		return;
+	}
+	if (isEnvelope(data)) return data;
+	_warnCursorHooksMessageShape(data);
+}
 
 
 /**
@@ -1979,50 +2000,42 @@ export function createCursor(client, options = {}) {
 					await emitSnapshot(ws, realTopic, platform, ensureSubscriber(platform), () => isMember(ws, realTopic));
 				}
 			},
-			message(ws, { data, platform }) {
-				if (data && data.type === 'cursor' && data.topic && data.data !== undefined) {
+			message(ws, ctx) {
+				const data = cursorEnvelope(ctx);
+				if (!data || typeof data.topic !== 'string') return;
+				const { platform } = ctx;
+				if (data.type === 'cursor') {
 					// Membership gate: writing cursor state into a room requires
 					// the live tap an authorized attach/subscribe installed, the
 					// bundled cursor plugin's isSubscribed gate. Ungated, any
 					// connected client could inject identity and position into
 					// rooms it never joined, or keep writing after the room was
 					// withdrawn from it.
-					if (typeof data.topic !== 'string' || !isMember(ws, data.topic)) return;
-					tracker.update(ws, data.topic, data.data, platform);
-					return;
+					if (data.data !== undefined && isMember(ws, data.topic)) {
+						tracker.update(ws, data.topic, data.data, platform);
+					}
+					return true;
 				}
 				// The client requests a snapshot on every open. Resend the catalog
 				// and bulk state even when the adapter deduplicates a reconnecting
 				// tab's subscribe-batch and skips the subscribe hook.
-				if (data && data.type === 'cursor-snapshot' && typeof data.topic === 'string') {
+				if (data.type === 'cursor-snapshot') {
 					if (allowSnapshot(ws, data.topic)) {
 						// Fire-and-forget, so the rejection needs an owner here: an
 						// unhandled one terminates the worker.
 						tracker.snapshot(ws, data.topic, platform).catch(() => { /* snapshot is best-effort */ });
 					}
-					return;
+					return true;
 				}
 				// Client-reported viewport rect for culling. Routes ONLY to local
 				// per-replica state (`tracker.viewport`); never relayed across Redis -
 				// each replica culls its own local subscribers against the combined
 				// local + peer cursor set, so a peer never needs the rect.
-				if (data && data.type === 'cursor-viewport' && typeof data.topic === 'string') {
+				if (data.type === 'cursor-viewport') {
 					// Same membership gate as cursor updates.
-					if (!isMember(ws, data.topic)) return;
-					tracker.viewport(ws, data.topic, data.rect);
-					return;
+					if (isMember(ws, data.topic)) tracker.viewport(ws, data.topic, data.rect);
+					return true;
 				}
-				// Silent no-op when the caller dispatches a parsed object whose
-				// `type` is not ours. The dispatch-to-all pattern (e.g. forwarding
-				// every unhandled frame to cursor.hooks.message AND
-				// presence.hooks.message and letting each ignore frames not
-				// addressed to it) is legitimate. Only warn on shapes that
-				// indicate the wrong wiring (raw bytes, non-object) where the
-				// developer almost certainly intended a parsed envelope.
-				if (data && typeof data === 'object' && !Array.isArray(data) && typeof data.type === 'string') {
-					return;
-				}
-				_warnCursorHooksMessageShape(data);
 			},
 			close(ws, { platform }) {
 				return tracker.remove(ws, platform);
