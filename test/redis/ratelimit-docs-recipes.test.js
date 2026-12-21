@@ -54,4 +54,20 @@ describe('documented rate limit recipes', () => {
 		expect(await limits.consume(alice)).toMatchObject({ allowed: false, tripped: 'action' });
 		expect((await limits.consume(bob)).allowed).toBe(true);
 	});
+
+	it('shares one budget between visitors without a user id unless the key falls back to the address', async () => {
+		const first = user(undefined, '203.0.113.1'), second = user(undefined, '203.0.113.2');
+		const action = { points: 10, interval: 1000 };
+		const shared = ratelimit.createCompositeRateLimit(redis, { dimensions: {
+			action: { ...action, keyBy: ws => ws.getUserData().userId }, ip: { points: 300, interval: 60000, keyBy: 'ip' }
+		} });
+		const separate = ratelimit.createCompositeRateLimit(redis, { dimensions: {
+			action: { ...action, keyBy: ws => { const { userId, remoteAddress } = ws.getUserData(); return userId ?? `ip:${remoteAddress}`; } },
+			ip: { points: 300, interval: 60000, keyBy: 'ip' }
+		} });
+		for (const limits of [shared, separate]) for (let i = 0; i < 10; i++) expect((await limits.consume(first)).allowed).toBe(true);
+		expect(await shared.consume(second)).toMatchObject({ allowed: false, tripped: 'action' });
+		expect((await separate.consume(second)).allowed).toBe(true);
+		expect((await separate.consume(first)).allowed).toBe(false);
+	});
 });
