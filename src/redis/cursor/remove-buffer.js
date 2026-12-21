@@ -92,7 +92,7 @@ export function createRemoveBuffer() {
 			// adapter does not expose publishBatched. publishBatched has no
 			// per-frame compress seam and always sends uncompressed, so the
 			// fallback passes { compress: false } to keep both REMOVE paths
-			// off the compressor (see emitJoin for the cursor-wide policy).
+			// off the compressor (see scheduler.js for the cursor-wide policy).
 			if (typeof platform.publishBatched === 'function') {
 				const messages = [];
 				for (const key of keys) {

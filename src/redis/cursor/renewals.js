@@ -2,7 +2,7 @@ import { clearTimer, setTimer } from '../../shared/runtime.js';
 
 const INTERVAL = 30_000;
 export const ROSTER_LIFETIME = INTERVAL * 3;
-const CHUNK = 64;
+export const ROSTER_MEMBERS = 64;
 export const ROSTER_FRAME_BYTES = 16_384;
 
 export function createRenewals(topics, publish, maxEnvelopeBytes, instanceId) {
@@ -36,7 +36,7 @@ export function createRenewals(topics, publish, maxEnvelopeBytes, instanceId) {
 			}
 			for (const [key, entry] of entries) {
 				if (remaining-- === 0 || topics.get(topic) !== entries) break;
-				if (visited === CHUNK) {
+				if (visited === ROSTER_MEMBERS) {
 					flush();
 					visited = 0;
 					yield;

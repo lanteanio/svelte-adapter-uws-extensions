@@ -51,6 +51,45 @@ describe('cursor relay recovery', () => {
 	const peerRow = () => JSON.stringify({ user: { id: 'peer' }, data: { x: 7 }, ts: Date.now() });
 	const removedPeer = platform => platform.published.some(frame => frame.event === 'remove' && frame.data.key === 'peer:1');
 
+	it.each(['viewer', 'mover'])('still announces waiting members after the last local %s has left', async kind => {
+		virtualClock();
+		const { cursor, client, platform } = setup({ topicThrottle: 16, snapshotIntervalMs: 0 });
+		const ws = mockWs({ id: 'local' });
+		if (kind === 'viewer') await cursor.attach(ws, 'board', platform);
+		else { cursor.update(ws, 'board', { x: 1 }, platform); await flush(); await vi.advanceTimersByTimeAsync(40); }
+		platform.reset();
+		for (let i = 0; i < 40; i++) await peer(client, 'join', { key: 'peer:' + i, user: { id: i }, renew: true }, 1);
+		if (kind === 'viewer') cursor.detach(ws, 'board', platform);
+		else await cursor.remove(ws, platform, 'board');
+		await vi.advanceTimersByTimeAsync(40);
+		expect(platform.published.filter(frame => frame.event === 'join')).toHaveLength(40);
+	});
+
+	it('holds a relayed position back until its member is announced', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup({ topicThrottle: 16, snapshotIntervalMs: 0 });
+		await cursor.attach(mockWs({ id: 'viewer' }), 'board', platform);
+		for (let i = 0; i < 200; i++) await peer(client, 'join', { key: 'peer:' + i, user: { id: i }, renew: true }, 1);
+		await peer(client, 'update', { key: 'peer:199', data: { x: 5 } });
+		await vi.advanceTimersByTimeAsync(100);
+		const events = platform.published.filter(frame => frame.event !== 'roster').map(frame => frame.event);
+		expect(events).toEqual([...Array(200).fill('join'), 'update']);
+	});
+
+	it('limits a group of joins by the size of its members', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup({ topicThrottle: 16, snapshotIntervalMs: 0 });
+		await cursor.attach(mockWs({ id: 'viewer' }), 'board', platform);
+		const groups = [], publish = platform.publishBatched.bind(platform);
+		platform.publishBatched = messages => { groups.push(messages.map(message => message.data)); return publish(messages); };
+		const bio = 'ü'.repeat(1500);
+		for (let i = 0; i < 24; i++) await peer(client, 'join', { key: 'peer:' + i, user: { id: i, bio }, renew: true }, 1);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(groups.flat()).toHaveLength(20);
+		expect(groups.map(group => group.length)).toEqual([5, 5, 5, 5]);
+		for (const group of groups) expect(group.reduce((sum, member) => sum + Buffer.byteLength(JSON.stringify(member)), 0)).toBeLessThanOrEqual(16_384);
+	});
+
 	it('renews stationary local movers in bounded frames until their close hook runs', async () => {
 		virtualClock();
 		const { cursor, client, platform } = setup({ snapshotIntervalMs: 0 });
@@ -389,6 +428,146 @@ describe('cursor relay recovery', () => {
 		expect(publishes.mock.calls.map(([, value]) => JSON.parse(value)).some(frame => frame.event === 'join' && frame.payload.user.id === 'local')).toBe(true);
 	});
 
+	it.each([0, 20])('restores snapshots after a slow local recovery at interval %d', async snapshotIntervalMs => {
+		virtualClock();
+		const { cursor, client, platform, reconnect } = setup({ binary: false, snapshotIntervalMs });
+		await cursor.attach(mockWs({ id: 'watcher' }), 'room', platform);
+		cursor.update(mockWs({ id: 'member' }), 'room', { x: 7 }, platform);
+		await vi.advanceTimersByTimeAsync(50);
+		const hash = client.key('cursor:{room}');
+		const snapshot = async () => parseSnapshot(Object.values(await snapshotRows(client.redis, hash))[0]);
+		const before = await snapshot();
+		const send = platform.send.bind(platform);
+		platform.send = (...args) => {
+			if (args[2] === 'catalog') vi.setSystemTime(Date.now() + 1100);
+			return send(...args);
+		};
+		reconnect();
+		await flush();
+		const after = await snapshot();
+		expect(after.ts).toBeGreaterThan(before.ts);
+		expect(after.data).toEqual({ x: 7 });
+	});
+
+	it('keeps new room announcements queued while another room recovers', async () => {
+		virtualClock();
+		const { cursor, client, platform, reconnect } = setup({ topicThrottle: 16 });
+		await cursor.attach(mockWs({ id: 'existing' }), 'old', platform);
+		const read = Promise.withResolvers();
+		vi.spyOn(client.redis, 'hgetall').mockReturnValueOnce(read.promise);
+		reconnect();
+		await flush();
+		const mover = mockWs({ id: 'new' });
+		cursor.update(mover, 'new', { x: 2 }, platform);
+		read.resolve({});
+		await flush();
+		await vi.advanceTimersByTimeAsync(17);
+		expect(platform.published.filter(f => f.topic === '__cursor:new').map(f => f.event)).toEqual(['join', 'update']);
+	});
+
+	it('yields between join groups and keeps positions behind their joins', async () => {
+		virtualClock();
+		const { cursor, platform } = setup({ topicThrottle: 16, binary: false });
+		const movers = Array.from({ length: 270 }, (_, id) => mockWs({ id }));
+		await cursor.attach(movers[0], 'room', platform);
+		for (const [x, ws] of movers.entries()) cursor.update(ws, 'room', { x }, platform);
+		const joins = new Set(), moves = new Set();
+		let read = 0;
+		for (let tick = 0; tick < 5; tick++) {
+			await vi.advanceTimersByTimeAsync(tick === 0 ? 1 : 16);
+			const before = joins.size;
+			for (const frame of platform.published.slice(read)) {
+				if (frame.event === 'join') joins.add(frame.data.key);
+				if (frame.event === 'bulk' || frame.event === 'update') {
+					for (const entry of [frame.data].flat()) {
+						expect(joins.has(entry.key)).toBe(true);
+						moves.add(entry.key);
+					}
+				}
+			}
+			read = platform.published.length;
+			expect(joins.size - before).toBeLessThanOrEqual(tick === 0 ? 68 : 64);
+		}
+		expect(joins.size).toBe(movers.length);
+		expect(moves).toEqual(joins);
+	});
+
+	it('retries a failed join delivery and skips a later member closed during delivery', async () => {
+		virtualClock();
+		const { cursor, platform } = setup({ topicThrottle: 16, binary: false });
+		const movers = Array.from({ length: 134 }, (_, i) => mockWs({ id: String(i) }));
+		await cursor.attach(movers[0], 'room', platform);
+		const publish = platform.publishBatched.bind(platform);
+		let calls = 0, removal;
+		platform.publishBatched = (...args) => {
+			if (args[0][0].event === 'join') {
+				calls++;
+				if (calls === 1) throw new Error('one missed delivery');
+				if (calls === 2) removal = cursor.hooks.close(movers.at(-1), { platform });
+			}
+			return publish(...args);
+		};
+		for (const [x, ws] of movers.entries()) cursor.update(ws, 'room', { x }, platform);
+		await vi.advanceTimersByTimeAsync(100);
+		await removal;
+		expect(calls).toBe(4);
+		const ids = platform.published.filter(f => f.event === 'join').map(f => f.data.user.id);
+		expect(ids).toEqual(movers.slice(0, -1).map(ws => ws.getUserData().id));
+	});
+
+	it('captures a selection before later mutations can block other joins and positions', async () => {
+		virtualClock();
+		const { cursor, platform } = setup({ topicThrottle: 16, select: user => user });
+		const movers = Array.from({ length: 10 }, (_, id) => mockWs({ id }));
+		for (const [x, ws] of movers.entries()) cursor.update(ws, 'room', { x }, platform);
+		movers[5].getUserData().invalid = 1n;
+		await vi.advanceTimersByTimeAsync(17);
+		const joins = platform.published.filter(f => f.event === 'join');
+		expect(joins.map(f => f.data.user.id)).toEqual(movers.map(ws => ws.getUserData().id));
+		expect(joins[5].data.user.invalid).toBeUndefined();
+		expect(platform.published.find(f => f.event === 'bulk').data).toHaveLength(10);
+	});
+
+	it('withholds a pending identity while its removal is outstanding', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup({ topicThrottle: 16 });
+		const mover = mockWs({ id: 'retiring' });
+		await cursor.attach(mover, 'room', platform);
+		for (let id = 0; id < 4; id++) cursor.update(mockWs({ id }), 'room', { x: 1 }, platform);
+		platform.reset();
+		cursor.update(mover, 'room', { x: 2 }, platform);
+		const reply = Promise.withResolvers();
+		vi.spyOn(client.redis, 'eval').mockReturnValueOnce(reply.promise);
+		const removal = cursor.remove(mover, platform, 'room');
+		await vi.advanceTimersByTimeAsync(17);
+		expect(platform.published.map(frame => frame.event)).toEqual(['bulk']);
+		reply.resolve(1);
+		await removal;
+	});
+
+	it('replaces existing profiles on simultaneous idle rejoins at both workers', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup({ topicThrottle: 16, ttlSeconds: 1, select: user => user });
+		const observer = createCursor(client, { topicThrottle: 16 });
+		trackers.push(observer);
+		const remote = mockPlatform();
+		await observer.attach(mockWs({ id: 'watcher' }), 'room', remote);
+		const movers = Array.from({ length: 128 }, (_, id) => mockWs({ id, name: 'before' }));
+		for (const ws of movers) cursor.update(ws, 'room', { x: 1 }, platform);
+		await vi.advanceTimersByTimeAsync(1001);
+		remote.reset();
+		platform.reset();
+		for (const ws of movers) {
+			ws.getUserData().name = 'after';
+			cursor.update(ws, 'room', { x: 2 }, platform);
+		}
+		await vi.advanceTimersByTimeAsync(17);
+		for (const p of [platform, remote]) {
+			expect(p.published.filter(f => f.event === 'join').map(f => f.data.user.name)).toEqual(movers.map(() => 'after'));
+			expect(p.publishedBatches.filter(b => b.messages[0].event === 'join')).toHaveLength(2);
+		}
+	});
+
 	it('announces an idle mover again before its first resumed update even below the movement threshold', async () => {
 		virtualClock();
 		const { cursor, platform } = setup({ ttlSeconds: 1, minMove: 10 });
@@ -561,5 +740,55 @@ describe('cursor relay recovery', () => {
 			expect(breaker.state).toBe('healthy');
 			expect(() => breaker.guard()).not.toThrow();
 		} finally { breaker.destroy(); }
+	});
+
+	it.each([0, 20])('retries a new room snapshot lost during another recovery read (interval %s)', async snapshotIntervalMs => {
+		virtualClock();
+		const { cursor, client, platform, reconnect } = setup({ snapshotIntervalMs });
+		await cursor.attach(mockWs({ id: 'watcher' }), 'old', platform);
+		const read = Promise.withResolvers();
+		const reads = vi.spyOn(client.redis, 'hgetall').mockReturnValueOnce(read.promise);
+		reconnect();
+		await flush();
+		expect(reads).toHaveBeenCalledWith(client.key('cursor:{old}'));
+		const write = vi.spyOn(client.redis, 'eval').mockRejectedValueOnce(new Error('unavailable'));
+		cursor.update(mockWs({ id: 'new' }), 'new', { x: 7 }, platform);
+		await vi.advanceTimersByTimeAsync(21);
+		expect(write).toHaveBeenCalledTimes(1);
+		read.resolve({});
+		await flush();
+		const hash = client.key('cursor:{new}');
+		expect(await snapshotRows(client.redis, hash)).toEqual({});
+		reads.mockClear();
+		await vi.advanceTimersByTimeAsync(1001);
+		await flush();
+		expect.soft(reads).toHaveBeenCalledWith(hash);
+		expect(Object.values(await snapshotRows(client.redis, hash)).map(value => parseSnapshot(value).data)).toEqual([{ x: 7 }]);
+	});
+
+	it('excludes a pending removal from the recovery catalog and positions', async () => {
+		const { cursor, client, platform, reconnect } = setup({ snapshotIntervalMs: 0 });
+		const watcher = mockWs({ id: 'watcher' }), leaving = mockWs({ id: 'leaving' });
+		await cursor.attach(watcher, 'room', platform);
+		cursor.update(leaving, 'room', { x: 1 }, platform);
+		cursor.update(mockWs({ id: 'staying' }), 'room', { x: 2 }, platform);
+		await flush();
+		const reply = Promise.withResolvers();
+		const evaluate = client.redis.eval.bind(client.redis);
+		vi.spyOn(client.redis, 'eval').mockImplementationOnce(async (...args) => {
+			const result = await evaluate(...args);
+			await reply.promise;
+			return result;
+		});
+		const removal = cursor.remove(leaving, platform, 'room');
+		await flush();
+		platform.reset();
+		reconnect();
+		await flush();
+		reply.resolve();
+		await removal;
+		const frames = platform.sent.filter(frame => frame.ws === watcher);
+		expect.soft(frames.find(frame => frame.event === 'catalog').data.map(m => m.user.id)).toEqual(['staying']);
+		expect(frames.find(frame => frame.event === 'bulk').data.map(m => m.data.x)).toEqual([2]);
 	});
 });

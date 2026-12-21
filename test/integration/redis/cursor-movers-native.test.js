@@ -72,7 +72,12 @@ it.runIf(nativeTestServer)('bounds a receiver to 64 local and Redis peer movers 
 	const time = clock();
 	const start = async (name, topicThrottle) => {
 		const client = createBackendClient({ keyPrefix: prefix }); clients.push(client);
-		const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle, snapshotIntervalMs: 0 }); trackers.push(tracker);
+		const tracker = createCursor(client, {
+			binary: false, throttle: 0, topicThrottle, snapshotIntervalMs: 0,
+			// A member too large for renewals still sends an immediate join.
+			// It marks the end of the Redis inputs while the receiver tick is frozen.
+			select: ({ id }) => id === 'peer-34' ? { id, bio: 'x'.repeat(16_384) } : { id }
+		}); trackers.push(tracker);
 		const server = await createTestServer({ handler: {
 			upgrade: ({ headers }) => ({ id: headers['x-id'] }),
 			subscribe(_ws, value) { return value === topic ? null : 'FORBIDDEN'; },
@@ -127,6 +132,9 @@ it.runIf(nativeTestServer)('bounds a receiver to 64 local and Redis peer movers 
 		const slice = positions(observer.frames.slice(offset, end)); offset = end;
 		expect(slice.length).toBeLessThanOrEqual(64); slices.push(slice);
 		if (tick === 0) {
+			const joins = observer.frames.slice(0, end).filter(frame => frame.event === 'join');
+			expect(joins.map(frame => frame.data.user.id))
+				.toEqual([...local.slice(0, 4), peer[34], ...local.slice(4), ...peer.slice(0, 34)].map(client => client.id));
 			expect(slice.map(value => value.mover)).toEqual([...local.map(client => client.id), ...peer.slice(0, 32).map(client => client.id)]);
 			expect(slice[0].version).toBe(2); expect(slice[63].version).toBe(2);
 			expect(receiver.tracker.stats().moversDeferred).toBeGreaterThanOrEqual(2);

@@ -1580,8 +1580,8 @@ describe('redis cursor', () => {
 		// Every cursor WS frame opts out of permessage-deflate (compress:false) so
 		// a clustered deployment that enables websocket.compression does not
 		// per-subscriber-compress the 60Hz hot path. Full wire parity with the
-		// bundled in-memory cursor plugin. See the comment above emitJoin in
-		// redis/cursor.js for the rationale.
+		// bundled in-memory cursor plugin. See the comment above enqueueJoin in
+		// redis/cursor/scheduler.js for the rationale.
 
 		it('coalesced flush update and bulk carry compress:false', () => {
 			vi.useFakeTimers();

@@ -13,6 +13,7 @@
 
 import { monotonicNow, setTimer, clearTimer } from '../../shared/runtime.js';
 import { EVENTS } from './events.js';
+import { ROSTER_MEMBERS, ROSTER_FRAME_BYTES } from './renewals.js';
 import { INDEX_CROSSOVER, createViewportCuller } from './spatial.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
@@ -31,6 +32,7 @@ const FLUSH_FAILURE_STREAK_GAP_MS = 10_000;
  */
 export function createScheduler({
 	emit,
+	joinOptions,
 	emitTo,
 	relay,
 	queueSnapshot,
@@ -150,6 +152,16 @@ export function createScheduler({
 	let bpSkips = 0;
 	let culledEntriesDropped = 0;
 
+	function stateFor(topic) {
+		let state = topicFlush.get(topic);
+		if (!state) {
+			// The first cycle is ready immediately, with no accumulated drift.
+			state = { dirty: new Map(), inboundDirty: new Map(), order: new Set(), immediateJoins: 0, lastFlush: monotonicNow() - topicThrottleMs };
+			topicFlush.set(topic, state);
+		}
+		return state;
+	}
+
 	// Cursor frames go out via emit()/emitTo() (above): the binary publishWire
 	// path (0x03 frames) for binary-capable clients, JSON publish/send with
 	// { compress: false } otherwise. Cursor is the 60Hz hot path, so it stays
@@ -158,10 +170,57 @@ export function createScheduler({
 	// compressing here would cost ~1-2.5 CPU cores per topic at high subscriber
 	// counts. REMOVE stays on the JSON publishBatched path - mass-disconnect OOM
 	// safety has no binary batch equivalent, and a {key} frame saves nothing binary.
-	function emitJoin(topic, key, user, platform, activation, renew) {
-		const payload = renew ? { key, user, renew: true } : { key, user };
-		emit('__cursor:' + topic, EVENTS.JOIN, payload, platform);
-		relay(topic, EVENTS.JOIN, payload, activation);
+	// Grouped JOINs take that path too.
+	function enqueueJoin(topic, payload, platform) {
+		if (topicThrottleMs <= 0 || payload.renew !== true || typeof platform.publishBatched !== 'function') {
+			topicFlush.get(topic)?.joins?.delete(payload.key);
+			emit('__cursor:' + topic, EVENTS.JOIN, payload, platform);
+			return;
+		}
+		const state = stateFor(topic);
+		// The tick also starts a new allowance of immediate joins and drops
+		// the state again if nothing on this worker uses the room.
+		dirtyTopics.add(topic);
+		armTick(state);
+		// Keep the low latency of an ordinary join while bounding the
+		// number of single-member broadcasts in a burst on this worker.
+		if (state.immediateJoins < 4 && !state.joins?.size) {
+			state.immediateJoins++;
+			emit('__cursor:' + topic, EVENTS.JOIN, payload, platform);
+			return;
+		}
+		state.joins ??= new Map();
+		// Capture the same profile the peer receives. A mutable selection
+		// must not invalidate an entire room between this call and its tick.
+		const json = JSON.stringify(payload);
+		state.joins.set(payload.key, { data: JSON.parse(json), bytes: Buffer.byteLength(json) });
+		state.joinPlatform = platform;
+	}
+
+	function flushJoins(topic, state) {
+		const joins = state.joins;
+		const platform = state.joinPlatform;
+		const channel = '__cursor:' + topic;
+		// These stay JOINs: a client keeps the old profile of a member it
+		// already knows when a ROSTER names it. Members leave the queue only
+		// once they are sent, so a removal can still cancel them and a failed
+		// publish is retried. For a subscriber without batch support a group
+		// becomes single frames, hence the cap per tick.
+		let remaining = Math.min(joins.size, Math.max(ROSTER_MEMBERS, maxMovers));
+		while (remaining > 0 && joins.size && topicFlush.get(topic) === state) {
+			const messages = [], pending = [];
+			let bytes = 0;
+			for (const member of joins.values()) {
+				if (messages.length && bytes + member.bytes > ROSTER_FRAME_BYTES) break;
+				bytes += member.bytes;
+				messages.push({ topic: channel, event: EVENTS.JOIN, data: member.data, options: joinOptions });
+				pending.push(member);
+				if (messages.length === ROSTER_MEMBERS || messages.length === remaining) break;
+			}
+			platform.publishBatched(messages);
+			remaining -= messages.length;
+			for (const member of pending) if (joins.get(member.data.key) === member) joins.delete(member.data.key);
+		}
 	}
 
 	function doBroadcast(topic, key, user, data, platform) {
@@ -200,7 +259,8 @@ export function createScheduler({
 		// One queue across both origins prevents busy local movers from
 		// starving peer movers. Replacing a value keeps its arrival position.
 		for (const value of state.order) {
-			if (entries.length === limit) break;
+			// Preserve arrival order and never expose a position before its join.
+			if (entries.length === limit || state.joins?.has(value.key)) break;
 			const key = value.key;
 			const pending = value.local ? state.dirty : state.inboundDirty;
 			state.order.delete(value);
@@ -331,7 +391,8 @@ export function createScheduler({
 		for (const topic of dirtyTopics) {
 			const state = topicFlush.get(topic);
 			if (!state) { dirtyTopics.delete(topic); continue; }
-			if (state.dirty.size === 0 && state.inboundDirty.size === 0) {
+			if (!state.joins?.size && state.dirty.size === 0 && state.inboundDirty.size === 0) {
+				state.immediateJoins = 0;
 				dirtyTopics.delete(topic);
 				if (!hasLocalInterest(topic)) topicFlush.delete(topic);
 				continue;
@@ -348,7 +409,9 @@ export function createScheduler({
 				// later topic unflushed until something re-arms it. flushBoth
 				// clears the topic's dirty entries even when it throws.
 				flushed++;
+				state.immediateJoins = 0;
 				try {
+					if (state.joins?.size) flushJoins(topic, state);
 					flushBoth(topic, state);
 				} catch (err) {
 					if (failed++ === 0) { firstError = err; firstFailedTopic = topic; }
@@ -359,7 +422,7 @@ export function createScheduler({
 				// delay computation does not fire every queued cycle on
 				// this turn.
 				state.lastFlush = drift < topicThrottleMs ? deadline : nowTs;
-				if (state.order.size > 0) {
+				if (state.order.size > 0 || state.joins?.size) {
 					nextDeadline = Math.min(nextDeadline, state.lastFlush + topicThrottleMs);
 				} else {
 					dirtyTopics.delete(topic);
@@ -437,15 +500,7 @@ export function createScheduler({
 			return;
 		}
 
-		let state = topicFlush.get(topic);
-		if (!state) {
-			// Anchor `lastFlush` one cycle in the past so the first broadcast
-			// is treated as "cycle ready" with zero drift on the very first
-			// tick. Without this, `Date.now() - 0` would be a huge "lateness"
-			// that pollutes the drift stats forever.
-			state = { dirty: new Map(), inboundDirty: new Map(), order: new Set(), lastFlush: monotonicNow() - topicThrottleMs };
-			topicFlush.set(topic, state);
-		}
+		const state = stateFor(topic);
 		let pending = state.dirty.get(key);
 		if (pending) { pending.user = user; pending.data = data; pending.platform = platform; }
 		else {
@@ -494,11 +549,7 @@ export function createScheduler({
 			return;
 		}
 
-		let state = topicFlush.get(topic);
-		if (!state) {
-			state = { dirty: new Map(), inboundDirty: new Map(), order: new Set(), lastFlush: monotonicNow() - topicThrottleMs };
-			topicFlush.set(topic, state);
-		}
+		const state = stateFor(topic);
 		let pending = state.inboundDirty.get(key);
 		if (pending) { pending.data = data; pending.platform = platform; }
 		else {
@@ -563,7 +614,7 @@ export function createScheduler({
 	}
 
 	return {
-		emitJoin,
+		enqueueJoin,
 		broadcast,
 		enqueueInbound,
 		addReporter,

@@ -9,8 +9,8 @@
  * Wire shape (channel `__cursor:{topic}`):
  *   - `catalog`  [{key, user}, ...]   - sent on attach + on subscriber-startup
  *                                       reconcile. Roster of users on this topic.
- *   - `join`     {key, user}          - emitted once per (ws, topic) the first time
- *                                       that ws updates on the topic. Cross-replica.
+ *   - `join`     {key, user}          - announces a single mover or refreshes one.
+ *   - `roster`   [{key, user}, ...]   - adds new movers or renews membership.
  *   - `update`   {key, data}          - single-mover position update.
  *   - `bulk`     [{key, data}, ...]   - coalesced multi-mover positions.
  *   - `remove`   {key}                - user is gone (catalog + positions cleared).
@@ -532,6 +532,13 @@ export function createCursor(client, options = {}) {
 		tapNames.clear();
 	}
 
+	/** Forget a room's flush state, unless joins wait for the next tick: a socket that only holds the topic still needs them. */
+	function dropFlush(topic) {
+		if (topicFlush.get(topic)?.joins?.size) return;
+		topicFlush.delete(topic);
+		dirtyTopics.delete(topic);
+	}
+
 	function releaseWatchTopic(watcher, topic) {
 		if (watcher?.topics.delete(topic) && !watcher.topics.size) collectedWatchers.unregister(watcher);
 		const members = topicMembers.get(topic);
@@ -542,10 +549,7 @@ export function createCursor(client, options = {}) {
 		if (!hasLocalInterest(topic)) {
 			roster.drop(topic);
 			const pending = topicFlush.get(topic);
-			if (!pending || pending.dirty.size === 0) {
-				topicFlush.delete(topic);
-				dirtyTopics.delete(topic);
-			}
+			if (!pending || pending.dirty.size === 0) dropFlush(topic);
 		}
 	}
 
@@ -577,7 +581,7 @@ export function createCursor(client, options = {}) {
 			if (!entries.size) {
 				dropLocalTopic(topic);
 				activeTopics.delete(topic);
-				if (!hasLocalInterest(topic)) { topicFlush.delete(topic); dirtyTopics.delete(topic); }
+				if (!hasLocalInterest(topic)) dropFlush(topic);
 			}
 			queueRemove(topic, key, entry.platform);
 		}
@@ -684,7 +688,11 @@ export function createCursor(client, options = {}) {
 
 	// Coalesced REMOVE buffer: mass-disconnect O(N^2) fan-out guard (see
 	// ./cursor/remove-buffer.js for the setTimeout(0) cross-socket coalescing).
-	const { queueRemove, cancelRemove, clear: clearRemoveBuffer } = createRemoveBuffer();
+	const { queueRemove: bufferRemove, cancelRemove, clear: clearRemoveBuffer } = createRemoveBuffer();
+	function queueRemove(topic, key, platform) {
+		topicFlush.get(topic)?.joins?.delete(key);
+		bufferRemove(topic, key, platform);
+	}
 
 	const roster = createRoster({
 		topics, instanceId, cursorTtl, snapshotIntervalMs, inputDropped,
@@ -710,6 +718,7 @@ export function createCursor(client, options = {}) {
 		// Drop both origins before any I/O can let the next tick run.
 		const pending = topicFlush.get(topic);
 		if (pending) {
+			pending.joins?.delete(field);
 			pending.order.delete(pending.dirty.get(field));
 			pending.order.delete(pending.inboundDirty.get(field));
 			pending.dirty.delete(field);
@@ -762,9 +771,8 @@ export function createCursor(client, options = {}) {
 		// cycle, ms apart). Now one frame per subscriber per cycle
 		// regardless of worker count.
 		//
-		// CATALOG / JOIN / REMOVE stay immediate: low-frequency
-		// roster events where coalescing would add latency without
-		// smoothness benefit.
+		// Joins from a recovering peer can arrive for the whole room
+		// at once. Group them on the receiving worker's tick too.
 		if (parsed.event === EVENTS.UPDATE) {
 			if (payload) enqueueInbound(parsed.topic, payload.key, payload.data, platform);
 		} else if (parsed.event === EVENTS.BULK) {
@@ -782,7 +790,7 @@ export function createCursor(client, options = {}) {
 		} else if (parsed.event === EVENTS.JOIN && payload) {
 			// The same key can return after local room eviction on its owner.
 			cancelRemove(parsed.topic, payload.key);
-			emit('__cursor:' + parsed.topic, parsed.event, payload, platform);
+			enqueueJoin(parsed.topic, payload, platform);
 		} else if (parsed.event !== EVENTS.JOIN && parsed.event !== EVENTS.REMOVE) {
 			emit('__cursor:' + parsed.topic, parsed.event, payload, platform);
 		}
@@ -814,7 +822,7 @@ export function createCursor(client, options = {}) {
 		invalidateConfirmations: roster.invalidateConfirmations,
 		restoreLocal(platform, snapshots) {
 			for (const [topic, entries] of topics) for (const [key, entry] of entries) {
-				if (entry.removing) continue;
+				if (entry.removing || !snapshots.has(topic)) continue;
 				// The relay may have missed an erasure while disconnected. A
 				// retained receipt must suppress both the write and the JOIN.
 				const marker = snapshots.get(topic)?.all[ERASE_FIELD + key];
@@ -827,10 +835,11 @@ export function createCursor(client, options = {}) {
 						continue;
 					}
 				}
-				queueSnapshot(topic, key, entry.user, entry.data);
-				emitJoin(topic, key, entry.user, platform, entry.activation, entry.renew);
+				queueSnapshot(topic, key, entry.user, entry.data, true);
+				// Local watchers get the complete catalog in recoverTopic.
+				// Keep individual activations on Redis for removal and erasure.
+				relay(topic, EVENTS.JOIN, catalogEntry({ key, user: entry.user, renew: entry.renew }), entry.activation);
 			}
-			redisIo.flushSnapshot();
 		},
 		watchedTopics: () => topicMembers.keys(),
 		recoverTopic(topic, cursors, platform) {
@@ -901,6 +910,7 @@ export function createCursor(client, options = {}) {
 
 	const scheduler = createScheduler({
 		emit,
+		joinOptions: JSON_OPTIONS,
 		emitTo,
 		relay,
 		queueSnapshot,
@@ -923,7 +933,7 @@ export function createCursor(client, options = {}) {
 		topicReporters
 	});
 	const {
-		emitJoin,
+		enqueueJoin,
 		broadcast,
 		enqueueInbound,
 		addReporter,
@@ -1422,7 +1432,11 @@ export function createCursor(client, options = {}) {
 				// once-per-(ws, topic) gate, the same one that gates the join.
 				emitTo(ws, '__cursor:' + topic, EVENTS.YOU, { key: state.key }, platform);
 			}
-			if (isFirstOnTopic || rejoining) emitJoin(topic, state.key, state.user, platform, entry.activation, entry.renew);
+			if (isFirstOnTopic || rejoining) {
+				const member = catalogEntry({ key: state.key, user: state.user, renew: entry.renew });
+				enqueueJoin(topic, member, platform);
+				relay(topic, EVENTS.JOIN, member, entry.activation);
+			}
 
 			// Jitter filter: drop a sub-threshold wobble before it reaches the
 			// flush scheduler (and before any cross-instance relay). Measured
@@ -1552,6 +1566,7 @@ export function createCursor(client, options = {}) {
 				const flushState = topicFlush.get(topic);
 				flushState?.order.delete(flushState.dirty.get(state.key));
 				flushState?.dirty.delete(state.key);
+				flushState?.joins?.delete(state.key);
 				const current = () => topics.get(topic)?.get(state.key) === entry;
 				const removed = await broadcastRemove(topic, state.key, platform, entry.activation, current);
 				entry.deleting = false;
@@ -1562,10 +1577,7 @@ export function createCursor(client, options = {}) {
 				if (topicMap.size === 0) {
 					dropLocalTopic(topic);
 					activeTopics.delete(topic);
-					if (!hasLocalInterest(topic)) {
-						topicFlush.delete(topic);
-						dirtyTopics.delete(topic);
-					}
+					if (!hasLocalInterest(topic)) dropFlush(topic);
 					dropTopicPending(topic);
 					stopCleanupTimer();
 				}
@@ -1603,10 +1615,7 @@ export function createCursor(client, options = {}) {
 					if (topicMap.size === 0) {
 						dropLocalTopic(t);
 						activeTopics.delete(t);
-						if (!hasLocalInterest(t)) {
-							topicFlush.delete(t);
-							dirtyTopics.delete(t);
-						}
+						if (!hasLocalInterest(t)) dropFlush(t);
 						dropTopicPending(t);
 					}
 					const flushState = topicFlush.get(t);

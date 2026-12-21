@@ -32,6 +32,50 @@ afterEach(async () => {
 });
 
 describe('cursor recovery over Redis connections', () => {
+	it('bounds first-move and reconnect frames on both workers without losing identities', async () => {
+		const mover = createCursor(admin);
+		trackers.push(mover);
+		const local = mockPlatform(), remote = mockPlatform();
+		const watchers = [mockWs({ id: 'one' }), mockWs({ id: 'two' })];
+		for (const ws of watchers) await mover.attach(ws, 'board', local);
+		const subscriptions = await subscriberIds();
+		expect(subscriptions).toHaveLength(1);
+		const peer = createCursor(makeClient());
+		trackers.push(peer);
+		const observer = mockWs({ id: 'observer' });
+		await peer.attach(observer, 'board', remote);
+		local.reset();
+		remote.reset();
+		const sockets = Array.from({ length: 128 }, (_, i) => mockWs({ id: String(i) }));
+		const announcements = p => p.published.filter(f => f.event === 'join' || f.event === 'roster');
+		const frameCount = p => announcements(p).filter(f => !f.batched).length
+			+ p.publishedBatches.filter(b => b.messages[0].event === 'join').length;
+		const identities = p => announcements(p).flatMap(f => f.data).map(m => m.user.id).sort();
+		const users = sockets.map(ws => ws.getUserData().id).sort();
+		for (const [x, ws] of sockets.entries()) mover.update(ws, 'board', { x }, local);
+		await expect.poll(() => identities(remote)).toEqual(users);
+		expect(identities(local)).toEqual(users);
+		expect(frameCount(local)).toBeLessThanOrEqual(6);
+		expect(frameCount(remote)).toBeLessThan(24);
+		const hash = admin.key('cursor:{board}');
+		await expect.poll(async () => Object.keys(await snapshotRows(admin.redis, hash)).length).toBe(sockets.length);
+		await mover.hooks.close(sockets.pop(), { platform: local });
+		local.reset();
+		remote.reset();
+		for (const { server, id } of subscriptions) await server.call('CLIENT', 'KILL', 'ID', id);
+		await expect.poll(() => local.sent.filter(f => f.event === 'catalog').length).toBe(watchers.length);
+		const remaining = sockets.map(ws => ws.getUserData().id).sort();
+		for (const ws of watchers) {
+			const frames = local.sent.filter(f => f.ws === ws);
+			expect(frames.map(f => f.event)).toEqual(['catalog', 'bulk']);
+			expect(frames[0].data.map(m => m.user.id).sort()).toEqual(remaining);
+			expect(frames[1].data.map(m => m.data.x).sort((a, b) => a - b)).toEqual(sockets.map((_, i) => i));
+		}
+		expect(announcements(local)).toHaveLength(0);
+		await expect.poll(() => identities(remote)).toEqual(remaining);
+		expect(frameCount(remote)).toBeLessThan(24);
+	});
+
 	it('removes a departed peer after a lost REMOVE and a real subscriber reconnect', async () => {
 		const watcher = track(admin);
 		const watcherPlatform = mockPlatform();

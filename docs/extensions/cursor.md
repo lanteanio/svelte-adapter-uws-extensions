@@ -133,6 +133,21 @@ export async function close(ws, { platform }) {
 | `clear()` | Reset all local and Redis state |
 | `destroy()` | Stop the Redis subscriber and clear timers |
 
+### Arrivals and recovery
+
+A join reaches other viewers at once unless many visitors arrive together.
+After the first four of a tick, up to 64 more (`maxMovers` if that is higher)
+go out with the next position tick, in frames that hold at most 16 KiB of
+member data (or a single larger member), and nobody's
+position is sent before their join. With a slow `topicThrottle` a large group
+therefore takes several ticks: 300 arrivals at 1000 ms need about four
+seconds. Arrivals from other instances are grouped the same way. A client without batch support gets the group as single frames.
+With `topicThrottle: 0`, or a member too large for a renewal frame, every
+join is sent on its own.
+
+When the relay reconnects, a local viewer gets the room as one catalog and
+one position frame, whatever its size.
+
 ### Reducing cursor volume
 
 For high-density boards, three opt-in reducers cut the per-peer wire volume without touching the zero-config path:

@@ -176,19 +176,31 @@ export function createRedisIo({
 		const run = (async () => {
 			let release;
 			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return; }
+			// A failed write during this read can belong to a room outside topicList.
+			// Consume only the restore request that preceded the read.
+			const restore = localRefreshNeeded;
+			localRefreshNeeded = false;
 			let results;
 			try {
 				results = await readRosters(topicList);
 				admittedBreaker(b, release)?.success();
-			} catch (error) { inputDropped('redis_failure', 'catch_up'); admittedBreaker(b, release)?.failure(error); return; }
-			if (disposed || !activePlatform || generation !== recoveryGeneration || !relayOnline) return;
-			if (localRefreshNeeded) {
-				localRefreshNeeded = false;
-				restoreLocal(activePlatform, results);
+			} catch (error) {
+				localRefreshNeeded ||= restore;
+				inputDropped('redis_failure', 'catch_up');
+				admittedBreaker(b, release)?.failure(error);
+				return;
 			}
-			for (const [topic, { all, now }] of results) {
-				const cursors = mergeRoster(topic, all, activePlatform, now);
-				recoverTopic(topic, cursors, activePlatform);
+			if (disposed || !activePlatform || generation !== recoveryGeneration || !relayOnline) return;
+			if (restore) restoreLocal(activePlatform, results);
+			try {
+				for (const [topic, { all, now }] of results) {
+					const cursors = mergeRoster(topic, all, activePlatform, now);
+					recoverTopic(topic, cursors, activePlatform);
+				}
+			} finally {
+				// Start the one-second snapshot reservation after local sends.
+				// A large room can otherwise exhaust it before we read the reply.
+				if (restore && !disposed) flushSnapshot();
 			}
 			recoveryNeeded = localRefreshNeeded;
 			recoveryRetryMs = SUBSCRIBE_RETRY_MIN_MS;
@@ -612,12 +624,12 @@ export function createRedisIo({
 		writeSnapshots(Array.from(redisPending.keys()), { release: releaseAdmission, pending: 0, completed: false, failed: false });
 	}
 
-	function queueSnapshot(topic, key, user, data) {
+	function queueSnapshot(topic, key, user, data, defer = false) {
 		const entry = localEntry?.(topic, key);
 		const activation = localEntry ? (entry?.removing ? undefined : entry?.activation) : activationOf?.(topic, key);
 		const renew = entry?.renew || undefined;
 		if (activationOf && activation === undefined) return;
-		if (snapshotIntervalMs === 0) {
+		if (snapshotIntervalMs === 0 && !defer) {
 			let release;
 			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return; }
 			try {
