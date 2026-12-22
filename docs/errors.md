@@ -1643,7 +1643,7 @@ The adapter ships its own reference for its runtime at
 - **Code/event:** `redis.smooth.subscriber.failed`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.subscriber.failed severity=error] The smooth relay subscriber connection reported an error.`
 - **Cause:** The dedicated connection that receives smooth relay commands, broadcasts and sync replies from other instances emitted an error.
-- **Consequence:** Relay traffic from other instances is not received while the subscriber is down.
+- **Consequence:** Relay traffic from other instances is not received while the subscriber is down. Reported once per streak (60 s quiet window).
 - **Automatic recovery:** The Redis client owns reconnection; this handler records the failure.
 - **Next action:** Inspect Redis connectivity and verify relay traffic resumes.
 - **Runtime help:** `docs/errors.md#extensions-err-smooth-subscriber`
@@ -1692,7 +1692,7 @@ The adapter ships its own reference for its runtime at
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.subscribe.failed severity=error] The smooth relay could not subscribe to its channel.`
 - **Cause:** SUBSCRIBE on the dedicated connection was rejected: the Redis user may not subscribe to the channel (NOPERM), or the connection failed while subscribing.
 - **Consequence:** Relay commands, broadcasts and sync replies from other instances do not reach this instance until a subscribe succeeds. Reported once per failure streak; an onError option, when set, still sees every failure.
-- **Automatic recovery:** The connection is closed and the next relay subscribes on a fresh one; a subscribe that succeeds re-arms this report.
+- **Automatic recovery:** The connection is closed. While handlers are registered, a fresh one subscribes after a pause that grows from one to five seconds; otherwise the next relay does it. A subscribe that succeeds re-arms this report.
 - **Next action:** Check Redis connectivity and that the Redis user may SUBSCRIBE to the channel.
 - **Runtime help:** `docs/errors.md#extensions-err-smooth-subscribe`
 - **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)

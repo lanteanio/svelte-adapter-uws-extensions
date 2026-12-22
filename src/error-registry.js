@@ -1419,7 +1419,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		event: 'redis.smooth.subscriber.failed', component: 'runtime.redis.smooth', severity: 'error',
 		problemPrefix: 'The smooth relay subscriber connection reported an error.',
 		cause: 'The dedicated connection that receives smooth relay commands, broadcasts and sync replies from other instances emitted an error.',
-		consequence: 'Relay traffic from other instances is not received while the subscriber is down.',
+		consequence: 'Relay traffic from other instances is not received while the subscriber is down. Reported once per streak (60 s quiet window).',
 		automaticRecovery: REDIS_RECONNECTS,
 		nextAction: 'Inspect Redis connectivity and verify relay traffic resumes.',
 		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-subscriber'
@@ -1460,7 +1460,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		problemPrefix: 'The smooth relay could not subscribe to its channel.',
 		cause: 'SUBSCRIBE on the dedicated connection was rejected: the Redis user may not subscribe to the channel (NOPERM), or the connection failed while subscribing.',
 		consequence: 'Relay commands, broadcasts and sync replies from other instances do not reach this instance until a subscribe succeeds. Reported once per failure streak; an onError option, when set, still sees every failure.',
-		automaticRecovery: 'The connection is closed and the next relay subscribes on a fresh one; a subscribe that succeeds re-arms this report.',
+		automaticRecovery: 'The connection is closed. While handlers are registered, a fresh one subscribes after a pause that grows from one to five seconds; otherwise the next relay does it. A subscribe that succeeds re-arms this report.',
 		nextAction: 'Check Redis connectivity and that the Redis user may SUBSCRIBE to the channel.',
 		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-subscribe'
 	}),

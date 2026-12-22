@@ -65,14 +65,14 @@
  * @module svelte-adapter-uws-extensions/redis/smooth
  */
 
-import { randomBytes, microtask, monotonicNow } from '../shared/runtime.js';
+import { randomBytes, microtask, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { createBusValidator, isValidBusTopic } from '../shared/bus-validate.js';
 import { needsClusterTag, clusterTag, isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, reportCommandError } from '../shared/command-errors.js';
-import { guardSubscriber, openSubscriber, createSubscriberRecovery, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
+import { guardSubscriber, openSubscriber, closeConnection, createSubscriberRecovery, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { defineOptions, option } from '../shared/options.js';
 
@@ -97,6 +97,11 @@ const PLAYER_WINDOW_MS = 400;
 
 /** Quiet window ending a streak of repeated reports. */
 const HANDLER_STREAK_MS = 60_000;
+
+// Pause before a listening instance opens a failed subscriber again. It
+// doubles up to a few seconds, so relays arrive again soon after Redis does.
+const REOPEN_FIRST_MS = 1000;
+const REOPEN_MAX_MS = 5000;
 
 /** Diagnostic handler names by wire message kind. */
 const HANDLER_BY_KIND = Object.freeze({
@@ -316,7 +321,8 @@ function positive(v, fallback) {
  *   circuit breaker; when open, outbound relays are skipped (the local
  *   authority is unaffected - cross-instance traffic resumes when it closes).
  * @property {(err: unknown) => void} [onError] - Observe a failed subscription
- *   or message handler. A failed subscription is retried on a later relay.
+ *   or message handler. While handlers are registered, a failed subscription is
+ *   retried after a pause that grows from one to five seconds.
  */
 
 const validateOptions = defineOptions({
@@ -842,13 +848,17 @@ export function createSmoothCluster(client, options = {}) {
 	function oncePerStreak(report) {
 		let lastAt = -Infinity;
 		let count = 0;
-		return (now) => {
+		return (now, err) => {
 			count++;
 			const reported = now - lastAt < HANDLER_STREAK_MS;
 			lastAt = now;
-			if (!reported) report(count);
+			if (!reported) report(count, err);
 		};
 	}
+	// A subscriber reports every connection attempt that fails.
+	const reportConnectionError = oncePerStreak((_errors, error) => {
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SUBSCRIBER, { error });
+	});
 	const reportUnlistedRoom = oncePerStreak((requests) => {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_ROOM_UNLISTED, { attributes: { requests } });
 	});
@@ -903,6 +913,47 @@ export function createSmoothCluster(client, options = {}) {
 
 	const subscriberRecovery = createSubscriberRecovery();
 
+	/** @type {any} */
+	let reopenTimer = null;
+	let reopenMs = 0;
+
+	function cancelReopen() {
+		if (reopenTimer !== null) clearTimer(reopenTimer);
+		reopenTimer = null;
+	}
+
+	function listens() {
+		return Object.values(handlers).some((handler) => handler !== null);
+	}
+
+	// An instance whose visitors only watch relays nothing, so nothing else
+	// would open its subscriber again.
+	function scheduleReopen() {
+		if (destroyed || reopenTimer !== null || !listens()) return;
+		reopenMs = reopenMs === 0 ? REOPEN_FIRST_MS : Math.min(reopenMs * 2, REOPEN_MAX_MS);
+		reopenTimer = setTimer(() => {
+			reopenTimer = null;
+			try { ensureSubscriber(); }
+			catch (err) {
+				// duplicate() refused. A client that was shut down stays that way;
+				// one the application built may only have failed this once.
+				if (redis.status === 'end') return;
+				subscribeFailed(err);
+				scheduleReopen();
+			}
+		}, reopenMs);
+		reopenTimer.unref?.();
+	}
+
+	/** @param {unknown} err */
+	function subscribeFailed(err) {
+		reportCommandError(options, err);
+		if (!subscribeFailing) {
+			subscribeFailing = true;
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SUBSCRIBE, { error: err });
+		}
+	}
+
 	/** Bring up the relay subscriber once; idempotent. */
 	function ensureSubscriber() {
 		subscriberRequired = true;
@@ -911,8 +962,9 @@ export function createSmoothCluster(client, options = {}) {
 			? guardSubscriber(client.duplicate({ enableReadyCheck: false, shardedSubscribers: true }), 'smooth-cluster', subscriberRecovery)
 			: openSubscriber(client, 'smooth-cluster', subscriberRecovery);
 		subscriber = sub;
+		cancelReopen();
 		let subReady = false;
-		sub.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SUBSCRIBER, { error: err }));
+		sub.on('error', (err) => reportConnectionError(monotonicNow(), err));
 		sub.on(SUBSCRIBER_RESTORED, () => {
 			if (destroyed || subscriber !== sub) return;
 			if (!subReady) { inboundLost = true; return; }
@@ -1008,21 +1060,23 @@ export function createSmoothCluster(client, options = {}) {
 			if (destroyed || subscriber !== sub) return null;
 			subReady = true;
 			subscribeFailing = false;
+			reopenMs = 0;
 			if (inboundLost) {
 				inboundLost = false;
 				notifyRelayGap();
 			}
 			return null;
 		}, (err) => {
-			// Failed subscribe: tear down so the next relay re-subscribes fresh.
-			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
-			if (subscriber === sub) { subscriber = null; subscriberReady = null; }
-			inboundLost = true;
-			reportCommandError(options, err);
-			if (!subscribeFailing) {
-				subscribeFailing = true;
-				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SUBSCRIBE, { error: err });
+			// Failed subscribe: tear down so the next attempt starts fresh.
+			closeConnection(sub);
+			if (destroyed) return { error: err };
+			if (subscriber === sub) {
+				subscriber = null;
+				subscriberReady = null;
+				scheduleReopen();
 			}
+			inboundLost = true;
+			subscribeFailed(err);
 			return { error: err };
 		});
 	}
@@ -1095,6 +1149,7 @@ export function createSmoothCluster(client, options = {}) {
 				onShoot: typeof h.onShoot === 'function' ? h.onShoot : null,
 				onRelayGap: typeof h.onRelayGap === 'function' ? h.onRelayGap : null
 			};
+			if (!listens()) cancelReopen();
 			ensureSubscriber();
 		},
 
@@ -1224,8 +1279,8 @@ export function createSmoothCluster(client, options = {}) {
 			if (roomTopics && subscriberRequired) {
 				ensureSubscriber();
 				const failure = await subscriberReady;
-				if (failure) throw failure.error;
 				if (destroyed) return null;
+				if (failure) throw failure.error;
 			}
 			const started = monotonicNow();
 			const explicit = heldEpoch !== undefined;
@@ -1435,6 +1490,7 @@ export function createSmoothCluster(client, options = {}) {
 			if (destroyed) return;
 			destroyed = true;
 			subscriberRecovery.reset();
+			cancelReopen();
 			invalidatePubTarget();
 			if (onCluster && typeof redis.off === 'function') {
 				redis.off('-node', invalidatePubTarget);
@@ -1463,7 +1519,8 @@ export function createSmoothCluster(client, options = {}) {
 				const s = subscriber;
 				subscriber = null;
 				subscriberReady = null;
-				try { s.quit().catch(() => s.disconnect()); } catch { /* already gone */ }
+				// quit() would wait for a Redis that is away and keep reconnecting.
+				closeConnection(s);
 			}
 		}
 	};

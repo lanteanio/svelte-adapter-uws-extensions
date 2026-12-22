@@ -8,6 +8,7 @@
 // cursor/pubsub/crdt unit tests use. The Lua scripts themselves run on real
 // Redis in test/integration/redis/smooth-cluster.test.js.
 
+import Redis from 'ioredis';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { SMOOTH_TOPIC_PREFIX, CELL_TOPIC_PREFIX } from 'svelte-adapter-uws/plugins/smooth';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -1434,6 +1435,185 @@ describe('createSmoothCluster degraded relay owner', () => {
 			errSpy.mockRestore();
 			coord.destroy();
 		}
+	});
+
+	describe('a subscriber that cannot subscribe', () => {
+		/** @type {Array<{ cb: () => void, ms: number, cleared: boolean, held: boolean }>} */
+		let pauses;
+		let client, opened, reachable, errSpy;
+		const coordinators = [];
+
+		beforeEach(() => {
+			pauses = [];
+			opened = 0;
+			reachable = false;
+			errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+			setRuntimeEnv({ timers: {
+				set: (cb, ms) => {
+					const timer = { cb, ms, cleared: false, held: true, unref() { timer.held = false; } };
+					pauses.push(timer);
+					return timer;
+				},
+				clear: (timer) => { if (timer) timer.cleared = true; }
+			} });
+			client = mockRedisClient('smooth-reopen:');
+			const duplicate = client.duplicate.bind(client);
+			client.duplicate = (...args) => {
+				const sub = duplicate(...args);
+				const subscribe = sub.subscribe.bind(sub);
+				opened++;
+				sub.subscribe = async (...channels) => {
+					if (!reachable) throw new Error('Connection is closed.');
+					return subscribe(...channels);
+				};
+				return sub;
+			};
+		});
+		afterEach(() => {
+			for (const coord of coordinators.splice(0)) coord.destroy();
+			resetRuntimeEnv();
+			errSpy.mockRestore();
+		});
+
+		function make(options) {
+			const coord = createSmoothCluster(client, options);
+			coordinators.push(coord);
+			return coord;
+		}
+		const waiting = () => pauses.filter((timer) => !timer.cleared);
+		async function elapse() {
+			const [timer] = waiting();
+			timer.cleared = true;
+			timer.cb();
+			await settle();
+		}
+
+		it.each([
+			['every room', undefined],
+			['listed rooms', { roomTopics: ['__smooth:arena'] }]
+		])('is opened again after growing pauses and receives without sending anything (%s)', async (_label, options) => {
+			const seen = [];
+			let gaps = 0;
+			const listener = make(options);
+			listener.onMessage({
+				onBroadcast: (topic, event, data) => seen.push([topic, event, data]),
+				onRelayGap: () => { gaps++; }
+			});
+			await settle();
+			for (let attempt = 0; attempt < 5; attempt++) {
+				expect(opened).toBe(attempt + 1);
+				expect(waiting()).toHaveLength(1);
+				await elapse();
+			}
+			expect(pauses.map((timer) => timer.ms)).toEqual([1000, 2000, 4000, 5000, 5000, 5000]);
+			expect(pauses.every((timer) => !timer.held)).toBe(true);
+			expect(gaps).toBe(0);
+
+			reachable = true;
+			await elapse();
+			expect(opened).toBe(7);
+			expect(waiting()).toEqual([]);
+			expect(gaps).toBe(1);
+
+			const owner = make(options);
+			const { epoch } = await owner.acquireOwner('__smooth:arena');
+			owner.relayBroadcast('__smooth:arena', 'update', { x: 1 }, '', 1, epoch);
+			await settle();
+			expect(seen).toEqual([['__smooth:arena', 'update', { x: 1 }]]);
+		});
+
+		it('is opened by a relay that comes first, which ends the pause', async () => {
+			const listener = make();
+			listener.onMessage({ onBroadcast() {} });
+			await settle();
+			const [pause] = waiting();
+			reachable = true;
+			listener.requestSync('__smooth:arena', 'u1', listener.instanceId, 'c1');
+			await settle();
+			expect(pause.cleared).toBe(true);
+			expect(opened).toBe(2);
+			expect(waiting()).toEqual([]);
+		});
+
+		it.each([
+			['destroy()', (coord) => coord.destroy(), 1],
+			['removing every handler', (coord) => coord.onMessage({}), 2]
+		])('%s ends the retries', async (_label, stop, attempts) => {
+			const listener = make();
+			listener.onMessage({ onBroadcast() {} });
+			await settle();
+			const [pause] = waiting();
+			stop(listener);
+			await settle();
+			expect(pause.cleared).toBe(true);
+			expect(opened).toBe(attempts);
+			expect(waiting()).toEqual([]);
+		});
+
+		it('is closed by destroy() while Redis is away', async () => {
+			resetRuntimeEnv();
+			const connections = [];
+			client.duplicate = (options) => {
+				const sub = new Redis({ host: '127.0.0.1', port: 1, ...options });
+				connections.push(sub);
+				return sub;
+			};
+			const onError = vi.fn();
+			const listener = make({ onError, roomTopics: ['__smooth:arena'] });
+			listener.onMessage({ onBroadcast() {} });
+			const lease = listener.acquireOwner('__smooth:arena');
+			const [sub] = connections;
+			await new Promise((resolve) => sub.once('reconnecting', resolve));
+			listener.destroy();
+			await settle();
+			expect(sub.status).toBe('end');
+			expect(await lease).toBe(null);
+			expect(connections).toHaveLength(1);
+			expect(onError).not.toHaveBeenCalled();
+		});
+
+		it('is not retried after the client was shut down', async () => {
+			make().onMessage({ onBroadcast() {} });
+			await settle();
+			client.duplicate = () => { throw new Error('client is shut down'); };
+			client.redis.status = 'end';
+			await elapse();
+			expect(waiting()).toEqual([]);
+		});
+
+		it('is retried after a client refused one connection', async () => {
+			const errors = [];
+			const listener = make({ onError: (error) => errors.push(error.message) });
+			listener.onMessage({ onBroadcast() {} });
+			await settle();
+			const { duplicate } = client;
+			client.duplicate = () => { client.duplicate = duplicate; throw new Error('pool is busy'); };
+			await elapse();
+			expect(errors).toEqual(['Connection is closed.', 'pool is busy']);
+			expect(waiting().map((timer) => timer.ms)).toEqual([2000]);
+			reachable = true;
+			await elapse();
+			expect(opened).toBe(2);
+			expect(waiting()).toEqual([]);
+		});
+
+		it('reports its connection errors once per streak', async () => {
+			let clock = 1000;
+			setRuntimeEnv({ clock: { monotonic: () => clock } });
+			reachable = true;
+			const subs = [];
+			const { duplicate } = client;
+			client.duplicate = (...args) => { const sub = duplicate(...args); subs.push(sub); return sub; };
+			make().onMessage({ onBroadcast() {} });
+			await settle();
+			errSpy.mockClear();
+			const fail = () => subs[0]._listeners.get('error')(new Error('connect ECONNREFUSED'));
+			for (let i = 0; i < 20; i++) { fail(); clock += 2000; }
+			expect(errSpy).toHaveBeenCalledTimes(1);
+			clock += 60_000;
+			fail();
+			expect(errSpy).toHaveBeenCalledTimes(2);
+		});
 	});
 
 	it('defers a mid-subscribe SUBSCRIBER_RESTORED until subscribe completes and ignores stale replaced subscribers', async () => {

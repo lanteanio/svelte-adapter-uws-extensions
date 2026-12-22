@@ -77,6 +77,11 @@ again, also when a Redis Cluster lost several connections at the same time. A
 caller can then ask the owners for their current state. A first subscribe that
 succeeds makes no call.
 
+A subscribe that fails, for example because Redis was away when the server
+started, is tried again after a pause that grows from one to five seconds for as
+long as handlers are registered. A server whose visitors only watch therefore
+receives broadcasts again soon after Redis is back.
+
 ### Ordering and backlog
 
 For broadcasts, acknowledgements, sync replies and snapshot writes, a
