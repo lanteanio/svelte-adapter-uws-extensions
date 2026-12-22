@@ -596,9 +596,11 @@ export function createReplay(client, options = {}) {
 		 * Right-to-erasure (`live.forget`): drop a user's buffered events from
 		 * every topic. Scans `replay:buf:{*}`, parses each ZSET member ({seq, topic,
 		 * event, data}), maps it through `forgetUserId`, and ZREMs the matches.
+		 * Room owner entries are matched by their key and never reach the
+		 * extractor; without one only the `:owner` topics are read.
 		 * Leaves the seq space intact - the resulting seq holes read as truncation
-		 * on resume (a full rehydrate), which is the safe outcome. A no-op without a
-		 * `forgetUserId` extractor. On a shared topic `forgetTenantId` names the tenant.
+		 * on resume (a full rehydrate), which is the safe outcome. On a shared
+		 * topic `forgetTenantId` names the tenant.
 		 * @param {string | null} tenantId
 		 * @param {string} userId
 		 * @returns {Promise<number>} buffered events removed

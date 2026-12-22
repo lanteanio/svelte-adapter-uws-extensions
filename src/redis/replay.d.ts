@@ -100,8 +100,9 @@ export interface RedisReplayOptions {
 	 * Right-to-erasure: map a buffered event to its authoring userId so
 	 * `live.forget` can drop the user's buffered events (scanned per topic at
 	 * purge time). A finite number or bigint counts as its text; `null`,
-	 * `undefined` and `''` mean no user. Without it, buffered events are not
-	 * user-purgeable.
+	 * `undefined` and `''` mean no user. Not called for svelte-realtime's room
+	 * owner entries, which `purgeUser` finds by itself. Without it, no other
+	 * buffered event is user-purgeable.
 	 */
 	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | number | bigint | null | undefined;
 	/**
@@ -343,9 +344,10 @@ export interface RedisReplayBuffer {
 	clearTopic(topic: string): Promise<void>;
 
 	/**
-	 * Right-to-erasure: drop a user's buffered events from every topic (needs
-	 * `forgetUserId`). The resulting seq holes read as truncation on resume (a
-	 * full rehydrate). A no-op without the extractor. Rejects with ERASURE_INCOMPLETE
+	 * Right-to-erasure: drop svelte-realtime's room owner entries that name the
+	 * user and, with `forgetUserId`, the user's buffered events from every topic.
+	 * Hand over the raw user id, also for shared rooms. The resulting seq holes
+	 * read as truncation on resume (a full rehydrate). Rejects with ERASURE_INCOMPLETE
 	 * and a confirmed deletion count in removed when erasure must be retried, and
 	 * with `legacyResidue: true` while a shared (`@s/...`) event of this user id
 	 * names no tenant.

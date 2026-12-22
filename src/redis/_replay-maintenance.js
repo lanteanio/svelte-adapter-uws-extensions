@@ -1,6 +1,7 @@
 import { scanEach, escapeScanLiteral } from '../shared/redis-scan.js';
 import { SHARED_TOPIC_NS, topicInTenant } from '../shared/tenant-topic.js';
 import { isTenantId } from '../shared/forget-identity.js';
+import { OWNER_TOPIC_SUFFIX, isRoomOwnerEvent, roomOwnerKey } from '../shared/room-owner-event.js';
 import { incompleteReplayErasure, unscopedReplayErasure } from '../shared/replay-helpers.js';
 import { eraseReplayMembers } from './_replay-sequence.js';
 
@@ -8,9 +9,9 @@ export const REPLAY_PAGE = 256;
 
 // SCAN takes a physical glob and returns physical keys. Subsequent commands
 // take logical keys, which ioredis prefixes itself.
-export async function eachReplayTopic(client, prefix, visit) {
+export async function eachReplayTopic(client, prefix, visit, suffix = '') {
 	const physical = (client.redis.options?.keyPrefix ?? '') + client.key(prefix);
-	await scanEach(client.redis, escapeScanLiteral(physical) + '*}', async keys => {
+	await scanEach(client.redis, escapeScanLiteral(physical) + '*' + suffix + '}', async keys => {
 		for (const key of keys) {
 			if (key.startsWith(physical) && key.endsWith('}')) await visit(key.slice(physical.length, -1));
 		}
@@ -45,7 +46,7 @@ export async function eraseReplayUser(client, tenantId, userId, forgetUserId, fo
 	if (!isTenantId(tenantId)) {
 		throw new TypeError('redis replay: purgeUser tenant id must be null or 1-64 characters of [a-zA-Z0-9_.:-]');
 	}
-	if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
+	if (typeof userId !== 'string' || userId.length === 0) return 0;
 	let removed = 0, incomplete = false, unscoped = false;
 	const failure = reason => { incomplete = true; inputDropped(reason, 'erase'); };
 	// Whether a shared event of this user id is the one to erase. Without a
@@ -68,6 +69,7 @@ export async function eraseReplayUser(client, tenantId, userId, forgetUserId, fo
 			const shared = topic.startsWith(SHARED_TOPIC_NS);
 			if (!shared && !topicInTenant(tenantId, topic)) return;
 			const key = client.key(prefix + topic + '}');
+			const roomOwner = roomOwnerKey(shared, tenantId, userId);
 			try {
 				for await (const page of erasurePages(client.redis, key, stream)) {
 					const matches = [];
@@ -75,6 +77,11 @@ export async function eraseReplayUser(client, tenantId, userId, forgetUserId, fo
 						const decoded = decode(entry, topic);
 						if (decoded === null) { failure('corrupt_entry'); continue; }
 						const message = { topic: decoded.topic, event: decoded.event, data: decoded.data };
+						if (isRoomOwnerEvent(topic, decoded.event, decoded.data)) {
+							if (decoded.data.key === roomOwner) matches.push(stream ? entry[0] : entry);
+							continue;
+						}
+						if (!forgetUserId) continue;
 						let owner;
 						try { owner = forgetUserId(message); }
 						catch { failure('extractor_failed'); continue; }
@@ -86,7 +93,7 @@ export async function eraseReplayUser(client, tenantId, userId, forgetUserId, fo
 					}
 				}
 			} catch { failure('read_failed'); }
-		});
+		}, forgetUserId ? '' : OWNER_TOPIC_SUFFIX);
 	} catch { failure('scan_failed'); }
 	if (incomplete) throw incompleteReplayErasure(removed);
 	if (unscoped) throw unscopedReplayErasure('redis replay', removed);

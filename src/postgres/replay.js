@@ -60,7 +60,8 @@ export { features };
 import { ReplayStorageError, ReplaySerializationError, createResumeHook, sharedReplayOwner, unscopedReplayErasure } from '../shared/replay-helpers.js';
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
-import { SHARED_TOPIC_NS, tenantTopicSql } from '../shared/tenant-topic.js';
+import { SHARED_TOPIC_NS, tenantTopicSql, topicInTenant } from '../shared/tenant-topic.js';
+import { OWNER_TOPIC_SUFFIX, isRoomOwnerEvent, roomOwnerKey } from '../shared/room-owner-event.js';
 import { identityTuple, isTenantId, userIdExtractor } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
@@ -232,7 +233,7 @@ export function createReplay(client, options = {}) {
 	// The user_id of one event. A shared topic names no tenant, so with both
 	// extractors its rows hold the pair [tenantId, userId] instead.
 	function ownerColumn(topic, event, data, payload) {
-		if (!forgetUserId) return null;
+		if (!forgetUserId || isRoomOwnerEvent(topic, event, data)) return null;
 		if (sharedOwner && topic.startsWith(SHARED_TOPIC_NS)) {
 			const owner = sharedOwner({ topic, event, data: decodeJsonb(JSON.parse(payload)) });
 			return owner && identityTuple(owner);
@@ -248,6 +249,7 @@ export function createReplay(client, options = {}) {
 	const table = rawTable.toLowerCase();
 	const seqTable = table + '_seq';
 	const pkCol = table + '_id';
+	const rowColumns = new RegExp(`\\b(topic|user_id|${pkCol})\\b`, 'g');
 	const maxSize = options.size || 1000;
 	// Trim on the first overflow and every stride thereafter. Derive the
 	// boundary from the committed range so concurrent writers agree and a
@@ -1016,6 +1018,24 @@ export function createReplay(client, options = {}) {
 		return slot ? { connect: () => client.connect({ slot }) } : client;
 	}
 
+	// The rows of room owner entries that name this user. They carry no user_id,
+	// and SQL cannot read a payload that jsonb had to store as text.
+	async function ownerEntries(tenantId, userId, slot) {
+		const keys = [roomOwnerKey(false, tenantId, userId), roomOwnerKey(true, tenantId, userId)];
+		const res = await client.query(
+			`SELECT ${pkCol} AS id, topic, event, data FROM ${table}
+			  WHERE right(topic, ${OWNER_TOPIC_SUFFIX.length}) = '${OWNER_TOPIC_SUFFIX}' AND event = 'set'
+			    AND (data->>'key' = ANY($1::text[]) OR data->'svti:json' IS NOT NULL)`,
+			[keys.map(userIdColumn)], slot && { slot }
+		);
+		return res.rows.filter(row => {
+			const shared = row.topic.startsWith(SHARED_TOPIC_NS);
+			const data = decodeJsonb(row.data);
+			return (shared || topicInTenant(tenantId, row.topic)) && isRoomOwnerEvent(row.topic, row.event, data)
+				&& data.key === roomOwnerKey(shared, tenantId, userId);
+		}).map(row => row.id);
+	}
+
 	const tracker = {
 		get features() { return features; },
 		sharedParticipantKeys: sharedOwner !== null,
@@ -1153,10 +1173,11 @@ export function createReplay(client, options = {}) {
 		},
 
 		/**
-		 * Right-to-erasure (`live.forget`): delete every buffered event stamped
-		 * with this user's id (requires a `forgetUserId` extractor; a no-op
-		 * otherwise). Leaves the seq counters untouched - a hole in the buffer is
-		 * already handled by the truncation-detection path on resume.
+		 * Right-to-erasure (`live.forget`): delete the room owner entries that
+		 * name this user, and with a `forgetUserId` extractor every buffered
+		 * event stamped with this user's id. Leaves the seq counters untouched -
+		 * a hole in the buffer is already handled by the truncation-detection
+		 * path on resume.
 		 * @param {string | null} tenantId
 		 * @param {string} userId
 		 * @returns {Promise<number>} buffered events removed
@@ -1165,7 +1186,7 @@ export function createReplay(client, options = {}) {
 			if (!isTenantId(tenantId)) {
 				throw new TypeError('postgres replay: purgeUser tenant id must be null or 1-64 characters of [a-zA-Z0-9_.:-]');
 			}
-			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
+			if (typeof userId !== 'string' || userId.length === 0) return 0;
 			// Scoped by the topic's tenant namespace, the same rule the room-owner
 			// and presence-roster legs of the SAME purge already apply. Deleting
 			// on `user_id` alone honoured the tenant argument nowhere: one
@@ -1173,19 +1194,22 @@ export function createReplay(client, options = {}) {
 			// user's buffered events in every OTHER tenant too. An untenanted
 			// deployment is unaffected - no topic carries the prefix, so the null
 			// scope still matches all of them.
-			const scope = tenantTopicSql(tenantId, 2);
+			const scope = tenantTopicSql(tenantId, 3);
 			// A shared row holds the pair when the store that wrote it had both
 			// extractors. Its plain id names a user without a tenant, but only
 			// where no store has a tenant extractor; elsewhere the row stays and
 			// fails the purge. An id as earlier versions stored it can look like a
 			// pair, so it counts only where no pairs are.
 			const shared = `left(topic, ${SHARED_TOPIC_NS.length}) = '${SHARED_TOPIC_NS}'`;
-			const owned = `((user_id = $3::text AND ${shared}) OR (user_id = $1 AND ${scope.sql}${sharedOwner ? ` AND NOT ${shared}` : ''}) OR (user_id = $4::text AND ${scope.sql} AND NOT ${shared}))`;
-			const unscoped = sharedOwner || tenantId !== null ? `EXISTS (SELECT 1 FROM ${table} WHERE user_id = $1 AND ${shared})` : 'FALSE';
+			const stamped = ` OR (user_id = $4::text AND ${shared}) OR (user_id = $2 AND ${scope.sql}${sharedOwner ? ` AND NOT ${shared}` : ''}) OR (user_id = $5::text AND ${scope.sql} AND NOT ${shared})`;
+			const owned = `(${pkCol} = ANY($1::bigint[])${forgetUserId ? stamped : ''})`;
+			const unscoped = forgetUserId && (sharedOwner || tenantId !== null) ? `EXISTS (SELECT 1 FROM ${table} WHERE user_id = $2 AND ${shared} AND ${pkCol} <> ALL($1::bigint[]))` : 'FALSE';
 			// Deleting one user's events can take a while on a full store. Only
 			// the writes made before this call have to come first.
 			const result = await erasePast(slot => withBreaker(b, async () => {
 				await ensureTable(slot);
+				const entries = await ownerEntries(tenantId, userId, slot);
+				if (!forgetUserId && !entries.length) return null;
 				// Lock every affected topic's sequence row in deterministic topic order
 				// before deleting event rows, matching publish and trimCallerTopic so
 				// concurrent caller-numbered publishes and erasures cannot deadlock.
@@ -1196,7 +1220,7 @@ export function createReplay(client, options = {}) {
 						 ORDER BY s.topic FOR UPDATE
 					), removed_replay AS (
 						DELETE FROM ${table} r
-						 WHERE ${owned.replace(/\b(topic|user_id)\b/g, 'r.$1')}
+						 WHERE ${owned.replace(rowColumns, 'r.$1')}
 						   AND (r.topic IN (SELECT topic FROM locked) OR NOT EXISTS (SELECT 1 FROM ${seqTable} s WHERE s.topic = r.topic))
 						 RETURNING r.topic, r.seq
 					), raised AS (
@@ -1205,7 +1229,7 @@ export function createReplay(client, options = {}) {
 						        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
 						 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
 					) SELECT count(*)::bigint AS removed, ${unscoped} AS unscoped FROM removed_replay`,
-					[userIdColumn(userId), scope.value, identityTuple({ tenantId, userId }), plainUserId(userId)], slot && { slot }
+					forgetUserId ? [entries, userIdColumn(userId), scope.value, identityTuple({ tenantId, userId }), plainUserId(userId)] : [entries], slot && { slot }
 				);
 				return res.rows[0];
 			}));

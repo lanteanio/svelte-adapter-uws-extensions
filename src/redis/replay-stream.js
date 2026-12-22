@@ -825,9 +825,10 @@ export function createStreamReplay(client, options = {}) {
 		 * Right-to-erasure (`live.forget`): XDEL a user's buffered events from
 		 * every topic stream. Scans `replay:streambuf:{*}`, XRANGEs each, maps each
 		 * entry through `forgetUserId` (the topic is recovered from the stream key),
-		 * and XDELs the matches. Leaves the seq space intact (the holes read as
-		 * truncation on resume -> a full rehydrate, the safe outcome). A no-op
-		 * without a `forgetUserId` extractor.
+		 * and XDELs the matches. Room owner entries are matched by their key and
+		 * never reach the extractor; without one only the `:owner` topics are
+		 * read. Leaves the seq space intact (the holes read as truncation on
+		 * resume -> a full rehydrate, the safe outcome).
 		 * @param {string | null} tenantId
 		 * @param {string} userId
 		 * @returns {Promise<number>} buffered events removed

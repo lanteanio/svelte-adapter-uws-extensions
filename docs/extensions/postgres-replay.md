@@ -94,7 +94,7 @@ Same as [Replay buffer (Redis)](redis-replay.md#api) - including `currentEpoch(t
 
 | Method | Description |
 |---|---|
-| `purgeUser(tenantId, userId)` | Erase one user's buffered events (needs `forgetUserId`) and return their count. Rejects with `ERASURE_INCOMPLETE` while a [shared event](erasure.md#shared-replay-topics) of that user names no tenant |
+| `purgeUser(tenantId, userId)` | Erase one user's [room owner entries](erasure.md#room-owner-entries) and, with `forgetUserId`, buffered events; return their count. Rejects with `ERASURE_INCOMPLETE` while a [shared event](erasure.md#shared-replay-topics) of that user names no tenant |
 | `recheck()` | Re-validate the live PostgreSQL schema against the expected contract |
 | `destroy()` | Stop the cleanup timer |
 

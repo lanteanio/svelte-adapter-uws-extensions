@@ -53,7 +53,9 @@ export interface PgReplayOptions {
 	 * Right-to-erasure: extract a buffered event's authoring userId at publish
 	 * time into a `user_id` column so `live.forget` can `DELETE WHERE user_id`.
 	 * A finite number or bigint counts as its text; `null`, `undefined` and `''`
-	 * mean no user. Without it, buffered events are not user-purgeable.
+	 * mean no user. Not called for svelte-realtime's room owner entries, which
+	 * `purgeUser` finds by itself. Without it, no other buffered event is
+	 * user-purgeable.
 	 */
 	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | number | bigint | null | undefined;
 	/**
@@ -263,9 +265,10 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	clearTopic(topic: string): Promise<void>;
 
 	/**
-	 * Right-to-erasure: delete a user's buffered events from every topic (needs
-	 * `forgetUserId`). Leaves the seq space intact (holes read as truncation on
-	 * resume). A no-op without the extractor. Rejects with `ERASURE_INCOMPLETE`,
+	 * Right-to-erasure: delete svelte-realtime's room owner entries that name the
+	 * user and, with `forgetUserId`, the user's buffered events from every topic.
+	 * Hand over the raw user id, also for shared rooms. Leaves the seq space intact
+	 * (holes read as truncation on resume). Rejects with `ERASURE_INCOMPLETE`,
 	 * `legacyResidue: true` and the count in `removed` while a shared (`@s/...`)
 	 * event of this user id names no tenant. Rejects with `TypeError` when
 	 * `tenantId` is neither `null` nor 1-64 characters of `[a-zA-Z0-9_.:-]`.

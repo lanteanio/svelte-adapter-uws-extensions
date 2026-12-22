@@ -12,6 +12,7 @@
  */
 import { operationError } from './errors.js';
 import { isTenantId, legacyResidueError, userIdExtractor } from './forget-identity.js';
+import { isRoomOwnerEvent } from './room-owner-event.js';
 import { redactConnectionUrl } from './sensitive.js';
 import { MAX_RESUME_TOPICS, MAX_STORE_PAYLOAD_BYTES } from './caps.js';
 import { describeValue } from './options.js';
@@ -53,6 +54,7 @@ export function sharedReplayOwner(store, forgetUserId, forgetTenantId) {
 	if (!forgetUserId || !forgetTenantId) return null;
 	const userOf = userIdExtractor(store, forgetUserId, true);
 	return (message) => {
+		if (isRoomOwnerEvent(message.topic, message.event, message.data)) return null;
 		const userId = userOf(message);
 		if (userId === null) return null;
 		const tenantId = forgetTenantId(message);

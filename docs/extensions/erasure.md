@@ -63,7 +63,7 @@ const replay  = createReplay(redis,             { forgetUserId: ({ data }) => da
 const tasks   = createTaskRunner(pg,            { forgetUserId: (input) => input.userId });
 ```
 
-With the extractor, the session indexes each token per user at write time, the Redis DLQ / replay buffers scan their bounded collections at purge time, and the Postgres dead-letter / replay / task stores stamp a `user_id` column at write time and `DELETE WHERE` (tables forward-migrate via `ADD COLUMN IF NOT EXISTS`). Without it, those stores are a documented no-op. The extractor returns the user ID; a finite number or bigint counts as its text, so `live.forget('42')` finds `42`, and `null`, `undefined` or `''` means no user. For any other result the session store refuses the write, and the other stores keep the record without a user and [warn once](../errors.md#extensions-err-forget-user-id-invalid). The session store and the task runner also accept `forgetIdentity(payload) => ({ tenantId, userId })` instead, and the registry `identifyIdentity`: these store the exact tenant-qualified identity, erase only it, and reject with `legacyResidue: true` while records written without it may still hold the user ([tenant-qualified erasure identity](../tenant-erasure-identity.md)).
+With the extractor, the session indexes each token per user at write time, the Redis DLQ / replay buffers scan their bounded collections at purge time, and the Postgres dead-letter / replay / task stores stamp a `user_id` column at write time and `DELETE WHERE` (tables forward-migrate via `ADD COLUMN IF NOT EXISTS`). Without it, `purgeUser` on those stores erases nothing, except the [room owner entries](#room-owner-entries) of a replay buffer. The extractor returns the user ID; a finite number or bigint counts as its text, so `live.forget('42')` finds `42`, and `null`, `undefined` or `''` means no user. For any other result the session store refuses the write, and the other stores keep the record without a user and [warn once](../errors.md#extensions-err-forget-user-id-invalid). The session store and the task runner also accept `forgetIdentity(payload) => ({ tenantId, userId })` instead, and the registry `identifyIdentity`: these store the exact tenant-qualified identity, erase only it, and reject with `legacyResidue: true` while records written without it may still hold the user ([tenant-qualified erasure identity](../tenant-erasure-identity.md)).
 
 A replay buffer or dead-letter store created with neither a TTL (`ttlSeconds`, or `ttlMs` for dead letters) nor `forgetUserId` keeps payloads it can neither expire nor erase, and reports that once per process per store kind as a warning (see the [error reference](../errors.md#extensions-err-redis-replay-retention-unbounded)).
 
@@ -112,6 +112,33 @@ it keeps the event, erases everything else and rejects with `ERASURE_INCOMPLETE`
 
 Versions before `forgetTenantId` miss shared events that a newer instance stored
 with it in PostgreSQL. Update every instance before you set it.
+
+### Room owner entries
+
+A svelte-realtime room with `owner: true` announces each owner on its
+`<topic>:owner` stream, and the replay buffer keeps these entries: event `set`
+with `{ key, reason }`, where `key` is the owner's participant key. No code of
+yours builds them, so the Redis, Redis stream and PostgreSQL stores recognize
+them and never pass them to `forgetUserId` or `forgetTenantId`, neither on
+publish nor during an erasure. An application event is treated the same way only
+if it is a `set` with exactly these two fields, each a string or `null`, on a
+topic that ends in `:owner`.
+
+`purgeUser` erases every entry that names the user, in `@t/<tenantId>/` rooms as
+well as in shared ones, where the key carries the tenant. Entries stored by
+earlier versions are found too. A client that resumes across an erased entry
+receives `truncated` and reloads the current owner.
+
+An app with room owners therefore hands its replay store to `createForgetStore`
+even when its own events hold no user IDs and it sets no `forgetUserId`:
+
+<!-- doc-code: ambient names="createForgetStore,createReplay,redis,registry" -->
+```js
+const replay = createReplay(redis, { ttlSeconds: 3600 });
+const store = createForgetStore({ registry, replay }, { redis });
+```
+
+Without an extractor the purge reads only topics that end in `:owner`.
 
 ### Deliveries in flight
 

@@ -280,6 +280,6 @@ All methods except `cachedEpoch` are async (they hit Redis). The core plugin's `
 | `cachedEpoch(topic)` | Sync read of the epoch from the in-process cache (`0` until observed in this process) |
 | `clear()` | Delete all replay data, epochs and the topic registry, one whole topic at a time; a topic published during or after the call starts a new epoch |
 | `clearTopic(topic)` | Clear one topic. A written topic starts a new epoch. An empty topic keeps its current epoch |
-| `purgeUser(tenantId, userId)` | Erase one user's buffered messages (needs `forgetUserId`); returns the count removed, or rejects with `ERASURE_INCOMPLETE` (with `removed`) on storage, decode or extractor failure, and while a [shared event](erasure.md#shared-replay-topics) of that user names no tenant |
+| `purgeUser(tenantId, userId)` | Erase one user's [room owner entries](erasure.md#room-owner-entries) and, with `forgetUserId`, buffered messages; returns the count removed, or rejects with `ERASURE_INCOMPLETE` (with `removed`) on storage, decode or extractor failure, and while a [shared event](erasure.md#shared-replay-topics) of that user names no tenant |
 | `resumeHook()` | Returns a hook for the WebSocket `resume` export; see [Session resumption](#session-resumption-resumehook) |
 | `publishIdempotent(platform, topic, event, data, options)` | Stream backend only: publish at most once per idempotency key; see above |
