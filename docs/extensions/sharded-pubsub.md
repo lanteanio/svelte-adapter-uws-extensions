@@ -63,6 +63,7 @@ while activation fails. The sharded bus does not retry startup on its own.
 
 Call `await bus.deactivate()` to [drain queued relays and send final gap
 notices](../relay-metrics.md) within a deadline before closing the subscribers.
+[`redis.quit()`](../operations/shutdown.md) calls it as well.
 
 **Subscriptions.** Use `bus.hooks` to track subscriptions per `ws` and
 maintain reference counts. The first follower triggers `SSUBSCRIBE` and

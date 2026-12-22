@@ -238,6 +238,95 @@ describe('bus subscribers that end for good (integration)', () => {
 		});
 		expect(sink.records.filter((r) => r.event === 'redis.sharded-pubsub.subscriber.ended')).toHaveLength(1);
 	}, 30000);
+
+	const buses = [
+		['pub/sub', createPubSubBus, (channel) => ({ channel }), (channel) => channel],
+		...(supportsShardedPubSub ? [['sharded', createShardedBus, (channelPrefix) => ({ channelPrefix }), (prefix) => prefix + 'chat']] : [])
+	];
+
+	/** The duplicates `client` opens from now on. */
+	function duplicatesOf(client) {
+		const opened = [];
+		const duplicate = client.duplicate.bind(client);
+		client.duplicate = (options) => {
+			const connection = duplicate(options);
+			opened.push(connection);
+			return connection;
+		};
+		return opened;
+	}
+
+	it.each(buses)('%s bus: the quit() of its client stops it without a report, after the last publishes', async (_, create, options, channelOf) => {
+		const name = uniqueName('quit');
+		const client = endingClient(name);
+		const opened = duplicatesOf(client);
+		const peer = create(admin, options(name));
+		const received = mockPlatform();
+		cleanups.push(() => peer.deactivate());
+		await peer.activate(received);
+		await peer.follow?.('chat');
+		const platform = mockPlatform();
+		const bus = create(client, options(name));
+		cleanups.push(() => bus.deactivate());
+		await bus.activate(platform);
+		await bus.follow?.('chat');
+		const before = opened.length;
+
+		const wrapped = bus.wrap(platform);
+		for (let i = 0; i < 300; i++) wrapped.publish('chat', 'last', i);
+		await client.quit();
+
+		await waitFor(() => received.published.filter((p) => p.event === 'last').length === 300);
+		// Longer than the first retry of a subscriber that was lost.
+		await wait(1500);
+		expect(sink.records).toEqual([]);
+		expect(opened).toHaveLength(before);
+		expect(opened.every((connection) => connection.status === 'end')).toBe(true);
+		expect(await killSubscribers(name)).toBe(0);
+		const local = platform.published.length;
+		if (channelOf(name) === name) await admin.redis.publish(name, JSON.stringify({ instanceId: 'remote', topic: 'chat', event: 'late', data: 1 }));
+		else await admin.redis.spublish(channelOf(name), JSON.stringify({ instanceId: 'remote', topic: 'chat', event: 'late', data: 1 }));
+		await wait(100);
+		expect(platform.published).toHaveLength(local);
+	}, 30000);
+
+	it.each(buses)('%s bus: quit() also cancels an activation that is under way', async (_, create, options) => {
+		const client = endingClient(uniqueName('starting'));
+		const opened = duplicatesOf(client);
+		await client.redis.ping();
+		const bus = create(client, options(uniqueName('starting')));
+		cleanups.push(() => bus.deactivate());
+		const activation = bus.activate(mockPlatform()).then(() => 'active', (error) => error.code);
+		await client.quit();
+		expect(await activation).toBe('BUS_DEACTIVATED');
+		await wait(1500);
+		expect(sink.records).toEqual([]);
+		expect(opened.every((connection) => connection.status === 'end')).toBe(true);
+	}, 30000);
+
+	it.each(buses)('%s bus: quit() keeps its time limit when Redis does not answer the publishes', async (_, create, options, channelOf) => {
+		const name = uniqueName('silent');
+		const proxy = await outageProxy(servers()[0].options);
+		cleanups.push(() => proxy.down());
+		const client = createRedisClient({ url: 'redis://' + proxy.host + ':' + proxy.port, autoShutdown: false });
+		cleanups.push(() => client.quit());
+		const platform = mockPlatform();
+		const bus = create(client, options(name));
+		cleanups.push(() => bus.deactivate());
+		await bus.activate(platform);
+		proxy.pauseRepliesTo(channelOf(name));
+		const wrapped = bus.wrap(platform);
+		wrapped.publish('chat', 'unanswered', 0);
+		await waitFor(() => proxy.paused === 1);
+		for (let i = 1; i < 50; i++) wrapped.publish('chat', 'held', i);
+		const start = performance.now();
+		await client.quit();
+		const took = performance.now() - start;
+		expect(took).toBeGreaterThan(1900);
+		expect(took).toBeLessThan(6000);
+		expect(sink.records.filter((r) => r.event.endsWith('subscriber.ended'))).toEqual([]);
+	}, 30000);
+
 	it.skipIf(!supportsShardedPubSub)('sharded bus: a refused channel does not stop another channel recovering', async () => {
 		const name = uniqueName('acl');
 		const channelPrefix = 'inttest-ended:acl:' + name + ':';

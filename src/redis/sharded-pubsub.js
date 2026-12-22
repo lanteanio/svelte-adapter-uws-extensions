@@ -59,6 +59,7 @@ import {
 	bindTraceContext,
 	traceEnabled
 } from '../shared/trace-context.js';
+import { beforeQuit } from '../shared/redis-lifecycle.js';
 import { openSubscriber, watchLiveness, closeConnection, heardSince, isReplyError, refusedShardSubscription, SUBSCRIBER_PARTIAL, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, carryEpoch, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
@@ -375,6 +376,8 @@ export function createShardedBus(client, options = {}) {
 	let activation = null;
 	/** @type {{ cancelled: boolean, cancel: () => void } | null} */
 	let attempt = null;
+	/** @type {(() => void) | null} Takes the bus off the work the client's quit() finishes first. */
+	let forgetQuit = null;
 	/** @type {import('#adapter').Platform | null} */
 	let activePlatform = null;
 	// The last topic noted for this platform. It stays noted, so a run of
@@ -2402,6 +2405,8 @@ export function createShardedBus(client, options = {}) {
 		answerAcks(platform);
 		activeTracing = traceEnabled(platform);
 		clearIncomingContext = activeTracing ? bindTraceContext(platform, null) : null;
+		// quit() closes the subscriber as well, so the bus stops before that.
+		forgetQuit ??= beforeQuit(client.redis, () => deactivate());
 		if (active) {
 			attachTo(platform);
 			return;
@@ -2593,6 +2598,8 @@ export function createShardedBus(client, options = {}) {
 		// slate and new publishes never enter the draining snapshot.
 		stopDashboard?.();
 		stopDashboard = null;
+		const stopped = forgetQuit;
+		forgetQuit = null;
 		const inFlight = relayQueue.inFlight();
 		const stolen = relayQueue.steal();
 		let pendingLostTopics = [];
@@ -2658,6 +2665,7 @@ export function createShardedBus(client, options = {}) {
 				cancelQueuedSubscriptions(s);
 				closeConnection(s);
 			}
+			stopped?.();
 		}
 	});
 

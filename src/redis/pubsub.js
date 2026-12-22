@@ -46,6 +46,7 @@ import {
 } from '../shared/trace-context.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
+import { beforeQuit } from '../shared/redis-lifecycle.js';
 import { openSubscriber, closeConnection, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { addWsSubscription, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
@@ -239,6 +240,8 @@ export function createPubSubBus(client, options = {}) {
 	let activation = null;
 	/** @type {{ cancelled: boolean, cancel: () => void } | null} */
 	let attempt = null;
+	/** @type {(() => void) | null} Takes the bus off the work the client's quit() finishes first. */
+	let forgetQuit = null;
 
 	/** @type {import('#adapter').Platform | null} */
 	let activePlatform = null;
@@ -1650,6 +1653,8 @@ export function createPubSubBus(client, options = {}) {
 			activeTracing = traceEnabled(platform);
 			clearIncomingContext = activeTracing ? bindTraceContext(platform, null) : null;
 			wanted = true;
+			// quit() closes the subscriber as well, so the bus stops before that.
+			forgetQuit ??= beforeQuit(client.redis, () => bus.deactivate());
 			if (active) return;
 			// Connections that open together share one activation. A second
 			// subscriber would deliver every remote message again.
@@ -1665,6 +1670,8 @@ export function createPubSubBus(client, options = {}) {
 			stopDashboard?.();
 			stopDashboard = null;
 			wanted = false;
+			const stopped = forgetQuit;
+			forgetQuit = null;
 			stopRetry();
 			retryMs = 0;
 			activateFailing = false;
@@ -1731,6 +1738,7 @@ export function createPubSubBus(client, options = {}) {
 				// the offline queue while Redis is unreachable, and closing the
 				// connection ends its subscriptions anyway.
 				if (sub) closeConnection(sub);
+				stopped?.();
 			}
 		}),
 
