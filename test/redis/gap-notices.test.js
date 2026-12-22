@@ -480,6 +480,43 @@ describe('gap relay lifecycle', () => {
 	);
 });
 
+describe('relayed events named like a gap notice', () => {
+	fakeTime();
+	it.each([['pubsub', createPubSubBus, 'redis-pubsub'], ['sharded', createShardedBus, 'redis-sharded-pubsub']])(
+		'%s merges only a valid unnumbered notice of its own source', async (_name, factory, source) => {
+			const client = mockRedisClient();
+			const [a, b] = [mockPlatform(), mockPlatform()];
+			const [peer, bus] = [factory(client), factory(client)];
+			await peer.activate(a);
+			await bus.activate(b);
+			await bus.follow?.('orders');
+			b.subscribe(mockWs({}), 'orders');
+			const orders = peer.wrap(a);
+			const event = GAP_EVENT;
+			try {
+				orders.publish('orders', event, { source, amt: 43 }, { seq: 43 });
+				orders.publishBatched([{ topic: 'orders', event, data: { source, amt: 44 }, options: { seq: 44 } }]);
+				orders.publish('orders', event, { source, amt: 45 });
+				orders.publish('orders', event, { source, reason: 7 }, { seq: false });
+				await vi.advanceTimersByTimeAsync(5);
+				const seen = () => b.published.map(({ data, options }) => [data, options.seq]);
+				const delivered = [[{ source, amt: 43 }, 43], [{ source, amt: 44 }, 44], [{ source, amt: 45 }, undefined], [{ source, reason: 7 }, false]];
+				expect(seen()).toEqual(delivered);
+				await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+				expect(seen()).toEqual(delivered);
+				orders.publish('orders', event, { source, amt: 46 }, { seq: false });
+				await vi.advanceTimersByTimeAsync(5);
+				expect(seen()).toEqual(delivered);
+				await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+				expect(seen()).toEqual([...delivered, [{ source, reason: 'relay-dropped' }, false]]);
+			} finally {
+				await peer.deactivate();
+				await bus.deactivate();
+			}
+		}
+	);
+});
+
 describe('pubsub bus gap notices', () => {
 	fakeTime();
 	let client;

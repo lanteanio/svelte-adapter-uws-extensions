@@ -309,6 +309,16 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 			scheduleRound();
 		},
 		/**
+		 * Whether a relayed `__realtime.gap` envelope is a peer bus's own
+		 * notice. An event of that name with a sequence number is application
+		 * data (adapter PROTOCOL.md section 4.1), whatever source it names.
+		 * @param {{ s?: unknown, data?: any }} envelope
+		 */
+		isPeerNotice({ s, data }) {
+			return s === false && data?.source === source
+				&& (data.reason === undefined || typeof data.reason === 'string');
+		},
+		/**
 		 * A peer could not relay this topic. A system topic's consumer is a
 		 * plugin, which cannot act on the notice, so it is not owed one.
 		 * The first GAP_MAX_LOST_TOPICS distinct peer-named topics count per round.

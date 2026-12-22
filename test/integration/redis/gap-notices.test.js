@@ -31,6 +31,62 @@ for (const [name, factory, source] of [
 	['pub/sub', createPubSubBus, 'redis-pubsub'],
 	['sharded', createShardedBus, 'redis-sharded-pubsub']
 ].filter(supportedBus)) {
+	it(`${name} bus delivers numbered events named like a gap notice`, async () => {
+		const channel = 'inttest-numbered-gap:' + name.replace('/', '') + ':' + Date.now();
+		const options = {
+			platformContract: TEST_PLATFORM_CONTRACT,
+			...(name === 'sharded' ? { channelPrefix: channel + ':' } : { channel })
+		};
+		async function instance() {
+			const client = createBackendClient();
+			cleanups.push(() => client.quit());
+			await client.redis.ping();
+			const bus = factory(client, options);
+			const server = await createTestServer({
+				handler: name === 'sharded'
+					? { subscribe: bus.hooks.subscribe, unsubscribe: bus.hooks.unsubscribe, close: bus.hooks.close }
+					: {}
+			});
+			cleanups.push(() => server.close());
+			await bus.activate(server.platform);
+			cleanups.push(() => bus.deactivate());
+			return { server, wrapped: bus.wrap(server.platform) };
+		}
+		const { server } = await instance();
+		const { wrapped: peer } = await instance();
+		const ws = new WebSocket(server.wsUrl);
+		cleanups.push(() => ws.terminate());
+		const frames = [];
+		ws.on('message', (raw) => {
+			const frame = JSON.parse(raw.toString());
+			frames.push(...(frame.type === 'batch' ? frame.events : [frame]));
+		});
+		await new Promise((resolve, reject) => {
+			ws.once('open', resolve);
+			ws.once('error', reject);
+		});
+		ws.send(JSON.stringify({ type: 'subscribe', topic: 'orders', ref: 1 }));
+		await expect.poll(() => frames.find((m) => m.ref === 1), { timeout: 10000 }).toMatchObject({ type: 'subscribed' });
+
+		const topic = 'orders';
+		const event = '__realtime.gap';
+		const entry = (seq) => ({ topic, event, data: { source, amt: seq }, options: { seq } });
+		for (const seq of [42, 43]) peer.publish(topic, event, { source, amt: seq }, { seq });
+		peer.publishBatched([entry(44), entry(45)]);
+		peer.publish(topic, 'created', 46, { seq: 46 });
+		const events = () => frames.filter((m) => m.topic === topic && m.event);
+		await expect.poll(() => events().at(-1)?.seq, { timeout: 10000 }).toBe(46);
+		expect(events()).toMatchObject([
+			...[42, 43, 44, 45].map((seq) => ({ topic, event, data: { source, amt: seq }, seq })),
+			{ topic, event: 'created', data: 46, seq: 46 }
+		]);
+
+		// The first notice of a round shows that none of the above owed one.
+		peer.publish(topic, event, { source }, { seq: false });
+		await expect.poll(() => events().length, { timeout: 10000 }).toBe(6);
+		expect(events()[5]).toEqual({ topic, event, data: { source, reason: 'relay-dropped' }, j: 1 });
+	}, 30000);
+
 	it(`${name} bus gives a subscribed client the gap notice after its subscriber connection was killed`, async () => {
 		const admin = createBackendClient();
 		cleanups.push(() => admin.quit());

@@ -395,5 +395,9 @@ it: a client that was disconnected while it went out loads fresh state when
 it reconnects, or validates its resume offsets against the replay store. A
 `__realtime.gap` event with another `source`, such as one an application or a
 database bridge publishes through the wrapped platform, is relayed and
-delivered like any other event. Whoever can publish on the bus channel can
-send either kind; a notice makes clients reload and grants nothing.
+delivered like any other event. So is one with a sequence number, which is
+application data even if it names the bus as its source. Pass the number as
+`seq`: an event published without that option reaches the other instances
+unnumbered, and clients there read it as a notice. Whoever can publish on the
+bus channel can send either kind; a notice makes clients reload and grants
+nothing.
