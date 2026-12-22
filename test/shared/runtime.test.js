@@ -2,6 +2,7 @@ import { afterEach, describe, it, expect } from 'vitest';
 import {
 	now,
 	monotonicNow,
+	processMonotonicNow,
 	wallEpoch,
 	randomFloat,
 	randomU32,
@@ -67,7 +68,8 @@ describe('shared/runtime', () => {
 
 	describe('setRuntimeEnv', () => {
 		it('installs a partial env (fixed clock) reflected by the helpers', () => {
-			setRuntimeEnv({ clock: { now: () => 123456 } });
+			setRuntimeEnv({ clock: { now: () => 123456, processMonotonic: () => 42 } });
+			expect(processMonotonicNow()).toBe(42);
 			expect(now()).toBe(123456);
 		});
 

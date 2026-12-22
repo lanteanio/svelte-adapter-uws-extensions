@@ -12,6 +12,13 @@ import { createRevocation, RevocationError } from '../../../src/redis/revocation
 
 import { monotonicNow, resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
 
+// Adapters before upgradeStartedAt() leave the slot empty. These sockets fill it themselves.
+const UPGRADE_STARTED = Symbol.for('adapter-uws.ws.upgrade-started');
+vi.mock('svelte-adapter-uws/connection', async original => {
+	const connection = await original();
+	return { ...connection, upgradeStartedAt: connection.upgradeStartedAt ?? (ws => ws.getUserData()?.[Symbol.for('adapter-uws.ws.upgrade-started')]) };
+});
+
 const realtime = process.env.SVELTE_REALTIME_DIR
 	? pathToFileURL(resolve(process.env.SVELTE_REALTIME_DIR, 'src/server.js'))
 	: new URL('../../../../svelte-realtime/src/server.js', import.meta.url);
@@ -34,7 +41,23 @@ function worker(workerId, namespace, options = {}, intercept) {
 	registries.push(registry);
 	return { client, ...registry };
 }
-function socket(identity) { return { getUserData: () => ({ identity }), end: vi.fn() }; }
+function socket(identity, started) { return { getUserData: () => ({ identity, [UPGRADE_STARTED]: started }), end: vi.fn() }; }
+// The clock of an upgrade that starts now, apart from every instant taken before.
+async function upgrade(identity) {
+	await wait(2);
+	const ws = socket(identity, performance.now());
+	await wait(2);
+	return ws;
+}
+function gated(op) {
+	const gate = { passed: 0 };
+	gate.opened = new Promise(resolve => { gate.open = resolve; });
+	gate.intercept = async (name, send) => {
+		if (name === op) { gate.passed++; await gate.opened; }
+		return send();
+	};
+	return gate;
+}
 const redisKeys = (client, namespace) => {
 	const base = client.key('revocation:{' + Buffer.from(JSON.stringify(namespace)).toString('base64url') + '}');
 	return ['events', 'readers', 'owners', 'configuration'].map(name => base + ':' + name);
@@ -70,6 +93,79 @@ describe('durable identity revocation', () => {
 		const late = socket('person');
 		expect(b.hooks.open(late)).toBe(false);
 		expect(late.end).toHaveBeenCalledWith(4403, 'user_banned');
+	});
+
+	it('refuses upgrades in flight on every worker and lets the user sign in again at once', async () => {
+		const n = randomUUID(), a = worker('a', n), b = worker('b', n);
+		await Promise.all([a.ready(), b.ready()]);
+		const keep = await upgrade('person'), inFlight = [await upgrade('person'), await upgrade('person')];
+		expect(a.hooks.open(keep)).toBe(true);
+		await a.revoke('person', { keep, reason: 'user_banned' });
+		// b still has to read the revocation, so this one is in flight there.
+		const early = await upgrade('person');
+		await b.ready();
+		for (const [w, ws] of [[a, inFlight[0]], [b, inFlight[1]], [b, early]]) {
+			expect(w.hooks.open(ws)).toBe(false);
+			expect(ws.end).toHaveBeenCalledExactlyOnceWith(4403, 'user_banned');
+		}
+		for (const w of [a, b]) {
+			const again = await upgrade('person');
+			expect(w.hooks.open(again)).toBe(true);
+			// The sign-in does not end the refusal of upgrades that are still in flight.
+			expect(w.hooks.open(socket('person', inFlight[0].getUserData()[UPGRADE_STARTED]))).toBe(false);
+			expect(w.hooks.open(socket('person'))).toBe(false);
+			await w.ready();
+			expect(again.end).not.toHaveBeenCalled();
+		}
+		expect(keep.end).not.toHaveBeenCalled();
+	});
+
+	it('counts from the call on the worker that revokes and from the latest of several revocations', async () => {
+		const append = gated('append'), n = randomUUID(), a = worker('a', n, {}, append.intercept);
+		await a.ready();
+		const revoking = a.revoke('person');
+		await vi.waitFor(() => expect(append.passed).toBe(1));
+		const during = await upgrade('person'), later = await upgrade('person');
+		expect(a.hooks.open(during)).toBe(true);
+		append.open();
+		await revoking;
+		expect(a.hooks.open(later)).toBe(true);
+		for (const ws of [during, later]) expect(ws.end).not.toHaveBeenCalled();
+		const between = await upgrade('person');
+		await a.revoke('person');
+		expect(a.hooks.open(between)).toBe(false);
+		expect(a.hooks.open(await upgrade('person'))).toBe(true);
+	});
+
+	it('keeps the newest instant when a shorter remaining window arrives for the same identity', async () => {
+		let clock = monotonicNow();
+		setRuntimeEnv({ clock: { monotonic: () => clock } });
+		const n = randomUUID(), a = worker('a', n), b = worker('b', n);
+		await Promise.all([a.ready(), b.ready()]);
+		await a.revoke('person');
+		clock += 1000;
+		await b.revoke('person');
+		clock -= 1000;
+		const between = await upgrade('person');
+		await a.revoke('person');
+		await b.ready();
+		expect(b.hooks.open(between)).toBe(false);
+		expect(b.hooks.open(await upgrade('person'))).toBe(true);
+	});
+
+	it.each([['recorded', false], ['still being sent', true]])('refuses only upgrades in flight past maxRecent, revocations %s', async (_name, sending) => {
+		const append = gated('append'), n = randomUUID(), a = worker('a', n, { maxRecent: 1 }, append.intercept);
+		if (!sending) append.open();
+		await a.ready();
+		const inFlight = await upgrade('unrelated');
+		const revoking = Promise.all([a.revoke('first'), a.revoke('second')]);
+		if (sending) await vi.waitFor(() => expect(append.passed).toBe(2));
+		else await revoking;
+		expect(a.hooks.open(inFlight)).toBe(false);
+		expect(inFlight.end).toHaveBeenCalledExactlyOnceWith(4403, 'policy');
+		for (const identity of ['unrelated', 'first', 'second']) expect(a.hooks.open(await upgrade(identity))).toBe(true);
+		append.open();
+		await revoking;
 	});
 
 	it('polls every matching socket after reconnect without an explicit reader refresh', async () => {

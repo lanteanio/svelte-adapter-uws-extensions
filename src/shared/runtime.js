@@ -44,7 +44,8 @@ const defaultEnv = Object.freeze({
 	clock: Object.freeze({
 		now: () => cachedNow,                                   // wall, ~1s precision, cheap
 		monotonic: () => _processStartEpoch + performance.now(), // strictly-forward duration math
-		wallEpoch: () => Date.now()                             // exact wall clock; process-identity baseline
+		wallEpoch: () => Date.now(),                            // exact wall clock; process-identity baseline
+		processMonotonic: () => performance.now()               // the scale of the adapter's upgradeStartedAt(ws)
 	}),
 	rng: Object.freeze({
 		float: () => Math.random(),
@@ -71,6 +72,7 @@ let current = defaultEnv;
 export const now = () => current.clock.now();
 export const monotonicNow = () => current.clock.monotonic();
 export const wallEpoch = () => current.clock.wallEpoch();
+export const processMonotonicNow = () => current.clock.processMonotonic();
 export const wallIso = () => new Date(current.clock.wallEpoch()).toISOString();
 export const randomFloat = () => current.rng.float();
 export const randomU32 = () => current.rng.u32();

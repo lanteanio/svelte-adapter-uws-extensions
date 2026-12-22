@@ -2,12 +2,12 @@ import { createHmac } from 'node:crypto';
 import revocationPlugin from '#adapter-module/plugins/revocation';
 import connection from '#adapter-module/connection';
 const { createRevocation: localRevocation, RevocationError } = revocationPlugin;
-const { REVOCATION_CLOSE_CODE, REVOCATION_REASONS } = connection;
+const { REVOCATION_CLOSE_CODE, REVOCATION_REASONS, upgradeStartedAt } = connection;
 import { synchronous } from '../shared/callbacks.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { holdsOnClose } from '../shared/close-codes.js';
-import { clearTimer, monotonicNow, randomUuid, setTimer } from '../shared/runtime.js';
+import { clearTimer, monotonicNow, processMonotonicNow, randomUuid, setTimer } from '../shared/runtime.js';
 import { REVOCATIONS } from './_revocation-delivery.js';
 
 const MAX_TIMER = 2147483647;
@@ -57,11 +57,20 @@ export function createRevocation(client, options) {
 	let scanned = 0;
 	let currentRegistry, inOpen, closing, predecessor, retirement;
 	let attemptedRegistration = false, registrationUncertain = false;
-	let earliestExpiry = Infinity, refuseUnknownUntil = 0, pendingOverflow = 0, acknowledged = 0;
+	let earliestExpiry = Infinity, refuseUnknownUntil = 0, refuseUnknownAt = 0, pendingOverflow = 0, pendingOverflowAt = 0, acknowledged = 0;
 	let admitted = false, registered = false, cold = true, stopped = false, destroyed = false;
 	let timer, flight, transportEpoch = 0, previouslyAcknowledged = 0;
-	function remember(id, reason, until, now) {
-		if (until <= now || recent.get(id)?.until > until) return;
+	// `at` is when this worker learned of the revocation. The hook of an upgrade
+	// that started later could already see the session was gone. One without the
+	// instant, as on an adapter that does not record it, counts as in flight.
+	const inFlight = at => !(inOpen.started > at);
+	function remember(id, reason, until, now, at = processMonotonicNow()) {
+		if (until <= now) return;
+		const known = recent.get(id);
+		if (known) {
+			at = Math.max(at, known.at);
+			if (known.until > until) { known.at = at; return; }
+		}
 		if (recent.size >= maxRecent && !recent.has(id) && now >= earliestExpiry) {
 			earliestExpiry = Infinity;
 			for (const [identity, record] of recent) {
@@ -71,9 +80,10 @@ export function createRevocation(client, options) {
 		}
 		if (recent.size >= maxRecent && !recent.has(id)) {
 			refuseUnknownUntil = Math.max(refuseUnknownUntil, until);
+			refuseUnknownAt = Math.max(refuseUnknownAt, at);
 			return;
 		}
-		recent.set(id, { reason, until });
+		recent.set(id, { reason, at, until });
 		earliestExpiry = Math.min(earliestExpiry, until);
 	}
 	function release(id, raw = rows.get(id)?.raw) {
@@ -108,12 +118,12 @@ export function createRevocation(client, options) {
 				if (raw == null) return raw;
 				if (raw && typeof raw.then === 'function') { Promise.resolve(raw).catch(() => {}); throw new RevocationError('invalid_identity'); }
 				if (!validIdentity(raw) || !admitted || stopped) throw new RevocationError('admission_unavailable');
-				const id = digest('identity', raw), now = monotonicNow(), fence = recent.get(id);
-				if (pending.has(id)) inOpen.denial = pending.get(id).reason;
-				else if (fence && now < fence.until) inOpen.denial = fence.reason;
-				else if (pendingOverflow || now < refuseUnknownUntil) inOpen.denial = POLICY;
+				const id = digest('identity', raw), now = monotonicNow(), pin = pending.get(id), fence = recent.get(id);
+				if (pin && inFlight(pin.at)) inOpen.denial = pin.reason;
+				else if (fence && now < fence.until && inFlight(fence.at)) inOpen.denial = fence.reason;
+				else if ((pendingOverflow && inFlight(pendingOverflowAt)) || (now < refuseUnknownUntil && inFlight(refuseUnknownAt))) inOpen.denial = POLICY;
 				if (inOpen.denial) return null;
-				if (fence) recent.delete(id);
+				if (fence && now >= fence.until) recent.delete(id);
 				if (!rows.has(id) && rows.size >= maxTracked) throw new RevocationError('worker_capacity');
 				inOpen.identity = { id, raw };
 				return id;
@@ -147,7 +157,7 @@ export function createRevocation(client, options) {
 		if (enrolledAlready) return enrolledAlready.registry.hooks.open(ws);
 		const registry = currentRegistry ??= makeRegistry();
 		const previous = inOpen;
-		const frame = {};
+		const frame = { started: upgradeStartedAt?.(ws) };
 		inOpen = frame;
 		try {
 			const allowed = registry.hooks.open(ws);
@@ -272,7 +282,7 @@ export function createRevocation(client, options) {
 				// Origin already applied the operation synchronously using its exact
 				// keep socket. The process nonce changes on restart.
 				const remaining = Number(at) + windowMs - Number(now);
-				remember(id, reason, observed + remaining, observed);
+				remember(id, reason, observed + remaining, observed, origin === owner ? pending.get(id)?.at : undefined);
 				if (origin !== owner) {
 					if (!cold || remaining > 0) deliver(sequence, id, reason, rows.get(id)?.raw);
 					else if (sequence > previouslyAcknowledged) deliver(sequence, id, undefined, undefined);
@@ -332,8 +342,9 @@ export function createRevocation(client, options) {
 			// provisional deadline. Keep admission fenced through the origin's own
 			// acknowledged stream position and its authoritative remaining window.
 			const pin = pending.get(id), indexed = pin !== undefined || pending.size < maxRecent;
-			if (indexed) pending.set(id, { count: (pin?.count ?? 0) + 1, reason });
-			else pendingOverflow++;
+			const at = processMonotonicNow();
+			if (indexed) pending.set(id, { count: (pin?.count ?? 0) + 1, reason, at });
+			else { pendingOverflow++; pendingOverflowAt = at; }
 			try {
 				let count, localFailure;
 				try { count = apply(id, reason, keep, identity); } catch (error) { localFailure = error; }

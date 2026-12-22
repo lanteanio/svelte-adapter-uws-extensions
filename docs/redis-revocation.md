@@ -1,6 +1,6 @@
 # Redis identity revocation
 
-A worker creates one registry for each identity namespace. Use this when logout, a ban or erasure must close an authenticated user's sockets across replicas. The adapter's worker-local `createRevocation` (`svelte-adapter-uws/plugins/revocation`) supplies the local revocation rules; `svelte-adapter-uws-extensions/redis/revocation` distributes commands across workers. Redis retains a digest and reason for each command until every registered worker has acknowledged it and the late-open window has elapsed.
+A worker creates one registry for each identity namespace. Use this when logout, a ban or erasure must close an authenticated user's sockets across replicas. The adapter's worker-local `createRevocation` (`svelte-adapter-uws/plugins/revocation`) supplies the local revocation rules; `svelte-adapter-uws-extensions/redis/revocation` distributes commands across workers. Redis retains a digest and reason for each command until every registered worker has acknowledged it and `windowMs` has elapsed.
 
 ```js
 import { createRevocation } from 'svelte-adapter-uws-extensions/redis/revocation';
@@ -33,9 +33,19 @@ export async function revokeAccess(identity, caller) {
 
 Generate at least 32 cryptographically random secret bytes and distribute the same secret to all workers. The synchronous selector reads authenticated upgrade data. Returning null or undefined opts a socket out. A reason must be an adapter revocation token. Each matching socket receives close code 4403. The optional keep socket stays open on the origin so it can return a response. The application must restrict its remaining actions.
 
-Awaiting `revoke` confirms local close requests and Redis acceptance. Its result counts local sockets. Other workers receive commands on their next poll or reconnect. If erasure requires synchronous access denial, invalidate credentials and gate subsequent operations before starting it. Set `windowMs` at least as long as your maximum upgrade-to-open interval. A disconnected worker refuses new authenticated opens until it has caught up. Anonymous opens continue. A delayed command still closes existing sockets. Fresh opens use the remaining interval measured on Redis at the last read, with a conservative allowance for delivery of that reply.
+Awaiting `revoke` confirms local close requests and Redis acceptance. Its result counts local sockets. Other workers receive commands on their next poll or reconnect. If erasure requires synchronous access denial, invalidate credentials and gate subsequent operations before starting it. A disconnected worker refuses new authenticated opens until it has caught up. Anonymous opens continue. A delayed command still closes existing sockets.
 
-With `svelte-realtime`, `createRevocation` is a separate registry rather than a transport for `live.revoke` (`realtime({ revocation: { transport } })`): `live.revoke` supports user, session and tenant targets with `excludeSessionId` over a best-effort transport, whereas `createRevocation` revokes one identity per socket with durable stream catch-up, a late-open window and a `keep` socket, so wiring both runs two registries that each close matching sockets with 4403.
+## Signing in again
+
+For `windowMs` after a revocation each worker also refuses connections of that identity whose upgrade was already in flight, because their `upgrade` hook may have read the session just before it ended. Set `windowMs` at least as long as the adapter's `upgradeTimeout`. The window is measured on Redis, so a worker that reads the command late applies only what remains of it.
+
+A connection whose upgrade starts later is admitted. A user who signs in again connects at once, and so does a new tab with a session you kept. This relies on two things in your app: end the session in your store before you call `revoke`, and read the authoritative session in the `upgrade` hook. Behind a cache that can still serve an ended session, the ended session gets in again.
+
+A worker other than the origin counts from the moment it has read the command, normally within `pollIntervalMs` (100 ms by default). It closes a connection that was opened there before that, also one with a new session.
+
+Past `maxRecent` recorded identities, a worker refuses every identified connection whose upgrade was in flight at the last revocation it could not record, with the reason `policy`. On an adapter without `upgradeStartedAt()` in its `connection` entry, every upgrade counts as in flight, so the identity stays refused for the whole window.
+
+With `svelte-realtime`, `createRevocation` is a separate registry rather than a transport for `live.revoke` (`realtime({ revocation: { transport } })`): `live.revoke` supports user, session and tenant targets with `excludeSessionId` over a best-effort transport, whereas `createRevocation` revokes one identity per socket with durable stream catch-up, a window for upgrades in flight and a `keep` socket, so wiring both runs two registries that each close matching sockets with 4403.
 
 ## Erasure and revocation
 
@@ -65,7 +75,7 @@ recover with a replacement using the same `workerId`.
 
 To release presence holds, pass a synchronous `releaseHeld(identity)` that releases matching holds in this worker's rooms. Call the registry close hook after presence has processed close. Set `holdWindowMs` at least as long as the longest local hold and provide `heldIdentities()` when holds may survive restart or predate the hook. This callback enumerates locally held raw identities within `maxTracked`. Redis sees only namespace-scoped HMACs. Both callbacks must tolerate repeated delivery.
 
-Use a durable Redis configuration and a stable unique `workerId` for every worker slot. A restarted slot rebuilds its late-open fences. A previous owner that detects replacement closes its tracked sockets. Finish draining a retiring worker and await `destroy()` to close remaining tracked identities and retire the slot. A crash leaves its slot available for recovery using the same id. Retiring a slot while it still has application-owned presence holds requires application cleanup.
+Use a durable Redis configuration and a stable unique `workerId` for every worker slot. A restarted slot reads the revocations still inside their window again. A previous owner that detects replacement closes its tracked sockets. Finish draining a retiring worker and await `destroy()` to close remaining tracked identities and retire the slot. A crash leaves its slot available for recovery using the same id. Retiring a slot while it still has application-owned presence holds requires application cleanup.
 
 Size `maxEvents` for both the peak rate over `windowMs` and the longest expected worker outage. A full stream whose oldest event is still needed refuses a new revocation with `stream_capacity`. Retry after readers catch up and the window elapses. Size `maxWorkers` for registered slots and `maxTracked` for each worker's live and held identities. Workers sharing a namespace must use the same secret, window, worker limit and stream limit. Drain and migrate to a fresh namespace when changing these settings. A transport error can follow a committed append. Retry with the same reason and keep socket, and handle repeated presence cleanup.
 

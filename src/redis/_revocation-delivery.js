@@ -1,5 +1,5 @@
 /** A contiguous, bounded stream. Never trim a revocation before every reader
- * acknowledged it and the late-open window elapsed. Worker slots survive a
+ * acknowledged it and its window elapsed. Worker slots survive a
  * disconnect or crash, so capacity refusal is explicit backpressure. */
 export const REVOCATIONS = `-- IDENTITY_REVOCATIONS_V1
 pcall(redis.replicate_commands)
