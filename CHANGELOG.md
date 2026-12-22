@@ -88,6 +88,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The docs now explain how `PUBLISH` can fill the memory of [Redis Cluster nodes](docs/redis-outages.md#memory-of-the-cluster-links), which Redis setting limits it, what to watch and what subscribers lose at the limit.
 - The rate limiter examples set `localFloorOnStorageFailure`, so a Redis outage no longer disconnects whoever sends a message. The [upgrade guide](MIGRATION.md#redis-clients-bound-waits-and-disconnected-buffering) names the Redis calls that now throw in `open` and `message`, and the error codes to match instead of the old offline text.
 - The [job worker example](docs/extensions/jobs.md#consumer-worker-loop) stops waiting for a send after 20 seconds and leaves a job in PostgreSQL after its last attempt, with a query that lists such jobs. With its archive down for some minutes the old example lost sight of them.
 - The [upgrade guide](MIGRATION.md#topics-can-carry-the-__realtimegap-notice) and the outage and NOTIFY pages say that code reading every event of a topic receives the `__realtime.gap` notice, and how to tell it from a message.

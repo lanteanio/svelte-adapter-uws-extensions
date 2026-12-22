@@ -347,6 +347,9 @@ their offsets. Clients that only need current state can refresh a snapshot
 from the authoritative source.
 [Redis Pub/Sub delivery semantics](https://redis.io/docs/latest/develop/pubsub/#delivery-semantics)
 
+A link that is up but too slow loses messages in the same way, once Redis
+limits its memory. See [Memory of the cluster links](#memory-of-the-cluster-links).
+
 Both buses raise the adapter's reserved `__realtime.gap` event (section
 4.1 of its PROTOCOL.md) when they detect a possible loss through the paths
 described below. The notice is an ordinary envelope on the topic itself,
@@ -451,3 +454,52 @@ application data even if it names the bus as its source. Pass the number as
 unnumbered, and clients there read it as a notice. Whoever can publish on the
 bus channel can send either kind; a notice makes clients reload and grants
 nothing.
+
+## Memory of the cluster links
+
+Redis Cluster forwards every `PUBLISH` to all other nodes. What a link between
+two nodes cannot send yet stays in the memory of the sending node, and the
+reply to `PUBLISH` does not wait for it. By default Redis sets no limit
+(`cluster-link-sendbuf-limit 0`), so publishing more than the links can carry
+fills the memory of the nodes and no publisher sees an error.
+
+Set a limit on every node, for example:
+
+```text
+cluster-link-sendbuf-limit 256mb
+```
+
+The limit counts per link. A message that waits for several nodes is stored
+once, so equally slow links need the memory of one. The value must be larger
+than your largest message. The comment in `redis.conf` recommends at least
+`1gb`, which fits any message Redis accepts. Messages of these buses are much
+smaller, so a lower value works. Redis checks the limit ten times a second, and a
+buffer can pass it for that time. `maxmemory` does not replace the limit: the
+buffers count towards it, so Redis evicts keys or refuses writes to make room,
+and still accepts `PUBLISH`. The setting needs Redis 7.0 or later, or Valkey.
+
+When a buffer passes the limit, Redis frees that link and connects it again.
+Messages in the buffer are gone for the subscribers on the other node. Their own
+connection stays open, so the bus raises no gap notice. Use a replay store for
+changes that every client must receive.
+
+Watch these on every node:
+
+- `mem_cluster_links` in `INFO memory`: bytes held for the links. A value that
+  keeps growing means the links are too slow for the publish rate.
+- `total_cluster_links_buffer_limit_exceeded` in `CLUSTER INFO`: links freed by
+  the limit. Every increase means lost messages.
+
+With six Redis 7.4 nodes, links limited to 100 Mbit/s and 200 Mbit/s of 100 KB
+messages for 20 seconds, the publishing node behaved as follows:
+
+| `cluster-link-sendbuf-limit` | Highest `mem_cluster_links` | Messages that reached a subscriber on another node |
+|---|---|---|
+| `0` (default) | 465 MB, still growing when publishing stopped | 4,950 of 4,950, most of them late |
+| `64mb` | 64 MB | 857 of 4,950 |
+| `32mb` | 31 MB | 678 of 4,940 |
+
+At 10 Mbit/s the same links held nothing and every message arrived. A limit
+protects the memory; it does not add bandwidth. The
+[sharded bus](extensions/sharded-pubsub.md) forwards a message only to the
+replicas of its shard and removes most of this traffic.
