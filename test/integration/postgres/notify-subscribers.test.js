@@ -8,6 +8,7 @@ import { createPgClient } from '../../../src/postgres/index.js';
 import { createNotifyBridge } from '../../../src/postgres/notify.js';
 import { captureRegistered } from '../../helpers/diagnostic-line.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
+import { nativeTestServer } from '../helpers/capabilities.js';
 
 const channel = 'inttest_orders_changed';
 const url = process.env.INTEGRATION_POSTGRES_URL;
@@ -98,7 +99,7 @@ async function openPage(server, customer) {
 	return page;
 }
 
-it('reloads a first order missed by one listener while another worker receives it live', async () => {
+it.runIf(nativeTestServer)('reloads a first order missed by one listener while another worker receives it live', async () => {
 	const a = await worker(), b = await worker();
 	await Promise.all([a.activate(), b.activate()]);
 	const warm = await openPage(a.server, 'a');
@@ -135,7 +136,7 @@ it('reloads a first order missed by one listener while another worker receives i
 	for (const call of notices(a)) expect(call[3]).toEqual({ relay: false, seq: false, jitterMs: 1000 });
 });
 
-it('merges repeated LISTEN losses and reloads the order committed during the last one', async () => {
+it.runIf(nativeTestServer)('merges repeated LISTEN losses and reloads the order committed during the last one', async () => {
 	const a = await worker(url, 200);
 	await a.activate();
 	const page = await openPage(a.server, 'repeat');
@@ -161,7 +162,7 @@ it('merges repeated LISTEN losses and reloads the order committed during the las
 	expect(page.ids).toEqual([1, 2]);
 });
 
-it('sends one notice on a common topic when five channels recover together', async () => {
+it.runIf(nativeTestServer)('sends one notice on a common topic when five channels recover together', async () => {
 	const server = await createTestServer({ handler: {} });
 	cleanup.push(() => server.close());
 	const receive = vi.spyOn(server.platform, 'deliverReceived');
@@ -182,7 +183,7 @@ it('sends one notice on a common topic when five channels recover together', asy
 	expect(receive.mock.calls.map(call => call[0])).toEqual(['orders:shared']);
 });
 
-it('keeps a native subscription in a delayed round through a full turnover of observed topics', async () => {
+it.runIf(nativeTestServer)('keeps a native subscription in a delayed round through a full turnover of observed topics', async () => {
 	const a = await worker(url, 250, {}, { handler: { open(ws) { ws.subscribe('orders:native'); } } });
 	await a.activate();
 	const events = await subscribe(a.server, 'marker');
@@ -209,7 +210,7 @@ it('keeps a native subscription in a delayed round through a full turnover of ob
 	expect((await db.query('SELECT id FROM orders ORDER BY id')).rows.map(row => row.id)).toEqual([1, 2, 3]);
 });
 
-it('passes native and tracked topics once each to an identity filter', async () => {
+it.runIf(nativeTestServer)('passes native and tracked topics once each to an identity filter', async () => {
 	const gapTopics = vi.fn(topics => topics);
 	const a = await worker(url, 50, { gapTopics }, { handler: { open(ws) { ws.subscribe('orders:native'); } } });
 	await a.activate();
@@ -223,7 +224,7 @@ it('passes native and tracked topics once each to an identity filter', async () 
 	await expect.poll(() => events.filter(e => e.event === '__realtime.gap').map(e => e.topic).sort(), wait).toEqual(expected);
 });
 
-it('delivers local gaps under publish limits and checks recipient authorization', async () => {
+it.runIf(nativeTestServer)('delivers local gaps under publish limits and checks recipient authorization', async () => {
 	const relay = vi.fn();
 	const a = await worker(url, 50, {}, {
 		egress: { windowMs: 30000, topic: { messages: 1 } }, __onPublish: relay
@@ -254,7 +255,7 @@ it('delivers local gaps under publish limits and checks recipient authorization'
 	expect(relay).not.toHaveBeenCalled();
 });
 
-it('reloads an open page on the first successful LISTEN after activation failed', async () => {
+it.runIf(nativeTestServer)('reloads an open page on the first successful LISTEN after activation failed', async () => {
 	const target = new URL(url);
 	const proxy = await outageProxy({ host: target.hostname, port: Number(target.port) });
 	cleanup.push(() => proxy.down());

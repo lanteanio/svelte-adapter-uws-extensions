@@ -63,7 +63,7 @@ that connect real WebSocket clients:
   `presence-observers`, `registry-tabs`, `registry-tabs-cap`,
   `revocation-native`, `smooth-stalls`, `snapshot-rate-limit`,
   `system-envelope`, `topic-generation`, `upgrade-admission-examples` and
-  `watching-pages`;
+  `watching-pages`, and of PostgreSQL `notify-subscribers`;
 - single cases of Redis `breaker-compatibility`, `cursor-purge-native`,
   `doc-examples`, `notify`, `presence`, `presence-recovery`,
   `ratelimit-doc-outage`, `relay-queue`, `replay`, `replay-stream`, `session`
