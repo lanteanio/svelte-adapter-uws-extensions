@@ -283,8 +283,8 @@ export interface RedisCursorTracker {
 
 	/**
 	 * Right-to-erasure: remove a user's cursors from every topic across the
-	 * cluster, matching the userId against `value.user` (a string equal to the
-	 * userId, or an object whose `id`/`userId` equals it). Returns cursor
+	 * cluster, matching the userId against `value.user` (a string or number whose
+	 * text is the userId, or an object with such an `id`/`userId`). Returns cursor
 	 * entries removed.
 	 * A tenant matches only `@t/<tenantId>/` topics; null matches only topics
 	 * outside the tenant namespace.

@@ -57,7 +57,7 @@ import { evalCached } from '../shared/eval-cached.js';
 import { READ_REDIS_NOW } from '../shared/scripts.js';
 import { escapeScanLiteral, scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
-import { isTenantId } from '../shared/forget-identity.js';
+import { isTenantId, userIdText } from '../shared/forget-identity.js';
 import { MAX_CURSOR_WS, MAX_CURSOR_TOPICS } from '../shared/caps.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { WsClosedError, SubscribeDeniedError, operationError } from '../shared/errors.js';
@@ -1822,10 +1822,10 @@ export function createCursor(client, options = {}) {
 		 * topic across the cluster. The cursor hash FIELD is an ephemeral
 		 * connection key (not the userId), so this scans `cursor:{*}`, HGETALLs
 		 * each topic hash, and matches the userId against `value.user` (the
-		 * select() output): a bare string equal to the userId, or an object whose
-		 * `id`/`userId` equals it. Matched fields are HDELeted and a REMOVE is
+		 * select() output): a bare string or number whose text is the userId, or
+		 * an object with such an `id`/`userId`. Matched fields are HDELeted and a REMOVE is
 		 * broadcast atomically on their Redis slot so subscribers drop the
-		 * cursor. A select() output that does not surface the userId as a string or
+		 * cursor. A select() output that does not surface the userId directly or in
 		 * an id/userId field is not addressable here (document your select shape).
 		 * A tenant matches only `@t/<tenantId>/` topics; null matches only
 		 * topics outside the tenant namespace.
@@ -1841,8 +1841,7 @@ export function createCursor(client, options = {}) {
 			const selected = new Map();
 			const states = new Map();
 			for (const state of wsState.values()) states.set(state.key, state);
-			const matches = user => typeof user === 'string' ? user === userId :
-				!!(user && typeof user === 'object' && (user.id === userId || user.userId === userId));
+			const matches = user => userIdText(user) === userId || userIdText(user?.id) === userId || userIdText(user?.userId) === userId;
 			const selectField = (topic, field, evidence) => {
 				let fields = selected.get(topic);
 				if (!fields) selected.set(topic, fields = new Map());

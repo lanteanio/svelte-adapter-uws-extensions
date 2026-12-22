@@ -36,6 +36,7 @@ import { createStoreSchema } from './migrations.js';
 import { refusedBeforeAdmission, rejectedStatement } from './_pool-operations.js';
 import { retryRelease } from '../shared/retry-release.js';
 import { withBreaker, pgFailure } from './_breaker.js';
+import { userIdText } from '../shared/forget-identity.js';
 import { randomUuid, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
 import { MAX_IDEMPOTENCY_KEY_LENGTH, MAX_IDEMPOTENCY_TTL_SECONDS as MAX_TTL_SECONDS } from '../shared/caps.js';
@@ -83,7 +84,7 @@ function exceedsBytes(text, max) {
 
 /**
  * @typedef {Object} PgIdempotencyStore
- * @property {(key: string, ttlSec?: number, meta?: { user?: string, tenant?: string | null }) => Promise<import('../redis/idempotency.js').IdempotencySlot>} acquire
+ * @property {(key: string, ttlSec?: number, meta?: { user?: string | number | bigint, tenant?: string | null }) => Promise<import('../redis/idempotency.js').IdempotencySlot>} acquire
  * @property {(key: string) => Promise<void>} purge
  * @property {(tenantId: string | null, userId: string) => Promise<number>} purgeUser - Right-to-erasure: delete this user's rows.
  * @property {() => Promise<void>} clear
@@ -383,7 +384,7 @@ export function createIdempotencyStore(client, options = {}) {
 			// Coerce non-null tenant values to string to match purgeUser() and
 			// the Redis backend so non-string tenants never miss erasure. An
 			// empty tenant is the untenanted scope there too.
-			const userId = meta && typeof meta.user === 'string' ? meta.user : null;
+			const userId = userIdText(meta?.user);
 			const tenantId = String(meta?.tenant ?? '') || null;
 			validateText(userId, 'user');
 			validateText(tenantId, 'tenant');

@@ -490,3 +490,24 @@ it.each(['no replacement', 'same user', 'different user'])('settles an interrupt
 	}
 	expect(await make().purgeUser(null, user)).toBe(0);
 });
+
+it.each([['a number', 42], ['id', { id: 42 }], ['userId', { userId: 42 }]])('erases a numeric user stored as %s', async (_name, user) => {
+	const client = createBackendClient({ keyPrefix: 'cursor-number:' + randomUUID() + ':' }); clients.push(client);
+	const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, select: () => user }); trackers.push(tracker);
+	const platform = mockPlatform(), ws = mockWs({ id: 42 });
+	await tracker.attach(ws, 'room', platform);
+	tracker.update(ws, 'room', { x: 1 }, platform);
+	await waitFor(async () => (await tracker.list('room')).length === 1, 'stored cursor');
+	expect((await tracker.list('room'))[0].user).toEqual(user);
+	expect(await tracker.purgeUser(null, '420')).toBe(0);
+	expect(await tracker.purgeUser(null, '42')).toBe(1);
+	expect(await tracker.list('room')).toEqual([]);
+
+	// The script compares a row that reached Redis after the scan itself.
+	const hash = client.key('cursor:{late}');
+	await client.redis.hset(hash, 'field', JSON.stringify({ user, data: { x: 1 }, activation: 1, ts: Date.now() }));
+	const erase = userId => client.redis.eval(ERASE_SCRIPT, 1, hash, 'field', ERASE_FIELD + 'field', 'subject', '', '',
+		JSON.stringify(userId), '1', 60, client.key('cursor:events'), '{}', randomUUID(), '1');
+	expect(await erase('420')).toBe(0);
+	expect(await erase('42')).toEqual([1, '1']);
+});

@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { mockPgClient } from '../../src/testing/mock-pg.js';
 import { createIdempotencyStore } from '../../src/postgres/idempotency.js';
-import { expectExactTenantErasure } from '../helpers/idempotency-tenant-scope.js';
+import { expectExactTenantErasure, expectNumericUserErasure } from '../helpers/idempotency-tenant-scope.js';
 
 describe('Postgres idempotency erasure', () => {
 	it('removes only the matching user and tenant, including a null tenant', async () => {
@@ -64,6 +64,11 @@ describe('Postgres idempotency erasure', () => {
 	it('refuses a missing tenant and matches every other one exactly', async () => {
 		const store = createIdempotencyStore(mockPgClient(), { cleanupInterval: 0 });
 		try { await expectExactTenantErasure(store); } finally { store.destroy(); }
+	});
+
+	it('finds the results of a numeric user', async () => {
+		const store = createIdempotencyStore(mockPgClient(), { cleanupInterval: 0 });
+		try { await expectNumericUserErasure(store); } finally { store.destroy(); }
 	});
 
 	it('removes an older row with an empty tenant from the untenanted scope only', async () => {

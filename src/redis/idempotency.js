@@ -37,6 +37,7 @@ import { RESULT_PREFIX, ACQUIRE_SCRIPT, COMMIT_SCRIPT, ABORT_SCRIPT, OWNERSHIP_S
 import { isCluster, keySlot } from '../shared/cluster.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { isOnline, retryRelease } from '../shared/retry-release.js';
+import { userIdText } from '../shared/forget-identity.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { withBreaker } from '../shared/breaker.js';
 import { randomUuid, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
@@ -77,7 +78,7 @@ const PENDING_PREFIX = '__idem_pending__';
 
 /**
  * @typedef {Object} RedisIdempotencyStore
- * @property {(key: string, ttlSec?: number, meta?: { user?: string, tenant?: string | null }) => Promise<IdempotencySlot>} acquire
+ * @property {(key: string, ttlSec?: number, meta?: { user?: string | number | bigint, tenant?: string | null }) => Promise<IdempotencySlot>} acquire
  * @property {(key: string) => Promise<void>} purge
  * @property {(tenantId: string | null, userId: string) => Promise<number>} purgeUser - Right-to-erasure: delete this user's cached results.
  * @property {() => Promise<void>} clear
@@ -237,7 +238,7 @@ export function createIdempotencyStore(client, options = {}) {
 			const k = fullKey(userKey);
 			// The realtime idempotent wrapper passes the raw (user, tenant) so this
 			// committed key can be recorded under the user for right-to-erasure.
-			const forgetUser = meta && typeof meta.user === 'string' ? meta.user : null;
+			const forgetUser = userIdText(meta?.user);
 			// Coerced, not typeof-filtered: purgeUser(tenant, user) coerces its
 			// argument, so dropping a non-string tenant here would index the
 			// entry under the untenanted scope while the later erasure looks

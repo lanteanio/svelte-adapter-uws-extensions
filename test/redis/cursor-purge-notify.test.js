@@ -681,3 +681,30 @@ describe('cursor erasure notifications', () => {
 		expect(await client.redis.hget(room, marker)).toBe(receipt2);
 	});
 });
+
+describe('cursor erasure of a numeric user', () => {
+	const users = { bare: 42, id: { id: 42 }, userId: { userId: 42 }, longer: 420, text: '420', yes: true, none: { id: null } };
+	const snapshot = user => JSON.stringify({ user, data: { x: 1 }, activation: 1, ts: Date.now() });
+
+	it('matches the text of a stored number and nothing else', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const tracker = createCursor(client); trackers.push(tracker);
+		const hash = client.key('cursor:{room}');
+		for (const [field, user] of Object.entries(users)) await client.redis.hset(hash, field, snapshot(user));
+		for (const other of ['4', '042', '42.0', 'true', 'null']) expect(await tracker.purgeUser(null, other)).toBe(0);
+		expect(await tracker.purgeUser(null, '42')).toBe(3);
+		expect((await tracker.list('room')).map(entry => entry.user)).toEqual([420, '420', true, { id: null }]);
+	});
+
+	it('matches a snapshot that the scan did not see', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const hash = client.key('cursor:{room}');
+		const erase = (field, userId) => client.redis.eval(ERASE_SCRIPT, 1, hash, field, ERASE_FIELD + field, 'subject', '', '',
+			JSON.stringify(userId), '1', 60, client.key('cursor:events'), '{}', field, '1');
+		for (const [field, user] of Object.entries({ ...users, big: 1e21, small: -1.5e-7 })) await client.redis.hset(hash, field, snapshot(user));
+		for (const [field, userId] of [['longer', '42'], ['text', '42'], ['yes', 'true'], ['none', 'null']]) expect(await erase(field, userId)).toBe(0);
+		for (const [field, userId] of [['bare', '42'], ['id', '42'], ['userId', '42'], ['big', '1e+21'], ['small', '-1.5e-7']]) {
+			expect(await erase(field, userId)).toEqual([1, '1']);
+		}
+	});
+});

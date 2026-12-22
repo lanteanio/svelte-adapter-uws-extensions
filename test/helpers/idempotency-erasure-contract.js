@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createIdempotencyStore } from '../../src/redis/idempotency.js';
-import { expectExactTenantErasure } from './idempotency-tenant-scope.js';
+import { expectExactTenantErasure, expectNumericUserErasure } from './idempotency-tenant-scope.js';
 import { evalCachedName } from '../../src/shared/eval-cached.js';
 import { ACQUIRE_SCRIPT, COMMIT_SCRIPT, OWNERSHIP_SCRIPT, ERASE_SCRIPT } from '../../src/redis/_idempotency-ownership.js';
 
@@ -274,5 +274,6 @@ export function idempotencyErasureContract(getClient) {
 		});
 		it('refuses a missing tenant and matches every other one exactly', () =>
 			expectExactTenantErasure(createIdempotencyStore(getClient())));
+		it('finds the results of a numeric user', () => expectNumericUserErasure(createIdempotencyStore(getClient())));
 	});
 }

@@ -27,6 +27,17 @@ export function isTenantId(tenantId) {
 }
 
 /**
+ * A user id as the text `purgeUser` takes. A finite number or a bigint counts as
+ * its text. Anything else that is not a non-empty string is no user.
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+export function userIdText(value) {
+	if (typeof value === 'bigint' || Number.isFinite(value)) return String(value);
+	return typeof value === 'string' && value !== '' ? value : null;
+}
+
+/**
  * Validate one identity object. `null` and `undefined` are the absent identity
  * and return null; anything else must be an object with an own `tenantId`
  * (a missing one is invalid, not the null scope) and a non-empty `userId`.

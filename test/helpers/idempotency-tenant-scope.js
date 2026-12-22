@@ -38,3 +38,17 @@ export async function expectExactTenantErasure(store) {
 	expect(await store.purgeUser(null, 'ann')).toBe(2);
 	expect(await kept()).toEqual([]);
 }
+
+/** A numeric user is stored as the text purgeUser takes. */
+export async function expectNumericUserErasure(store) {
+	const put = async (key, user) => (await store.acquire(key, 60, { user })).commit(key);
+	await put('number', 42);
+	await put('bigint', 42n);
+	await put('text', '42');
+	await put('longer', 420);
+	await put('nobody', NaN);
+	expect(await store.purgeUser(null, 'NaN')).toBe(0);
+	expect(await store.purgeUser(null, '42')).toBe(3);
+	expect(await store.acquire('longer')).toEqual({ acquired: false, result: 'longer' });
+	expect(await store.acquire('nobody')).toEqual({ acquired: false, result: 'nobody' });
+}

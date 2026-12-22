@@ -94,7 +94,7 @@ export interface RedisIdempotencyStore {
 	 * pending and can acquire again once the owner releases the slot. Must be a
 	 * non-negative integer.
 	 */
-	acquire<T = unknown>(key: string, ttlSec?: number, meta?: { user?: string; tenant?: string | null }): Promise<IdempotencySlot<T>>;
+	acquire<T = unknown>(key: string, ttlSec?: number, meta?: { user?: string | number | bigint; tenant?: string | null }): Promise<IdempotencySlot<T>>;
 	/** Drop a single cached result. Keys beginning with byuser: are reserved and rejected. */
 	purge(key: string): Promise<void>;
 	/** Revoke pending owners and erase their cached results. `null` is the untenanted scope; `undefined` and an empty string throw a TypeError. Rejects incomplete erasure for retry. */

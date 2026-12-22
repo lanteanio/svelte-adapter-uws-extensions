@@ -302,9 +302,11 @@ if value then
   if ARGV[4] ~= '' and value ~= ARGV[4] then return -1 end
   -- The scan already checked an exact match with JSON.parse. A local
   -- selection or a retry can also encounter a previously unseen row.
-  -- Compare JSON strings so even a split surrogate in the id survives.
+  -- Compare JSON strings so even a split surrogate in the id survives. A
+  -- number counts as its text, which JSON writes the same way.
   local user = entry.user
   local function matches(id)
+    if id and string.find(id, '^[-%d]') then id = '"' .. id .. '"' end
     return id and string.byte(id) == 34 and jsonString(id) == jsonString(ARGV[6])
   end
   local matched = value == ARGV[4] or matches(user)

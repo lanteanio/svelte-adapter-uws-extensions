@@ -12,8 +12,8 @@ After the relay reconnects, each instance restores its local mover snapshots and
 
 With no `select`, a cursor's identity is only its own `id` (a string or finite number), in both the catalog/join frame and the Redis cursor snapshot. An explicit `select` defines the identity your UI needs and is used as-is, as described in [Presence](presence.md).
 
-For `purgeUser(tenantId, userId)`, select the user ID as a string or include
-it as a string in `id` or `userId`. A truncated display name containing an
+For `purgeUser(tenantId, userId)`, select the user ID itself or an object
+with it in `id` or `userId`. A number counts as its text. A truncated display name containing an
 unpaired surrogate does not prevent erasure. Redis checks the selected
 snapshot and its activation before removing it, so a newer activation on
 the same connection survives an older removal. This check also applies

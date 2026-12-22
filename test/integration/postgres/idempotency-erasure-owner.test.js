@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
-import { expectExactTenantErasure } from '../../helpers/idempotency-tenant-scope.js';
+import { expectExactTenantErasure, expectNumericUserErasure } from '../../helpers/idempotency-tenant-scope.js';
 let client, store;
 const table = 'svti_idempotency_erasure_owner';
 beforeAll(async () => {
@@ -21,6 +21,10 @@ it('cannot resurrect an erased pending PostgreSQL owner by committing later', as
 	expect((await client.query(`SELECT count(*) AS count FROM ${table}`)).rows[0].count).toBe('0');
 });
 it('refuses a missing tenant and matches every other one exactly', () => expectExactTenantErasure(store));
+it('finds the results of a numeric user', async () => {
+	await store.clear();
+	await expectNumericUserErasure(store);
+});
 it('removes an older row with an empty tenant from the untenanted scope only', async () => {
 	await (await store.acquire('old', 60, { user: 'ann', tenant: null })).commit('old');
 	await client.query(`UPDATE ${table} SET tenant_id = '' WHERE svti_idempotency_key = 'old'`);

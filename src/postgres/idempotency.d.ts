@@ -31,7 +31,7 @@ export interface PgIdempotencyStore extends PostgresStoreReadiness {
 	 * user_id/tenant_id columns) for `live.forget` right-to-erasure.
 	 */
 	/** ttlSec overrides the store default. Zero caches nothing: concurrent callers that also pass zero to this store instance wait for the running owner (at most acquireTtl) and receive its committed result, or pending when it does not commit; if the owner's own acquire fails, one waiter acquires the slot for the others, and a waiter rejects with the error of the second failed acquire it waits through. A caller on another instance or worker sees pending and can acquire again once the owner releases the slot. Must be a non-negative integer at most 2251799813685. */
-	acquire<T = unknown>(idempotencyKey: string, ttlSec?: number, meta?: { user?: string; tenant?: string | null }): Promise<IdempotencySlot<T>>;
+	acquire<T = unknown>(idempotencyKey: string, ttlSec?: number, meta?: { user?: string | number | bigint; tenant?: string | null }): Promise<IdempotencySlot<T>>;
 	/** Drop a single cached result. */
 	purge(idempotencyKey: string): Promise<void>;
 	/** Delete every row acquired with this user and tenant. `null` is the untenanted scope; `undefined` and an empty string throw a TypeError. */
