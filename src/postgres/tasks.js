@@ -78,7 +78,7 @@ import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { MAX_TASK_HANDLERS, MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { readIdentity, purgeIdentity, legacyResidueError, isTenantId } from '../shared/forget-identity.js';
+import { readIdentity, purgeIdentity, legacyResidueError, isTenantId, userIdExtractor } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import {
 	POSTGRES_TRACE_ATTRIBUTES,
@@ -138,8 +138,8 @@ class AbandonedTaskAttempt {
  * @property {(event: TaskStateChangeEvent) => void | Promise<void>} [onStateChange] - Local-worker callback fired AFTER each state-machine transition commits. The runner owns every transition; this callback is the in-process observer for UIs / metrics / logs without standing up `postgres/notify`. Errors thrown from the callback (or rejected promises) are caught and logged; they do NOT roll back the state machine. Cluster-wide fan-out is a separate concern - still wants `postgres/notify`.
  * @property {boolean} [serializeErrorCause=false] - Persist `error.cause` alongside name/message/stack/code on a failed task.
  * @property {boolean} [includeStack=false] - Include stored error `stack` (and saved `cause` when `serializeErrorCause: true`) on `onStateChange` failure events. Off by default so dashboard listeners do not publish diagnostic stacks.
- * @property {(input: unknown, name: string) => string | null | undefined} [forgetUserId] - Right-to-erasure user id extractor persisted at insert time.
- * @property {(input: unknown, name: string) => { tenantId: string | null, userId: string } | null | undefined} [forgetIdentity] - Tenant-qualified right-to-erasure extractor; configuring both `forgetUserId` and `forgetIdentity` throws.
+ * @property {(input: unknown, name: string) => string | number | bigint | null | undefined} [forgetUserId] - Right-to-erasure user id extractor persisted at insert time.
+ * @property {(input: unknown, name: string) => { tenantId: string | null, userId: string | number | bigint } | null | undefined} [forgetIdentity] - Tenant-qualified right-to-erasure extractor; configuring both `forgetUserId` and `forgetIdentity` throws.
  * @property {import('../shared/breaker.js').CircuitBreaker} [breaker] - Optional circuit breaker.
  * @property {any} [metrics] - Optional Prometheus metrics registry.
  * @property {(name: string) => string} [mapTask] - Optional Prometheus label mapper for task names; defaults to identity.
@@ -412,7 +412,7 @@ export function createTaskRunner(client, options = {}) {
 	// Right-to-erasure: a task input may carry the enqueuing user's PII. When set,
 	// this extracts the owning userId at insert time into a user_id column so
 	// `live.forget` can drop the user's task rows. Unset => not user-purgeable.
-	const forgetUserId = synchronous(options.forgetUserId);
+	const forgetUserId = userIdExtractor('postgres tasks', options.forgetUserId);
 	// Tenant-qualified alternative: the identity is extracted once per accepted
 	// insert and stamped as identity_version 1 with tenant_id and user_id. A
 	// throwing or malformed extractor rejects the run or enqueue.
@@ -433,7 +433,10 @@ export function createTaskRunner(client, options = {}) {
 				: { version: 1, tenantId: identity.tenantId, userId: identity.userId };
 		}
 		if (!forgetUserId) return UNSTAMPED;
-		try { const u = forgetUserId(input, name); return typeof u === 'string' && u.length > 0 ? { version: null, tenantId: null, userId: u } : UNSTAMPED; } catch { return UNSTAMPED; }
+		try {
+			const userId = forgetUserId(input, name);
+			return userId === null ? UNSTAMPED : { version: null, tenantId: null, userId };
+		} catch { return UNSTAMPED; }
 	};
 	const idempotency = options.idempotency || null;
 	const fenceProvider = options.fence || null;

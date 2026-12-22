@@ -43,7 +43,7 @@ import { randomBytes, wallEpoch, monotonicNow } from '../shared/runtime.js';
 import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
-import { readIdentity, purgeIdentity, sameIdentity, identityKey, identityTuple, tupleIdentity, legacyResidueError } from '../shared/forget-identity.js';
+import { readIdentity, purgeIdentity, sameIdentity, identityKey, identityTuple, tupleIdentity, legacyResidueError, userIdExtractor } from '../shared/forget-identity.js';
 import { synchronous } from '../shared/callbacks.js';
 
 const UPGRADE_RESPONSE_BRAND = Symbol.for('svelte-adapter-uws.upgrade-response');
@@ -366,10 +366,10 @@ export function createDistributedSession(client, options = {}) {
 	// the session data at write time and records the token in a per-user index so
 	// `live.forget` can revoke every session a user holds. Unset => sessions are
 	// not user-purgeable (the token is opaque).
-	const forgetUserId = synchronous(options.forgetUserId);
-	if (forgetUserId !== undefined && typeof forgetUserId !== 'function') {
+	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
 		throw new Error('session: forgetUserId must be a function (data) => userId');
 	}
+	const forgetUserId = userIdExtractor('session', options.forgetUserId, true);
 	// Tenant-qualified alternative: the identity is extracted once per write,
 	// stored with the record, and indexed by the exact (tenantId, userId).
 	const forgetIdentity = synchronous(options.forgetIdentity);
@@ -428,16 +428,10 @@ export function createDistributedSession(client, options = {}) {
 	}
 
 	// The user owning `data`, or null when it names none. Extractor failures
-	// and non-string results are data errors: they reject without counting
+	// and unsupported results are data errors: they reject without counting
 	// against the breaker.
 	function extractOwner(data) {
-		let owner;
-		try { owner = forgetUserId(data); } catch (err) { throw incompleteIndex(err); }
-		if (owner == null || owner === '') return null;
-		if (typeof owner !== 'string') {
-			throw incompleteIndex(new TypeError('session: forgetUserId must return a string, null or undefined'));
-		}
-		return owner;
+		try { return forgetUserId(data); } catch (err) { throw incompleteIndex(err); }
 	}
 
 	// The application data of a stored value, unwrapping a lifecycle record.

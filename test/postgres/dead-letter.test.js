@@ -1034,6 +1034,44 @@ describe('postgres dead-letter erasure fences', () => {
 		expect((await store.list()).map(r => r.id).sort()).toEqual([otherTenant, newDelivery].sort());
 	});
 
+	it('erases records whose forgetUserId returns 42 or 42n, keeps empty/null/throwing behavior, and warns once on invalid values', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const numStore = createDeadLetter(client, {
+			autoMigrate: false,
+			cleanupInterval: 0,
+			forgetUserId: (r) => r.data?.author === 'bigint-42' ? 42n : r.data?.author
+		});
+		const throwing = createDeadLetter(client, {
+			autoMigrate: false,
+			cleanupInterval: 0,
+			forgetUserId: () => { throw new Error('boom'); }
+		});
+		try {
+			await numStore.add(rec({ data: { author: 42 } }));
+			await numStore.add(rec({ data: { author: 'bigint-42' } }));
+			await numStore.add(rec({ data: { author: '42' } }));
+			await numStore.add(rec({ data: { author: 99 } }));
+			await numStore.add(rec({ data: { author: '' } }));
+			await numStore.add(rec({ data: { author: null } }));
+			expect(await numStore.purgeUser(null, '42')).toBe(3);
+			expect(await numStore.count()).toBe(3);
+
+			await numStore.add(rec({ data: { author: { secret: 'PG_DLQ_UNIT_SECRET' } } }));
+			await numStore.add(rec({ data: { author: true } }));
+			await throwing.add(rec({ data: { author: 42 } }));
+			const invalid = warn.mock.calls
+				.map(([line]) => line)
+				.filter((line) => typeof line === 'string' && line.includes('erasure.forget-user-id.invalid'));
+			expect(invalid).toHaveLength(1);
+			expect(invalid[0]).not.toContain('PG_DLQ_UNIT_SECRET');
+			expect(invalid[0]).toContain('postgres dead-letter');
+		} finally {
+			warn.mockRestore();
+			numStore.destroy();
+			throwing.destroy();
+		}
+	});
+
 	it('checks the fence before refusing an unserializable unkeyed capture', async () => {
 		const startedAt = monotonicNow();
 		clockMs += 1000;

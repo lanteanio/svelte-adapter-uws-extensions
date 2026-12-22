@@ -61,13 +61,12 @@ import { ReplayStorageError, ReplaySerializationError, createResumeHook } from '
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
 import { tenantTopicSql } from '../shared/tenant-topic.js';
-import { isTenantId } from '../shared/forget-identity.js';
+import { isTenantId, userIdExtractor } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { replayHasHole, replayGap } from '../shared/replay-envelope.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
-import { synchronous } from '../shared/callbacks.js';
 export { ReplayStorageError, ReplaySerializationError };
 
 /**
@@ -208,7 +207,7 @@ export function createReplay(client, options = {}) {
 	// at publish time into a user_id column so `live.forget` can drop the
 	// forgotten user's buffered events (else a resume/gap-fill replays them).
 	// Unset => buffered events are not user-purgeable.
-	const forgetUserId = synchronous(options.forgetUserId);
+	const forgetUserId = userIdExtractor('postgres replay', options.forgetUserId);
 
 	const rawTable = options.table || 'svti_replay';
 	assertSafeTableName(rawTable, 'postgres replay');
@@ -998,7 +997,7 @@ export function createReplay(client, options = {}) {
 			markReplayPlatform(platform);
 			let userId = null;
 			if (forgetUserId) {
-				try { const u = forgetUserId({ topic, event, data }); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
+				try { userId = forgetUserId({ topic, event, data }); } catch { /* extractor best-effort */ }
 			}
 			return enqueue({ platform, topic, event, data, given, payload, publish, userId });
 		},
@@ -1036,7 +1035,7 @@ export function createReplay(client, options = {}) {
 				events[i] = event;
 				let userId = null;
 				if (forgetUserId) {
-					try { const u = forgetUserId({ topic, event, data: data[i] }); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
+					try { userId = forgetUserId({ topic, event, data: data[i] }); } catch { /* extractor best-effort */ }
 				}
 				userIds[i] = userId;
 				if (!drawn.has(topic)) drawn.set(topic, drawEpoch());

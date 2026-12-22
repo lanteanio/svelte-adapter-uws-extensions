@@ -116,12 +116,17 @@ export function sessionErasureContract(getClient) {
 		it('rejects an extractor failure before the record exists, without a breaker failure', async () => {
 			const client = getClient();
 			const breaker = { guard: vi.fn(), failure: vi.fn(), success: vi.fn() };
-			const broken = createDistributedSession(client, { breaker, forgetUserId() { throw new Error('invalid data'); } });
-			await expect(broken.set('tok', { userId: 'target' })).rejects.toMatchObject({ erasureIndexIncomplete: true });
-			const numeric = createDistributedSession(client, { breaker, forgetUserId: () => 42 });
-			await expect(numeric.set('tok', { userId: 'target' })).rejects.toMatchObject({ erasureIndexIncomplete: true });
-			expect(await client.redis.get(client.key('sess:tok'))).toBeNull();
-			expect(breaker.failure).not.toHaveBeenCalled();
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			try {
+				const broken = createDistributedSession(client, { breaker, forgetUserId() { throw new Error('invalid data'); } });
+				await expect(broken.set('tok', { userId: 'target' })).rejects.toMatchObject({ erasureIndexIncomplete: true });
+				const invalid = createDistributedSession(client, { breaker, forgetUserId: () => ({ id: 42 }) });
+				await expect(invalid.set('tok', { userId: 'target' })).rejects.toMatchObject({ erasureIndexIncomplete: true });
+				expect(await client.redis.get(client.key('sess:tok'))).toBeNull();
+				expect(breaker.failure).not.toHaveBeenCalled();
+			} finally {
+				warn.mockRestore();
+			}
 		});
 
 		it('never runs the extractor on the lifecycle wrapper', async () => {

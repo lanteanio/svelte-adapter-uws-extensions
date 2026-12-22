@@ -60,6 +60,7 @@ server-verified values from the published event. A worker handling a remote
 event may have no connection to the author.
 
 Return a nonempty user ID, or explicit `null` for an event with no owner.
+A finite number or bigint counts as its text.
 Only an identified user needs a tenant. Return 1 to 64 ASCII letters, digits,
 underscores or hyphens, or explicit `null` for an untenanted user. Invalid
 results, including `undefined`, and extractor errors throw synchronously.

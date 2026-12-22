@@ -12,7 +12,7 @@ below key it by the exact pair of tenant and user.
 ```ts
 interface ForgetIdentity {
   tenantId: string | null;
-  userId: string;
+  userId: string | number | bigint;
 }
 ```
 
@@ -21,7 +21,8 @@ interface ForgetIdentity {
 `:` within the same length limit, so identifiers such as `acme.com` and
 `acme:eu` remain erasable. Use exactly `null` for the untenanted scope.
 An empty string is invalid. `userId` is a nonempty
-string, kept exactly as given, without coercion, trimming or case folding.
+string, kept exactly as given, without trimming or case folding, or a finite
+number or bigint, which counts as its text.
 `null` or `undefined` instead of an object is the absent identity. In an object,
 `{ tenantId: null, userId }` is a user in the untenanted scope; it never means
 every tenant. An object without `tenantId` is invalid, not the untenanted scope.

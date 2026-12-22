@@ -45,12 +45,12 @@ import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
 import { decodeSortedSetMember, replayHasHole, replayGap } from '../shared/replay-envelope.js';
 import { eraseReplayUser } from './_replay-maintenance.js';
+import { userIdExtractor } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
-import { synchronous } from '../shared/callbacks.js';
 export { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError };
 
 /** A mode or ordering refusal returns its name in place of a number. */
@@ -222,7 +222,7 @@ export function createReplay(client, options = {}) {
 	// Right-to-erasure: a buffered event payload is app-defined; when set this maps
 	// an event to its authoring userId so `live.forget` drops the user's buffered
 	// events at purge time (per-topic buffers are bounded, so a scan is cheap).
-	const forgetUserId = synchronous(options.forgetUserId);
+	const forgetUserId = userIdExtractor('redis replay', options.forgetUserId);
 
 	const { maxSize, ttl, replicated, minReplicas, replicationTimeoutMs, maxDataBytes, localFanoutOnStorageFailure } =
 		parseReplayOptions('redis replay', options);

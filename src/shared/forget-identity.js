@@ -5,7 +5,8 @@
  * An identity is `{ tenantId, userId }`. `tenantId` is server-trusted and uses
  * the shared erasure tenant-id rule (1-64 of `[a-zA-Z0-9_.:-]`), or is exactly
  * `null` for the untenanted scope; null never means every tenant. `userId` is
- * a non-empty string kept exactly as given. The canonical encoding is
+ * a non-empty string kept exactly as given, or a finite number or bigint, which
+ * counts as its text. The canonical encoding is
  * `JSON.stringify([tenantId, userId])`, which keeps null distinct from every
  * string and cannot collide on a delimiter; Redis keys embed its UTF-8 bytes
  * as unpadded base64url.
@@ -13,7 +14,10 @@
  * @module svelte-adapter-uws-extensions/shared/forget-identity
  */
 
+import { synchronous } from './callbacks.js';
 import { operationError } from './errors.js';
+import { emitRegisteredFailure } from './diagnostic.js';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 
 export const TENANT_ID_RE = /^[a-zA-Z0-9_.:-]{1,64}$/;
 export const MAX_TENANT_ID_LEN = 64;
@@ -38,6 +42,33 @@ export function userIdText(value) {
 }
 
 /**
+ * A store's `forgetUserId`, returning the user as text or null. A result that is
+ * neither a user id nor `null`, `undefined` or `''` is reported once, without the
+ * value. It counts as no user, or throws with `strict`.
+ * @param {string} store
+ * @param {((...args: any[]) => unknown) | undefined} forgetUserId
+ * @param {boolean} [strict]
+ * @returns {((...args: any[]) => string | null) | undefined}
+ */
+export function userIdExtractor(store, forgetUserId, strict = false) {
+	if (!forgetUserId) return undefined;
+	const extract = synchronous(forgetUserId);
+	let reported = false;
+	return (...args) => {
+		const value = extract(...args);
+		const userId = userIdText(value);
+		if (userId === null && value !== null && value !== undefined && value !== '') {
+			if (!reported) {
+				reported = true;
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.FORGET_USER_ID_INVALID, { attributes: { store } });
+			}
+			if (strict) throw new TypeError(`${store}: forgetUserId must return a string, finite number, bigint, null or undefined`);
+		}
+		return userId;
+	};
+}
+
+/**
  * Validate one identity object. `null` and `undefined` are the absent identity
  * and return null; anything else must be an object with an own `tenantId`
  * (a missing one is invalid, not the null scope) and a non-empty `userId`.
@@ -54,10 +85,11 @@ export function readIdentity(value, label) {
 	if (!Object.hasOwn(identity, 'tenantId') || !isTenantId(identity.tenantId)) {
 		throw new TypeError(`${label}: tenantId must be null or 1-64 characters of [a-zA-Z0-9_.:-]`);
 	}
-	if (typeof identity.userId !== 'string' || identity.userId.length === 0) {
-		throw new TypeError(`${label}: userId must be a non-empty string`);
+	const userId = userIdText(identity.userId);
+	if (userId === null) {
+		throw new TypeError(`${label}: userId must be a non-empty string, finite number or bigint`);
 	}
-	return { tenantId: identity.tenantId, userId: identity.userId };
+	return { tenantId: identity.tenantId, userId };
 }
 
 /**

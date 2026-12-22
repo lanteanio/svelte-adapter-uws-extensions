@@ -114,12 +114,13 @@ export interface DistributedSessionOptions<T = unknown, B extends BreakerObserve
 	 * `set`, `create` and `touch` reject (the close-time persist skips its
 	 * write) with `code: 'ERASURE_INDEX_INCOMPLETE'` and
 	 * `erasureIndexIncomplete: true` when the extractor throws or returns
-	 * anything other than a string, `null` or `undefined`, or the index write
-	 * fails; the record is then neither written nor extended. A missing,
-	 * `null` or empty owner leaves the session unindexed. Reads never reject
+	 * anything other than a string, finite number, bigint, `null` or
+	 * `undefined`, or the index write fails; the record is then neither written
+	 * nor extended. A number or bigint counts as its text. A missing, `null` or
+	 * empty owner leaves the session unindexed. Reads never reject
 	 * because of the index.
 	 */
-	forgetUserId?: (data: T) => string | null | undefined;
+	forgetUserId?: (data: T) => string | number | bigint | null | undefined;
 
 	/**
 	 * Tenant-qualified alternative to `forgetUserId`; configuring both throws.

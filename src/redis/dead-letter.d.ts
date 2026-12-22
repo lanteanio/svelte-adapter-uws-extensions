@@ -21,9 +21,10 @@ export interface RedisDeadLetterOptions {
 	/**
 	 * Right-to-erasure: map a record to its owning userId so `live.forget` can
 	 * drop the user's undelivered payloads (scanned at purge time over the bounded
-	 * collection). Without it, records are not user-purgeable.
+	 * collection). A finite number or bigint counts as its text; `null`,
+	 * `undefined` and `''` mean no user. Without it, records are not user-purgeable.
 	 */
-	forgetUserId?: (record: DeadLetterRecord) => string | null | undefined;
+	forgetUserId?: (record: DeadLetterRecord) => string | number | bigint | null | undefined;
 	/** Shared webhooks require both extractors and give them only topic, event and
 	 * data. Return the participant's trusted tenant id, or null for an untenanted user. */
 	forgetTenantId?: (record: Pick<DeadLetterRecord, 'topic' | 'event' | 'data'>) => string | null;

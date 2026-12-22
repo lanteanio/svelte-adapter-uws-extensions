@@ -156,6 +156,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	POSTGRES_NOTIFY_CONNECTION: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION',
 	POSTGRES_NOTIFY_GAP_TOPICS: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS',
 	POSTGRES_TASKS_WORKER_FILE: 'EXTENSIONS-ERR-POSTGRES-TASKS-WORKER-FILE',
+	FORGET_USER_ID_INVALID: 'EXTENSIONS-ERR-FORGET-USER-ID-INVALID',
 	SINK_FAILED: 'EXTENSIONS-ERR-SINK-FAILED',
 	INVARIANT: 'EXTENSIONS-ERR-INVARIANT',
 	DIAGNOSTIC_RECORD_SHAPE: 'EXTENSIONS-ERR-DIAGNOSTIC-RECORD-SHAPE',
@@ -1478,6 +1479,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'The file is loaded when a run needs a new thread, so a file added after registration is used.',
 		nextAction: 'Deploy the worker file and start the server from the project directory, as shown for worker threads on the tasks page. During a build you can ignore this if a later step creates the file.',
 		sources: ['src/postgres/_tasks-worker-pool.js'], anchor: 'extensions-err-postgres-tasks-worker-file'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.FORGET_USER_ID_INVALID,
+		event: 'erasure.forget-user-id.invalid', component: 'runtime.erasure', severity: 'warn',
+		problemPrefix: 'A forgetUserId extractor returned a value that is not a string, finite number, bigint, null or undefined; the record was not attributed to a user.',
+		cause: 'The configured forgetUserId extractor returned an unsupported value such as an object, array, boolean, NaN or Infinity. The store attribute names the store; the returned value is omitted.',
+		consequence: 'The record is treated as unattributed (in the Redis session store, the write is rejected instead), so live.forget cannot erase it. Reported once per store instance.',
+		automaticRecovery: 'None for already-stored records; fixing the extractor attributes future writes and scans.',
+		nextAction: 'Return a non-empty string, finite number or bigint for user-owned records, or null, undefined or an empty string for unattributed records.',
+		sources: ['src/shared/forget-identity.js'], anchor: 'extensions-err-forget-user-id-invalid'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.SINK_FAILED,

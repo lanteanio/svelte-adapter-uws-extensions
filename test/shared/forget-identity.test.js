@@ -1,12 +1,15 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
 	readIdentity,
 	purgeIdentity,
 	identityKey,
 	identityFromKey,
 	identityTuple,
-	tupleIdentity
+	tupleIdentity,
+	userIdExtractor
 } from '../../src/shared/forget-identity.js';
+import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
+import { registeredRecord } from '../helpers/diagnostic-line.js';
 
 describe('tenant-qualified erasure identity', () => {
 	it('accepts shared erasure tenant ids and the null tenant', () => {
@@ -30,8 +33,50 @@ describe('tenant-qualified erasure identity', () => {
 	it('reads null and undefined as the absent identity and refuses other shapes', () => {
 		expect(readIdentity(null, 'test')).toBeNull();
 		expect(readIdentity(undefined, 'test')).toBeNull();
-		for (const value of ['u', 7, ['t', 'u'], { tenantId: 't' }, { tenantId: 't', userId: '' }, { tenantId: 't', userId: 7 }]) {
-			expect(() => readIdentity(value, 'test'), JSON.stringify(value)).toThrow(TypeError);
+		expect(readIdentity({ tenantId: 't', userId: 7 }, 'test')).toEqual({ tenantId: 't', userId: '7' });
+		expect(readIdentity({ tenantId: 't', userId: 42n }, 'test')).toEqual({ tenantId: 't', userId: '42' });
+		expect(readIdentity({ tenantId: null, userId: 0 }, 'test')).toEqual({ tenantId: null, userId: '0' });
+		expect(readIdentity({ tenantId: null, userId: -0 }, 'test')).toEqual({ tenantId: null, userId: '0' });
+		expect(readIdentity({ tenantId: null, userId: 0n }, 'test')).toEqual({ tenantId: null, userId: '0' });
+		for (const value of [
+			'u', 7, ['t', 'u'],
+			{ tenantId: 't' },
+			{ tenantId: 't', userId: '' },
+			{ tenantId: 't', userId: null },
+			{ tenantId: 't', userId: undefined },
+			{ tenantId: 't', userId: NaN },
+			{ tenantId: 't', userId: Infinity },
+			{ tenantId: 't', userId: -Infinity },
+			{ tenantId: 't', userId: true },
+			{ tenantId: 't', userId: { id: 7 } },
+			{ tenantId: 't', userId: [] },
+			{ tenantId: 't', userId: Symbol('u') },
+			{ tenantId: 't', userId: () => 'u' },
+			{ tenantId: 't', userId: new Number(42) }
+		]) {
+			expect(() => readIdentity(value, 'test'), String(value)).toThrow(TypeError);
+		}
+	});
+
+	it('reads an extractor result as text and warns once per store about any other type', () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const read = userIdExtractor('store-a', (value) => value);
+			for (const [value, text] of [['alice', 'alice'], [42, '42'], [0, '0'], [-0, '0'], [42n, '42'], ['', null], [null, null], [undefined, null]]) {
+				expect(read(value)).toBe(text);
+			}
+			expect(warn).not.toHaveBeenCalled();
+			for (const bad of [{ leaked: 'NEVER_PRINT_ME' }, NaN, Infinity, true, [], Symbol('x'), () => {}, new Number(42)]) expect(read(bad)).toBeNull();
+			const strict = userIdExtractor('store-b', (value) => value, true);
+			expect(strict(null)).toBeNull();
+			for (const bad of [{ leaked: 'NEVER_PRINT_ME' }, NaN]) expect(() => strict(bad)).toThrow(TypeError);
+			expect(warn).toHaveBeenCalledTimes(2);
+			expect(warn.mock.calls[0][0]).not.toContain('NEVER_PRINT_ME');
+			expect(warn.mock.calls.map(([line]) => registeredRecord(line, EXTENSIONS_ERROR_IDS.FORGET_USER_ID_INVALID).attributes))
+				.toEqual([{ store: 'store-a' }, { store: 'store-b' }]);
+			expect(userIdExtractor('store-c', undefined)).toBeUndefined();
+		} finally {
+			warn.mockRestore();
 		}
 	});
 

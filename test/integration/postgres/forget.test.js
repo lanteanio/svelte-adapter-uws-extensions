@@ -13,13 +13,15 @@ import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
  * durable erasure paths a GDPR Article 17 request leans on, so the deletion
  * must be verified against a real server, not just the mock.
  */
-import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
 import { createDeadLetter } from '../../../src/postgres/dead-letter.js';
 import { createReplay } from '../../../src/postgres/replay.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
 import { monotonicNow } from '../../../src/shared/runtime.js';
+import { EXTENSIONS_ERROR_IDS } from '../../../src/error-registry.js';
+import { registeredRecord } from '../../helpers/diagnostic-line.js';
 
 // The replay/stream publish path only calls platform.publish on a storage
 // failure fallback; a no-op stub is enough for the happy path.
@@ -141,6 +143,35 @@ describe('postgres right-to-erasure (purgeUser, integration)', () => {
 			expect(await store.purgeUser(null, 'alice')).toBe(0);
 			expect(await store.count()).toBe(1);
 		});
+
+		it('erases records whose forgetUserId returns 42 or 42n and warns once on invalid values', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const store = createDeadLetter(client, {
+				table: TABLE,
+				cleanupInterval: 0,
+				forgetUserId: (r) => r.data?.user === 'bigint-42' ? 42n : r.data?.user
+			});
+			try {
+				await store.add(rec(42));
+				await store.add(rec('bigint-42'));
+				await store.add(rec('42'));
+				await store.add(rec(99));
+				await store.add(rec(''));
+				expect(await store.purgeUser(null, '42')).toBe(3);
+				expect(await store.count()).toBe(2);
+				expect(warn).not.toHaveBeenCalled();
+
+				await store.add(rec({ secret: 'PG_DLQ_SECRET' }));
+				await store.add(rec(false));
+				expect(warn).toHaveBeenCalledTimes(1);
+				expect(warn.mock.calls[0][0]).not.toContain('PG_DLQ_SECRET');
+				expect(registeredRecord(warn.mock.calls[0][0], EXTENSIONS_ERROR_IDS.FORGET_USER_ID_INVALID).attributes)
+					.toEqual({ store: 'postgres dead-letter' });
+			} finally {
+				warn.mockRestore();
+				store.destroy();
+			}
+		});
 	});
 
 	describe('replay.purgeUser', () => {
@@ -203,6 +234,38 @@ describe('postgres right-to-erasure (purgeUser, integration)', () => {
 				withoutExtractor.destroy();
 			}
 		});
+
+		it('erases buffered messages whose forgetUserId returns 42 or 42n and warns once on invalid values', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const store = createReplay(client, {
+				table: TABLE,
+				cleanupInterval: 0,
+				forgetUserId: ({ data }) => data?.user === 'bigint-42' ? 42n : data?.user
+			});
+			try {
+				await store.publish(platform, 'room', 'msg', { user: 42 });
+				await store.publish(platform, 'room', 'msg', { user: 'bigint-42' });
+				await store.publishBatch(platform, [
+					{ topic: 'room', event: 'msg', data: { user: 42 } },
+					{ topic: 'room', event: 'msg', data: { user: 'bigint-42' } },
+					{ topic: 'room', event: 'msg', data: { user: 99 } },
+					{ topic: 'room', event: 'msg', data: { user: '' } }
+				]);
+				expect(await store.purgeUser(null, '42')).toBe(4);
+				expect((await store.since('room', 0)).map((m) => m.data.user)).toEqual([99, '']);
+				expect(warn).not.toHaveBeenCalled();
+
+				await store.publish(platform, 'room', 'msg', { user: { secret: 'PG_REPLAY_SECRET' } });
+				await store.publishBatch(platform, [{ topic: 'room', event: 'msg', data: { user: true } }]);
+				expect(warn).toHaveBeenCalledTimes(1);
+				expect(warn.mock.calls[0][0]).not.toContain('PG_REPLAY_SECRET');
+				expect(registeredRecord(warn.mock.calls[0][0], EXTENSIONS_ERROR_IDS.FORGET_USER_ID_INVALID).attributes)
+					.toEqual({ store: 'postgres replay' });
+			} finally {
+				warn.mockRestore();
+				store.destroy();
+			}
+		});
 	});
 
 	describe('tasks.purgeUser', () => {
@@ -223,6 +286,49 @@ describe('postgres right-to-erasure (purgeUser, integration)', () => {
 			expect(await runner.purgeUser(null, 'alice')).toBe(2);
 			const remaining = (await client.query(`SELECT count(*)::int AS n FROM ${TABLE}`)).rows[0].n;
 			expect(remaining).toBe(1);
+		});
+
+		it('erases task rows whose forgetUserId returns 42 or 42n and warns once on invalid values', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			runner = createTaskRunner(client, {
+				table: TABLE,
+				cleanupInterval: 0,
+				forgetUserId: (input) => input?.user === 'bigint-42' ? 42n : input?.user
+			});
+			try {
+				await runner.enqueue('send', { input: { user: 42 } });
+				await runner.enqueue('send', { input: { user: 'bigint-42' } });
+				await runner.enqueue('send', { input: { user: 99 } });
+				await runner.enqueue('send', { input: { user: '' } });
+				expect(await runner.purgeUser(null, '42')).toBe(2);
+				expect(warn).not.toHaveBeenCalled();
+
+				await runner.enqueue('send', { input: { user: { secret: 'PG_TASK_SECRET' } } });
+				await runner.enqueue('send', { input: { user: true } });
+				expect(warn).toHaveBeenCalledTimes(1);
+				expect(warn.mock.calls[0][0]).not.toContain('PG_TASK_SECRET');
+				expect(registeredRecord(warn.mock.calls[0][0], EXTENSIONS_ERROR_IDS.FORGET_USER_ID_INVALID).attributes)
+					.toEqual({ store: 'postgres tasks' });
+			} finally {
+				warn.mockRestore();
+			}
+		});
+
+		it('erases task rows whose forgetIdentity returns 42 or 42n in the matching tenant only', async () => {
+			runner = createTaskRunner(client, {
+				table: TABLE,
+				cleanupInterval: 0,
+				forgetIdentity: (input) => input?.owner == null
+					? null
+					: { tenantId: input.tenant, userId: input.owner === 'bigint-42' ? 42n : input.owner }
+			});
+			await runner.enqueue('send', { input: { tenant: 'acme', owner: 42 } });
+			await runner.enqueue('send', { input: { tenant: 'acme', owner: 'bigint-42' } });
+			await runner.enqueue('send', { input: { tenant: 'other', owner: 42 } });
+
+			expect(await runner.purgeUser('acme', '42')).toBe(2);
+			const remaining = (await client.query(`SELECT tenant_id, user_id FROM ${TABLE}`)).rows;
+			expect(remaining).toEqual([{ tenant_id: 'other', user_id: '42' }]);
 		});
 	});
 });

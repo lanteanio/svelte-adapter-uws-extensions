@@ -151,6 +151,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION](#extensions-err-postgres-notify-connection) | `postgres.notify.connection.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.connection.failed severity=error] The Postgres LISTEN connection of a NOTIFY bridge reported an error and was closed.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS](#extensions-err-postgres-notify-gap-topics) | `postgres.notify.gap-topics.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.gap-topics.failed severity=error] The Postgres NOTIFY bridge could not load its recovery topics.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-WORKER-FILE](#extensions-err-postgres-tasks-worker-file) | `postgres.tasks.worker-file.missing` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.worker-file.missing severity=warn] A task worker file does not exist; every run of the task fails until it does.` |
+| [EXTENSIONS-ERR-FORGET-USER-ID-INVALID](#extensions-err-forget-user-id-invalid) | `erasure.forget-user-id.invalid` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.erasure event=erasure.forget-user-id.invalid severity=warn] A forgetUserId extractor returned a value that is not a string, finite number, bigint, null or undefined; the record was not attributed to a user.` |
 | [EXTENSIONS-ERR-SINK-FAILED](#extensions-err-sink-failed) | `operational.sink.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.observability event=operational.sink.failed severity=error] The configured operational event sink failed; console fallback was restored for this event.` |
 | [EXTENSIONS-ERR-INVARIANT](#extensions-err-invariant) | `invariant.violated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.assertion event=invariant.violated severity=` |
 | [EXTENSIONS-ERR-DIAGNOSTIC-RECORD-SHAPE](#extensions-err-diagnostic-record-shape) | `observability.diagnostic.record-shape` | `[extensions] operational event dropped, invalid record shape` |
@@ -1715,6 +1716,18 @@ The adapter ships its own reference for its runtime at
 - **Next action:** Deploy the worker file and start the server from the project directory, as shown for worker threads on the tasks page. During a build you can ignore this if a later step creates the file.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-tasks-worker-file`
 - **Runtime sources:** [src/postgres/_tasks-worker-pool.js](../src/postgres/_tasks-worker-pool.js)
+
+<a id="extensions-err-forget-user-id-invalid"></a>
+## `EXTENSIONS-ERR-FORGET-USER-ID-INVALID`
+
+- **Code/event:** `erasure.forget-user-id.invalid`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.erasure event=erasure.forget-user-id.invalid severity=warn] A forgetUserId extractor returned a value that is not a string, finite number, bigint, null or undefined; the record was not attributed to a user.`
+- **Cause:** The configured forgetUserId extractor returned an unsupported value such as an object, array, boolean, NaN or Infinity. The store attribute names the store; the returned value is omitted.
+- **Consequence:** The record is treated as unattributed (in the Redis session store, the write is rejected instead), so live.forget cannot erase it. Reported once per store instance.
+- **Automatic recovery:** None for already-stored records; fixing the extractor attributes future writes and scans.
+- **Next action:** Return a non-empty string, finite number or bigint for user-owned records, or null, undefined or an empty string for unattributed records.
+- **Runtime help:** `docs/errors.md#extensions-err-forget-user-id-invalid`
+- **Runtime sources:** [src/shared/forget-identity.js](../src/shared/forget-identity.js)
 
 <a id="extensions-err-sink-failed"></a>
 ## `EXTENSIONS-ERR-SINK-FAILED`

@@ -52,9 +52,10 @@ export interface PgReplayOptions {
 	/**
 	 * Right-to-erasure: extract a buffered event's authoring userId at publish
 	 * time into a `user_id` column so `live.forget` can `DELETE WHERE user_id`.
-	 * Without it, buffered events are not user-purgeable.
+	 * A finite number or bigint counts as its text; `null`, `undefined` and `''`
+	 * mean no user. Without it, buffered events are not user-purgeable.
 	 */
-	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | null | undefined;
+	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | number | bigint | null | undefined;
 	/** Prometheus metrics registry. */
 	metrics?: MetricsRegistry;
 	/** Circuit breaker instance. */

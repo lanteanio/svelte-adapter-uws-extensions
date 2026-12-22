@@ -189,9 +189,11 @@ export interface TaskRunnerOptions<F extends TaskFenceProvider = FenceProvider> 
 	/**
 	 * Right-to-erasure: extract the enqueuing user's id from a task's input at
 	 * insert time into a `user_id` column so `live.forget` can `DELETE WHERE
-	 * user_id`. Without it, task rows are not user-purgeable.
+	 * user_id`. A finite number or bigint counts as its text; `null`,
+	 * `undefined` and `''` mean no user. Without it, task rows are not
+	 * user-purgeable.
 	 */
-	forgetUserId?: (input: unknown, name: string) => string | null | undefined;
+	forgetUserId?: (input: unknown, name: string) => string | number | bigint | null | undefined;
 	/**
 	 * Tenant-qualified alternative to `forgetUserId`; configuring both throws.
 	 * Returns the exact `{ tenantId, userId }` that owns a task (`tenantId` is

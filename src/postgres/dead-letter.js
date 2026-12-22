@@ -84,7 +84,7 @@ import { decodeJsonb, displayText, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { TENANT_TOPIC_NS, tenantTopicSql, topicTenantScope } from '../shared/tenant-topic.js';
-import { isTenantId } from '../shared/forget-identity.js';
+import { isTenantId, userIdExtractor } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { createBackgroundMetrics } from '../shared/background-metrics.js';
@@ -178,7 +178,7 @@ export function createDeadLetter(client, options = {}) {
 	// find a user's records on its own. When set, this extracts the owning userId
 	// from the record at write time into a user_id column so `live.forget` can drop
 	// the user's undelivered payloads. Unset => not user-purgeable.
-	const forgetUserId = synchronous(options.forgetUserId);
+	const forgetUserId = userIdExtractor('postgres dead-letter', options.forgetUserId);
 	const forgetTenantId = synchronous(options.forgetTenantId);
 	const rawTable = options.table || 'svti_dead_letter';
 	assertSafeTableName(rawTable, 'postgres dead-letter');
@@ -447,7 +447,7 @@ export function createDeadLetter(client, options = {}) {
 		const shared = snap.shared;
 		let userId = shared?.userId ?? null;
 		if (!shared && forgetUserId) {
-			try { const u = forgetUserId(snap); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
+			try { userId = forgetUserId(snap); } catch { /* extractor best-effort */ }
 		}
 		if (!shared && userId !== null) checkUserId(userId);
 		// A record with no user, or whose topic is a malformed tenant topic no
@@ -628,7 +628,7 @@ export function createDeadLetter(client, options = {}) {
 				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt,
 				traceContext: normalizeTraceContext(rec.traceContext), key
 			};
-			snap.shared = sharedCapture(snap, forgetUserId, forgetTenantId);
+			snap.shared = sharedCapture(snap, synchronous(options.forgetUserId), forgetTenantId);
 			if (snap.shared?.userId) checkUserId(snap.shared.userId);
 			return boundedDeadLetterWrite('postgres dead-letter', (assertOpen, commit) => capture(snap, assertOpen, commit));
 		},

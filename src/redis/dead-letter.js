@@ -87,7 +87,7 @@ import { monotonicNow, randomUuid } from '../shared/runtime.js';
 import { createBackgroundMetrics } from '../shared/background-metrics.js';
 import { sampleRedisBackgroundQueue } from '../shared/background-queue.js';
 import { TENANT_TOPIC_NS, topicInTenant, topicTenantScope } from '../shared/tenant-topic.js';
-import { isTenantId } from '../shared/forget-identity.js';
+import { isTenantId, userIdExtractor } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
@@ -478,7 +478,7 @@ export function createDeadLetter(client, options = {}) {
 	// so `live.forget` can drop the user's undelivered payloads. The DLQ is one
 	// bounded collection on a single slot, so the extractor runs at purge time
 	// over a full scan (no write-path index needed). Unset => not user-purgeable.
-	const forgetUserId = synchronous(options.forgetUserId);
+	const forgetUserId = userIdExtractor('redis dead-letter', options.forgetUserId);
 	const forgetTenantId = synchronous(options.forgetTenantId);
 	const max = Number.isInteger(options.max) && options.max > 0 ? options.max : 1000;
 	const ttlMs = Number.isInteger(options.ttlMs) && options.ttlMs >= 0 ? options.ttlMs : 0;
@@ -707,7 +707,7 @@ export function createDeadLetter(client, options = {}) {
 				try { uid = forgetUserId(snap); } catch { uid = undefined; }
 			}
 			const tenant = snap.shared ? snap.shared.tenantId : tombstoneTenant(snap.topic);
-			if (typeof uid === 'string' && uid.length > 0 && tenant !== undefined) {
+			if (uid && tenant !== undefined) {
 				tombstone = tombstoneKey(tenant, uid);
 				const [serverNow, prior, generation] = await withBreaker(b, () => evalCached(redis, FENCE_CLOCK, 2, tombstone, tombstone + ':generation'));
 				observedGeneration = generation ?? '';
@@ -799,7 +799,7 @@ export function createDeadLetter(client, options = {}) {
 				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt,
 				traceContext: normalizeTraceContext(rec.traceContext), key
 			};
-			snap.shared = sharedCapture(snap, forgetUserId, forgetTenantId);
+			snap.shared = sharedCapture(snap, synchronous(options.forgetUserId), forgetTenantId);
 			return boundedDeadLetterWrite('redis dead-letter', (assertOpen) => capture(snap, assertOpen));
 		},
 

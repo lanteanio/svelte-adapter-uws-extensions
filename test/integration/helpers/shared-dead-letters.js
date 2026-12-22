@@ -36,7 +36,7 @@ export function sharedDeadLetters(create) {
 	it('rejects invalid participants and extractor failures before storing anything', async () => {
 		const store = open();
 		expect(store.sharedParticipantKeys).toBe(true);
-		for (const value of [undefined, '', false, 1, NaN, Infinity]) {
+		for (const value of [undefined, '', false, {}, NaN, Infinity]) {
 			expect(() => store.add(record(value, 'a'))).toThrow(/forgetUserId/);
 		}
 		for (const value of [undefined, '', false, NaN, Infinity, 'a/b', 'a.b', 'a:b', 'a'.repeat(65)]) {
@@ -49,6 +49,13 @@ export function sharedDeadLetters(create) {
 		expect(await store.count()).toBe(0);
 		const anonymous = open({ ...options, forgetTenantId() { throw new Error('unexpected'); } });
 		expect(await anonymous.add(record(null, undefined))).toBeTruthy();
+	});
+
+	it('finds a numeric user id by its text', async () => {
+		const store = open();
+		for (const tenant of ['a', 'b']) await store.add(record(42, tenant));
+		expect(await store.purgeUser('a', '42')).toBe(1);
+		expect((await store.list()).map(({ data }) => data.tenant)).toEqual(['b']);
 	});
 
 	it('retains the participant across a restart, independently of the current extractors', async () => {

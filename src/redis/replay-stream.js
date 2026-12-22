@@ -35,6 +35,7 @@ import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { eraseReplayUser } from './_replay-maintenance.js';
+import { userIdExtractor } from '../shared/forget-identity.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
@@ -45,7 +46,6 @@ import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnosti
 import { createInputDropReporter } from '../shared/input-drops.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
-import { synchronous } from '../shared/callbacks.js';
 
 /** A mode or ordering refusal returns its name in place of a number. */
 const wroteSeq = reply => typeof reply?.[0] === 'number';
@@ -335,7 +335,7 @@ export function createStreamReplay(client, options = {}) {
 	}
 	// Right-to-erasure: maps a buffered event to its authoring userId so
 	// `live.forget` can XDEL the user's stream entries. Unset => not purgeable.
-	const forgetUserId = synchronous(options.forgetUserId);
+	const forgetUserId = userIdExtractor('redis stream replay', options.forgetUserId);
 	const redis = client.redis;
 	trackWriteShutdown(redis);
 	const tagRequired = needsClusterTag(client);

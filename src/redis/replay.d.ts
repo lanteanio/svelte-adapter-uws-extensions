@@ -99,9 +99,11 @@ export interface RedisReplayOptions {
 	/**
 	 * Right-to-erasure: map a buffered event to its authoring userId so
 	 * `live.forget` can drop the user's buffered events (scanned per topic at
-	 * purge time). Without it, buffered events are not user-purgeable.
+	 * purge time). A finite number or bigint counts as its text; `null`,
+	 * `undefined` and `''` mean no user. Without it, buffered events are not
+	 * user-purgeable.
 	 */
-	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | null | undefined;
+	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | number | bigint | null | undefined;
 	/** Prometheus metrics registry. */
 	metrics?: MetricsRegistry;
 	/** Circuit breaker instance. */

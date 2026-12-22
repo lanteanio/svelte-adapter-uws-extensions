@@ -31,10 +31,11 @@ export interface PgDeadLetterOptions {
 	metrics?: MetricsRegistry;
 	/**
 	 * Right-to-erasure: extract a record's owning userId at write time into a
-	 * `user_id` column so `live.forget` can `DELETE WHERE user_id`. Without it,
-	 * records are not user-purgeable.
+	 * `user_id` column so `live.forget` can `DELETE WHERE user_id`. A finite number or bigint counts as its
+	 * text; `null`, `undefined` and `''` mean no user. Without it, records
+	 * are not user-purgeable.
 	 */
-	forgetUserId?: (record: DeadLetterRecord) => string | null | undefined;
+	forgetUserId?: (record: DeadLetterRecord) => string | number | bigint | null | undefined;
 	/** Shared webhooks require both extractors and give them only topic, event and
 	 * data. Return the participant's trusted tenant id, or null for an untenanted user. */
 	forgetTenantId?: (record: Pick<DeadLetterRecord, 'topic' | 'event' | 'data'>) => string | null;

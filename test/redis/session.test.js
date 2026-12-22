@@ -580,7 +580,7 @@ describe('redis distributed session', () => {
 			for (let i = 0; i < 200; i++) tabs.push(wsWith(await upgrade(ctxWith(token))));
 			tabs.forEach((ws, i) => { s.of(ws)['k' + i] = i; });
 			// One tab whose data names no valid owner loses only its own change.
-			if ('forgetUserId' in extractor) s.of(tabs[7]).userId = 7;
+			if ('forgetUserId' in extractor) s.of(tabs[7]).userId = true;
 			const evals = vi.spyOn(client.redis, 'eval');
 			await Promise.all(tabs.map(ws => close(ws, {})));
 			expect(evals.mock.calls.filter(([script]) => script.includes('SESSION_SWAP_RECORD')).length).toBeLessThan(5);
@@ -845,10 +845,10 @@ describe('redis distributed session', () => {
 			const isolated = mockRedisClient('malformed-owner:');
 			const s = createDistributedSession(isolated, { ...idOpts, refreshOnGet: false, forgetUserId: (d) => d?.userId });
 			const key = isolated.key('sess:tok-bad');
-			await isolated.redis.set(key, JSON.stringify({ d: { userId: 123, note: 'a' }, c: 100 }), 'PX', 60_000);
+			await isolated.redis.set(key, JSON.stringify({ d: { userId: true, note: 'a' }, c: 100 }), 'PX', 60_000);
 			const { upgrade, close } = s.withHooks();
 			const wBad = wsWith(await upgrade(ctxWith('tok-bad')));
-			// Mutating note while userId stays invalid (123) throws in extractOwner before coverage is extended.
+			// Mutating note while userId stays invalid (true) throws in extractOwner before coverage is extended.
 			s.of(wBad).note = 'b';
 			await close(wBad, {});
 			expect(await isolated.redis.exists(isolated.key('sess:identity:v1:legacy-active'))).toBe(0);
