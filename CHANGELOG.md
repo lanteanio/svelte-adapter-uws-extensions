@@ -56,6 +56,7 @@ links to individual options and examples.
 
 ### Added
 
+- [`createRedisClusterClient()`](docs/extensions/redis.md#redis-cluster-and-valkey-cluster) wraps an ioredis `Cluster` for Redis Cluster and Valkey Cluster. The types of all Redis extensions accept it. `createRedisClient()` and its types are unchanged, but the message of [`EXTENSIONS-ERR-REDIS-CLIENT`](docs/errors.md#extensions-err-redis-client) now reads `The Redis client reported an error.` for both clients. Check your log filters.
 - `withPersistLease` and `persistWithLease` on the Redis document coordinator renew the write lease while a slow `persist.store` runs and pass it a growing `fence`, so the store can [refuse a late write](docs/extensions/crdt.md#refusing-a-late-write).
 - Nightly integration checks run the Redis and PostgreSQL drivers on Bun, including recovery after dropped connections. See [runtime coverage](docs/ci-support.md#nightly-bun-checks).
 - Redis `createTopicBroadcast` adds [`ready()`](docs/extensions/topic-broadcast.md#before-admitting-traffic) so workers can wait for fresh presence and a confirmed subscription on the current connection before accepting traffic. The command connection must stay up through confirmation. `onRequest` stays synchronous.

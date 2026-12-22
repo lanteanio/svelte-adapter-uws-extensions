@@ -1,6 +1,6 @@
 import type { WebSocket } from '#adapter';
 
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
@@ -232,14 +232,14 @@ export interface RedisRateLimiter {
 /**
  * Create a Redis-backed rate limiter using atomic Lua scripts.
  */
-export function createRateLimit(client: RedisClient, options: RedisRateLimitOptions): RedisRateLimiter;
+export function createRateLimit(client: RedisClient | RedisClusterClient, options: RedisRateLimitOptions): RedisRateLimiter;
 
 /**
  * Standalone emergency-scale surface for ops scripts that have a Redis
  * client but no limiter instance. Flips the same shared key every limiter
  * reads.
  */
-export function createRateLimitEmergency(client: RedisClient): RateLimitEmergency;
+export function createRateLimitEmergency(client: RedisClient | RedisClusterClient): RateLimitEmergency;
 
 /** One dimension of a composite rate limit. */
 export interface CompositeDimension {
@@ -357,4 +357,4 @@ export interface CompositeRateLimiter {
  * one hash tag (per tenant), so a tenant's composite buckets concentrate on
  * one shard - the standard trade for atomic multi-scope limiting.
  */
-export function createCompositeRateLimit(client: RedisClient, options: CompositeRateLimitOptions): CompositeRateLimiter;
+export function createCompositeRateLimit(client: RedisClient | RedisClusterClient, options: CompositeRateLimitOptions): CompositeRateLimiter;

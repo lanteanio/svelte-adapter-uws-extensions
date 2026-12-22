@@ -1,6 +1,6 @@
 import type { Platform, SubscribeContext, WebSocket } from '#adapter';
 import type { PlatformContract } from '#adapter/platform-contract';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
@@ -212,7 +212,7 @@ export interface ShardedBus {
 }
 
 /**
- * Create a sharded Redis pub/sub bus. Requires Redis 7+ for
- * SPUBLISH / SSUBSCRIBE; use `createPubSubBus` on older servers.
+ * Create a sharded pub/sub bus. SPUBLISH and SSUBSCRIBE require Redis 7+
+ * or Valkey 7.2+. Use `createPubSubBus` on older servers.
  */
-export function createShardedBus(client: RedisClient, options?: ShardedBusOptions): ShardedBus;
+export function createShardedBus(client: RedisClient | RedisClusterClient, options?: ShardedBusOptions): ShardedBus;

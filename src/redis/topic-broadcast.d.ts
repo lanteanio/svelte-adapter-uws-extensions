@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
@@ -121,6 +121,6 @@ export interface TopicBroadcast {
  * broadcast-with-reply across the cluster.
  */
 export function createTopicBroadcast(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options?: TopicBroadcastOptions
 ): TopicBroadcast;

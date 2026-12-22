@@ -126,7 +126,7 @@ const validateOptions = defineOptions({
 /**
  * Create a Redis-backed pub/sub bus.
  *
- * @param {import('./index.js').RedisClient} client - Redis client from createRedisClient
+ * @param {import('./index.js').RedisClient | import('./index.js').RedisClusterClient} client
  * @param {PubSubBusOptions} [options]
  * @returns {PubSubBus}
  *
@@ -208,7 +208,7 @@ export function createPubSubBus(client, options = {}) {
 	// sends the frame as JSON and is reported (see _relay-codec.js).
 	const wireCodecs = createRelayCodecs(attributes => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_RELAY_CODEC_FAILED, { attributes }));
 
-	/** @type {import('ioredis').Redis | null} */
+	/** @type {import('ioredis').Redis | import('ioredis').Cluster | null} */
 	let subscriber = null;
 
 	/** @type {boolean} */

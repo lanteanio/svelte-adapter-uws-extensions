@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 
 export interface AggregateGenerationStoreOptions {
 	/** The store namespace: 1-128 ASCII letters, digits, underscores or hyphens. Every worker uses the same one. */
@@ -46,7 +46,7 @@ export interface RedisAggregateGenerationStore {
  * same namespace; the application issues one token per logical erasure and
  * hands it to `live.forget(userId, { aggregateErasure })` on every worker.
  */
-export function createAggregateGenerationStore(client: RedisClient, options: AggregateGenerationStoreOptions): RedisAggregateGenerationStore & {
+export function createAggregateGenerationStore(client: RedisClient | RedisClusterClient, options: AggregateGenerationStoreOptions): RedisAggregateGenerationStore & {
 	/** Release owned replication sockets and reject outstanding replicated writes. Idempotent. */
 	destroy(): void;
 };

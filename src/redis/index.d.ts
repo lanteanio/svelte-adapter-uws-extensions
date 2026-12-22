@@ -1,4 +1,4 @@
-import type { Redis, RedisOptions } from 'ioredis';
+import type { Cluster, ClusterOptions, Redis, RedisOptions } from 'ioredis';
 
 export interface RedisClientOptions {
 	/** Redis connection URL. @default 'redis://localhost:6379' */
@@ -34,3 +34,26 @@ export interface RedisClient {
  * Create a Redis client with lifecycle management.
  */
 export function createRedisClient(options?: RedisClientOptions): RedisClient;
+
+export interface RedisClusterClientOptions {
+	/** Prefix for keys built by key() and for the keys of the extensions. @default '' */
+	keyPrefix?: string;
+	/** Listen for `sveltekit:shutdown` and disconnect. @default true */
+	autoShutdown?: boolean;
+}
+
+/** Client for Redis Cluster or Valkey Cluster. Every Redis extension accepts it. */
+export interface RedisClusterClient {
+	/** The Cluster passed to createRedisClusterClient. */
+	readonly redis: Cluster;
+	readonly keyPrefix: string;
+	/** Prefix a key. */
+	key(key: string): string;
+	/** Open another Cluster with the same nodes and options. `redisOptions` are merged. */
+	duplicate(overrides?: ClusterOptions): Cluster;
+	/** Close the Cluster and its duplicates. */
+	quit(): Promise<void>;
+}
+
+/** Wrap an ioredis Cluster with lifecycle management. quit() closes it. A Cluster with an ioredis keyPrefix is refused. */
+export function createRedisClusterClient(cluster: Cluster, options?: RedisClusterClientOptions): RedisClusterClient;

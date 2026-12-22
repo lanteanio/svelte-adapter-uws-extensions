@@ -498,7 +498,8 @@ export function reportRedisErrors(redis) {
 	let failedAt = null;
 	redis.on('error', (err) => {
 		if (failedAt === null) failedAt = monotonicNow();
-		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_CLIENT, { error: err });
+		// A Cluster that got no slot map only says so, the reason is in here.
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_CLIENT, { error: err?.lastNodeError ?? err });
 	});
 	redis.on('ready', () => {
 		if (failedAt === null) return;

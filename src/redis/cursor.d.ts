@@ -1,5 +1,5 @@
 import type { Platform, WebSocket } from '#adapter';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
@@ -418,4 +418,4 @@ export interface RedisCursorTracker {
 /**
  * Create a Redis-backed cursor tracker.
  */
-export function createCursor(client: RedisClient, options?: RedisCursorOptions): RedisCursorTracker;
+export function createCursor(client: RedisClient | RedisClusterClient, options?: RedisCursorOptions): RedisCursorTracker;

@@ -17,7 +17,7 @@
  * drift check (warn at 100 ms, trip at 500 ms). Wire `tripped()` into
  * admission control via the `{clockTripped}` rule.
  */
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { BreakerObserver } from '../shared/breaker.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { NtpSource } from './ntp-source.js';
@@ -105,7 +105,7 @@ export interface ClusterClock {
 }
 
 /** Create a cluster clock. Starts sampling immediately; call stop() on shutdown. */
-export function createClusterClock(client: RedisClient, options?: ClusterClockOptions): ClusterClock;
+export function createClusterClock(client: RedisClient | RedisClusterClient, options?: ClusterClockOptions): ClusterClock;
 
 /**
  * Attach a cluster clock to the platform as the `clusterClock` convention

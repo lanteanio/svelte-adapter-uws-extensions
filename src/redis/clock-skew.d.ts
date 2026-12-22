@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { BreakerObserver } from '../shared/breaker.js';
 
@@ -100,6 +100,6 @@ export function attachClockFence(
  * Starts sampling immediately; call `stop()` on shutdown.
  */
 export function createClockSkewSampler(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options?: ClockSkewSamplerOptions
 ): ClockSkewSampler;

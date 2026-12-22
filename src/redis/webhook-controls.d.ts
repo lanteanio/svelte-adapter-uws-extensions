@@ -15,7 +15,7 @@
  * @module svelte-adapter-uws-extensions/redis/webhook-controls
  */
 
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 
 /** A first-attempt admission gate: one token bucket per destination, shared by
  * the fleet. The delivery path passes `<address>:<port>` for every address it
@@ -140,7 +140,7 @@ export declare class WebhookCircuitOpenError extends Error {
  * key prefix shares one state and should be given the same options. Its two
  * keys share a Cluster slot so allocating a slot and enforcing maxKeys are atomic.
  */
-export function createWebhookAdmission(client: RedisClient, options?: RedisWebhookAdmissionOptions): WebhookAdmission;
+export function createWebhookAdmission(client: RedisClient | RedisClusterClient, options?: RedisWebhookAdmissionOptions): WebhookAdmission;
 
 /**
  * Create a Redis-backed retry budget shared across the fleet - the cluster
@@ -148,10 +148,10 @@ export function createWebhookAdmission(client: RedisClient, options?: RedisWebho
  * refilled token bucket per endpoint. Every budget on one client key prefix
  * shares one state and should be given the same options.
  */
-export function createRetryBudget(client: RedisClient, options?: RedisRetryBudgetOptions): RetryBudget;
+export function createRetryBudget(client: RedisClient | RedisClusterClient, options?: RedisRetryBudgetOptions): RetryBudget;
 
 /**
  * Create a Redis-backed endpoint-ejection breaker shared across the fleet - the
  * cluster substitute for the adapter's in-process `createWebhookBreaker`.
  */
-export function createWebhookBreaker(client: RedisClient, options?: RedisWebhookBreakerOptions): WebhookBreaker;
+export function createWebhookBreaker(client: RedisClient | RedisClusterClient, options?: RedisWebhookBreakerOptions): WebhookBreaker;

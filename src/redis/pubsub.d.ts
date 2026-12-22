@@ -1,6 +1,6 @@
 import type { Platform, WebSocket } from '#adapter';
 import type { PlatformContract } from '#adapter/platform-contract';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 import type { DegradationPolicy } from '../shared/degradation.js';
@@ -168,4 +168,4 @@ export interface PubSubBus {
 /**
  * Create a Redis-backed pub/sub bus for cross-instance message distribution.
  */
-export function createPubSubBus(client: RedisClient, options?: PubSubBusOptions): PubSubBus;
+export function createPubSubBus(client: RedisClient | RedisClusterClient, options?: PubSubBusOptions): PubSubBus;

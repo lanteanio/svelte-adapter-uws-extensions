@@ -1,5 +1,5 @@
 import type { Platform, WebSocket } from '#adapter';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
@@ -128,4 +128,4 @@ export interface RedisGroup {
 /**
  * Create a Redis-backed broadcast group.
  */
-export function createGroup(client: RedisClient, name: string, options?: RedisGroupOptions): RedisGroup;
+export function createGroup(client: RedisClient | RedisClusterClient, name: string, options?: RedisGroupOptions): RedisGroup;

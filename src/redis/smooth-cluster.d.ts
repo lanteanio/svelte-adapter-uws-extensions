@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
 export interface SmoothClusterOptions {
@@ -160,4 +160,4 @@ export interface SmoothCluster {
  * `live.smooth` runs single-instance (correct only when every client of a topic
  * lands on one instance).
  */
-export function createSmoothCluster(client: RedisClient, options?: SmoothClusterOptions): SmoothCluster;
+export function createSmoothCluster(client: RedisClient | RedisClusterClient, options?: SmoothClusterOptions): SmoothCluster;

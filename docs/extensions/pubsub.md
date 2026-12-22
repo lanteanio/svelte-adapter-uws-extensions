@@ -4,6 +4,8 @@
 
 [Use the bus with presence and the registry in one hooks file](combined-hooks.md).
 
+For Redis Cluster or Valkey Cluster, [wrap an ioredis Cluster](redis.md#redis-cluster-and-valkey-cluster) and pass it to `createPubSubBus`.
+
 When a replay store is attached to `platform.replay`, `activate()` coordinates subscribe-ack generations automatically without reading the replay store on subscribe; see [Session resumption](redis-replay.md#session-resumption-resumehook).
 
 Distributes `platform.publish()` calls across multiple server instances via Redis pub/sub. Each instance publishes locally AND to Redis. Incoming Redis messages are forwarded to the local platform with echo suppression (messages originating from the same instance are dropped on receive, keyed by an instance ID each bus picks when it is created, so every worker of a multi-worker adapter is an instance of its own).

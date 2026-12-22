@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 
@@ -235,4 +235,4 @@ export interface CrdtCluster {
  * detects `platform.crdt` to route relay / cold-join / persist-gating through
  * it. Without it, `live.doc` runs single-instance.
  */
-export function createCrdtCluster(client: RedisClient, options?: CrdtClusterOptions): CrdtCluster;
+export function createCrdtCluster(client: RedisClient | RedisClusterClient, options?: CrdtClusterOptions): CrdtCluster;

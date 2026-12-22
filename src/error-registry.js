@@ -1165,7 +1165,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_CLIENT,
 		event: 'redis.client.failed', component: 'runtime.redis.client', severity: 'error',
-		problemPrefix: 'The Redis client created by createRedisClient reported an error.',
+		problemPrefix: 'The Redis client reported an error.',
 		cause: 'The main ioredis connection emitted an error: the server is unreachable, refused the connection, or dropped it.',
 		consequence: 'Commands on this client fail or queue until the connection is restored; modules report their own failures on top of this one.',
 		automaticRecovery: 'The Redis client owns reconnection; once ready again, one info diagnostic records how long it was away.',

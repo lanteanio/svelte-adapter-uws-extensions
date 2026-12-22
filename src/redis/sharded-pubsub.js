@@ -135,7 +135,7 @@ const validateOptions = defineOptions({
 /**
  * Create a sharded Redis pub/sub bus.
  *
- * @param {import('./index.js').RedisClient} client
+ * @param {import('./index.js').RedisClient | import('./index.js').RedisClusterClient} client
  * @param {ShardedBusOptions} [options]
  * @returns {ShardedBus}
  */

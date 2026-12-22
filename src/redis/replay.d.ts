@@ -1,7 +1,7 @@
 import type { ReplayPublishOutcome } from '#adapter/plugins/replay';
 export type { ReplayPublishOutcome } from '#adapter/plugins/replay';
 import type { Platform, WebSocket } from '#adapter';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
@@ -382,7 +382,7 @@ export interface RedisReplayBuffer {
 /**
  * Create a Redis-backed replay buffer.
  */
-export function createReplay(client: RedisClient, options?: RedisReplayOptions): RedisReplayBuffer;
+export function createReplay(client: RedisClient | RedisClusterClient, options?: RedisReplayOptions): RedisReplayBuffer;
 
 export interface MigrateReplayOptions {
 	/**
@@ -433,6 +433,6 @@ export interface MigrateReplayResult {
  * Opt-in (entry IDs change shape), idempotent per topic, and cluster-portable.
  */
 export function migrateReplayToStream(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options?: MigrateReplayOptions
 ): Promise<MigrateReplayResult>;

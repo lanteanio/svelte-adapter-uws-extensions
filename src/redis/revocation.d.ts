@@ -1,7 +1,7 @@
 import type {
 	RevocationOptions, RevocationRegistry, RevocationErrorCode as LocalRevocationErrorCode
 } from '#adapter/plugins/revocation';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 
 export interface RedisRevocationOptions<UserData> extends RevocationOptions<UserData> {
 	/** Secret with at least 32 cryptographically random bytes, shared by every participating worker. */
@@ -42,5 +42,5 @@ export interface RedisRevocationRegistry<UserData> {
 }
 
 export function createRevocation<UserData = unknown>(
-	client: RedisClient, options: RedisRevocationOptions<UserData>
+	client: RedisClient | RedisClusterClient, options: RedisRevocationOptions<UserData>
 ): RedisRevocationRegistry<UserData>;

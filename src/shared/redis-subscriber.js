@@ -413,22 +413,30 @@ export function closeCluster(conn, close) {
 		if (node.status === 'reconnecting') closeConnection(node);
 		else if (node.prevCommandQueue && node.prevCommandQueue !== node.commandQueue) rejectPrevious(node);
 	}
-	if (!nodes.length && (status === 'connecting' || status === 'reconnecting') && conn.status === 'disconnecting') {
+	// A slot refresh that outlived the last connection can fill the pool again
+	// between two attempts, when no close handler of ioredis is left.
+	if ((status === 'reconnecting' || (status === 'connecting' && !nodes.length)) && conn.status === 'disconnecting') {
 		endIdleCluster(conn, status === 'connecting');
 	}
 	return result;
 }
 
 // disconnect() empties the pool before its nodes end, so ioredis reports a
-// drained pool once per node. The first report ends the Cluster. Another one
-// would set it back to close, where new commands wait forever.
+// drained pool once per node. The first report ends the Cluster. Another one,
+// or a later quit() or disconnect(), would take it out of end, and new
+// commands would wait forever. Only connect() opens it again.
 const ENDED_GUARD = Symbol.for('svti.redis.endedCluster');
-function keepClusterEnded(conn) {
+export function keepClusterEnded(conn) {
 	if (conn[ENDED_GUARD] || typeof conn.setStatus !== 'function') return;
 	conn[ENDED_GUARD] = true;
-	const { setStatus } = conn;
+	const { setStatus, delayUntilReady } = conn;
 	conn.setStatus = function (status) {
-		if (status !== 'close' || this.status !== 'end') setStatus.apply(this, arguments);
+		if (this.status !== 'end' || (status !== 'close' && status !== 'disconnecting')) setStatus.apply(this, arguments);
+	};
+	// A pipeline without a slot map would wait for the first one.
+	conn.delayUntilReady = function (callback) {
+		if (this.status === 'end') callback(operationError('REDIS_CONNECTION_CLOSED', CLOSED));
+		else delayUntilReady.call(this, callback);
 	};
 }
 

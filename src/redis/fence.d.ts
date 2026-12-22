@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 
 export interface RedisFenceOptions {
 	/** Prefix prepended (after the client keyPrefix) to every fence key. @default 'fence:' */
@@ -43,4 +43,4 @@ export interface RedisFenceProvider extends FenceProvider {
  * refreshed by heartbeat. The runner consults both sources on every
  * heartbeat tick; either reporting "lost" aborts the handler.
  */
-export function createRedisFence(client: RedisClient, options?: RedisFenceOptions): RedisFenceProvider;
+export function createRedisFence(client: RedisClient | RedisClusterClient, options?: RedisFenceOptions): RedisFenceProvider;

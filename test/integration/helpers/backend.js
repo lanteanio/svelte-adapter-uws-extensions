@@ -3,22 +3,15 @@
 // The same test bodies run against two backends, selected by the
 // INTEGRATION_BACKEND env var (default 'solo'):
 //   - 'solo'    : a standalone Redis via createRedisClient (the default tier).
-//   - 'cluster' : a real Redis Cluster (3 masters + 3 replicas) via clusterClient,
-//                 wrapped in the SAME { redis, key, duplicate, quit } shape the
-//                 suites already consume, so a single set of suites verifies both
-//                 deployments (no duplicated files).
-//
-// In 'solo' mode this is byte-for-byte the construction the suites used before,
-// so the standalone tier is unchanged. In 'cluster' mode the wrapper routes
-// every call to an ioredis.Cluster; the surfaces that Cluster cannot satisfy
-// (cross-slot multi-key Lua, cross-slot pipelines, per-node SCAN, keys without a
-// shared hash tag) surface as real errors the cluster-mirror run maps and
-// documents - "map the gaps first": you cannot fix a cluster bug you have not
-// surfaced.
-import { createRedisClient } from '../../../src/redis/index.js';
+//   - 'cluster' : a real Redis or Valkey Cluster (3 masters + 3 replicas)
+//                 via createRedisClusterClient, or a wrapper written by
+//                 hand for a Cluster with an ioredis keyPrefix.
+import { createRedisClient, createRedisClusterClient } from '../../../src/redis/index.js';
 import { scanAndUnlink } from '../../../src/shared/redis-scan.js';
-import { clusterClient } from './cluster-client.js';
+import { clusterClient, wrapByHand } from './cluster-client.js';
 import { isCluster } from '../../../src/shared/cluster.js';
+
+/** @typedef {import('../../../src/redis/index.js').RedisClient | import('../../../src/redis/index.js').RedisClusterClient} BackendClient */
 
 /** The active backend mode. Read lazily so vitest env injection ordering does not matter. */
 export function backendMode() {
@@ -38,7 +31,7 @@ export function isClusterBackend() {
  * in `beforeEach` instead of a bare `client.redis.scan()` loop so the cluster
  * mirror's gap map reflects plugin behavior, not test-harness cleanup that only
  * swept one node.
- * @param {import('../../../src/redis/index.js').RedisClient} client
+ * @param {BackendClient} client
  * @param {string} [pattern] - defaults to every key under the client's prefix
  */
 export async function resetBackendKeys(client, pattern) {
@@ -72,7 +65,7 @@ export async function resetBackendKeys(client, pattern) {
  * it scans every master node (a keyless KEYS/SCAN otherwise lands on a single
  * sampled node and misses the rest); on standalone it is a single SCAN loop.
  *
- * @param {import('../../../src/redis/index.js').RedisClient} client
+ * @param {BackendClient} client
  * @param {string} [pattern] - defaults to every key under the client's prefix
  * @returns {Promise<number>}
  */
@@ -99,7 +92,7 @@ export async function countBackendKeys(client, pattern) {
  * `cluster.config('SET', ...)` lands on one sampled node and leaves the others
  * unconfigured); on solo it is the one node.
  *
- * @param {import('../../../src/redis/index.js').RedisClient} client
+ * @param {BackendClient} client
  * @param {string} param
  * @param {string} value
  */
@@ -118,8 +111,8 @@ export async function setBackendConfig(client, param, value) {
  * default are resolved per mode here, so a suite never references
  * INTEGRATION_REDIS_URL directly.
  *
- * @param {{ keyPrefix?: string, options?: import('ioredis').RedisOptions }} [opts]
- * @returns {import('../../../src/redis/index.js').RedisClient}
+ * @param {{ keyPrefix?: string, options?: import('ioredis').RedisOptions | import('ioredis').ClusterOptions }} [opts]
+ * @returns {BackendClient}
  */
 export function createBackendClient(opts = {}) {
 	const keyPrefix = opts.keyPrefix || '';
@@ -145,23 +138,8 @@ export function createBackendClient(opts = {}) {
 			...opts.options
 		};
 		const cluster = clusterClient(clusterOpts);
-		/** @type {Set<import('ioredis').Cluster>} */
-		const duplicates = new Set();
-		return {
-			redis: cluster,
-			keyPrefix,
-			key: (k) => keyPrefix + k,
-			duplicate(overrides) {
-				const dup = clusterClient({ ...clusterOpts, ...overrides });
-				duplicates.add(dup);
-				return dup;
-			},
-			async quit() {
-				await Promise.allSettled(
-					[cluster, ...duplicates].map((c) => c.quit().catch(() => c.disconnect()))
-				);
-			}
-		};
+		if (clusterOpts.keyPrefix) return wrapByHand(cluster, keyPrefix);
+		return createRedisClusterClient(cluster, { keyPrefix, autoShutdown: false });
 	}
 
 	const url = process.env.INTEGRATION_REDIS_URL;

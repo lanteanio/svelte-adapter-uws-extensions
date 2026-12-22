@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
@@ -145,6 +145,6 @@ export interface RedisAlarmStore {
  * so `live.alarm` survives a restart and fires once cluster-wide.
  */
 export function createAlarmStore(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options?: RedisAlarmStoreOptions
 ): RedisAlarmStore;

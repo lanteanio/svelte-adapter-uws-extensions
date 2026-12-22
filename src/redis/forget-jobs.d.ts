@@ -1,5 +1,5 @@
 import type { CircuitBreaker } from '../shared/breaker.js';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 
 export type ForgetJobStatus = 'pending' | 'failed' | 'exhausted' | 'completed' | 'abandoned';
 export interface RedisForgetJobStoreOptions {
@@ -60,4 +60,4 @@ export interface RedisForgetJobStore {
  * while a store is active, and resumes when a process opens the store again.
  * Redis 6.2 or later; all script keys share one Cluster slot.
  */
-export function createForgetJobStore(client: RedisClient, options?: RedisForgetJobStoreOptions): RedisForgetJobStore;
+export function createForgetJobStore(client: RedisClient | RedisClusterClient, options?: RedisForgetJobStoreOptions): RedisForgetJobStore;

@@ -8,6 +8,8 @@
  */
 
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
+import { isCluster } from '../shared/cluster.js';
+import { keepCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { closeConnection } from '../shared/redis-subscriber.js';
 import Redis from 'ioredis';
 import { ConnectionError, nameAndCodeOnly } from '../shared/errors.js';
@@ -16,6 +18,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { credential, defineOptions, option } from '../shared/options.js';
 import { guardRedisConnection, reportRedisErrors } from '../shared/redis-connection.js';
+import { quitCluster, stopSlotRefresh } from './cluster-lifecycle.js';
 
 /**
  * @typedef {Object} RedisClientOptions
@@ -112,10 +115,62 @@ export function createRedisClient(options = {}) {
 	}
 
 	guardRedisConnection(redis, options.options?.enableOfflineQueue === true);
+	return manageClient(redis, keyPrefix, autoShutdown, overrides => {
+		// Subscriber connections must buffer their initial/reconnect admission.
+		const dup = redis.duplicate({ enableOfflineQueue: true, ...overrides });
+		guardRedisConnection(dup, true);
+		return dup;
+	});
+}
+
+const validateClusterOptions = defineOptions({
+	factory: 'createRedisClusterClient',
+	label: 'redis cluster client',
+	types: 'RedisClusterClientOptions in redis/index.d.ts'
+}, {
+	keyPrefix: option.string,
+	autoShutdown: option.boolean
+});
+
+/**
+ * Wrap an ioredis Cluster with lifecycle management. The application configures
+ * its nodes, timeouts and retries on the Cluster.
+ *
+ * @param {import('ioredis').Cluster} cluster
+ * @param {import('./index.js').RedisClusterClientOptions} [options]
+ * @returns {import('./index.js').RedisClusterClient}
+ */
+export function createRedisClusterClient(cluster, options = {}) {
+	if (!isCluster(cluster) || cluster.isCluster !== true || typeof cluster.duplicate !== 'function') {
+		throw new TypeError('createRedisClusterClient requires an ioredis Cluster');
+	}
+	refuseDriverPrefix(cluster.options);
+	const { keyPrefix = '', autoShutdown = true } = validateClusterOptions(options);
+	keepCommandDataOutOfErrors(cluster);
+	return manageClient(cluster, keyPrefix, autoShutdown, overrides => {
+		refuseDriverPrefix(overrides);
+		// Cluster.duplicate takes startup nodes first and replaces redisOptions
+		// wholesale. A connection name override must preserve credentials and TLS.
+		return cluster.duplicate([], {
+			...overrides,
+			redisOptions: { ...cluster.options.redisOptions, ...overrides?.redisOptions }
+		});
+	});
+}
+
+// ioredis prefixes keys and shard channels, but no ordinary channels, and shard
+// channels twice after a reconnect.
+function refuseDriverPrefix(options) {
+	if (options?.keyPrefix || options?.redisOptions?.keyPrefix) {
+		throw new TypeError('createRedisClusterClient: the ioredis Cluster must not have a keyPrefix, set keyPrefix on createRedisClusterClient instead');
+	}
+}
+
+function manageClient(redis, keyPrefix, autoShutdown, duplicate) {
 	reportRedisErrors(redis);
 
 	// Track duplicate connections for cleanup
-	/** @type {Set<import('ioredis').Redis>} */
+	/** @type {Set<import('ioredis').Redis | import('ioredis').Cluster>} */
 	const duplicates = new Set();
 	let duplicatesWarnFired = false;
 
@@ -139,6 +194,7 @@ export function createRedisClient(options = {}) {
 			try {
 				const all = [redis, ...duplicates];
 				await Promise.allSettled(all.map(async (connection) => {
+					if (isCluster(connection)) return quitCluster(connection);
 					// A connection without a ready socket cannot drain through QUIT.
 					// Terminal shutdown cancels its next attempt and rejects its queue.
 					if (connection.status !== 'ready') {
@@ -180,9 +236,7 @@ export function createRedisClient(options = {}) {
 
 		duplicate(overrides) {
 			if (shuttingDown) throw new ConnectionError('redis', 'client is shut down');
-			// Subscriber connections must buffer their initial/reconnect admission.
-			const dup = redis.duplicate({ enableOfflineQueue: true, ...overrides });
-			guardRedisConnection(dup, true);
+			const dup = duplicate(overrides);
 			duplicates.add(dup);
 			if (duplicates.size >= MAX_REDIS_DUPLICATES_PER_CLIENT && !duplicatesWarnFired) {
 				duplicatesWarnFired = true;
@@ -195,7 +249,10 @@ export function createRedisClient(options = {}) {
 			// disconnect and is followed by 'reconnecting'; dropping the dup
 			// there would let a reconnecting subscriber outlive quit() with a
 			// live socket and retry timer.
-			dup.on('end', () => duplicates.delete(dup));
+			dup.on('end', () => {
+				duplicates.delete(dup);
+				if (isCluster(dup)) stopSlotRefresh(dup);
+			});
 			return dup;
 		},
 

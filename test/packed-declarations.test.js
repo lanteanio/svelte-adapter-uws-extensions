@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
@@ -28,6 +28,10 @@ it('resolves its boot-banner version and typechecks consumers from the packed pa
 		// Relative paths: GNU tar (Git Bash, Linux) reads a drive-letter path as host:path.
 		run('tar', ['-xf', packed[0].filename, '--strip-components=1', '-C', 'node_modules/svelte-adapter-uws-extensions'], work);
 		const manifest = JSON.parse(readFileSync(join(work, 'node_modules/svelte-adapter-uws-extensions/package.json'), 'utf8'));
+		const redisTypes = join(installed, 'src/redis');
+		for (const file of readdirSync(redisTypes).filter(name => name.endsWith('.d.ts'))) {
+			expect(readFileSync(join(redisTypes, file), 'utf8'), file).not.toMatch(/client: RedisClient\b(?! \| RedisClusterClient)/);
+		}
 		expect(manifest.dependencies['@types/pg']).toEqual(expect.any(String));
 		writeFileSync(join(work, 'version-consumer.mjs'), `
 import { existsSync, readFileSync } from 'node:fs';
@@ -91,7 +95,8 @@ import { createReplay as redisReplay, type ReplayPublishOutcome } from 'svelte-a
 import { createDeadLetter as redisLetters, type DeadLetterRecord, type RedisDeadLetterOptions } from 'svelte-adapter-uws-extensions/redis/dead-letter';
 import { createDeadLetter as pgLetters, type PgDeadLetterOptions } from 'svelte-adapter-uws-extensions/postgres/dead-letter';
 import { createReplay as pgReplay } from 'svelte-adapter-uws-extensions/postgres/replay';
-import type { RedisClient } from 'svelte-adapter-uws-extensions/redis';
+import { Cluster, type Redis } from 'ioredis';
+import { createRedisClient, createRedisClusterClient, type RedisClient, type RedisClusterClient } from 'svelte-adapter-uws-extensions/redis';
 import { createGroup } from 'svelte-adapter-uws-extensions/redis/groups';
 import { createCursor } from 'svelte-adapter-uws-extensions/redis/cursor';
 import { createRateLimit, type ConsumeResult } from 'svelte-adapter-uws-extensions/redis/ratelimit';
@@ -140,7 +145,34 @@ const coalesceKey: string | undefined = platform.publishedBatches[0].messages[0]
 platform.publishBatched([], { compress: 'true' });
 // @ts-expect-error Coalescing keys must be strings.
 platform.publishBatched([{ topic: 'room', event: 'changed', coalesceKey: 1 }]);
-declare const redis: RedisClient;
+const redis: RedisClient = createRedisClient({ options: { db: 1 } });
+const clustered: RedisClusterClient = createRedisClusterClient(new Cluster([{ host: '127.0.0.1', port: 6379 }], {
+  lazyConnect: true, redisOptions: { connectTimeout: 5000 }
+}), { keyPrefix: 'chat:', autoShutdown: false });
+const single: Redis = redis.duplicate({ db: 2 });
+const subscriber: Cluster = clustered.duplicate({ enableReadyCheck: false, maxRedirections: 4 });
+const masters: Redis[] = clustered.redis.nodes('master');
+for (const client of [redis, clustered]) {
+  createPubSubBus(client, { channel: client.key('events') });
+  createShardedBus(client, { channelPrefix: client.key('topics:') });
+  createDistributedSession(client, { forgetUserId: () => null });
+  createDistributedLock(client);
+  createLeader(client);
+  redisReplay(client);
+  redisLetters(client);
+  createPresence(client);
+  createCursor(client);
+  createGroup(client, 'room');
+  createForgetJobStore(client);
+}
+// @ts-expect-error The Cluster wrapper requires a Cluster.
+createRedisClusterClient(single);
+// @ts-expect-error A bare Cluster lacks the wrapper's prefix and lifecycle.
+createPubSubBus(subscriber);
+// @ts-expect-error Standalone duplicates take RedisOptions.
+redis.duplicate({ maxRedirections: 4 });
+// @ts-expect-error A Cluster duplicate takes ClusterOptions.
+clustered.duplicate({ db: 1 });
 const observer = { success() {}, failure(error: unknown) {} };
 createDistributedSession(redis, { breaker: observer });
 createDistributedLock(redis, { breaker: observer });

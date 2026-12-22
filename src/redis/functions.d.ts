@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
@@ -45,7 +45,7 @@ export interface FunctionLibrary {
  * shebang. Requires Redis 7+.
  */
 export function createFunctionLibrary(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	code: string,
 	options?: FunctionLibraryOptions
 ): FunctionLibrary;

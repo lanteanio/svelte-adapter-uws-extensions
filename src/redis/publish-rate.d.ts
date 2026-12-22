@@ -1,6 +1,6 @@
 import type { Platform } from '#adapter';
 import type { PlatformContract } from '#adapter/platform-contract';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { BreakerObserver } from '../shared/breaker.js';
 
@@ -150,6 +150,6 @@ export interface PublishRateAggregator {
  * `createAdmissionControl`) and `wireClusterPublishRateMetrics`.
  */
 export function createPublishRateAggregator(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options?: PublishRateAggregatorOptions
 ): PublishRateAggregator;

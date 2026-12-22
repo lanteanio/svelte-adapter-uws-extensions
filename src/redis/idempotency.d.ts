@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
@@ -116,6 +116,6 @@ export interface RedisIdempotencyStore {
  * rather than re-executing.
  */
 export function createIdempotencyStore(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options?: RedisIdempotencyOptions
 ): RedisIdempotencyStore;

@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { BreakerObserver } from '../shared/breaker.js';
 
@@ -73,4 +73,4 @@ export interface Leader {
 /**
  * Create a cluster-wide leader-election primitive.
  */
-export function createLeader(client: RedisClient, options?: LeaderOptions): Leader;
+export function createLeader(client: RedisClient | RedisClusterClient, options?: LeaderOptions): Leader;

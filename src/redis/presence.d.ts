@@ -1,5 +1,5 @@
 import type { Platform, WebSocket } from '#adapter';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
@@ -432,4 +432,4 @@ export interface RedisPresenceTracker {
 /**
  * Create a Redis-backed presence tracker.
  */
-export function createPresence(client: RedisClient, options?: RedisPresenceOptions): RedisPresenceTracker;
+export function createPresence(client: RedisClient | RedisClusterClient, options?: RedisPresenceOptions): RedisPresenceTracker;

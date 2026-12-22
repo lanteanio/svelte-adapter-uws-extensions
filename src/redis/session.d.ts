@@ -1,5 +1,5 @@
 import type { UpgradeContext, CloseContext, WebSocket } from '#adapter';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { BreakerObserver } from '../shared/breaker.js';
 import type { ForgetIdentity } from '../shared/forget-identity.js';
@@ -318,6 +318,6 @@ export interface DistributedSession<T = unknown> {
  * provides the live "where are they right now" pointer.
  */
 export function createDistributedSession<T = unknown>(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options?: DistributedSessionOptions<T>
 ): DistributedSession<T>;

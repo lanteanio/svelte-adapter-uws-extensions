@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { BreakerObserver } from '../shared/breaker.js';
 
@@ -174,10 +174,10 @@ export interface FencedDistributedLock extends DistributedLock {
  * Create a cluster-wide distributed lock factory.
  */
 export function createDistributedLock(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options: DistributedLockOptions & { fence: true }
 ): FencedDistributedLock;
 export function createDistributedLock(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options?: DistributedLockOptions
 ): DistributedLock;

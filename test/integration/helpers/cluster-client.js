@@ -62,6 +62,28 @@ export function clusterClient(overrides = {}) {
 	}));
 }
 
+/**
+ * A wrapper as an application writes it by hand. createRedisClusterClient
+ * refuses a Cluster with an ioredis keyPrefix, this one takes it.
+ *
+ * @param {import('ioredis').Cluster} redis
+ * @param {string} keyPrefix
+ */
+export function wrapByHand(redis, keyPrefix) {
+	const connections = [redis];
+	return {
+		redis,
+		keyPrefix,
+		key: (k) => keyPrefix + k,
+		duplicate(overrides) {
+			const dup = redis.duplicate([], overrides);
+			connections.push(dup);
+			return dup;
+		},
+		quit: () => Promise.all(connections.map((c) => c.quit().catch(() => c.disconnect())))
+	};
+}
+
 // MIGRATE connects from the source server, using its cluster transport. A
 // plaintext control client sees the target's plaintext port in CLUSTER SLOTS
 // even when node-to-node connections use the target's TLS listener.

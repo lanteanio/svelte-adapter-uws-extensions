@@ -1,5 +1,5 @@
 import type { Platform, WebSocket } from '#adapter';
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 import type { ForgetIdentity } from '../shared/forget-identity.js';
@@ -361,10 +361,10 @@ export interface ConnectionRegistry<Target = string> {
  * counterpart.
  */
 export function createConnectionRegistry(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options: RegistryOptions
 ): ConnectionRegistry;
 export function createConnectionRegistry(
-	client: RedisClient,
+	client: RedisClient | RedisClusterClient,
 	options: QualifiedRegistryOptions
 ): ConnectionRegistry<ForgetIdentity>;

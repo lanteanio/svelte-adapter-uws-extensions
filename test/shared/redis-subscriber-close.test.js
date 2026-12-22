@@ -6,7 +6,7 @@ import { createServer } from 'node:net';
 import Redis from 'ioredis';
 import { describe, it, expect, afterEach } from 'vitest';
 import { closeConnection } from '../../src/shared/redis-subscriber.js';
-import { createRedisClient } from '../../src/redis/index.js';
+import { createRedisClient, createRedisClusterClient } from '../../src/redis/index.js';
 import { createTopicBroadcast } from '../../src/redis/topic-broadcast.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
@@ -194,6 +194,18 @@ describe('closeConnection during Cluster startup and retry', () => {
 		await closeQueued(conn);
 	});
 
+	it('ends between retries when a late slot refresh has filled the pool again', async () => {
+		const port = await closedPort();
+		const conn = cluster('127.0.0.1', port);
+		await settled(conn.connect());
+		await until(() => conn.status === 'reconnecting');
+		conn.connectionPool.findOrCreate({ host: '127.0.0.1', port });
+		await closeQueued(conn);
+		await new Promise(resolve => setImmediate(resolve));
+		expect(conn.status).toBe('end');
+		expect(conn.nodes()).toHaveLength(0);
+	});
+
 	it('lets the driver close a startup node that is already in the pool', async () => {
 		const conn = cluster('127.0.0.1', await closedPort());
 		const added = new Promise(resolve => conn.once('+node', resolve));
@@ -255,6 +267,35 @@ describe('closeConnection during Cluster startup and retry', () => {
 		expect(await within(retry)).toBe('rejected: second lookup failed');
 		await new Promise(resolve => setImmediate(resolve));
 		expect(events).toEqual(['end', 'end']);
+	});
+});
+
+describe('Cluster client quit() before the first slot map', () => {
+	it.each(['client', 'application'])('settles all waiting work when the %s closes the Cluster', async closer => {
+		// Accepts connections, never answers and never closes its side.
+		const sockets = [];
+		const server = createServer({ allowHalfOpen: true }, socket => { sockets.push(socket.on('error', () => {}).resume()); });
+		await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+		cleanup.push(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+		const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+		const root = new Redis.Cluster([{ host: '127.0.0.1', port }], { lazyConnect: true });
+		const client = createRedisClusterClient(root, { autoShutdown: false });
+		const work = [root.connect(), root.get('key'), root.pipeline().get('key').exec()].map(settled);
+		if (closer === 'client') {
+			await until(() => sockets.length > 0);
+			const [node] = root.nodes();
+			work.push(settled(node.get('key')));
+			await until(() => node.status === 'connect');
+		} else root.disconnect();
+		expect(await within(client.quit())).toBeUndefined();
+		expect(root.status).toBe('end');
+		// Within less than the two seconds ioredis gives a socket to close.
+		expect(await within(Promise.all(work), 500)).toEqual(work.map(() => expect.stringMatching(/^rejected: /)));
+		// Work after another quit() of the application is refused as well.
+		await root.quit();
+		root.disconnect();
+		const late = [root.get('key'), root.pipeline().get('key').exec()].map(settled);
+		expect(await within(Promise.all(late), 500)).toEqual(late.map(() => expect.stringMatching(/^rejected: /)));
 	});
 });
 

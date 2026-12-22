@@ -120,7 +120,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP](#extensions-err-prometheus-series-cap) | `prometheus.series.cap-reached` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.prometheus event=prometheus.series.cap-reached severity=warn] A metric reached its maxSeries cap; new label sets for it are dropped.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP](#extensions-err-postgres-tasks-sweep) | `postgres.tasks.sweep.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.sweep.failed severity=error] A background task sweep failed.` |
 | [EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE](#extensions-err-postgres-background-queue-sample) | `postgres.background.queue.sample.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.background-queue event=postgres.background.queue.sample.failed severity=warn] PostgreSQL background queue sampling failed.` |
-| [EXTENSIONS-ERR-REDIS-CLIENT](#extensions-err-redis-client) | `redis.client.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.client.failed severity=error] The Redis client created by createRedisClient reported an error.` |
+| [EXTENSIONS-ERR-REDIS-CLIENT](#extensions-err-redis-client) | `redis.client.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.client.failed severity=error] The Redis client reported an error.` |
 | [EXTENSIONS-ERR-REDIS-RESUBSCRIBE](#extensions-err-redis-resubscribe) | `redis.subscriber.resubscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.resubscribe.failed severity=error] Redis refused a subscription restored after a reconnect.` |
 | [EXTENSIONS-ERR-REDIS-SUBSCRIBER-INTERRUPTED](#extensions-err-redis-subscriber-interrupted) | `redis.subscriber.interrupted` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.interrupted severity=error] A Redis subscriber disconnected before it could restore its channels.` |
 | [EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT](#extensions-err-redis-subscriber-silent) | `redis.subscriber.silent` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.silent severity=error] A Redis subscriber connection stopped answering and was closed.` |
@@ -1341,7 +1341,7 @@ The adapter ships its own reference for its runtime at
 ## `EXTENSIONS-ERR-REDIS-CLIENT`
 
 - **Code/event:** `redis.client.failed`
-- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.client.failed severity=error] The Redis client created by createRedisClient reported an error.`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.client.failed severity=error] The Redis client reported an error.`
 - **Cause:** The main ioredis connection emitted an error: the server is unreachable, refused the connection, or dropped it.
 - **Consequence:** Commands on this client fail or queue until the connection is restored; modules report their own failures on top of this one.
 - **Automatic recovery:** The Redis client owns reconnection; once ready again, one info diagnostic records how long it was away.

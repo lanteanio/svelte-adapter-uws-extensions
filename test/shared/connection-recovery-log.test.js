@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events';
+import { createServer } from 'node:net';
+import { Cluster } from 'ioredis';
 import { describe, it, expect, afterEach } from 'vitest';
 import { parseDiagnostic } from 'svelte-adapter-uws/observability';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
@@ -16,6 +18,7 @@ import {
 	SUBSCRIBER_RESTORING,
 	SUBSCRIBER_RESTORED
 } from '../../src/shared/redis-subscriber.js';
+import { createRedisClusterClient } from '../../src/redis/index.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createPgClient } from '../../src/postgres/index.js';
@@ -154,6 +157,25 @@ describe('connection recovery info logs', () => {
 		redis.emit('end');
 		redis.emit('ready');
 		expect(records.filter((r) => r.event === 'redis.client.recovered')).toHaveLength(1);
+	});
+
+	it('logs why no node of a Cluster gave a slot map', async () => {
+		installHarness();
+		const server = createServer((socket) => {
+			socket.on('error', () => {});
+			socket.on('data', () => socket.write('-WRONGPASS invalid username-password pair\r\n'));
+		});
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+		cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+		const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+		const client = createRedisClusterClient(new Cluster([{ host: '127.0.0.1', port }], {
+			clusterRetryStrategy: () => null, redisOptions: { password: 'hunter2' }
+		}), { autoShutdown: false });
+		cleanups.push(() => client.quit());
+		await expect(client.redis.get('key')).rejects.toThrow();
+		expect(records).toHaveLength(1);
+		expect(records[0]).toMatchObject({ event: 'redis.client.failed', attributes: { error: { message: 'WRONGPASS invalid username-password pair' } } });
+		expect(JSON.stringify(records)).not.toContain('hunter2');
 	});
 
 	it('logs one info recovery line for standalone and Cluster Redis subscribers and skips bus owners', async () => {

@@ -9,6 +9,8 @@
 **Requires Redis 7+ or Valkey 7.2+.** `activate()` runs `INFO server` and
 throws on older servers. Use `createPubSubBus` on Redis 6.2.
 
+For Redis Cluster or Valkey Cluster, [wrap an ioredis Cluster](redis.md#redis-cluster-and-valkey-cluster) and pass it to `createShardedBus`.
+
 > **Authorization:** same as the unsharded bus - the sharded variant is a delivery optimization, not an access gate. Gate `follow(topic)` calls and publishes in your handler. See [Authorize every extension call](../operations/authorization.md).
 
 ### Setup

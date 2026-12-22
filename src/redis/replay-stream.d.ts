@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { RedisReplayOptions, RedisReplayBuffer } from './replay.js';
 
 /**
@@ -17,4 +17,4 @@ import type { RedisReplayOptions, RedisReplayBuffer } from './replay.js';
  *
  * Requires Redis 6.2+ for exclusive `XRANGE` bounds. Redis 7+ uses listpacks.
  */
-export function createStreamReplay(client: RedisClient, options?: RedisReplayOptions): RedisReplayBuffer;
+export function createStreamReplay(client: RedisClient | RedisClusterClient, options?: RedisReplayOptions): RedisReplayBuffer;

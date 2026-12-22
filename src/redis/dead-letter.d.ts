@@ -1,4 +1,4 @@
-import type { RedisClient } from './index.js';
+import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 import type { TraceContext } from '../shared/trace-context.js';
@@ -103,4 +103,4 @@ export interface RedisDeadLetterStore {
  * Create a Redis-backed dead-letter store for svelte-realtime's outbound-webhook
  * DLQ - undeliverable events survive restarts and are shared across the cluster.
  */
-export function createDeadLetter(client: RedisClient, options?: RedisDeadLetterOptions): RedisDeadLetterStore;
+export function createDeadLetter(client: RedisClient | RedisClusterClient, options?: RedisDeadLetterOptions): RedisDeadLetterStore;
