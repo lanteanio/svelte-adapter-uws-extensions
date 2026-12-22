@@ -14,7 +14,7 @@
  */
 
 import { adapterModule } from './adapter.js';
-const { trackedSubscribe, trackedUnsubscribe } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
+const { trackedSubscribe, trackedUnsubscribe, markSideEffectHooks } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
 
 export const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
 
@@ -79,27 +79,14 @@ export const OBSERVER_LANE = Object.freeze({ requireGrant: true });
  * disarmed the gate for every topic. A marked hook still runs, and may still
  * refuse its own internal channel; it just does not count as the app's
  * gate. An app that wraps a plugin hook in its own function is not marked,
- * and the gate steps aside as documented. Registered symbol, so it is the
- * same key the adapter reads regardless of module duplication.
+ * and the gate steps aside as documented.
+ *
+ * `{ observerCheck: true }` also lets the hook answer an `OBSERVER_LANE` check
+ * for a connection that does not hold the topic. Without it the adapter refuses
+ * every such observer, even with public topics. Such a hook must skip all side
+ * effects when its context carries `authorizationOnly`.
  */
-const WS_HOOK_SIDE_EFFECT_ONLY = Symbol.for('adapter-uws.hook.side-effect-only');
-
-/**
- * Mark each named hook on `hooks` as a side effect rather than a decision.
- * @template {Record<string, any>} T
- * @param {T} hooks
- * @param {string[]} names
- * @returns {T} the same object
- */
-export function markSideEffectHooks(hooks, names) {
-	for (const name of names) {
-		const fn = hooks[name];
-		if (typeof fn === 'function') {
-			Object.defineProperty(fn, WS_HOOK_SIDE_EFFECT_ONLY, { value: true, writable: true, enumerable: true, configurable: true });
-		}
-	}
-	return hooks;
-}
+export { markSideEffectHooks };
 
 /**
  * Unsubscribe natively and release the adapter's registry, codec cohort and

@@ -283,6 +283,7 @@ links to individual options and examples.
 - Both Redis bus wrappers call the current `platform.deliverReceived` method, including observers installed after wrapping.
 - `bus.wrap(platform)` on both Redis buses forwards `platform.ready` as a live value. With an adapter that has it, activating another extension on the wrapped platform failed at startup with `ready: missing boolean`.
 - `mockPlatform()` has `ready`, and its `checkSubscribe(ws, topic, { requireGrant: true })` answers `FORBIDDEN` for a closed socket and counts it in `closedWsAborts`, as the adapter does.
+- With public topics, a viewer who does not join a room receives its [Redis presence list](docs/extensions/presence.md#zero-config-hooks) when the app exports the `subscribe` or `subscribeBatch` hook of presence, cursors or the sharded bus unchanged. Redis cursors answer the viewer's `cursor-snapshot` request with the current positions. Both requests went unanswered, although the adapter's in-memory plugins serve them. An armed server-grant gate still refuses viewers without a grant.
 - Lock keys and multi-tenant channel overrides render with their backticks intact in the README.
 - The breaker reference explains the per-key `probeConcurrency` limit and its default of one.
 - The shutdown guide lists synchronous and asynchronous teardown calls and closes backend clients last.

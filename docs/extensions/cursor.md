@@ -44,10 +44,12 @@ Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive 
 
 `attach` runs the same `platform.checkSubscribe(ws, topic)` a wire subscribe would, and throws `SubscribeDeniedError` (`err.code === 'SUBSCRIBE_DENIED'`, `err.reason` carrying the platform's denial reason) without subscribing or emitting anything, also with `FORBIDDEN` when the socket held the room as authorization began and no longer holds it when it resolves. Only a `subscribe` hook of your own can deny here. Without one `attach` admits every valid name, also [behind an `upgrade` hook](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook), so check in `joinBoard` that the user may open the board.
 
-Behind an `upgrade` hook, a snapshot the client asks for itself is sent only
-while the socket also holds the room. `attach` always sends one, so run
-`joinBoard` again after a reconnect and when a board is opened again, or grant
-the room as well with `platform.subscribe(ws, topic)`.
+Behind an `upgrade` hook, or with a `subscribe` hook of your own, a snapshot
+the client asks for itself is sent only while the socket also holds the room.
+`attach` always sends one, so run `joinBoard` again after a reconnect and when
+a board is opened again, or grant the room as well with
+`platform.subscribe(ws, topic)`. With public topics, every client that asks
+receives the current positions.
 
 The live `__cursor:` subscription that `attach` (or an authorized `hooks.subscribe`) installs is also what gates the high-frequency `cursor` / `cursor-viewport` frames, so a socket that never attached, or whose subscription `detach` or `platform.unsubscribe` of the room withdrew, cannot write into a room, and the roster reads and catch-up bound to that subscription stop. That gate lives in `cursors.hooks.message`, so route inbound frames through it rather than calling `cursors.update()` yourself - see the handler below.
 

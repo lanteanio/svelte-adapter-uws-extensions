@@ -478,7 +478,7 @@ import { presence } from '#lib/server/presence.js';
 export const { subscribe, message, unsubscribe, close } = presence.hooks;
 ```
 
-`subscribe` handles both regular topics (calls `join`) and `__presence:*` topics (sends the current list, and resolves the denial reason when the caller may not observe the topic). `close` calls `leave`. The exported `subscribe` is marked as a plugin side effect, so it does not disarm an armed `authorizeWireSubscribe` server-grant gate for application topics; a wrapper function like the one below is app code, and the gate steps aside for it.
+`subscribe` handles both regular topics (calls `join`) and `__presence:*` topics (sends the current list, and resolves the denial reason when the caller may not observe the topic). `close` calls `leave`. With public topics, a client that asks for the list of a room it has not joined receives it and is not listed. With the server-grant gate armed, or with a `subscribe` hook of your own, the client must hold the room first. The exported `subscribe` is marked as a plugin side effect, so it does not disarm an armed `authorizeWireSubscribe` server-grant gate for application topics; a wrapper function like the one below is app code, and the gate steps aside for it.
 
 Behind an `upgrade` hook that gate is armed by default, and the exported hooks
 alone let no client into a topic. Decide in a `subscribe` hook of your own, or

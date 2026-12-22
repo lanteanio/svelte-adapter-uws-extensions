@@ -121,7 +121,8 @@ channels as plugin side effects. An armed `authorizeWireSubscribe` gate
 still refuses ungranted topics before the hook runs. The gate is armed by
 default [behind an `upgrade` hook](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook).
 A `resume` frame covers only held topics. The hooks follow channels granted
-through `platform.subscribe`.
+through `platform.subscribe`. With public topics, viewers can request the
+presence list and cursor positions of a room without joining it.
 
 A wrapper such as `(ws, topic, ctx) => bus.hooks.subscribe(ws, topic, ctx)`
 is application code. The gate steps aside, so that function must authorize

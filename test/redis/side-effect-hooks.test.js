@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { createCursor as createLocalCursor } from 'svelte-adapter-uws/plugins/cursor';
+import { createPresence as createLocalPresence } from 'svelte-adapter-uws/plugins/presence';
 import { createPresence } from '../../src/redis/presence.js';
 import { createCursor } from '../../src/redis/cursor.js';
 import { createGroup } from '../../src/redis/groups.js';
@@ -89,6 +91,100 @@ describeUWS('plugin subscribe hooks keep the server-grant gate armed', () => {
 			expect(await client.ack(1)).toMatchObject({ type: 'subscribed', topic: 'private-room' });
 		});
 	}
+});
+
+describeUWS.each([
+	['in-memory presence', '__presence:', () => createLocalPresence({ key: 'id' })],
+	['Redis presence', '__presence:', () => plugins.presence(mockRedisClient('observer-presence:'))],
+	['in-memory cursor', '__cursor:', () => createLocalCursor()],
+	['Redis cursor', '__cursor:', () => plugins.cursor(mockRedisClient('observer-cursor:'))]
+])('observer checks with the exported %s hook', (_name, prefix, make) => {
+	it.each([[false, null], [true, 'FORBIDDEN']])('authorizeWireSubscribe: %s', async (authorizeWireSubscribe, answer) => {
+		const plugin = make();
+		cleanups.push(() => plugin.destroy?.());
+		const server = await start(plugin, false, { authorizeWireSubscribe });
+		await connect(server.wsUrl);
+		const [ws] = server.wsConnections;
+		for (const topic of ['room', prefix + 'room']) {
+			expect(await server.platform.checkSubscribe(ws, topic, { requireGrant: true })).toBe(answer);
+		}
+		// Asking changes nothing on the connection.
+		expect(ws.getTopics()).toEqual([]);
+		if (plugin.list && prefix === '__presence:') expect(await plugin.list('room')).toEqual([]);
+	});
+});
+
+describeUWS('what a viewer who does not hold the room receives', () => {
+	const select = ({ id }) => ({ id });
+	const ask = { presence: { type: 'presence-snapshot', topic: 'room' }, cursor: { type: 'cursor-snapshot', topic: 'room' } };
+
+	// A member is in the room. Resolves what the viewer's requests delivered.
+	async function view({ presence, cursor }, hooks, authorizeWireSubscribe) {
+		const server = await createTestServer({
+			authorizeWireSubscribe,
+			handler: {
+				...hooks,
+				upgrade: ({ headers }) => ({ id: headers['x-id'] }),
+				message(ws, ctx) {
+					if (ctx.msg.type === 'ping') return void ctx.platform.send(ws, 'control', 'pong', null);
+					const own = { ...ctx, data: ctx.msg };
+					if (!presence?.hooks.message(ws, own)) cursor?.hooks.message(ws, own);
+				}
+			}
+		});
+		cleanups.push(() => server.close());
+		await connect(server.wsUrl, { 'x-id': 'member' });
+		const [member] = server.wsConnections;
+		await presence?.join(member, 'room', server.platform);
+		if (cursor) {
+			await cursor.attach(member, 'room', server.platform);
+			cursor.update(member, 'room', { x: 3, y: 4 }, server.platform);
+		}
+		const viewer = await connect(server.wsUrl, { 'x-id': 'viewer' });
+		if (presence) viewer.send(ask.presence);
+		if (cursor) viewer.send(ask.cursor);
+		viewer.send({ type: 'ping' });
+		await viewer.frame((m) => m.event === 'pong');
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		const text = (topic) => JSON.stringify(viewer.messages.filter((m) => m.topic === topic));
+		return {
+			presence: text('__presence:room').includes('"member"'),
+			cursor: text('__cursor:room').includes('"member"') && text('__cursor:room').includes('"x":3')
+		};
+	}
+
+	it.each([
+		['in-memory', () => createLocalCursor({ select, binary: false })],
+		['Redis', () => createCursor(mockRedisClient('viewer-cursor:'), { select, binary: false })]
+	])('%s cursors: the positions with public topics, nothing when armed', async (_name, make) => {
+		for (const armed of [false, true]) {
+			const cursor = make();
+			cleanups.push(() => cursor.destroy?.());
+			const { subscribe, close } = cursor.hooks;
+			expect(await view({ cursor }, { subscribe, close }, armed)).toEqual({ presence: false, cursor: !armed });
+		}
+	});
+
+	it.each([
+		['subscribe', (bus) => ({ subscribe: bus.subscribe })],
+		['subscribeBatch', (bus) => ({ subscribeBatch: bus.subscribeBatch })],
+		['both hooks', (bus) => ({ subscribe: bus.subscribe, subscribeBatch: bus.subscribeBatch })],
+		['subscribeBatch beside the presence subscribe', (bus, presence) => ({ subscribe: presence.subscribe, subscribeBatch: bus.subscribeBatch })]
+	])('the sharded bus exporting %s: both snapshots with public topics, nothing when armed', async (_name, pick) => {
+		for (const armed of [false, true]) {
+			const redis = mockRedisClient('viewer-sharded:');
+			const bus = createShardedBus(redis, { platformContract: TEST_PLATFORM_CONTRACT });
+			const presence = createPresence(redis, { key: 'id', select, binary: false });
+			const cursor = createCursor(redis, { select, binary: false });
+			cleanups.push(() => bus.deactivate(), () => presence.destroy(), () => cursor.destroy());
+			const seen = await view({ presence, cursor }, {
+				init: ({ platform }) => bus.activate(platform), ...pick(bus.hooks, presence.hooks),
+				unsubscribe: bus.hooks.unsubscribe, close: bus.hooks.close
+			}, armed);
+			expect(seen).toEqual({ presence: !armed, cursor: !armed });
+			expect(await presence.list('room')).toEqual([{ id: 'member' }]);
+		}
+	});
 });
 
 // The sharded bus wired as its README shows: activated in init, its hooks

@@ -83,7 +83,7 @@ no client in. Only a group admits clients to its own `__group:<name>` channel.
 | --- | --- |
 | The client | Export your own `subscribe` hook. It decides about every topic, so refuse each one it does not know. Then return the result of the plugin hook. |
 | The server | Call `platform.subscribe(ws, topic)`, for example in `open` for a topic the page always listens to. This also runs the exported plugin hook, so it can stay unchanged. |
-| Nobody, every topic is public | Set `websocket.authorizeWireSubscribe: false` on the adapter and `uws({ authorizeWireSubscribe: false })` in `vite.config.js`. |
+| Nobody, every topic is public | Set `websocket.authorizeWireSubscribe: false` on the adapter and `uws({ authorizeWireSubscribe: false })` in `vite.config.js`. Every client can then also see the presence list and cursor positions of a room without joining it. |
 
 ```js
 // src/hooks.ws.js

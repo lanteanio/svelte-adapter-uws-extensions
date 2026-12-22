@@ -395,7 +395,11 @@ export interface RedisCursorTracker {
 	 * the platform's denial reason when authorization fails, and to
 	 * `undefined` otherwise. It is marked as a plugin side effect, so
 	 * exporting it as-is does not disarm an armed `authorizeWireSubscribe`
-	 * server-grant gate for application topics. Wrapping it means RETURNING that value:
+	 * server-grant gate for application topics. With public topics it also
+	 * lets a connection request the current positions of a room it does not
+	 * hold. Such a check carries `authorizationOnly` and subscribes nothing.
+	 *
+	 * Wrapping it means RETURNING that value:
 	 * the adapter reads anything that is not `false` or a string as ALLOW, so
 	 * swallowing it withholds the snapshot while still subscribing the socket
 	 * to the broadcast channel - the larger half of what the gate prevents.
@@ -411,7 +415,7 @@ export interface RedisCursorTracker {
 	 * before passing `ctx` to the next handler.
 	 */
 	hooks: {
-		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<string | undefined>;
+		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform; authorizationOnly?: boolean }): Promise<string | undefined>;
 		message(ws: WebSocket<any>, ctx: { platform: Platform } & (
 			{ data: any; msg?: any } | { msg: object; data?: any }
 		)): true | undefined;

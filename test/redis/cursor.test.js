@@ -771,6 +771,18 @@ describe('redis cursor', () => {
 			}
 		});
 
+		it('hooks.subscribe answers an authorizationOnly check without subscribing or sending a snapshot', async () => {
+			const ws = mockWs({ id: '1' });
+			const check = (topic) => cursors.hooks.subscribe(ws, topic, { platform, authorizationOnly: true });
+			expect(await check('canvas')).toBeUndefined();
+			expect(await check('__cursor:canvas')).toBeUndefined();
+			expect(await check('__cursor:')).toBe('INVALID_TOPIC');
+			platform.checkSubscribe = async () => 'PRIVATE';
+			expect(await check('__cursor:canvas')).toBe('PRIVATE');
+			expect(ws.isSubscribed('__cursor:canvas')).toBe(false);
+			expect(platform.sent).toHaveLength(0);
+		});
+
 		it('hooks.close removes all cursor state', async () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const ws = mockWs({ id: '1' });

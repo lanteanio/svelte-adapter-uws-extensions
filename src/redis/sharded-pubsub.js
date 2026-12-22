@@ -3516,7 +3516,7 @@ export function createShardedBus(client, options = {}) {
 				wsFollows.delete(ws);
 				await releaseTopics(topics.keys(), true);
 			}
-		}, ['subscribe', 'subscribeBatch'])
+		}, ['subscribe', 'subscribeBatch'], { observerCheck: true })
 	};
 	return bus;
 }

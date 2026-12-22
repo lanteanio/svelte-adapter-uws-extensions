@@ -2189,7 +2189,7 @@ ${LEAVE_SCRIPT}`;
 							close: presence.hooks.close,
 							upgrade: ({ headers }) => ({ id: headers['x-id'], name: headers['x-id'] })
 						};
-				const server = await createTestServer({ handler, authorizeWireSubscribe: mode === 'grant-gated message hook' });
+				const server = await createTestServer({ handler, authorizeWireSubscribe: mode !== 'deny-list subscribe wrapper' });
 				servers.push(server);
 				const outsider = await connectWs(server, 'outsider');
 				const ws = [...server.wsConnections].find((s) => s.getUserData().id === 'outsider');
@@ -2217,7 +2217,7 @@ ${LEAVE_SCRIPT}`;
 
 				// Positive control: once the socket holds a grant/subscription to room,
 				// presence-snapshot subscribes Redis and delivers the state frame.
-				if (mode === 'grant-gated message hook') {
+				if (mode !== 'deny-list subscribe wrapper') {
 					expect(await server.platform.subscribe(ws, room)).toBeNull();
 				} else {
 					await subscribeWs(outsider, room);

@@ -2024,11 +2024,12 @@ export function createCursor(client, options = {}) {
 		// does not make the adapter believe the app took over the topic
 		// decision and disarm the server-grant gate for every other topic.
 		hooks: markSideEffectHooks({
-			async subscribe(ws, topic, { platform }) {
+			async subscribe(ws, topic, { platform, authorizationOnly }) {
 				if (topic.startsWith('__cursor:')) {
 					const realTopic = topic.slice('__cursor:'.length);
 					// Refuse a name attach() would reject before authorizing it.
 					if (invalidTopicReason(realTopic)) return 'INVALID_TOPIC';
+					if (authorizationOnly) return await authorizeTopic(ws, realTopic, platform, OBSERVER_LANE) ?? undefined;
 					// The adapter only routes a client wire-subscribe to a `__`
 					// topic when the app opted into `allowSystemTopicSubscribe`.
 					// A client asking for the tap channel observes the room, so
@@ -2080,7 +2081,7 @@ export function createCursor(client, options = {}) {
 			close(ws, { platform }) {
 				return tracker.remove(ws, platform);
 			}
-		}, ['subscribe'])
+		}, ['subscribe'], { observerCheck: true })
 	};
 
 	return tracker;

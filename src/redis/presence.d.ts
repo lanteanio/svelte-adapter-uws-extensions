@@ -409,6 +409,9 @@ export interface RedisPresenceTracker {
 	 * exports `upgrade` arms the gate by default, so it decides in such a wrapper
 	 * or grants topics with `platform.subscribe`.
 	 *
+	 * With public topics the exported hook also lets a connection see the
+	 * roster of a room it does not hold. A wrapper function does not.
+	 *
 	 * @example
 	 * ```js
 	 * // src/hooks.ws.js

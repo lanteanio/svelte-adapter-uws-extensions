@@ -3097,7 +3097,7 @@ export function createPresence(client, options = {}) {
 			async close(ws, context) {
 				await leaveAll(ws, context.platform, holdsOnClose(context));
 			}
-		}, ['subscribe'])
+		}, ['subscribe'], { observerCheck: true })
 	};
 
 	const stopDashboard = registerClusterHealth('presence', () => ({
