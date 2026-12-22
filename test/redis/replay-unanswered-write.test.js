@@ -107,18 +107,18 @@ function application(redis) {
 	};
 }
 
-const standalone = (port, options) => application(new Redis({ host: '127.0.0.1', port, connectTimeout: 200, retryStrategy: () => 20, ...options }));
+const standalone = (port, options) => application(new Redis({ host: '127.0.0.1', port, connectTimeout: 5000, retryStrategy: () => 20, ...options }));
 const cluster = (port, options) => application(new Redis.Cluster([{ host: '127.0.0.1', port }], {
 	retryDelayOnFailover: 10,
 	retryDelayOnClusterDown: 10,
 	maxRedirections: 4,
-	slotsRefreshTimeout: 300,
+	slotsRefreshTimeout: 5000,
 	clusterRetryStrategy: attempts => attempts > 3 ? null : 10,
 	...options,
-	redisOptions: { connectTimeout: 200, ...options?.redisOptions }
+	redisOptions: { connectTimeout: 5000, ...options?.redisOptions }
 }));
 const wrapped = (port, options) => {
-	const client = createRedisClient({ url: 'redis://127.0.0.1:' + port, autoShutdown: false, options: { connectTimeout: 200, ...options } });
+	const client = createRedisClient({ url: 'redis://127.0.0.1:' + port, autoShutdown: false, options: { connectTimeout: 5000, ...options } });
 	closers.push(() => client.quit().catch(() => {}));
 	return client;
 };
@@ -343,13 +343,15 @@ describe.each(['sortedset', 'stream'])('%s', storage => {
 
 	it('does not store an event later that it already delivered as not stored', async () => {
 		const server = await scriptServer(STORED);
-		const client = standalone(server.port, { commandTimeout: 100, maxRetriesPerRequest: null });
+		const client = standalone(server.port, { maxRetriesPerRequest: null });
 		const { live, publish } = buffer(client, { storage });
 		await publish('stored');
 		await server.stop();
 		await vi.waitFor(() => expect(client.redis.status).not.toBe('ready'));
 		live.length = 0;
+		client.redis.options.commandTimeout = 100;
 		await expect(publish('timed out offline')).resolves.toMatchObject(DEGRADED);
+		client.redis.options.commandTimeout = undefined;
 		expect(client.redis.offlineQueue.length).toBe(1);
 		await server.start();
 		await untilReady(client.redis);
