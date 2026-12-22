@@ -83,7 +83,7 @@ import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCR
 import { makeKeys } from './presence/keys.js';
 import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, acceptsDurable } from './presence/data.js';
 import { createLocalIndex } from './presence/local-index.js';
-import { newFieldMap, withoutReservedNames } from './presence/field-policy.js';
+import { mergeFields, newFieldMap, withoutReservedNames } from './presence/field-policy.js';
 import { createDiffBuffer } from './presence/diff-buffer.js';
 import { createSubscriber } from './presence/subscriber.js';
 import { createPresenceState } from './presence/state.js';
@@ -319,28 +319,70 @@ export function createPresence(client, options = {}) {
 		mDiffFrames
 	});
 
-	// A snapshot can outlive its shared HGETALL while a join is finishing.
-	// Keep erasure exclusions only for readers already in flight. A later
-	// join for the same key gets a fresh read and may appear normally.
-	const pendingRosters = new Map();
-	function beginRoster(topic, reader) {
-		let readers = pendingRosters.get(topic);
-		if (!readers) pendingRosters.set(topic, readers = new Set());
-		readers.add(reader);
-		return readRoster(topic);
+	// A viewer hears live changes only once its roster is on the way, and a
+	// joining member's roster replaces what it heard before. Keep the last
+	// change per member from the start of each roster read until every reader
+	// of it has its state.
+	/** @typedef {{ op: 'join' | 'leave' | 'update', data: any, fields: Record<string, any> | null }} RosterChange */
+	/** @typedef {{ topic: string, read: Promise<any>, readers: number, rows: Map<string, any> | null, changes: Map<string, RosterChange> }} OpenRoster */
+	/** @type {Map<string, Map<Promise<any>, OpenRoster>>} */
+	const openRosters = new Map();
+	function releaseRoster(roster) {
+		if (--roster.readers) return;
+		const rosters = openRosters.get(roster.topic);
+		rosters.delete(roster.read);
+		if (rosters.size === 0) openRosters.delete(roster.topic);
 	}
-	function endRoster(topic, reader) {
-		const readers = pendingRosters.get(topic);
-		if (readers?.delete(reader) && readers.size === 0) pendingRosters.delete(topic);
-		const omitted = reader.omitted;
-		if (omitted) delete reader.omitted;
-		return omitted;
+	function beginRoster(topic, reader) {
+		const read = readRoster(topic);
+		let rosters = openRosters.get(topic);
+		if (!rosters) openRosters.set(topic, rosters = new Map());
+		let roster = rosters.get(read);
+		if (!roster) {
+			// Others can still share the read when its first reader has gone, so
+			// it counts as a reader itself until Redis answers.
+			rosters.set(read, roster = { topic, read, readers: 1, rows: null, changes: new Map() });
+			const settle = () => releaseRoster(roster);
+			read.then(settle, settle);
+		}
+		roster.readers++;
+		reader.roster = roster;
+		return read;
+	}
+	/** @returns {OpenRoster | undefined} */
+	function endRoster(reader) {
+		const { roster } = reader;
+		if (!roster) return;
+		reader.roster = undefined;
+		releaseRoster(roster);
+		return roster;
 	}
 
-	function omitFromRosters(topic, key) {
+	function noteChange(topic, op, key, data) {
+		const rosters = openRosters.get(topic);
+		if (!rosters) return;
+		for (const { changes } of rosters.values()) {
+			if (op !== 'update') { changes.set(key, { op, data, fields: null }); continue; }
+			let change = changes.get(key);
+			if (change?.op === 'leave') continue;
+			if (!change) changes.set(key, change = { op, data: null, fields: null });
+			// A snapshot never carries a transient field.
+			change.fields = mergeFields(change.fields ?? newFieldMap(), data, name => !transientFields.has(name));
+		}
+	}
+
+	/** Keep an erased member out of rosters being read or restored. */
+	function omitErased(topic, key) {
 		if (restoring.size) markChanged(topic, key);
-		const readers = pendingRosters.get(topic);
-		if (readers) for (const reader of readers) (reader.omitted ??= new Set()).add(key);
+		noteChange(topic, 'leave', key, null);
+	}
+
+	/** Rows that contain every change heard so far replace the ones being read. */
+	function replaceRows(topic, rows) {
+		for (const roster of openRosters.get(topic)?.values() ?? []) {
+			roster.rows = rows;
+			roster.changes.clear();
+		}
 	}
 
 	// Field of the private roster hash that records the last erasure of a key.
@@ -445,9 +487,11 @@ export function createPresence(client, options = {}) {
 	 * @param {boolean} [visible] - another worker presents the member again
 	 */
 	function applyErasure(topic, key, stamp, visible = false) {
-		omitFromRosters(topic, key);
 		const replaced = retireErased(topic, key, stamp);
 		const newest = rememberErasure(topic, key, stamp);
+		if (restoring.size) markChanged(topic, key);
+		// A roster read since an erasure became known holds later rows only.
+		if (newest) noteChange(topic, 'leave', key, null);
 		if (newest && !replaced && !visible) bufferDiff(topic, 'leave', key, null, subscriberCtx.activePlatform);
 	}
 
@@ -458,7 +502,7 @@ export function createPresence(client, options = {}) {
 	 */
 	function observeErasure(topic, key, stamp) {
 		const newest = rememberErasure(topic, key, stamp);
-		if (newest) omitFromRosters(topic, key);
+		if (newest) omitErased(topic, key);
 		retireErased(topic, key, stamp);
 		return newest;
 	}
@@ -490,11 +534,13 @@ export function createPresence(client, options = {}) {
 		if (op === 'leave') hgetallInflight.delete(topicHashKey(topic));
 		else if (keyspaceNotifications) subscriberCtx.cancelEmptyCheck(topic);
 		if (restoring.size) markChanged(topic, key);
+		if (openRosters.size) noteChange(topic, op, key, data);
 		if (platform) queueDiff(topic, op, key, data, platform);
 	}
 
 	function bufferUpdate(topic, key, changed, platform) {
 		queueUpdate(topic, key, changed, platform);
+		if (openRosters.size) noteChange(topic, 'update', key, changed);
 		if (!restoring.size) return;
 		const reader = restoring.get(topic);
 		if (!reader) return;
@@ -908,7 +954,8 @@ export function createPresence(client, options = {}) {
 		if (heartbeatTimer.unref) heartbeatTimer.unref();
 	}
 
-	const hasRecipients = (topic) => localCounts.has(topic) || syncCounts.has(topic);
+	// A pending roster read counts: what it returns can predate a reconnect.
+	const hasRecipients = (topic) => localCounts.has(topic) || syncCounts.has(topic) || openRosters.has(topic);
 
 	/**
 	 * Re-read one topic's authoritative roster from Redis and broadcast a fresh
@@ -948,7 +995,8 @@ export function createPresence(client, options = {}) {
 				// alone instead of replacing them with a known-stale snapshot.
 				if (!reader.changes || reader.changes.size) continue;
 				restoring.delete(topic);
-				replaceWithState(topic, reader, rosterState(entries, false), subscriberCtx.activePlatform);
+				replaceRows(topic, entries);
+				replaceWithState(topic, reader, rosterState(topic, entries, openRosters.has(topic)), subscriberCtx.activePlatform);
 				return;
 			}
 		} finally {
@@ -983,6 +1031,7 @@ export function createPresence(client, options = {}) {
 		onEmpty(topic, platform) {
 			restoring.delete(topic);
 			hgetallInflight.delete(topicHashKey(topic));
+			replaceRows(topic, new Map());
 			replaceWithState(topic, null, {}, platform);
 		},
 		mKeyspaceCleanups,
@@ -1024,7 +1073,7 @@ export function createPresence(client, options = {}) {
 		if (!syncing.get(ws)?.has(request)) return;
 		request.ended = true;
 		if (request.read) {
-			endRoster(request.topic, request);
+			endRoster(request);
 			// A new admission needs a fresh read. Other readers keep their promise.
 			const key = topicHashKey(request.topic);
 			if (hgetallInflight.get(key)?.read === request.read) hgetallInflight.delete(key);
@@ -1423,7 +1472,7 @@ export function createPresence(client, options = {}) {
 
 	/** Remove this reservation and clean up only membership still owned by it. */
 	async function undoJoin(ws, topic, key, reservation, write, platform) {
-		endRoster(topic, reservation);
+		endRoster(reservation);
 		const connTopics = wsTopics.get(ws);
 		if (connTopics?.get(topic) === reservation) {
 			connTopics.delete(topic);
@@ -1913,12 +1962,28 @@ export function createPresence(client, options = {}) {
 		return copy;
 	}
 
-	function rosterState(entries, shared, omitted) {
+	/**
+	 * @param {Map<string, any>} entries - the rows of a read
+	 * @param {boolean} shared - whether another reader has the same rows
+	 * @param {OpenRoster} [roster] - what was heard since that read started
+	 */
+	function rosterState(topic, entries, shared, roster) {
 		const state = Object.create(null);
+		const changes = roster?.changes;
+		if (roster?.rows) { entries = roster.rows; shared = true; }
 		for (const [userKey, entry] of entries) {
-			if (omitted?.has(userKey)) continue;
 			const data = publicData(entry);
 			state[userKey] = shared ? copyRosterData(data) : data;
+		}
+		if (!changes?.size) return state;
+		const members = localData.get(topic);
+		for (const [userKey, { op, data, fields }] of changes) {
+			// As in a diff, a member of this worker has its newest data here.
+			const local = members?.get(userKey);
+			if (local) state[userKey] = copyRosterData(publicData(local));
+			else if (op === 'join') state[userKey] = copyRosterData({ ...data, ...fields });
+			else if (op === 'leave') delete state[userKey];
+			else if (state[userKey]) state[userKey] = copyRosterData({ ...state[userKey], ...fields });
 		}
 		return state;
 	}
@@ -2007,10 +2072,10 @@ export function createPresence(client, options = {}) {
 			request.read = beginRoster(topic, request);
 			const { entries, shared } = await request.read;
 			if (request.cancelled) return 'FORBIDDEN';
-			state = rosterState(entries, shared, endRoster(topic, request));
+			state = rosterState(topic, entries, shared, endRoster(request));
 			admittedBreaker(b, admission)?.success();
 		} catch (err) {
-			endRoster(topic, request);
+			endRoster(request);
 			if (request.cancelled) return 'FORBIDDEN';
 			admittedBreaker(b, admission)?.failure(err);
 			throw err;
@@ -2038,19 +2103,37 @@ export function createPresence(client, options = {}) {
 		}
 	}
 
-	async function joinTopic(ws, topic, platform, attempt = 0) {
-			if (typeof topic !== 'string') throw new TypeError('Topic must be a string');
-			if (!isFramableTopic(topic)) throw new TypeError('Topic must not contain quotes, backslashes, control characters, or unpaired surrogates');
-			// The adapter can account for a derived tap longer than 256 units
-			// only when its base topic is within the wire subscription limit.
-			// Refuse before exposing a transient roster entry to another worker.
-			if (topic.startsWith('__')) return;
-			if (topic.length > MAX_WIRE_TOPIC_UNITS) {
-				mJoinsAborted?.inc({ topic: mt(topic), reason: 'subscription_refused' });
-				return;
-			}
-			startHeartbeat();
+	/**
+	 * Run a join in the adapter's pending lane for its roster tap, so that an
+	 * unsubscribe is noticed before the tap is there. An older snapshot request
+	 * can also be refused meanwhile, and the adapter then takes back a tap that
+	 * no other attempt holds or has confirmed.
+	 */
+	async function joinTopic(ws, topic, platform) {
+		if (typeof topic !== 'string') throw new TypeError('Topic must be a string');
+		if (!isFramableTopic(topic)) throw new TypeError('Topic must not contain quotes, backslashes, control characters, or unpaired surrogates');
+		// The adapter can account for a derived tap longer than 256 units
+		// only when its base topic is within the wire subscription limit.
+		// Refuse before exposing a transient roster entry to another worker.
+		if (topic.startsWith('__')) return;
+		if (topic.length > MAX_WIRE_TOPIC_UNITS) {
+			mJoinsAborted?.inc({ topic: mt(topic), reason: 'subscription_refused' });
+			return;
+		}
+		startHeartbeat();
+		if (wsTopics.get(ws)?.has(topic)) return;
+		let ran = false;
+		await pendingSubscribe(ws, '__presence:' + topic, async (lane) => {
+			ran = true;
+			await joinRoom(ws, topic, platform, lane);
+			return wsTopics.get(ws)?.has(topic) === true;
+		});
+		// The adapter runs nothing for a closed socket or one at its limit of
+		// pending subscribes.
+		if (!ran) await joinRoom(ws, topic, platform);
+	}
 
+	async function joinRoom(ws, topic, platform, lane, attempt = 0) {
 			let connTopics = wsTopics.get(ws);
 			if (connTopics && connTopics.has(topic)) return;
 			if (connTopics && connTopics.size >= maxTopicsPerConnection) return;
@@ -2208,7 +2291,7 @@ export function createPresence(client, options = {}) {
 					const prior = erasures.get(reservation.fenceId);
 					if (!prior || prior.stamp < after) {
 						hgetallInflight.delete(topicHashKey(topic));
-						omitFromRosters(topic, key);
+						omitErased(topic, key);
 					}
 				}
 				if (prevCount === 0) isNewUser = reply[0] === 1;
@@ -2234,7 +2317,7 @@ export function createPresence(client, options = {}) {
 					throw err;
 				}
 				cancelAdmission();
-				return joinTopic(ws, topic, platform, attempt + 1);
+				return joinRoom(ws, topic, platform, lane, attempt + 1);
 			};
 
 			let entries, shared;
@@ -2265,7 +2348,7 @@ export function createPresence(client, options = {}) {
 						? evalCached(redis, "return redis.call('HGET', KEYS[1], ARGV[1])", 1, member, owner)
 						: redis.hget(member, owner));
 					if (!present) {
-						endRoster(topic, reservation);
+						endRoster(reservation);
 						hgetallInflight.delete(topicHashKey(topic));
 						roster = undefined;
 						if (wsTopics.get(ws)?.get(topic) !== reservation) {
@@ -2288,11 +2371,12 @@ export function createPresence(client, options = {}) {
 				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 				throwWsClosed(topic, cancelAdmission);
 			}
+			const observed = hasWsSubscription(ws, presenceTopic);
 			let subscribed = false;
 			try { subscribed = addWsSubscription(ws, presenceTopic); } catch { /* subscription refused */ }
-			// An older snapshot request can still be waiting for Redis. When it is
-			// refused, the adapter takes back a tap nobody else has confirmed.
-			if (subscribed) await pendingSubscribe(ws, presenceTopic, () => true);
+			// The client gave up the roster while the join was running. Its updates
+			// stay off until the next snapshot request; the membership stands.
+			if (subscribed && !observed && lane?.cancelled()) releaseSubscription(ws, presenceTopic);
 			if (!subscribed) {
 				let closed = wsTopics.get(ws)?.get(topic) !== reservation;
 				try { ws.getBufferedAmount(); } catch { closed = true; }
@@ -2463,10 +2547,12 @@ export function createPresence(client, options = {}) {
 			// Send current snapshot to this connection. Flat `{[key]: data}`
 			// shape mirrors the adapter's bundled presence plugin so a single
 			// client decoder handles both implementations.
-			const omitted = endRoster(topic, reservation);
-			omitted?.delete(key);
+			const roster = endRoster(reservation);
 			if (wsTopics.get(ws)?.get(topic) !== reservation) return;
-			const state = rosterState(entries, shared, omitted);
+			if (!hasWsSubscription(ws, presenceTopic)) return;
+			const state = rosterState(topic, entries, shared, roster);
+			const own = localData.get(topic)?.get(key);
+			if (own) state[key] = copyRosterData(publicData(own));
 			try {
 				emitTo(ws, '__presence:' + topic, 'state', state, platform);
 			} catch {
@@ -2477,7 +2563,7 @@ export function createPresence(client, options = {}) {
 	/** @type {RedisPresenceTracker} */
 	const tracker = {
 		join(ws, topic, platform) {
-			return joinTopic(ws, topic, platform, 0);
+			return joinTopic(ws, topic, platform);
 		},
 
 		releaseHeld(topic, key) {

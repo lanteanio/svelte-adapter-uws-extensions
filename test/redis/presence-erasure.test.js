@@ -872,7 +872,8 @@ it('omits erased PII from an in-flight sync when a peer rejoin overtakes the era
 	await syncing;
 	const stateFrame = host.platform.sent.find(f => f.ws === viewerWs && f.topic === ROOM && f.event === 'state');
 	expect(stateFrame).toBeDefined();
-	expect(stateFrame.data.alice).toBeUndefined();
+	// The rejoin was broadcast before this viewer heard live changes.
+	expect(stateFrame.data.alice).toEqual({ id: 'alice', name: 'New' });
 	expect(JSON.stringify(stateFrame.data)).not.toContain('before');
 
 	release();
@@ -914,7 +915,8 @@ it('omits erased PII from an in-flight sync when a local rejoin overtakes the er
 	await syncing;
 	const stateFrame = host.platform.sent.find(f => f.ws === viewerWs && f.topic === ROOM && f.event === 'state');
 	expect(stateFrame).toBeDefined();
-	expect(stateFrame.data.alice).toBeUndefined();
+	// The rejoin was broadcast before this viewer heard live changes.
+	expect(stateFrame.data.alice).toEqual({ id: 'alice', name: 'Old' });
 	expect(JSON.stringify(stateFrame.data)).not.toContain('before');
 
 	release();

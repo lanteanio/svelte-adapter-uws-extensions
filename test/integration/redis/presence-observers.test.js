@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import { FINALIZE_JOIN_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
+import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl, nativeTestServer } from '../helpers/capabilities.js';
 import { pubsubServers } from '../helpers/named-pubsub.js';
@@ -371,6 +373,57 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence observers over 
 			await presence.leave(late.ws, platform, 'a');
 			await poll(subscriptions).toBe(0);
 		});
+
+	const givesUp = [
+		['the client', (platform, member) => member.send('unsubscribe', tap)],
+		['the server', (platform, member) => platform.unsubscribe(member.ws, tap)]
+	];
+	it.each(givesUp.flatMap(([who, giveUp]) => ['roster', 'confirmation'].flatMap(step => [
+		[who, step, 'every hook', all => all, giveUp], [who, step, 'no unsubscribe hook', withoutUnsubscribe, giveUp]
+	])))('keeps the roster closed when %s gives it up while the %s of a join waits (%s)', async (_who, step, _wiring, hooks, giveUp) => {
+		const { connect, client, platform, presence } = await start({ hooks });
+		const member = await connect('member'), peer = await connect('peer');
+		const { redis } = client;
+		const reply = holdReply(redis, step === 'roster' ? 'hgetall' : evalCachedName(redis, FINALIZE_JOIN_SCRIPT));
+		const joining = presence.join(member.ws, 'a', platform);
+		await reply.arrived;
+		giveUp(platform, member);
+		// The next client frame is handled after the unsubscribe.
+		await member.subscribe('b');
+		reply.release();
+		await joining;
+		await presence.join(peer.ws, 'a', platform);
+		presence.flushDiffs();
+		await member.flush();
+		expect(member.ws.isSubscribed(tap)).toBe(false);
+		expect(member.frames.filter(f => f.topic === tap)).toEqual([]);
+		expect((await presence.list('a')).map(data => data.id).sort()).toEqual(['member', 'peer']);
+
+		expect(trackedSubscribe(member.ws, 'a')).toBe(true);
+		member.send('presence-snapshot', 'a');
+		await poll(() => member.states()).toEqual([{ member: { id: 'member' }, peer: { id: 'peer' } }]);
+		await presence.leave(peer.ws, platform, 'a');
+		await poll(() => member.frames.some(f => f.topic === tap && f.data?.leaves?.peer)).toBe(true);
+		expect(await presence.count('a')).toBe(1);
+	});
+
+	it('keeps the roster that a snapshot request opened again while the join waits', async () => {
+		const { connect, client, platform, presence } = await start();
+		const member = await connect('member'), peer = await connect('peer');
+		expect(trackedSubscribe(member.ws, 'a')).toBe(true);
+		const read = holdReply(client.redis, 'hgetall');
+		const joining = presence.join(member.ws, 'a', platform);
+		await read.arrived;
+		platform.unsubscribe(member.ws, tap);
+		member.send('presence-snapshot', 'a');
+		await member.subscribe('b');
+		read.release();
+		await joining;
+		await poll(() => member.states().at(-1)).toEqual({ member: { id: 'member' } });
+		expect(member.ws.isSubscribed(tap)).toBe(true);
+		await presence.join(peer.ws, 'a', platform);
+		await poll(() => member.frames.some(f => f.topic === tap && f.data?.joins?.peer)).toBe(true);
+	});
 
 	it('takes back a room that the subscribe hook granted after it was revoked', async () => {
 		let release;
