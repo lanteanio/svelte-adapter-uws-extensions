@@ -86,13 +86,14 @@ const KIND_LEAVE = 'leave';
 const KIND_SHOOT = 'shoot';
 
 /**
- * Command batches one player can send to a room's owner per window. The
- * client flushes 60 a second by default. After a stalled connection or a
- * blocked server they arrive all at once, so one window has to hold several
- * seconds of play. 256 is also the most commands the client keeps waiting.
+ * Command batches, and shots counted apart from them, that one player can
+ * send to a room's owner per window. The client flushes 60 batches a second by
+ * default. After a stalled connection or a blocked server they arrive all at
+ * once, so one window has to hold several seconds of play. 256 is also the
+ * most commands the client keeps waiting.
  */
-const MAX_COMMAND_BATCHES = 256;
-const COMMAND_WINDOW_MS = 400;
+const MAX_PLAYER_FRAMES = 256;
+const PLAYER_WINDOW_MS = 400;
 
 /** Quiet window ending a streak of repeated reports. */
 const HANDLER_STREAK_MS = 60_000;
@@ -845,34 +846,40 @@ export function createSmoothCluster(client, options = {}) {
 	const reportUnlistedRoom = oncePerStreak((requests) => {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_ROOM_UNLISTED, { attributes: { requests } });
 	});
-	const reportCommandsDropped = oncePerStreak((batches) => {
-		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_COMMANDS_DROPPED, { attributes: { batches } });
-	});
 
-	// Batches sent in the current window, by room, then by player. The first
-	// command after a window clears it, so it needs no timer and never holds
-	// more than the players of one window.
-	/** @type {Map<string, Map<string, number>>} */
-	const commandCounts = new Map();
-	let commandWindowEnd = -Infinity;
-	function admitCommands(wireTopic, identity) {
-		const now = monotonicNow();
-		if (now >= commandWindowEnd) {
-			commandCounts.clear();
-			commandWindowEnd = now + COMMAND_WINDOW_MS;
-		}
-		// Cells share their room's count: moving between them must not raise it.
-		const room = leaseTopicOf(wireTopic);
-		let players = commandCounts.get(room);
-		if (players === undefined) commandCounts.set(room, players = new Map());
-		const sent = players.get(identity) ?? 0;
-		if (sent >= MAX_COMMAND_BATCHES) {
-			reportCommandsDropped(now);
-			return false;
-		}
-		players.set(identity, sent + 1);
-		return true;
+	/** Admit up to MAX_PLAYER_FRAMES frames per player and room in a window. */
+	function playerLimit(report) {
+		// Frames sent in the current window, by room, then by player. The first
+		// frame after a window clears it, so it needs no timer and never holds
+		// more than the players of one window.
+		/** @type {Map<string, Map<string, number>>} */
+		const counts = new Map();
+		let windowEnd = -Infinity;
+		return (wireTopic, identity) => {
+			const now = monotonicNow();
+			if (now >= windowEnd) {
+				counts.clear();
+				windowEnd = now + PLAYER_WINDOW_MS;
+			}
+			// Cells share their room's count: moving between them must not raise it.
+			const room = leaseTopicOf(wireTopic);
+			let players = counts.get(room);
+			if (players === undefined) counts.set(room, players = new Map());
+			const sent = players.get(identity) ?? 0;
+			if (sent >= MAX_PLAYER_FRAMES) {
+				report(now);
+				return false;
+			}
+			players.set(identity, sent + 1);
+			return true;
+		};
 	}
+	const admitCommands = playerLimit(oncePerStreak((batches) => {
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_COMMANDS_DROPPED, { attributes: { batches } });
+	}));
+	const admitShot = playerLimit(oncePerStreak((shots) => {
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SHOTS_DROPPED, { attributes: { shots } });
+	}));
 
 	const subscriberRecovery = createSubscriberRecovery();
 
@@ -1081,6 +1088,7 @@ export function createSmoothCluster(client, options = {}) {
 		 * @param {any} payload - `{ cmd, reach, rewindAge, detect? }`, all edge-measured.
 		 */
 		relayShoot(wireTopic, shooterIdentity, originInstance, payload) {
+			if (destroyed || !admitShot(wireTopic, shooterIdentity)) return;
 			publish({ i: instanceId, k: KIND_SHOOT, t: wireTopic, id: shooterIdentity, o: originInstance, p: payload });
 		},
 

@@ -88,8 +88,10 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		const broadcasts = [];
 		const acks = [];
 		const leaves = [];
+		const shoots = [];
 		c.onMessage({
 			onCommand: (wireTopic, identity, originInstance, batch) => commands.push({ wireTopic, identity, originInstance, batch }),
+			onShoot: (wireTopic, identity, originInstance, payload) => shoots.push({ wireTopic, identity, originInstance, payload }),
 			onSync: (wireTopic, identity, originInstance, corr) => {
 				if (wireTopic === '__smooth:warmup') warmups.add(originInstance);
 				else syncs.push({ wireTopic, identity, originInstance, corr });
@@ -103,7 +105,7 @@ describe('redis smooth cluster coordinator (integration)', () => {
 			onAck: (wireTopic, identity, payload, epoch) => acks.push({ wireTopic, identity, payload, epoch }),
 			onLeave: (wireTopic, identity, originInstance) => leaves.push({ wireTopic, identity, originInstance })
 		});
-		return { commands, syncs, syncReplies, broadcasts, acks, leaves, warmups };
+		return { commands, syncs, syncReplies, broadcasts, acks, leaves, shoots, warmups };
 	}
 
 	/** Force both subscribers to attach before the first asserted publish. */
@@ -126,7 +128,7 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		}
 	});
 
-	it.each(shardedPubsub ? [undefined, 'publish'] : [undefined])('bounds the commands of a flooding player and no other traffic with shard mode %s', async (shardedRooms) => {
+	it.each(shardedPubsub ? [undefined, 'publish'] : [undefined])('bounds the commands and shots of a flooding player and no other traffic with shard mode %s', async (shardedRooms) => {
 		const room = '__smooth:flood';
 		const options = { roomTopics: [room], shardedRooms };
 		const owner = track(createSmoothCluster(client, options));
@@ -142,8 +144,11 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		try {
 			for (let id = 1; id <= 1500; id++) edge.relayCommand(room, 'flooder', edge.instanceId, [{ id }]);
 			for (let id = 1; id <= 10; id++) edge.relayCommand(room, 'player', edge.instanceId, [{ id }]);
+			for (let id = 1; id <= 2000; id++) edge.relayShoot(room, 'flooder', edge.instanceId, { cmd: id, reach: 0, rewindAge: 0 });
+			for (let id = 1; id <= 10; id++) edge.relayShoot(room, 'player', edge.instanceId, { cmd: id, reach: 0, rewindAge: 0 });
 			edge.relayLeave(room, 'flooder', edge.instanceId);
 			await waitFor(() => seen.leaves.length === 1);
+			const shots = (player) => seen.shoots.filter((frame) => frame.identity === player).map((frame) => frame.payload.cmd);
 			const ids = (player) => seen.commands.filter((frame) => frame.identity === player).map((frame) => frame.batch[0].id);
 			const flooded = ids('flooder');
 			// On a slow machine the burst can reach into the next window.
@@ -151,7 +156,11 @@ describe('redis smooth cluster coordinator (integration)', () => {
 			expect(flooded.slice(0, 256)).toEqual(Array.from({ length: 256 }, (_, i) => i + 1));
 			expect(flooded).toEqual(flooded.toSorted((x, y) => x - y));
 			expect(ids('player')).toEqual(Array.from({ length: 10 }, (_, i) => i + 1));
+			expect(shots('flooder').length).toBeLessThan(2000);
+			expect(shots('flooder').slice(0, 256)).toEqual(Array.from({ length: 256 }, (_, i) => i + 1));
+			expect(shots('player')).toEqual(Array.from({ length: 10 }, (_, i) => i + 1));
 			registeredRecord(warn.mock.calls[0][0], EXTENSIONS_ERROR_IDS.SMOOTH_COMMANDS_DROPPED);
+			registeredRecord(warn.mock.calls[1][0], EXTENSIONS_ERROR_IDS.SMOOTH_SHOTS_DROPPED);
 		} finally {
 			warn.mockRestore();
 		}

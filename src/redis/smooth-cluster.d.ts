@@ -96,7 +96,7 @@ export interface SmoothCluster {
 	onMessage(handlers: SmoothClusterHandlers): void;
 	/** Forward a client's command batch to the topic's owner (fire-and-forget, one envelope). Drops a player's batches beyond 256 per room in 400 ms. */
 	relayCommand(wireTopic: string, identity: string, originInstance: string, batch: unknown[]): void;
-	/** Forward a client's shot to the topic's owner (fire-and-forget; the hit rides the owner's event broadcast back). `payload` carries edge-measured durations, never an absolute stamp. */
+	/** Forward a client's shot to the topic's owner (fire-and-forget; the hit rides the owner's event broadcast back). `payload` carries edge-measured durations, never an absolute stamp. Drops a player's shots beyond 256 per room in 400 ms. */
 	relayShoot(wireTopic: string, shooterIdentity: string, originInstance: string, payload: unknown): void;
 	/** Ask the topic's owner for the entity catalog (correlation request answered via `sendSyncReply`). */
 	requestSync(wireTopic: string, identity: string, originInstance: string, corr: string): void;

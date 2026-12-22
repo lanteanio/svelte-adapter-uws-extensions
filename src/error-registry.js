@@ -123,6 +123,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	SMOOTH_RELAY_BACKLOG: 'EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG',
 	SMOOTH_ROOM_UNLISTED: 'EXTENSIONS-ERR-SMOOTH-ROOM-UNLISTED',
 	SMOOTH_COMMANDS_DROPPED: 'EXTENSIONS-ERR-SMOOTH-COMMANDS-DROPPED',
+	SMOOTH_SHOTS_DROPPED: 'EXTENSIONS-ERR-SMOOTH-SHOTS-DROPPED',
 	RESUME_TOPICS_TRUNCATED: 'EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED',
 	RESUME_REPLAY_FAILED: 'EXTENSIONS-ERR-RESUME-REPLAY-FAILED',
 	PROMETHEUS_SERIES_CAP: 'EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP',
@@ -1135,6 +1136,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'The next 400 ms window accepts commands again.',
 		nextAction: 'Check this server for a blocked event loop and the player for an unstable connection. Lower cmdRate if your own client sends this fast. If one player keeps exceeding the limit, throttle that player in the WebSocket message hook.',
 		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-commands-dropped'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.SMOOTH_SHOTS_DROPPED,
+		event: 'redis.smooth.shots.dropped', component: 'runtime.redis.smooth', severity: 'warn',
+		problemPrefix: 'A player sent shots faster than this server forwards them to the room owner. The excess was dropped.',
+		cause: 'One player sent more than 256 shots for one room within 400 ms. After a stall of the connection or of this server all held back shots arrive at once, so rapid fire during a long stall can cause this. So can a client that calls shoot() in a loop, or a modified one.',
+		consequence: 'Only the excess shots of that player in that room are lost, and they hit nothing. Commands, other players and other rooms are unaffected. Reported once per streak (60 s quiet window); the shots attribute counts dropped shots since coordinator creation.',
+		automaticRecovery: 'The next 400 ms window accepts shots again.',
+		nextAction: 'Check that the app calls shoot() once per shot, then check this server for a blocked event loop and the player for an unstable connection. If one player keeps exceeding the limit, throttle that player in the WebSocket message hook.',
+		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-shots-dropped'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.RESUME_TOPICS_TRUNCATED,

@@ -117,6 +117,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog) | `redis.smooth.relay.backlog` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames exceeded a topic or shared backlog limit. The relay dropped queued frames.` |
 | [EXTENSIONS-ERR-SMOOTH-ROOM-UNLISTED](#extensions-err-smooth-room-unlisted) | `redis.smooth.room.unlisted` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.room.unlisted severity=warn] A smooth sync request targeted a topic outside roomTopics; visitors on this server cannot receive that world, so roomTopics must name every topic they can join.` |
 | [EXTENSIONS-ERR-SMOOTH-COMMANDS-DROPPED](#extensions-err-smooth-commands-dropped) | `redis.smooth.commands.dropped` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.commands.dropped severity=warn] A player sent smooth commands faster than this server forwards them to the room owner. The excess was dropped.` |
+| [EXTENSIONS-ERR-SMOOTH-SHOTS-DROPPED](#extensions-err-smooth-shots-dropped) | `redis.smooth.shots.dropped` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.shots.dropped severity=warn] A player sent shots faster than this server forwards them to the room owner. The excess was dropped.` |
 | [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated) | `replay.resume.topics-truncated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.topics-truncated severity=warn] A resume request presented more topics than the per-request bound; the remainder were not resumed.` |
 | [EXTENSIONS-ERR-RESUME-REPLAY-FAILED](#extensions-err-resume-replay-failed) | `replay.resume.replay-failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.replay-failed severity=error] A resume gap-fill failed for one or more topics; those topics were told to rehydrate.` |
 | [EXTENSIONS-ERR-HEALTH-POLICY](#extensions-err-health-policy) | `health.policy.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.health event=health.policy.failed severity=warn] The health notice omitted a field or the policy details.` |
@@ -1303,6 +1304,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** The next 400 ms window accepts commands again.
 - **Next action:** Check this server for a blocked event loop and the player for an unstable connection. Lower cmdRate if your own client sends this fast. If one player keeps exceeding the limit, throttle that player in the WebSocket message hook.
 - **Runtime help:** `docs/errors.md#extensions-err-smooth-commands-dropped`
+- **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
+
+<a id="extensions-err-smooth-shots-dropped"></a>
+## `EXTENSIONS-ERR-SMOOTH-SHOTS-DROPPED`
+
+- **Code/event:** `redis.smooth.shots.dropped`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.shots.dropped severity=warn] A player sent shots faster than this server forwards them to the room owner. The excess was dropped.`
+- **Cause:** One player sent more than 256 shots for one room within 400 ms. After a stall of the connection or of this server all held back shots arrive at once, so rapid fire during a long stall can cause this. So can a client that calls shoot() in a loop, or a modified one.
+- **Consequence:** Only the excess shots of that player in that room are lost, and they hit nothing. Commands, other players and other rooms are unaffected. Reported once per streak (60 s quiet window); the shots attribute counts dropped shots since coordinator creation.
+- **Automatic recovery:** The next 400 ms window accepts shots again.
+- **Next action:** Check that the app calls shoot() once per shot, then check this server for a blocked event loop and the player for an unstable connection. If one player keeps exceeding the limit, throttle that player in the WebSocket message hook.
+- **Runtime help:** `docs/errors.md#extensions-err-smooth-shots-dropped`
 - **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
 
 <a id="extensions-err-resume-topics-truncated"></a>

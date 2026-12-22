@@ -59,6 +59,10 @@ The server drops the rest and reports
 [`EXTENSIONS-ERR-SMOOTH-COMMANDS-DROPPED`](../errors.md#extensions-err-smooth-commands-dropped).
 Other players and rooms keep their full rate.
 
+Shots have the same limit and a count of their own, so firing never uses up a
+player's movement. The server reports dropped shots as
+[`EXTENSIONS-ERR-SMOOTH-SHOTS-DROPPED`](../errors.md#extensions-err-smooth-shots-dropped).
+
 The owner publishes each update, event and removal once. Upgraded peers
 receive acknowledgements and sync replies through their own inbox. The
 coordinator uses the legacy channel for older recipients. See the
