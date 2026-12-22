@@ -27,7 +27,7 @@
  * @module svelte-adapter-uws-extensions/postgres/jobs
  */
 
-import { singleLabel, safeLabelMapper } from '../shared/metric-labels.js';
+import { safeLabelMapper } from '../shared/metric-labels.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { decodeJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
@@ -115,8 +115,6 @@ export function createJobQueue(client, options = {}) {
 	const b = options.breaker;
 	const m = options.metrics;
 	const mapQueue = safeLabelMapper(options.mapQueue);
-	const rawQueueLabels = m && singleLabel('queue');
-	const queueLabels = rawQueueLabels ? (queue) => rawQueueLabels(mapQueue(queue)) : null;
 	if (m) assertPgOpen(client);
 	const mEnqueued = m?.counter('jobs_enqueued_total', 'Jobs enqueued', ['queue']);
 	const mClaimed = m?.counter('jobs_claimed_total', 'Jobs claimed (rows returned by claim)', ['queue']);
@@ -351,7 +349,7 @@ export function createJobQueue(client, options = {}) {
 				? await insert(null)
 				: await runTraceOperation(opts.platform, 'postgres.jobs.enqueue', 'producer',
 					explicit ?? liveTraceContext(opts.platform), POSTGRES_TRACE_ATTRIBUTES, insert);
-			mEnqueued?.inc(queueLabels(queue));
+			mEnqueued?.inc({ queue: mapQueue(queue) });
 			return res.rows[0].id;
 		},
 
@@ -412,7 +410,7 @@ export function createJobQueue(client, options = {}) {
 				});
 			});
 			measurements?.claim(res.rows, queue, metricsSubmitted, visibilityTimeoutMs);
-			if (res.rows.length > 0) mClaimed?.inc(queueLabels(queue), res.rows.length);
+			if (res.rows.length > 0) mClaimed?.inc({ queue: mapQueue(queue) }, res.rows.length);
 			// The stored context is handed back for the worker to continue; a
 			// consumer operation belongs around the worker's processing of the
 			// job, not around building this record.
@@ -435,7 +433,7 @@ export function createJobQueue(client, options = {}) {
 			const pending = acknowledge('complete', claims);
 			const res = await (measurements ? measurements.observe(observation, pending, 'ok') : pending);
 			if (mCompleted) {
-				for (const row of res.rows) mCompleted.inc(queueLabels(row.queue));
+				for (const row of res.rows) mCompleted.inc({ queue: mapQueue(row.queue) });
 			}
 			return res.rowCount;
 		},
@@ -447,7 +445,7 @@ export function createJobQueue(client, options = {}) {
 			const pending = acknowledge('fail', claims);
 			const res = await (measurements ? measurements.observe(observation, pending, 'error') : pending);
 			if (mFailed) {
-				for (const row of res.rows) mFailed.inc(queueLabels(row.queue));
+				for (const row of res.rows) mFailed.inc({ queue: mapQueue(row.queue) });
 			}
 			return res.rowCount;
 		},

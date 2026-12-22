@@ -501,6 +501,16 @@ describe('postgres notify bridge', () => {
 			});
 		});
 
+		it('forwards notifications when a custom counter changes the labels it receives', async () => {
+			const channels = [];
+			const counter = () => ({ inc(labels) { if (labels) channels.push(labels.channel += '!'); } });
+			bridge = createNotifyBridge(client, { channel: 'changes', metrics: { counter } });
+			await bridge.activate(platform);
+			for (let n = 1; n <= 2; n++) client._simulate('changes', JSON.stringify({ topic: 'messages', event: 'created', data: n }));
+			expect(platform.published.map(event => event.data)).toEqual([1, 2]);
+			expect(channels).toEqual(['changes!', 'changes!']);
+		});
+
 		it('delivers inside a consumer operation parented on the carrier, outside application data', async () => {
 			platform.trace.enabled = true;
 			bridge = createNotifyBridge(client, { channel: 'changes' });

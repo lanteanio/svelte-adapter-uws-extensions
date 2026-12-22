@@ -161,7 +161,7 @@ When used alone, `connectionMetricsHook(metrics, userClose?)` records connection
 
 In both configurations the hook records messages and bytes per connection and increments `ws_connection_close_total{code}` before calling your close handler. The adapter can record its duration after your handler starts.
 
-If you wrap the registry, pass through the original label array and use the same prefix for positional and options-based calls. Prefer `createMetrics({ prefix })` for namespacing. If adapter registration fails partway through, create a fresh registry before retrying.
+If you wrap the registry, pass through the original label array and use the same prefix for positional and options-based calls. Prefer `createMetrics({ prefix })` for namespacing. Copy a label object before you change it, because some are shared and frozen. If adapter registration fails partway through, create a fresh registry before retrying.
 
 <!-- doc-code: ambient names="connectionMetricsHook,metrics" -->
 ```js

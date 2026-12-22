@@ -88,7 +88,7 @@ import {
 	runTraceOperation,
 	withTraceContext
 } from '../shared/trace-context.js';
-import { singleLabel, safeLabelMapper } from '../shared/metric-labels.js';
+import { safeLabelMapper } from '../shared/metric-labels.js';
 import { defineOptions, describeValue, option, timerCeiling } from '../shared/options.js';
 import { createBackgroundMetrics } from '../shared/background-metrics.js';
 import { samplePgBackgroundQueue } from '../shared/background-queue.js';
@@ -494,11 +494,8 @@ export function createTaskRunner(client, options = {}) {
 	/** @type {Map<string, TaskRegistration>} */
 	const handlers = new Map();
 	const mapTask = safeLabelMapper(options.mapTask);
-	const taskLabelCache = m && singleLabel('name');
 	function taskLabels(name) {
-		const reg = handlers.get(name);
-		if (reg?.labels) return reg.labels;
-		return taskLabelCache ? taskLabelCache(mapTask(name)) : { name: mapTask(name) };
+		return { name: handlers.get(name)?.label ?? mapTask(name) };
 	}
 	let recoveryTimer = null;
 	let dispatchTimer = null;
@@ -1395,7 +1392,7 @@ export function createTaskRunner(client, options = {}) {
 				executor = (ctx) => handler(ctx);
 			}
 
-			handlers.set(name, { executor, retry, pool, reserving: null, nextClaim: null, labels: taskLabelCache ? taskLabelCache(mapTask(name)) : null });
+			handlers.set(name, { executor, retry, pool, reserving: null, nextClaim: null, label: m ? mapTask(name) : null });
 		},
 
 		async run(name, runOptions = {}) {

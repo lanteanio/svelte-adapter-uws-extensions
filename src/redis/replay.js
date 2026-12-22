@@ -26,7 +26,6 @@
  */
 
 import { needsClusterTag, clusterTag } from '../shared/cluster.js';
-import { singleLabel } from '../shared/metric-labels.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { createStreamReplay } from './replay-stream.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
@@ -238,7 +237,6 @@ export function createReplay(client, options = {}) {
 
 	const b = options.breaker;
 	const m = options.metrics;
-	const topicLabels = m && singleLabel('topic');
 	const mt = m?.mapTopic || (() => 'all');
 	const mPublishes = m?.counter('replay_publishes_total', 'Messages published to replay buffer', ['topic']);
 	const mEvictions = m?.counter('replay_topic_evictions_total', 'Topics evicted past maxTopics with their replay history');
@@ -323,7 +321,7 @@ export function createReplay(client, options = {}) {
 		const result = [];
 		for (let i = 0; i < raw.length; i++) {
 			const decoded = decodeSortedSetMember(raw[i], topic);
-			if (decoded === null) { mCorruptions?.inc(topicLabels(mt(topic))); inputDropped('corrupt_entry', 'decode'); continue; }
+			if (decoded === null) { mCorruptions?.inc({ topic: mt(topic) }); inputDropped('corrupt_entry', 'decode'); continue; }
 			result.push(decoded);
 		}
 		return result;
@@ -352,7 +350,7 @@ export function createReplay(client, options = {}) {
 			// The cursor belongs to a sequence that restarted since it was
 			// read: replaying the new one from its offset would splice a
 			// foreign history onto the client's view, so report the gap.
-			mTruncations?.inc(topicLabels(mt(topic)));
+			mTruncations?.inc({ topic: mt(topic) });
 			send('rehydrate', reqId == null ? { epoch: read.epoch } : { reqId, epoch: read.epoch });
 			return undefined;
 		}
@@ -363,7 +361,7 @@ export function createReplay(client, options = {}) {
 			? sinceSeq < read.floor || sinceSeq > currentSeq || missed.length !== read.raw.length
 			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq);
 		if (truncated) {
-			mTruncations?.inc(topicLabels(mt(topic)));
+			mTruncations?.inc({ topic: mt(topic) });
 			if (!send('truncated', null)) return undefined;
 		}
 
@@ -380,7 +378,7 @@ export function createReplay(client, options = {}) {
 			})) break;
 			sent++;
 		}
-		if (sent > 0) mReplayed?.inc(topicLabels(mt(topic)), sent);
+		if (sent > 0) mReplayed?.inc({ topic: mt(topic) }, sent);
 		if (sent < missed.length) return undefined;
 		send('end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
 		// Covered watermark for the adapter's recovery barrier: the highest seq
@@ -463,7 +461,7 @@ export function createReplay(client, options = {}) {
 				const rejected = write.failedUnapplied(err);
 				if (!rejected) topics.remember(topic);
 				if (!rejected || !localFanoutOnStorageFailure || err?.code === REPLICATION_CAPACITY) return storageOutcome(err, rejected);
-				mStorageFallbacks?.inc(topicLabels(mt(topic)));
+				mStorageFallbacks?.inc({ topic: mt(topic) });
 				if (!warnedStorageFallback) {
 					warnedStorageFallback = true;
 					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STORAGE_FALLBACK, {
@@ -481,7 +479,7 @@ export function createReplay(client, options = {}) {
 			seq = publishedSeq(seq, given);
 			if (!Number.isSafeInteger(seq) || seq < 1) return storageOutcome(new Error('Invalid Redis replay publish acknowledgement'), false);
 			if (epoch != null) epochCache.set(topic, Number(epoch));
-			mPublishes?.inc(topicLabels(mt(topic)));
+			mPublishes?.inc({ topic: mt(topic) });
 
 			// A WAIT failure leaves the primary write intact. Never fall back
 			// to an unsequenced delivery after this point.

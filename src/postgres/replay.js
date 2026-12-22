@@ -38,7 +38,6 @@
  * @module svelte-adapter-uws-extensions/postgres/replay
  */
 
-import { singleLabel } from '../shared/metric-labels.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { decodeJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
@@ -233,7 +232,6 @@ export function createReplay(client, options = {}) {
 
 	const b = options.breaker;
 	const m = options.metrics;
-	const topicLabels = m && singleLabel('topic');
 	const mt = m?.mapTopic || (() => 'all');
 	const mPublishes = m?.counter('replay_publishes_total', 'Messages published to replay buffer', ['topic']);
 	const mEvictions = m?.counter('replay_topic_evictions_total', 'Topics evicted past maxTopics with their replay history');
@@ -709,7 +707,7 @@ export function createReplay(client, options = {}) {
 		});
 		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
 		if (read.stale) {
-			mTruncations?.inc(topicLabels(mt(topic)));
+			mTruncations?.inc({ topic: mt(topic) });
 			send('rehydrate', reqId == null ? { epoch: read.epoch } : { reqId, epoch: read.epoch });
 			return undefined;
 		}
@@ -721,7 +719,7 @@ export function createReplay(client, options = {}) {
 		const truncated = read.floor !== null
 			? sinceSeq < read.floor || sinceSeq > currentSeq
 			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq);
-		if (truncated) mTruncations?.inc(topicLabels(mt(topic)));
+		if (truncated) mTruncations?.inc({ topic: mt(topic) });
 		if (truncated && !send('truncated', null)) return undefined;
 
 		// `send` refuses once the connection has lost the topic since admission:
@@ -737,7 +735,7 @@ export function createReplay(client, options = {}) {
 			})) break;
 			sent++;
 		}
-		if (sent > 0) mReplayed?.inc(topicLabels(mt(topic)), sent);
+		if (sent > 0) mReplayed?.inc({ topic: mt(topic) }, sent);
 		if (sent < missed.length) return undefined;
 		send('end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
 		// Covered watermark for the adapter's recovery barrier: the highest seq
@@ -883,7 +881,7 @@ export function createReplay(client, options = {}) {
 		}
 		if (entry.batch) {
 			const [topics, events] = entry.values;
-			for (const name of topics) mStorageFallbacks?.inc(topicLabels(mt(name)));
+			for (const name of topics) mStorageFallbacks?.inc({ topic: mt(name) });
 			warnStorageFallbackOnce(platform, error);
 			if (typeof platform.publishBatched === 'function') {
 				return platform.publishBatched(topics.map((name, i) => ({
@@ -896,14 +894,14 @@ export function createReplay(client, options = {}) {
 			}
 			return ok;
 		}
-		mStorageFallbacks?.inc(topicLabels(mt(topic)));
+		mStorageFallbacks?.inc({ topic: mt(topic) });
 		warnStorageFallbackOnce(platform, error);
 		return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, error);
 	}
 
 	async function deliver(entry, seq, epoch, created, trimRun) {
 		const { platform, publish, topic, event, data, given } = entry;
-		mPublishes?.inc(topicLabels(mt(topic)));
+		mPublishes?.inc({ topic: mt(topic) });
 		const delivery = numberedReplayOptions(seq, epoch);
 		const result = await reportedFanout(platform, publish, topic, event, data, delivery, seq);
 		let eviction, trim;
@@ -944,7 +942,7 @@ export function createReplay(client, options = {}) {
 			const topic = topics[i];
 			const seq = nextSeq.get(topic);
 			nextSeq.set(topic, seq + 1);
-			mPublishes?.inc(topicLabels(mt(topic)));
+			mPublishes?.inc({ topic: mt(topic) });
 			batch[i] = { topic, event: events[i], data: data[i], options: Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, committedEpochs.get(topic)) : UNSEQUENCED_PUBLISH };
 		}
 

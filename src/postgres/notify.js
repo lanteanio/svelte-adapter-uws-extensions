@@ -231,7 +231,6 @@ export function createNotifyBridge(client, options) {
 
 	const b = options.breaker;
 	const m = options.metrics;
-	const channelLabels = m && Object.freeze({ channel });
 	const mReceived = m?.counter('notify_received_total', 'Notifications received', ['channel']);
 	const mParseErrors = m?.counter('notify_parse_errors_total', 'Notification parse failures', ['channel']);
 	const mProjectionDrops = m?.counter('notify_projection_dropped_total', 'Notifications withheld by stream projection', ['channel']);
@@ -287,7 +286,7 @@ export function createNotifyBridge(client, options) {
 
 	function onNotification(msg) {
 		if (msg.channel !== channel) return;
-		mReceived?.inc(channelLabels);
+		mReceived?.inc({ channel });
 		// Postgres caps a NOTIFY payload at 8000 bytes, not characters. A
 		// UTF-16 unit is at most three UTF-8 bytes, so a payload of 2500 units
 		// or fewer cannot be near the cap and skips the byte count.
@@ -305,7 +304,7 @@ export function createNotifyBridge(client, options) {
 		// against an actor with `pg_notify` privilege injecting a giant
 		// envelope across the cluster.
 		if (!validator.acceptRaw(msg.payload ?? '')) {
-			mParseErrors?.inc(channelLabels);
+			mParseErrors?.inc({ channel });
 			return;
 		}
 		let parsed = false;
@@ -315,7 +314,7 @@ export function createNotifyBridge(client, options) {
 			if (result && activePlatform) {
 				const { topic, event } = result;
 				if (event === GAP_EVENT || !validator.acceptEnvelope(topic, event)) {
-					mParseErrors?.inc(channelLabels);
+					mParseErrors?.inc({ channel });
 					return;
 				}
 				const platform = activePlatform;
@@ -326,7 +325,7 @@ export function createNotifyBridge(client, options) {
 					// A transform error can include the original row.
 				}
 				if (!row) {
-					mProjectionDrops?.inc(channelLabels);
+					mProjectionDrops?.inc({ channel });
 					return;
 				}
 				const { data } = row;
@@ -355,10 +354,10 @@ export function createNotifyBridge(client, options) {
 					platform[method](topic, event, data, publishOpts);
 				}
 			} else if (!result && isDefaultParser) {
-				mParseErrors?.inc(channelLabels);
+				mParseErrors?.inc({ channel });
 			}
 		} catch (err) {
-			mParseErrors?.inc(channelLabels);
+			mParseErrors?.inc({ channel });
 			if (!isDefaultParser) {
 				// A parser error can quote the payload (JSON.parse prints an excerpt
 				// of its input), so only its name and code are reported.
