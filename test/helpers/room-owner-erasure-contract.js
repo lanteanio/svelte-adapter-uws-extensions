@@ -56,6 +56,22 @@ export function roomOwnerErasureContract(name, { create, platform: getPlatform }
 				expect(await keys(store, '@t/b/room')).toEqual(['ann']);
 			});
 
+			it('keeps visitors and ids that look like theirs apart', async () => {
+				const store = create(options);
+				const own = ['anon', '__guest_1', '__auth_anon', '__auth___guest_1', '__auth___auth_anon'];
+				for (const key of own) await announce(store, 'room', key);
+				const shared = ['anon', '@t/a/anon', '__auth_anon', '@t/a/__auth_anon', '__auth_@x', '__auth___auth_@x'];
+				for (const key of shared) await announce(store, '@s/hall', key);
+				expect(await store.purgeUser(null, 'anon')).toBe(2);
+				expect(await store.purgeUser(null, '__guest_1')).toBe(1);
+				expect(await store.purgeUser(null, '__auth_anon')).toBe(1);
+				expect(await store.purgeUser('a', 'anon')).toBe(1);
+				expect(await store.purgeUser(null, '@x')).toBe(1);
+				expect(await store.purgeUser(null, '__auth_@x')).toBe(1);
+				expect(await keys(store, 'room')).toEqual(['anon', '__guest_1']);
+				expect(await keys(store, '@s/hall')).toEqual(['anon', '@t/a/anon']);
+			});
+
 			it('finds ids with special characters', async () => {
 				const store = create(options);
 				const ids = ['a"b\\c:d/e*f?[g]\'h%_', 'nul\0', 'x\ud800', 'x\ufffd', '{"svti:json":"v1:1"}'];

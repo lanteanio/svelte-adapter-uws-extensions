@@ -1018,22 +1018,40 @@ export function createReplay(client, options = {}) {
 		return slot ? { connect: () => client.connect({ slot }) } : client;
 	}
 
-	// The rows of room owner entries that name this user. They carry no user_id,
-	// and SQL cannot read a payload that jsonb had to store as text.
-	async function ownerEntries(tenantId, userId, slot) {
+	const isOwnerTopic = `right(topic, ${OWNER_TOPIC_SUFFIX.length}) = '${OWNER_TOPIC_SUFFIX}'`;
+	// The `:owner` topics that have events, or null where reading the table is
+	// faster than jumping from topic to topic in the index. The sequence table
+	// cannot answer this: an event can outlive the sequence row of its topic.
+	async function ownerTopics(slot) {
+		const res = await client.query(`WITH RECURSIVE long AS MATERIALIZED (
+				SELECT (SELECT count(*) FROM ${seqTable}) * 100 < (SELECT reltuples FROM pg_class WHERE oid = '${table}'::regclass) AS jump
+			), topics AS (
+				(SELECT topic FROM ${table} WHERE (SELECT jump FROM long) ORDER BY topic LIMIT 1)
+				UNION ALL
+				SELECT (SELECT r.topic FROM ${table} r WHERE r.topic > t.topic ORDER BY r.topic LIMIT 1) FROM topics t WHERE t.topic IS NOT NULL
+			) SELECT jump, ARRAY(SELECT topic FROM topics WHERE ${isOwnerTopic}) AS topics FROM long`, undefined, slot && { slot });
+		return res.rows[0].jump ? res.rows[0].topics : null;
+	}
+	// The rows of room owner entries: `named` name this user, `entries` also have
+	// those with a user_id of `stamps`, from a version that asked the extractor.
+	// SQL cannot read a payload that jsonb had to store as text.
+	async function ownerEntries(tenantId, userId, stamps, slot) {
+		const topics = await ownerTopics(slot);
 		const keys = [roomOwnerKey(false, tenantId, userId), roomOwnerKey(true, tenantId, userId)];
-		const res = await client.query(
+		const res = topics?.length === 0 ? { rows: [] } : await client.query(
 			`SELECT ${pkCol} AS id, topic, event, data FROM ${table}
-			  WHERE right(topic, ${OWNER_TOPIC_SUFFIX.length}) = '${OWNER_TOPIC_SUFFIX}' AND event = 'set'
-			    AND (data->>'key' = ANY($1::text[]) OR data->'svti:json' IS NOT NULL)`,
-			[keys.map(userIdColumn)], slot && { slot }
+			  WHERE ${topics ? 'topic = ANY($3::text[])' : isOwnerTopic} AND event = 'set'
+			    AND (data->>'key' = ANY($1::text[]) OR data->'svti:json' IS NOT NULL OR user_id = ANY($2::text[]))`,
+			[keys.filter(holdsText), stamps.filter(stamp => stamp !== null), ...(topics ? [topics] : [])], slot && { slot }
 		);
-		return res.rows.filter(row => {
-			const shared = row.topic.startsWith(SHARED_TOPIC_NS);
-			const data = decodeJsonb(row.data);
-			return (shared || topicInTenant(tenantId, row.topic)) && isRoomOwnerEvent(row.topic, row.event, data)
-				&& data.key === roomOwnerKey(shared, tenantId, userId);
-		}).map(row => row.id);
+		const named = [], entries = [];
+		for (const row of res.rows) {
+			const shared = row.topic.startsWith(SHARED_TOPIC_NS), data = decodeJsonb(row.data);
+			if (!isRoomOwnerEvent(row.topic, row.event, data)) continue;
+			entries.push(row.id);
+			if ((shared || topicInTenant(tenantId, row.topic)) && data.key === roomOwnerKey(shared, tenantId, userId)) named.push(row.id);
+		}
+		return { named, entries };
 	}
 
 	const tracker = {
@@ -1199,17 +1217,19 @@ export function createReplay(client, options = {}) {
 			// extractors. Its plain id names a user without a tenant, but only
 			// where no store has a tenant extractor; elsewhere the row stays and
 			// fails the purge. An id as earlier versions stored it can look like a
-			// pair, so it counts only where no pairs are.
+			// pair, so it counts only where no pairs are. A room owner entry says
+			// itself whose it is, whatever user_id an earlier version gave it.
 			const shared = `left(topic, ${SHARED_TOPIC_NS.length}) = '${SHARED_TOPIC_NS}'`;
-			const stamped = ` OR (user_id = $4::text AND ${shared}) OR (user_id = $2 AND ${scope.sql}${sharedOwner ? ` AND NOT ${shared}` : ''}) OR (user_id = $5::text AND ${scope.sql} AND NOT ${shared})`;
-			const owned = `(${pkCol} = ANY($1::bigint[])${forgetUserId ? stamped : ''})`;
-			const unscoped = forgetUserId && (sharedOwner || tenantId !== null) ? `EXISTS (SELECT 1 FROM ${table} WHERE user_id = $2 AND ${shared} AND ${pkCol} <> ALL($1::bigint[]))` : 'FALSE';
+			const stampOwned = ` OR ${pkCol} <> ALL($6::bigint[]) AND ((user_id = $4::text AND ${shared}) OR (user_id = $2 AND ${scope.sql}${sharedOwner ? ` AND NOT ${shared}` : ''}) OR (user_id = $5::text AND ${scope.sql} AND NOT ${shared}))`;
+			const owned = `(${pkCol} = ANY($1::bigint[])${forgetUserId ? stampOwned : ''})`;
+			const unscoped = forgetUserId && (sharedOwner || tenantId !== null) ? `EXISTS (SELECT 1 FROM ${table} WHERE user_id = $2 AND ${shared} AND ${pkCol} <> ALL($6::bigint[]))` : 'FALSE';
+			const stamps = forgetUserId ? [userIdColumn(userId), identityTuple({ tenantId, userId }), plainUserId(userId)] : [];
 			// Deleting one user's events can take a while on a full store. Only
 			// the writes made before this call have to come first.
 			const result = await erasePast(slot => withBreaker(b, async () => {
 				await ensureTable(slot);
-				const entries = await ownerEntries(tenantId, userId, slot);
-				if (!forgetUserId && !entries.length) return null;
+				const { named, entries } = await ownerEntries(tenantId, userId, stamps, slot);
+				if (!forgetUserId && !named.length) return null;
 				// Lock every affected topic's sequence row in deterministic topic order
 				// before deleting event rows, matching publish and trimCallerTopic so
 				// concurrent caller-numbered publishes and erasures cannot deadlock.
@@ -1229,7 +1249,7 @@ export function createReplay(client, options = {}) {
 						        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
 						 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
 					) SELECT count(*)::bigint AS removed, ${unscoped} AS unscoped FROM removed_replay`,
-					forgetUserId ? [entries, userIdColumn(userId), scope.value, identityTuple({ tenantId, userId }), plainUserId(userId)] : [entries], slot && { slot }
+					forgetUserId ? [named, stamps[0], scope.value, stamps[1], stamps[2], entries] : [named], slot && { slot }
 				);
 				return res.rows[0];
 			}));

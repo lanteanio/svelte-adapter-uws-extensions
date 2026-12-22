@@ -6,6 +6,8 @@
  * @module svelte-adapter-uws-extensions/shared/room-owner-event
  */
 
+import { TENANT_TOPIC_NS } from './tenant-topic.js';
+
 export const OWNER_TOPIC_SUFFIX = ':owner';
 
 const textOrNull = value => value === null || typeof value === 'string';
@@ -20,15 +22,18 @@ export function isRoomOwnerEvent(topic, event, data) {
 }
 
 /**
- * The participant key of a user. A shared topic holds the users of all
- * tenants, so there the key names the tenant, and `__auth_` keeps an id that
- * starts with `@` apart from such a key.
+ * The participant key svelte-realtime gives a signed-in user. `anon` and
+ * `__guest_` keys belong to visitors, so an id of that form gets `__auth_` in
+ * front, and so does one that already starts with it. A shared topic holds the
+ * users of all tenants: there the key names the tenant, and `__auth_` also keeps
+ * an id that starts with `@` apart from such a key.
  * @param {boolean} shared
  * @param {string | null} tenantId
  * @param {string} userId
  */
 export function roomOwnerKey(shared, tenantId, userId) {
-	if (!shared) return userId;
-	if (tenantId !== null) return '@t/' + tenantId + '/' + userId;
-	return userId.startsWith('@') ? '__auth_' + userId : userId;
+	const key = userId === 'anon' || userId.startsWith('__guest_') || userId.startsWith('__auth_') ? '__auth_' + userId : userId;
+	if (!shared) return key;
+	if (tenantId !== null) return TENANT_TOPIC_NS + tenantId + '/' + key;
+	return key.startsWith('@') ? '__auth_' + key : key;
 }

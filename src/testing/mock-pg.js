@@ -1487,9 +1487,14 @@ export function mockPgClient(options = {}) {
 			rows = rows.filter(row => !selected.has(row));
 			return { rows: [], rowCount: eligible.length };
 		}
+		if (sql.startsWith('WITH RECURSIVE long AS')) {
+			const topics = [...new Set(rows.map(row => row.topic))].filter(topic => topic.endsWith(':owner'));
+			const jump = rows.length > seqCounters.size * 100;
+			return { rows: [{ jump, topics: jump ? topics.sort() : [] }], rowCount: 1 };
+		}
 		if (sql.startsWith('SELECT') && sql.includes("data->'svti:json' IS NOT NULL")) {
-			const found = rows.filter(row => row.topic.endsWith(':owner') && row.event === 'set'
-				&& (values[0].includes(row.data?.key) || row.data?.['svti:json'] != null));
+			const found = rows.filter(row => (values[2] ? values[2].includes(row.topic) : row.topic.endsWith(':owner')) && row.event === 'set'
+				&& (values[0].includes(row.data?.key) || row.data?.['svti:json'] != null || values[1].includes(row.user_id)));
 			return { rows: found.map(row => ({ id: row.svti_replay_id, topic: row.topic, event: row.event, data: row.data })), rowCount: found.length };
 		}
 		if ((sql.startsWith('WITH locked AS MATERIALIZED (') || sql.startsWith('WITH caller_topics AS MATERIALIZED (')) && sql.includes('removed_replay AS (')) {
@@ -1508,10 +1513,10 @@ export function mockPgClient(options = {}) {
 				return { rows: [], rowCount: eligible.length };
 			}
 			if (sql.includes('= ANY($1::bigint[])')) {
-				const [ids, userId, prefix, pair, plain] = values;
+				const [ids, userId, prefix, pair, plain, stamped] = values;
 				const isShared = (r) => typeof r.topic === 'string' && r.topic.startsWith('@s/');
 				const pairsOnly = /r\.user_id = \$2 AND left\(r\.topic, char_length\(\$3\)\) (?:=|<>) \$3 AND NOT /.test(sql);
-				const unscoped = sql.includes('EXISTS (SELECT 1') && !sql.includes('FALSE AS unscoped') && rows.some((r) => r.user_id === userId && isShared(r) && !ids.includes(r.svti_replay_id));
+				const unscoped = sql.includes('EXISTS (SELECT 1') && !sql.includes('FALSE AS unscoped') && rows.some((r) => r.user_id === userId && isShared(r) && !stamped.includes(r.svti_replay_id));
 				const scopedEq = sql.includes('left(r.topic, char_length($3)) = $3');
 				const scopedNe = sql.includes('left(r.topic, char_length($3)) <> $3');
 				const inScope = (r) => {
@@ -1522,7 +1527,7 @@ export function mockPgClient(options = {}) {
 				};
 				let count = 0;
 				for (let i = rows.length - 1; i >= 0; i--) {
-					if (ids.includes(rows[i].svti_replay_id) || values.length > 1 && (isShared(rows[i]) && rows[i].user_id === pair || rows[i].user_id === userId && inScope(rows[i]) && !(pairsOnly && isShared(rows[i]))
+					if (ids.includes(rows[i].svti_replay_id) || values.length > 1 && !stamped.includes(rows[i].svti_replay_id) && (isShared(rows[i]) && rows[i].user_id === pair || rows[i].user_id === userId && inScope(rows[i]) && !(pairsOnly && isShared(rows[i]))
 						|| plain !== null && rows[i].user_id === plain && inScope(rows[i]) && !isShared(rows[i]))) {
 						const removed = rows[i];
 						if (callerFloors.has(removed.topic)) callerFloors.set(removed.topic, Math.max(callerFloors.get(removed.topic), removed.seq));
