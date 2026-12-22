@@ -24,9 +24,20 @@ class Observer {
 	failure(error, key) { this.breaker.failure(error, key); }
 }
 
+// Object spread copies a state getter's value. Prefer the live method.
+const stateOf = (b, key) => typeof b.stateOf === 'function' ? b.stateOf(key) : b.state;
+
+/**
+ * Whether an admitted call holds a probe it cannot hand back, because a custom
+ * guard forwarded to a shared breaker and returned nothing. Only a verdict ends
+ * such a probe. While the breaker is healthy a call holds none.
+ */
+export function keepsProbe(b, release, key) {
+	return release === noCancellation && b?.guard !== undefined && stateOf(b, key) !== 'healthy';
+}
+
 function observeAdmission(b, key, release) {
-	// Object spread copies a state getter's value. Prefer the live method.
-	const state = () => typeof b.stateOf === 'function' ? b.stateOf(key) : b.state;
+	const state = () => stateOf(b, key);
 	const initial = state();
 	if (initial === undefined && typeof b.subscribe !== 'function') return release;
 

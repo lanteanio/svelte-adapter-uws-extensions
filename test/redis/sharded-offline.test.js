@@ -64,7 +64,7 @@ describe('unavailable shard subscriptions', () => {
 		expect(sub._shardedChannels.size).toBe(0);
 	});
 
-	it('counts only admitted failures, sends nothing while disconnected and repairs under an open circuit', async () => {
+	it('sends nothing while disconnected, gives the breaker no verdict and repairs under an open circuit', async () => {
 		breaker = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 30000 });
 		bus = createShardedBus(client, { breaker });
 		await bus.activate(platform);
@@ -79,6 +79,9 @@ describe('unavailable shard subscriptions', () => {
 		await bus.hooks.subscribeBatch({}, ['d']);
 		await bus.unfollow('a');
 		await bus.unfollow('gone');
+		expect(failure).not.toHaveBeenCalled();
+		expect(breaker.state).toBe('healthy');
+		for (let i = 0; i < 2; i++) breaker.failure(new Error('relay failed'));
 		expect(breaker.state).toBe('broken');
 		await vi.advanceTimersByTimeAsync(7000);
 		expect(subscribe).not.toHaveBeenCalled();
@@ -92,6 +95,90 @@ describe('unavailable shard subscriptions', () => {
 		expect(breaker.state).toBe('broken');
 		await bus.unfollow('a');
 		expect(sub._shardedChannels.has(channel('a'))).toBe(false);
+	});
+
+	it('returns the probe of a follow that sent no command', async () => {
+		breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100 });
+		bus = createShardedBus(client, { breaker });
+		// Keep the probe of the bus itself out of the way.
+		vi.spyOn(client.redis, 'spublish').mockReturnValue(new Promise(() => {}));
+		await bus.activate(platform);
+		await bus.follow('healthy');
+		sub.status = 'reconnecting';
+		breaker.failure(new Error('outage'));
+		const states = [];
+		const off = breaker.subscribe((_from, to) => {
+			states.push(to);
+			// Before any other listener can take the probe.
+			if (to === 'probing') states.push(bus.follow('a'));
+		});
+		await vi.advanceTimersByTimeAsync(100);
+		await states[1];
+		off();
+		expect(states).toEqual(['probing', expect.any(Promise)]);
+		expect(breaker.state).toBe('probing');
+	});
+
+	it.each([
+		['forwards every method', inner => ({ ...inner, get state() { return inner.state; } })],
+		['is a spread copy', inner => ({ ...inner })],
+		['has no state', inner => ({ success: inner.success, failure: inner.failure, subscribe: inner.subscribe })]
+	])('settles a probe that a guard returning nothing cannot take back, on a breaker that %s', async (_name, wrap) => {
+		breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100 });
+		const custom = Object.defineProperty(wrap(breaker), 'guard', { value: key => { breaker.guard(key); } });
+		const failure = vi.spyOn(custom, 'failure');
+		bus = createShardedBus(client, { breaker: custom });
+		vi.spyOn(client.redis, 'spublish').mockReturnValue(new Promise(() => {}));
+		await bus.activate(platform);
+		await bus.follow('healthy');
+		sub.status = 'reconnecting';
+		if (_name !== 'has no state') {
+			await bus.follow('unsent');
+			expect(failure).not.toHaveBeenCalled();
+		}
+		breaker.failure(new Error('outage'));
+		let follow;
+		const off = breaker.subscribe((_from, to) => {
+			if (to === 'probing') follow ??= bus.follow('a');
+		});
+		await vi.advanceTimersByTimeAsync(100);
+		await follow;
+		off();
+		expect(breaker.state).toBe('broken');
+		// The next window has a probe to give again.
+		await vi.advanceTimersByTimeAsync(100);
+		expect(breaker.state).toBe('probing');
+		const probe = breaker.guard();
+		probe();
+	});
+
+	it('leaves the outcome alone on an observer without a guard', async () => {
+		const observer = { success: vi.fn(), failure: vi.fn(), subscribe: () => () => {} };
+		bus = createShardedBus(client, { breaker: observer });
+		await bus.activate(platform);
+		sub.status = 'reconnecting';
+		await bus.follow('a');
+		expect(observer.failure).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['times out', new Error('Command timed out'), 'ready'],
+		['loses its connection', new Error('Connection is closed.'), 'reconnecting'],
+		['ends with the subscriber', new Error('Connection is closed.'), 'end'],
+		['is answered with a temporary error', reply('LOADING data'), 'ready']
+	])('counts one failure when a sent command %s', async (_name, error, status) => {
+		breaker = createCircuitBreaker();
+		bus = createShardedBus(client, { breaker });
+		await bus.activate(platform);
+		const failure = vi.spyOn(breaker, 'failure');
+		vi.spyOn(sub, 'ssubscribe').mockImplementationOnce(async () => {
+			sub.status = status;
+			throw error;
+		});
+		await bus.followBatch(['a', 'b']);
+		expect(failure.mock.calls).toEqual([[error]]);
+		expect(breaker.failures).toBe(1);
+		expect(wanted()).toEqual(['a', 'b']);
 	});
 
 	it.each([true, false])('keeps only acknowledged chunks on a partial batch unless Redis refused it (refused=%s)', async refused => {

@@ -5,7 +5,7 @@ import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';
 import { RECEIVED_COALESCED, prepareCoalescedEnvelope, stringifyRelayEnvelope, appendRelayTrace } from '../shared/coalesced-envelope.js';
-import { admittedBreaker, guardBreaker, noCancellation } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker, keepsProbe, noCancellation } from '../shared/breaker-admission.js';
 /**
  * Sharded Redis pub/sub bus for svelte-adapter-uws.
  *
@@ -1498,7 +1498,7 @@ export function createShardedBus(client, options = {}) {
 		return true;
 	}
 
-	async function subscribeOnConnection(ownerId, conn, slot, channels, label, admission) {
+	async function subscribeOnConnection(ownerId, conn, slot, channels, label, attempt) {
 		// The map can include this slot while still missing another one
 		// with a parked command on this same subscriber.
 		if (topologyDirty || ownerIdForSlot(slot) !== ownerId || uncheckedRequests.get(ownerId)?.size) {
@@ -1519,6 +1519,7 @@ export function createShardedBus(client, options = {}) {
 		let pending = true;
 		try {
 			corkSubscriptions(conn.stream);
+			if (attempt) attempt.sent = true;
 			const reply = conn.ssubscribe(...channels);
 			const queue = conn.commandQueue;
 			const command = queue?.peekAt?.(queue.length - 1)?.command;
@@ -1607,7 +1608,8 @@ export function createShardedBus(client, options = {}) {
 	// Subscribe one or more same-slot channels on the master that currently owns
 	// their slot, recording the owner so a later reshard can be detected and
 	// reconciled. A redirect or timeout triggers a retry on the current owner.
-	async function subscribeSlotBatchOnOwner(slot, channels, admission = null) {
+	// `attempt.sent` tells the caller whether any SSUBSCRIBE went out.
+	async function subscribeSlotBatchOnOwner(slot, channels, admission = null, attempt = null) {
 		const generation = subGeneration;
 		let ownerId = ownerIdForSlot(slot);
 		// Once the owner's subscriber has ended, new followers need not
@@ -1634,7 +1636,7 @@ export function createShardedBus(client, options = {}) {
 					channelRefcounts.has(channel) && channelNode.get(channel) !== ownerId);
 				if (!channels.length) return;
 			}
-			return subscribeOnConnection(ownerId, conn, slot, channels, label, admission);
+			return subscribeOnConnection(ownerId, conn, slot, channels, label, attempt);
 		});
 		try {
 			await send('ssubscribe on slot ' + slot);
@@ -2210,8 +2212,9 @@ export function createShardedBus(client, options = {}) {
 		return sub.status === 'end' || (standaloneReady && typeof sub.status === 'string' && sub.status !== 'ready');
 	}
 
-	// Return the unconfirmed part on an outage. A refusal still rejects the
-	// whole admission, including any successful earlier chunks or slots.
+	// Return the unconfirmed part on an outage, with `sent` when `error` is the
+	// outcome of a command. Without it Redis was never asked. A refusal still
+	// rejects the whole admission, including any successful earlier chunks or slots.
 	async function subSubscribe(channels, admission = 'follow', onChunk) {
 		if (channels.length === 0) return;
 		const generation = subGeneration;
@@ -2229,10 +2232,10 @@ export function createShardedBus(client, options = {}) {
 					onChunk?.(i + chunk.length);
 				} catch (error) {
 					if (refusedShardSubscription(error)) throw error;
-					if (sub !== subStandalone || sub.status === 'end') return { error, missing: channels };
+					if (sub !== subStandalone || sub.status === 'end') return { error, sent: true, missing: channels };
 					// A timeout may hide a successful command. Later chunks were
 					// never sent and a temporary Redis error confirms no change.
-					return { error, missing: channels.slice(i), uncertain: isReplyError(error) ? [] : chunk };
+					return { error, sent: true, missing: channels.slice(i), uncertain: isReplyError(error) ? [] : chunk };
 				}
 			}
 			return;
@@ -2241,18 +2244,21 @@ export function createShardedBus(client, options = {}) {
 		// slot (same owning node is not enough), and node.ssubscribe only resolves
 		// on the slot's owning master (Cluster.ssubscribe hangs). Group by slot
 		// and bound concurrent slot subscriptions.
-		let firstError = null;
+		let firstError = null, sent = false;
 		await runBounded(groupChannelsBySlot(channels), MAX_SHARD_SUB_CONCURRENCY, async ({ slot, channels: batch }) => {
 			if (generation !== subGeneration || firstError !== null) return;
+			const attempt = { sent: false };
 			try {
-				await subscribeSlotBatchOnOwner(slot, batch, admission);
+				await subscribeSlotBatchOnOwner(slot, batch, admission, attempt);
 			} catch (err) {
-				if (generation === subGeneration && (firstError === null || refusedShardSubscription(err))) firstError = err;
+				if (generation !== subGeneration) return;
+				if (firstError === null || (attempt.sent && !sent) || refusedShardSubscription(err)) firstError = err;
+				sent ||= attempt.sent;
 			}
 		});
 		if (generation === subGeneration && firstError !== null) {
 			if (refusedShardSubscription(firstError)) throw firstError;
-			return { error: firstError, missing: channels.filter(channel => !channelNode.has(channel)) };
+			return { error: firstError, sent, missing: channels.filter(channel => !channelNode.has(channel)) };
 		}
 	}
 
@@ -2715,16 +2721,20 @@ export function createShardedBus(client, options = {}) {
 			waits.add(admission);
 			const generation = subGeneration;
 			(async () => {
-				let cancel, confirmed = 0;
+				// Closing the subscriber replaces `outage`, so the error of a
+				// failed command is kept apart for the breaker.
+				let cancel, commandError, stuckProbe = false, confirmed = 0;
 				try {
 					let outage;
 					try {
 						cancel = guardBreaker(b);
+						stuckProbe = keepsProbe(b, cancel);
 					} catch (error) {
 						outage = { error, missing: fresh };
 					}
 					const subscriber = subStandalone;
 					outage ??= await subSubscribe(fresh, 'follow', end => { confirmed = end; });
+					if (outage?.sent) commandError = outage.error;
 					if (generation !== subGeneration) throw operationError('BUS_DEACTIVATED', 'sharded bus: closed during follow');
 					outage = endedDuringFollow(subscriber, fresh) ?? outage;
 					let needsCleanup = false;
@@ -2751,6 +2761,7 @@ export function createShardedBus(client, options = {}) {
 								const failed = await releaseChannels(release, generation, { active });
 								if (generation !== subGeneration) throw operationError('BUS_DEACTIVATED', 'sharded bus: closed during follow');
 								if (failed) {
+									commandError = failed.error;
 									outage = { ...failed, missing: fresh.filter(ch => !active.has(ch)) };
 									break;
 								}
@@ -2759,6 +2770,7 @@ export function createShardedBus(client, options = {}) {
 								outage = await subSubscribe(restore, 'cleanup');
 								if (generation !== subGeneration) throw operationError('BUS_DEACTIVATED', 'sharded bus: closed during follow');
 								if (outage) {
+									if (outage.sent) commandError = outage.error;
 									const missing = new Set(outage.missing);
 									for (const channel of restore) if (!missing.has(channel)) active.add(channel);
 									outage.missing = fresh.filter(channel => !active.has(channel));
@@ -2773,7 +2785,11 @@ export function createShardedBus(client, options = {}) {
 					}
 					if (outage) {
 						const cleanup = keepDuringOutage(fresh, outage);
-						if (cancel) admittedBreaker(b, cancel)?.failure(outage.error);
+						if (commandError) admittedBreaker(b, cancel)?.failure(commandError);
+						// Redis was not asked, which is no verdict on it. A probe that
+						// cannot be handed back needs one, or no other call gets it.
+						else if (stuckProbe && keepsProbe(b, cancel)) b.failure(outage.error);
+						else cancel?.();
 						// Let new callers use the published state during cleanup.
 						return cleanup?.then(() => {
 							if (generation !== subGeneration) throw operationError('BUS_DEACTIVATED', 'sharded bus: closed during follow');

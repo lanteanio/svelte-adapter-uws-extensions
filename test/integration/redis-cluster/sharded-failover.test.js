@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { setTimeout as wait } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import Redis from 'ioredis';
 import { clusterClient } from '../helpers/cluster-client.js';
@@ -68,14 +67,15 @@ it.skipIf(!shardedPubsub).each([false, true])('follows new rooms while their slo
 		await bus.activate(platform);
 		await bus.followBatch([unaffected, tag + 'existing']);
 		proxy.cut();
-		await wait(60);
+		// Sent before the bus sees the close, so it fails and counts.
+		await bus.follow(tag + 'first');
+		if (breaker) expect(breaker.state).toBe('broken');
 		const socket = {};
 		const startMs = performance.now();
 		await Promise.all(topics.map((topic, i) => i % 2
 			? bus.hooks.subscribe(socket, topic)
 			: bus.hooks.subscribeBatch(socket, [topic])));
 		expect(performance.now() - startMs).toBeLessThan(1000);
-		if (breaker) expect(breaker.state).toBe('broken');
 		const publish = (node, topic, data) => node.spublish(prefix + topic,
 			JSON.stringify({ instanceId: 'peer', topic, event: 'change', data }));
 		expect(await publish(master, topics[0], 'missed')).toBe(0);
@@ -83,8 +83,8 @@ it.skipIf(!shardedPubsub).each([false, true])('follows new rooms while their slo
 		await promote(replica, master);
 		if (breaker) await until(() => expect(breaker.state).toBe('healthy'), 10000);
 		const gaps = () => platform.published.filter(f => f.event === '__realtime.gap').map(f => f.topic);
-		await until(() => expect(gaps().length).toBe(41));
-		expect(new Set(gaps())).toEqual(new Set([...topics, tag + 'existing']));
+		await until(() => expect(gaps().length).toBe(42));
+		expect(new Set(gaps())).toEqual(new Set([...topics, tag + 'first', tag + 'existing']));
 		expect(await publish(replica, topics[0], 'after')).toBe(1);
 		await until(() => expect(platform.published.filter(f => f.event === 'change').map(f => f.data)).toEqual(['during', 'after']));
 	} finally {

@@ -78,9 +78,14 @@ coordinates subscribe-ack generations when `platform.replay` is attached (see
 counted the topic locally. If Redis is unreachable, a command times out,
 the slot owner is unavailable, or the breaker is open, local delivery
 continues. The bus keeps the channel wanted. Further followers of that
-channel are admitted immediately. A known disconnect or an open breaker
-skips the command. An admitted follow that cannot reach Redis counts as a
-breaker failure. A call the breaker refused does not.
+channel are admitted immediately. A known disconnect, a slot without a
+reachable owner or an open breaker skips the command. A follow counts as a
+breaker failure if its command was sent and failed or timed out. A follow
+that sends nothing is no failure: it says nothing about Redis, so it leaves
+the breaker as it is and gives back a probe it took. If a custom breaker's
+`guard()` returns no [release function](breaker.md#custom-redis-observers), the
+probe cannot be given back and counts as failed. An outage still opens the
+breaker through the publishes, replay writes and heartbeats that fail.
 
 The bus tries missing channels again when the subscriber or breaker recovers
 and on a timer starting at one second, doubling up to 30 seconds. An open

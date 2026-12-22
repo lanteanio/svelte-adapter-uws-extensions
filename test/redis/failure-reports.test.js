@@ -2447,29 +2447,61 @@ describe('cluster-only failure paths', () => {
 		}
 	});
 
-	it('a channel whose slot owner has no connection keeps its follow, which counts against the breaker, its probe included', async () => {
+	it('a channel whose slot owner has no connection keeps its follow, which gives the breaker no verdict and returns its probe', async () => {
 		const clock = captureClock();
 		const cluster = fakeCluster();
 		cluster.masters[1].cluster = async () => { throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }); };
 		cluster.setOwner('node-b');
 		const breaker = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 1000 });
 		const bus = createShardedBus({ redis: cluster.redis, key: (k) => k, keyPrefix: '' }, { breaker });
+		const platform = mockPlatform();
+		platform.subscribers = () => 1;
+		try {
+			await bus.activate(platform);
+			breaker.reset();
+			for (let i = 0; i < 3; i++) await bus.follow('room-' + i);
+			expect(breaker.state).toBe('healthy');
+			expect(breaker.failures).toBe(0);
+			for (let i = 0; i < 2; i++) breaker.failure(new Error('relay failed'));
+			await clock.fire();
+			expect(breaker.state).toBe('probing');
+			await bus.follow('room-3');
+			await bus.followBatch(['room-4', 'room-5']);
+			expect(breaker.state).toBe('probing');
+			breaker.guard();
+			breaker.success();
+			expect(breaker.state).toBe('healthy');
+			expect(bus.localSubjects(platform)).toHaveLength(6);
+		} finally {
+			await bus.deactivate();
+			breaker.destroy();
+		}
+	});
+
+	it('a batch over several slots counts once against the breaker when one of its commands was sent and failed', async () => {
+		const cluster = fakeCluster();
+		const gone = keySlot('uws:sharded:{gone}');
+		// One slot has no owner; its error arrives before the reply of the other.
+		const slots = [
+			[0, gone - 1, ['127.0.0.1', 7000, 'node-a']],
+			[gone + 1, 16383, ['127.0.0.1', 7000, 'node-a']]
+		];
+		for (const master of cluster.masters) {
+			const answer = master.cluster;
+			master.cluster = async (sub) => String(sub).toUpperCase() === 'SLOTS' ? slots : answer(sub);
+		}
+		const breaker = createCircuitBreaker();
+		const bus = createShardedBus({ redis: cluster.redis, key: (k) => k, keyPrefix: '' }, { breaker });
 		try {
 			await bus.activate(mockPlatform());
-			breaker.reset();
-			for (let i = 0; i < 2; i++) await bus.follow('room-' + i);
-			expect(breaker.state).toBe('broken');
-			await clock.fire();
-			expect(breaker.state).toBe('probing');
-			// The probe it lets through fails the same way: broken again with the
-			// next probe scheduled, not probing with no probe left.
-			await bus.follow('room-2');
-			expect(breaker.state).toBe('broken');
-			await clock.fire();
-			expect(breaker.state).toBe('probing');
-			// A batch follow the same.
-			await bus.followBatch(['room-3', 'room-4']);
-			expect(breaker.state).toBe('broken');
+			const failure = vi.spyOn(breaker, 'failure');
+			await bus.follow('{gone}1');
+			expect(failure).not.toHaveBeenCalled();
+			const conn = cluster.conns.get('node-a');
+			const lost = new Error('Connection is closed.');
+			conn.ssubscribe = async () => { await settle(); throw lost; };
+			await bus.followBatch(['{gone}2', 'sent']);
+			expect(failure.mock.calls).toEqual([[lost]]);
 		} finally {
 			await bus.deactivate();
 			breaker.destroy();

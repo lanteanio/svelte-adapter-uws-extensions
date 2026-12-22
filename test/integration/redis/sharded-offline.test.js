@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import Redis from 'ioredis';
 import { createRedisClient } from '../../../src/redis/index.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { SUBSCRIBER_RESTORING } from '../../../src/shared/redis-subscriber.js';
@@ -41,6 +42,98 @@ async function isolate(peer, prefix) {
 }
 
 describe.skipIf(!shardedPubsub)('sharded follows during an outage', () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it('leaves the breaker closed when new viewers arrive while only the subscriber is down', async () => {
+		const peer = createBackendClient();
+		const connectionName = 'viewers-' + randomUUID();
+		const channelPrefix = connectionName + ':';
+		const duplicate = vi.spyOn(Redis.prototype, 'duplicate');
+		const client = createBackendClient({ options: cluster ? { redisOptions: { connectionName } } : { connectionName } });
+		const breaker = createCircuitBreaker();
+		const bus = createShardedBus(client, { channelPrefix, breaker });
+		const other = createShardedBus(peer, { channelPrefix });
+		const platform = mockPlatform(), elsewhere = mockPlatform();
+		platform.subscribers = elsewhere.subscribers = () => 1;
+		const rooms = Array.from({ length: 8 }, (_, i) => '{away}room' + i);
+		const gaps = () => platform.published.filter(f => f.event === '__realtime.gap').map(f => f.topic).sort();
+		try {
+			await bus.activate(platform);
+			await other.activate(elsewhere);
+			await bus.follow('{away}existing');
+			await other.follow(rooms[0]);
+			const sub = duplicate.mock.results.map(result => result.value)
+				.find(conn => conn.condition?.subscriber?.channels?.('ssubscribe').includes(channelPrefix + '{away}existing'));
+			const failure = vi.spyOn(breaker, 'failure');
+			const send = vi.spyOn(sub, 'ssubscribe');
+			let elapsed;
+			// The bus has seen the close, and no new connection is ready yet.
+			const followed = new Promise(resolve => sub.once(cluster ? 'end' : 'close', () => {
+				const start = performance.now();
+				const all = Promise.all(rooms.map(room => bus.follow(room)));
+				expect(send).not.toHaveBeenCalled();
+				resolve(all.then(() => { elapsed = performance.now() - start; }));
+			}));
+			for (const node of cluster ? peer.redis.nodes('master') : [peer.redis]) {
+				const list = await node.client('LIST', 'TYPE', 'pubsub');
+				for (const line of list.split('\n')) {
+					if (line.includes(' name=' + connectionName + ' ')) await node.client('KILL', 'ID', line.match(/^id=(\d+)/)[1]);
+				}
+			}
+			await followed;
+			expect(elapsed).toBeLessThan(1000);
+			await wait(1000);
+			expect(failure).not.toHaveBeenCalled();
+			expect(breaker.state).toBe('healthy');
+			bus.wrap(platform).publish(rooms[0], 'change', 'later');
+			await until(() => expect(elsewhere.published.some(f => f.data === 'later')).toBe(true));
+			await until(() => expect(gaps()).toEqual(['{away}existing', ...rooms]));
+			other.wrap(elsewhere).publish(rooms[7], 'change', 'answer');
+			await until(() => expect(platform.published.some(f => f.data === 'answer')).toBe(true));
+			expect(gaps()).toEqual(['{away}existing', ...rooms]);
+		} finally {
+			await bus.deactivate();
+			await other.deactivate();
+			breaker.destroy();
+			await client.quit();
+			await peer.quit();
+		}
+	});
+
+	// A Cluster client keeps retrying one lost master for longer than this outage.
+	it.skipIf(cluster)('opens the breaker while publishes fail in a 3 s outage and closes it again', async () => {
+		const peer = createBackendClient();
+		const prefix = randomUUID() + ':';
+		const { proxy, client } = await isolate(peer.redis, prefix);
+		const breaker = createCircuitBreaker({ resetTimeout: 2000 });
+		const states = [];
+		const bus = createShardedBus(client, { channelPrefix: prefix, breaker });
+		const platform = mockPlatform();
+		platform.subscribers = () => 1;
+		try {
+			await bus.activate(platform);
+			await bus.follow('{away}existing');
+			breaker.subscribe((_from, to) => { states.push(to); });
+			proxy.cut();
+			const wrapped = bus.wrap(platform);
+			for (let i = 0; i < 60; i++) {
+				wrapped.publish('{away}existing', 'change', i);
+				await wait(50);
+			}
+			expect(states[0]).toBe('broken');
+			proxy.restore();
+			await until(() => expect(breaker.state).toBe('healthy'), 10000);
+			expect(await peer.redis.spublish(prefix + '{away}existing', 'x')).toBe(1);
+		} finally {
+			proxy.restore();
+			await bus.deactivate();
+			breaker.destroy();
+			await client.quit();
+			await proxy.down();
+			await peer.quit();
+		}
+	}, 30000);
+
 	it.skipIf(cluster)('restores a concurrent follower after losing the unsubscribe reply', async () => {
 		const peer = createBackendClient();
 		const prefix = randomUUID() + ':';
@@ -293,7 +386,7 @@ describe.skipIf(!shardedPubsub)('sharded follows during an outage', () => {
 			await bus.follow('{away}warm');
 			await bus.unfollow('{away}warm');
 			proxy.cut();
-			await wait(60);
+			// Sent before the bus sees the close, so it fails and counts.
 			await bus.follow(topics[0]);
 			expect(breaker.state).toBe('broken');
 			await bus.followBatch(topics.slice(1));
@@ -320,7 +413,7 @@ describe.skipIf(!shardedPubsub)('sharded follows during an outage', () => {
 		it.each([300, 1000, 3000, 10000])('keeps new viewers through a %i ms cut (breaker ' + protectedBus + ')', async (ms) => {
 			const peer = createBackendClient();
 			const prefix = randomUUID() + ':';
-			const breaker = protectedBus ? createCircuitBreaker() : undefined;
+			const breaker = protectedBus ? createCircuitBreaker({ failureThreshold: 1 }) : undefined;
 			const { proxy, client, owner, other, healthy } = await isolate(peer.redis, prefix);
 			const bus = createShardedBus(client, { channelPrefix: prefix, breaker });
 			const platform = mockPlatform();
@@ -334,8 +427,10 @@ describe.skipIf(!shardedPubsub)('sharded follows during an outage', () => {
 				await bus.follow('{away}existing');
 				if (other) await bus.follow(healthy);
 				proxy.cut();
-				const back = wait(ms).then(() => proxy.restore());
-				await wait(40);
+				const cutAt = performance.now();
+				// Sent before the bus sees the close, so it fails and counts.
+				await bus.follow('{away}first');
+				if (breaker) expect(breaker.state).toBe('broken');
 				const socket = {};
 				const start = performance.now();
 				await Promise.all(rooms.map((topic, i) => i % 2
@@ -343,7 +438,6 @@ describe.skipIf(!shardedPubsub)('sharded follows during an outage', () => {
 					: bus.hooks.subscribeBatch(socket, [topic])));
 				expect(performance.now() - start).toBeLessThan(1000);
 				expect(bus.localSubjects(platform).map(entry => entry.topic)).toEqual(expect.arrayContaining(rooms));
-				if (breaker) expect(breaker.state).toBe('broken');
 				const wrapped = bus.wrap(platform);
 				for (const room of rooms) wrapped.publish(room, 'local', 1, { relay: false });
 				expect(platform.published.filter(f => f.event === 'local')).toHaveLength(40);
@@ -353,7 +447,8 @@ describe.skipIf(!shardedPubsub)('sharded follows during an outage', () => {
 				await bus.hooks.subscribe(second, rooms[0]);
 				await bus.hooks.unsubscribe(socket, rooms[0]);
 				await bus.hooks.unsubscribe(socket, rooms[1]);
-				await back;
+				await wait(Math.max(0, ms - (performance.now() - cutAt)));
+				proxy.restore();
 				if (breaker) await until(() => expect(breaker.state).toBe('healthy'), 35000);
 				const wanted = rooms.filter((_, i) => i !== 1);
 				await until(() => expect(gaps()).toEqual(expect.arrayContaining(wanted)));
