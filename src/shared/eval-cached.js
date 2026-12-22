@@ -34,6 +34,42 @@ function registryFor(redis) {
 	return reg;
 }
 
+// Not redis[method]: a proxy may hand out functions bound to the client.
+const ownMethod = (redis, method) => Object.getOwnPropertyDescriptor(redis, method)?.value;
+
+function define(redis, name, script) {
+	redis.defineCommand(name, { lua: script });
+	if (!redis.options?.enableAutoPipelining) return;
+	if (redis.isCluster) groupByKey(redis, name);
+	// A pipeline copies the client's commands when it opens, so one that is
+	// already collecting lacks this command, and ioredis would crash the process.
+	for (const open of redis._autoPipelines?.values() ?? []) {
+		for (const method of [name, name + 'Buffer']) open[method] = ownMethod(redis, method);
+	}
+}
+
+/**
+ * ioredis picks the automatic pipeline of a Cluster by a command's first
+ * argument, which is the key count here, and refuses a pipeline whose keys
+ * belong to different nodes. Lead with the key for that choice; the command
+ * drops it again before it is written.
+ */
+function groupByKey(redis, name) {
+	const script = redis.scriptsSet?.[name];
+	if (!script) return;
+	script.Command = class extends script.Command {
+		constructor(name, args, options, callback) {
+			super(name, Array.isArray(args[1]) ? args.toSpliced(1, 1) : args, options, callback);
+		}
+	};
+	for (const method of [name, name + 'Buffer']) {
+		const run = ownMethod(redis, method);
+		redis[method] = function (...args) {
+			return this.isPipeline || !(args[0] > 0) ? run.apply(this, args) : run.call(this, [args[1]], ...args);
+		};
+	}
+}
+
 /**
  * Register `script` as a cached command on `redis` (idempotent per instance,
  * same registry {@link evalCached} uses) and return the defined command NAME.
@@ -50,7 +86,7 @@ export function evalCachedName(redis, script) {
 	let name = reg.commands.get(script);
 	if (name === undefined) {
 		name = 'ecmd_' + createHash('sha1').update(script).digest('hex');
-		if (!(name in redis)) redis.defineCommand(name, { lua: script });
+		if (!(name in redis)) define(redis, name, script);
 		reg.commands.set(script, name);
 		reg.names.add(name);
 	}

@@ -39,8 +39,9 @@ describe('evalCached (cached-script eval helper)', () => {
 		expect(defined.map((d) => d.lua)).toEqual(['SCRIPT_A', 'SCRIPT_B']);
 	});
 
-	it('invokes the defined command with numKeys first, then keys and args', async () => {
+	it.each([{}, { isCluster: true, options: { enableAutoPipelining: true } }])('invokes the defined command with numKeys first, then keys and args (%j)', async (facade) => {
 		const { inst, calls } = fakeRedis();
+		Object.assign(inst, facade);
 		await evalCached(inst, 'SCRIPT', 2, 'k1', 'k2', 'arg1');
 		expect(calls).toHaveLength(1);
 		expect(calls[0].args).toEqual([2, 'k1', 'k2', 'arg1']);

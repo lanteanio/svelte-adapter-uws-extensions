@@ -51,3 +51,6 @@ definition per script and leave your own `defineCommand` names alone. Update
 every bundle that shares the client: versions up to `0.6.0-next.66` number
 their commands `ecmd0`, `ecmd1` and so on, and two of those can still run each
 other's scripts.
+
+With ioredis `enableAutoPipelining`, script calls join the automatic pipelines
+of the client, on a Cluster the one for the owner of their first key.

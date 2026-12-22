@@ -8,12 +8,14 @@ import * as A from '../../../src/shared/eval-cached.js';
 import * as B from '../../../src/shared/eval-cached.js?copy=2';
 import * as writesA from '../../../src/shared/script-write.js';
 import * as writesB from '../../../src/shared/script-write.js?copy=2';
+import { keySlot } from '../../../src/shared/cluster.js';
+import { keepCommandDataOutOfErrors } from '../../../src/shared/command-errors.js';
 
 const prefix = 'cached:';
 const key = '{shared}:counter';
 
-async function connect(onTestFinished) {
-	const client = createBackendClient({ options: { keyPrefix: prefix } });
+async function connect(onTestFinished, enableAutoPipelining = false) {
+	const client = createBackendClient({ options: { keyPrefix: prefix, enableAutoPipelining } });
 	onTestFinished(() => client.quit());
 	await client.redis.ping();
 	await client.redis.del(key);
@@ -74,6 +76,8 @@ it('leaves the commands of the application and of older copies alone', async ({ 
 
 it('follows the writes of both copies on a shared definition', async ({ onTestFinished }) => {
 	const redis = await connect(onTestFinished);
+	// As the replay stores do. A write learns from it that Redis refused a call.
+	keepCommandDataOutOfErrors(redis);
 	const script = 'return {redis.call("INCR", KEYS[1]), #ARGV}';
 	let count = 0;
 	for (const copy of [writesA, writesB, writesA, writesB]) {
@@ -91,4 +95,37 @@ it('follows the writes of both copies on a shared definition', async ({ onTestFi
 		expect(error.message).toMatch(/not an integer/);
 		expect(write.failedUnapplied(error)).toBe(true);
 	}
+});
+
+it('registers a script while an automatic pipeline is collecting', async ({ onTestFinished }) => {
+	const redis = await connect(onTestFinished, true);
+	const bound = countRedisIO({ redis }).client.redis;
+	expect(await Promise.all([
+		redis.set(key, 1),
+		A.evalCached(redis, 'return redis.call("INCRBY", KEYS[1], 10)', 1, key),
+		B.evalCached(bound, 'return redis.call("INCRBY", KEYS[1], 100)', 1, key)
+	])).toEqual(['OK', 11, 111]);
+	expect(await redis.ping()).toBe('PONG');
+});
+
+it('sends calls for keys of different owners in one automatic pipeline each', async ({ onTestFinished }) => {
+	const redis = await connect(onTestFinished, true);
+	const keys = Array.from({ length: 32 }, (_, i) => 'owner:' + i);
+	const owners = new Set(keys.map((k) => redis.isCluster ? redis.slots[keySlot(prefix + k)][0] : 'solo'));
+	expect(owners.size).toBe(redis.isCluster ? 3 : 1);
+	const pipeline = vi.spyOn(redis, 'pipeline');
+	const script = 'return {#KEYS, #ARGV, KEYS[1]}';
+	expect(await Promise.all(keys.flatMap((k) => [
+		redis.get(k),
+		A.evalCached(redis, script, 1, k, 'x'),
+		writesB.evalWrite(redis, new writesB.ScriptWrite(), script, 1, k, 'x', 'y')
+	]))).toEqual(keys.flatMap((k) => [null, [1, 1, prefix + k], [1, 2, prefix + k]]));
+	expect(pipeline).toHaveBeenCalledTimes(owners.size);
+	const name = A.evalCachedName(redis, script);
+	expect(await redis[name](0, 'x')).toEqual([0, 1]);
+	await flushScripts(redis);
+	expect(await Promise.all([
+		redis[name + 'Buffer'](1, keys[0]),
+		redis.pipeline()[name](1, keys[1]).exec()
+	])).toEqual([[1, 0, Buffer.from(prefix + keys[0])], [[null, [1, 0, prefix + keys[1]]]]]);
 });
