@@ -207,6 +207,26 @@ stored is lost.
       longer count against a shared circuit breaker.
     - `purgeUser(null, '*')` erases the user whose id is `*`. It used to throw.
 
+15. **Erasure in shared streams with tenants.** This concerns replay stores with
+    `forgetUserId` that hold shared streams (`scope: 'shared'`). An erasure for
+    a tenant's user now rejects with `ERASURE_INCOMPLETE`, and `live.forget`
+    with `FORGET_STORE_FAILED`, while a shared topic holds an event of that user
+    ID whose tenant the store cannot tell. Before, it left the event behind and
+    reported success. Put the author's tenant into the event on the server,
+    upgrade every instance, then add `forgetTenantId` to the replay store:
+
+    <!-- doc-code: ambient names="createReplay,redis" -->
+    ```js
+    const forgetTenantId = ({ data }) => data.authorTenant; // null for an author without a tenant
+    const replay = createReplay(redis, { forgetUserId: ({ data }) => data.authorId, forgetTenantId });
+    ```
+
+    A publish to a shared topic that names a user but no tenant then rejects.
+    Events stored without a tenant, and on PostgreSQL all shared events stored
+    with a user ID before, keep such an erasure incomplete until they expire,
+    newer events push them out or you call `clearTopic`. See
+    [Shared replay topics](docs/extensions/erasure.md#shared-replay-topics).
+
 ### PostgreSQL JSON values
 
 No schema change is needed. PostgreSQL stores JSON containing NUL or an
