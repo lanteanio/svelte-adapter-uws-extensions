@@ -270,6 +270,26 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			expect(b.items(topic)).toEqual({ u1: 1 }); // merged before the write
 		});
 
+		it('saves by turns without waiting out the sync window each time', async () => {
+			const backend = createBackend(), quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+			const a = doc(backend, { persistLeaseMs: 6000 }, quiet), b = doc(backend, { persistLeaseMs: 6000 }, quiet);
+			await joinReplicas(a, b);
+			const save = async (instance, value) => {
+				instance.edit(topic, 'turn' + value, value);
+				const started = performance.now();
+				const result = await instance.crdt.persistWithLease(topic, {
+					load: () => backend.blob,
+					store: (_topic, state) => { backend.blob = state; }
+				}, { merge: state => { instance.authority.applyUpdate(topic, state); }, getState: () => instance.authority.diff(topic, null) });
+				expect(result).toMatchObject({ stored: true, fresh: true });
+				expect(Object.keys(itemsOf(backend.blob))).toHaveLength(value);
+				return performance.now() - started;
+			};
+			await save(a, 1);
+			await save(b, 2);
+			for (let turn = 3; turn < 7; turn++) expect(await save(turn % 2 ? a : b, turn)).toBeLessThan(1000);
+		});
+
 		it('resyncs a held document after the subscriber connection drops and restores', async () => {
 			const backend = createBackend();
 			// Only this test's relay subscribers are found and dropped, so other

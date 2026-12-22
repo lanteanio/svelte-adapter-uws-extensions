@@ -77,11 +77,17 @@ earlier one unless the clock of the new server is behind.
 The holder renews the lease only when storing. After a pause longer than
 `persistLeaseMs` it must acquire a new lease. A new holder waits for a sync
 round before writing. A renewal also waits if a round is already running.
+`withPersistLease` and `persistWithLease` give the lease back after each
+write. A worker that takes it again skips the sync round if no other worker
+used these methods in between. It still merges the stored snapshot, because
+`acquirePersist()` and a Redis failover can hide another writer.
 
 The sync window is one third of `persistLeaseMs`, rounded down to at least
 1 ms. Standalone Redis reports the recipient count through `PUBLISH`, so the
-round can finish early when all peers reply. Redis Cluster waits the full
-window for ordinary documents. [Oversized documents](#documents-past-the-relay-limit)
+round can finish early when all peers reply. Redis Cluster has no such count.
+There a worker waits out the window once after it connects. Later rounds end
+when every worker that answered, or was heard since, has replied. A worker
+that is gone costs one more full window. [Oversized documents](#documents-past-the-relay-limit)
 require a reply from every peer.
 
 For ordinary documents, a confirmed request lets the round finish when the

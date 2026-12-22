@@ -79,7 +79,7 @@ export interface CrdtPersistLease {
 
 /** Context supplied to a `withPersistLease` callback while the persist lease is held. */
 export interface CrdtPersistLeaseContext {
-	/** True when this acquisition started a fresh lease for this instance. */
+	/** True when this acquisition started a fresh lease. Merge the stored snapshot before writing. */
 	readonly fresh: boolean;
 	/**
 	 * A safe integer that grows with every lease of the topic, though not by

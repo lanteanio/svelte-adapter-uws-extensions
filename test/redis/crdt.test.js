@@ -2661,6 +2661,113 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 		} finally { a.destroy(); }
 	}));
 
+	it('skips the sync but not the merge when it takes a lease up again', async () => {
+		const client = mockRedisClient('crdtagain:'), backend = createBackend(), topic = 'board:1';
+		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+		const a = createDocInstance(client, backend, {}, quiet), b = createDocInstance(client, backend, {}, quiet);
+		const counter = client.key('crdt:persist:fence:{' + client.key('crdt:persist:' + topic) + '}');
+		const publish = vi.spyOn(client.redis, 'publish');
+		const save = async ({ crdt }, store = () => {}) => {
+			publish.mockClear();
+			const load = vi.fn();
+			const result = await crdt.persistWithLease(topic, { load, store }, () => new Uint8Array([1])).catch(() => null);
+			expect(load).toHaveBeenCalledTimes(1);
+			if (result) expect(result).toMatchObject({ stored: true, fresh: true });
+			return publish.mock.calls.some(([, message]) => JSON.parse(message).k === 'sreq') ? 'synced' : 'skipped';
+		};
+		try {
+			await a.join(topic);
+			await b.join(topic);
+			a.edit(topic, 'x', 1);
+			expect([await save(a), await save(a), await save(a)]).toEqual(['synced', 'skipped', 'skipped']);
+			expect([await save(b), await save(a), await save(a)]).toEqual(['synced', 'synced', 'skipped']);
+			expect([await save(a, () => { throw new Error('down'); }), await save(a)]).toEqual(['skipped', 'skipped']);
+			await client.redis.del(counter);
+			expect([await save(a), await save(a)]).toEqual(['synced', 'skipped']);
+		} finally { a.destroy(); b.destroy(); }
+	});
+
+	it.each(['acquirePersist', 'a failover'])('merges a snapshot whose writer %s hid', async (hidden) => {
+		const client = mockRedisClient('crdthidden:'), backend = createBackend(), topic = 'board:1';
+		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+		const a = createDocInstance(client, backend, {}, quiet), b = createDocInstance(client, backend, {}, quiet);
+		const counter = client.key('crdt:persist:fence:{' + client.key('crdt:persist:' + topic) + '}');
+		const save = ({ crdt, authority }) => crdt.persistWithLease(topic, {
+			load: () => backend.blob,
+			store: (_topic, state) => { backend.blob = state; }
+		}, { merge: state => { authority.applyUpdate(topic, state); }, getState: () => authority.diff(topic, null) });
+		try {
+			await a.join(topic);
+			await b.join(topic);
+			a.edit(topic, 'a', 1);
+			await save(a);
+			const fence = await client.redis.get(counter);
+			// The relay loses the edit, and its writer is gone after storing it.
+			a.subscribers[0]._subscribedChannels.clear();
+			b.edit(topic, 'b', 2);
+			if (hidden === 'acquirePersist') {
+				await b.authority.persistNow(topic);
+				await client.redis.del(client.key('crdt:persist:' + topic));
+			} else {
+				await save(b);
+				await client.redis.set(counter, fence);
+			}
+			b.destroy();
+			expect(itemsOf(backend.blob)).toEqual({ a: 1, b: 2 });
+			a.edit(topic, 'c', 3);
+			expect(await save(a)).toMatchObject({ stored: true });
+			expect(itemsOf(backend.blob)).toEqual({ a: 1, b: 2, c: 3 });
+		} finally { a.destroy(); b.destroy(); }
+	});
+
+	it('ends a sync on a Cluster once every known instance answered', () => withLeaseClock(async () => {
+		const client = mockRedisClient('crdtpeers:', { cluster: true }), backend = createBackend(), topic = 'board:1';
+		client.redis.nodes = () => [];
+		const open = async () => {
+			const instance = createDocInstance(client, backend, { persistLeaseMs: 900 }, { debounceWait: 60000, debounceMaxWait: 60000 });
+			await instance.join(topic);
+			await vi.advanceTimersByTimeAsync(10);
+			return instance;
+		};
+		const save = async ({ crdt }) => {
+			// Without the counter every lease is fresh and has to sync.
+			await client.redis.del(client.key('crdt:persist:fence:{' + client.key('crdt:persist:' + topic) + '}'));
+			const started = Date.now();
+			let done = false;
+			const saving = crdt.persistWithLease(topic, { store() {} }, () => new Uint8Array([1])).then(() => { done = true; });
+			while (!done) await vi.advanceTimersByTimeAsync(10);
+			await saving;
+			return Date.now() - started >= 300 ? 'window' : 'answered';
+		};
+		const a = await open(), b = await open();
+		let c, d;
+		try {
+			a.edit(topic, 'x', 1);
+			// A connection that dropped in the middle of a window has not heard everybody.
+			setTimeout(a.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED), 100);
+			expect([await save(a), await save(a), await save(a), await save(b), await save(b)]).toEqual(['window', 'window', 'answered', 'window', 'answered']);
+			// An instance that joined later has to answer too, until it is gone for a whole window.
+			c = await open();
+			expect(await save(a)).toBe('answered');
+			c.destroy();
+			expect([await save(a), await save(a)]).toEqual(['window', 'answered']);
+			// Nobody knows who joined while the relay was down.
+			const channels = a.subscribers[0]._subscribedChannels, held = [...channels];
+			channels.clear();
+			d = await open();
+			for (const channel of held) channels.add(channel);
+			a.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+			expect(await save(a)).toBe('window');
+			d.destroy();
+			expect([await save(a), await save(a)]).toEqual(['window', 'answered']);
+			// Silence from a subscriber that lost its connection is no answer.
+			b.destroy();
+			expect([await save(a), await save(a)]).toEqual(['window', 'answered']);
+			channels.clear();
+			expect(await save(a)).toBe('window');
+		} finally { for (const instance of [a, b, c, d]) instance?.destroy(); }
+	}));
+
 	it('validates arguments to withPersistLease and persistWithLease', async () => {
 		const client = mockRedisClient('crdtval:');
 		const a = createCrdtCluster(client);

@@ -266,6 +266,7 @@ links to individual options and examples.
 ### Changed
 
 - `deactivate()` on both Redis buses sends the relays still queued, then [gap notices](docs/relay-metrics.md) for those it could not send, before it closes the old subscriber. It used to discard the queue and close at once. A second call waits for the first. Allow it up to 2.5 seconds when Redis does not answer.
+- A Redis Cluster worker no longer waits out the whole [sync window](docs/extensions/crdt.md#when-a-write-can-proceed), 2 seconds by default, each time it takes over a document's write lease. It does so once after connecting and then waits only for the workers it knows.
 - The [adapter migration guide](docs/setup.md#replace-adapter-node) now explains when to add Redis, Valkey or PostgreSQL to an HTTP deployment.
 - Redis sessions without `forgetUserId` or `forgetIdentity` send the TTL refresh together with the `GET`, so `get` and the load of `withHooks` take [one round trip instead of two](docs/extensions/session.md#sliding-ttl). With `maxAgeMs`, the load still checks the age first. A stored value that reads as a miss can have its TTL extended.
 - `enqueue()` and `enqueueOnce()` of the PostgreSQL task runner check the queue limits and insert in one database call instead of a transaction of four or five round trips, so an instance that stalls in between no longer holds up all other producers. Tasks migration 10 installs the function `<table>_admit` for it. With `autoMigrate: false`, run `migrate()` before starting runners, and make sure that the runtime role has EXECUTE on the function.

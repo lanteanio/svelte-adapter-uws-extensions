@@ -159,15 +159,20 @@ const PERSIST_FENCE_SCRIPT = MINT_FENCE + 'return mint(KEYS[1])';
  * ARGV[1] = instanceId
  * ARGV[2] = unique per-lease owner token
  * ARGV[3] = persistLeaseMs
+ * ARGV[4] = fence of this instance's last lease, or ''
  *
- * Returns {acquired (0|1), fresh (0|1), fence (decimal string|0)}.
+ * Returns {acquired (0|1), fresh (0|1), fence (decimal string|0), again (0|1)}.
+ * `again` means that the counter still held ARGV[4]. That is a hint, not proof
+ * that nobody wrote in between: `acquirePersist` takes no fence, and a failover
+ * can lose one.
  */
 const PERSIST_ACQUIRE_FENCED_SCRIPT = MINT_FENCE + `
 local cur = redis.call('GET', KEYS[1])
-if cur and cur ~= ARGV[1] then return {0, 0, 0} end
+if cur and cur ~= ARGV[1] then return {0, 0, 0, 0} end
+local again = redis.call('GET', KEYS[2]) == ARGV[4]
 local fence = mint(KEYS[2])
 redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
-return {1, cur and 0 or 1, fence}
+return {1, cur and 0 or 1, fence, again and 1 or 0}
 `;
 
 /**
@@ -372,6 +377,13 @@ export function createCrdtCluster(client, options = {}) {
 	// reports the receiving node's subscribers alone.
 	const countsReceivers = !isCluster(redis);
 	const routeRounds = !countsReceivers && typeof redis.sendCommand === 'function';
+	// There the instances that answered a whole sync window stand in for the
+	// count, together with those heard since. They are only valid for the
+	// subscription they were heard on.
+	/** @type {Set<string>} */
+	const peers = new Set();
+	let subscription = 0;
+	let peersSince = -1;
 	const validator = createBusValidator({
 		label: 'crdt cluster',
 		maxBytes: options.maxEnvelopeBytes,
@@ -410,6 +422,8 @@ export function createCrdtCluster(client, options = {}) {
 	 * @type {Set<string>}
 	 */
 	const freshLeases = new Set();
+	/** @type {Map<string, string>} topic -> fence of the last lease this instance took after a sync */
+	const lastFences = new Map();
 	let sweepAt = KNOWN_SWEEP_MIN;
 	/** @type {Iterator<[string, string]> | null} the sweep in progress */
 	let sweeping = null;
@@ -537,6 +551,7 @@ export function createCrdtCluster(client, options = {}) {
 	/** Drop everything remembered about a topic this instance no longer holds. */
 	function forget(topic) {
 		known.delete(topic);
+		lastFences.delete(topic);
 		freshLeases.delete(topic);
 		owed.delete(topic);
 		stale.delete(topic);
@@ -1082,6 +1097,7 @@ export function createCrdtCluster(client, options = {}) {
 			}
 			return; // echo suppression
 		}
+		if (!countsReceivers && typeof parsed.i === 'string') peers.add(parsed.i);
 		const kind = parsed.k;
 		const declKey = parsed.d;
 		const topic = parsed.t;
@@ -1176,6 +1192,7 @@ export function createCrdtCluster(client, options = {}) {
 		sub.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CRDT_SUBSCRIBER, { error: err }));
 		sub.on(SUBSCRIBER_RESTORED, () => {
 			if (subscriber !== sub || destroyed) return;
+			subscription++;
 			// Whatever peers published while the channel was down is gone.
 			resyncAll();
 		});
@@ -1188,6 +1205,7 @@ export function createCrdtCluster(client, options = {}) {
 		});
 		subscriberReady = sub.subscribe(channel).then(() => {
 			if (subscriber !== sub) return;
+			subscription++;
 			subscribeFailing = false;
 			if (inboundLost) {
 				inboundLost = false;
@@ -1315,6 +1333,11 @@ export function createCrdtCluster(client, options = {}) {
 
 	/** End a round every counted peer answered. */
 	function settleIfAnswered(round) {
+		if (round.peers !== null) {
+			// The echo proves that this subscriber still receives.
+			if (round.asked && round.echo && peersSince === subscription && round.peers.every((id) => round.replied.has(id))) finishRound(round);
+			return;
+		}
 		const expected = peersExpected(round);
 		if (expected !== null && round.replied.size >= expected) finishRound(round);
 	}
@@ -1352,6 +1375,13 @@ export function createCrdtCluster(client, options = {}) {
 		} finally {
 			clearTimer(timer);
 		}
+	}
+
+	/** After a whole window, wait only for the peers that answered it or were heard during it. */
+	function learnPeers(round) {
+		if (round.peers === null || !round.asked || !round.echo || round.subscription !== subscription) return;
+		for (const id of round.peers) if (!round.replied.has(id)) peers.delete(id);
+		peersSince = subscription;
 	}
 
 	/**
@@ -1469,14 +1499,14 @@ export function createCrdtCluster(client, options = {}) {
 		/** @type {any} */
 		const round = {
 			id: String(++roundNumber), topic, mark, digest: digestOf(full), peerDigest: undefined,
-			unpushable: null, receivers: null, echo: false, replied: new Set(), asked: false,
+			unpushable: null, receivers: null, peers: countsReceivers ? null : [...peers], subscription, echo: false, replied: new Set(), asked: false,
 			done: false, timer: null, resolve: null, promise: null, sent: null,
 			release, admissionSettled: false, cancels, pushes
 		};
 		round.promise = new Promise((resolve) => { round.resolve = resolve; });
 		rounds.set(topic, round);
 		unsettledRounds.add(round);
-		round.timer = setTimer(() => { round.timer = null; finishRound(round); }, syncWindowMs);
+		round.timer = setTimer(() => { round.timer = null; learnPeers(round); finishRound(round); }, syncWindowMs);
 		if (round.timer && round.timer.unref) round.timer.unref();
 		const verdict = { reached: false, err: /** @type {unknown} */ (null), cancels };
 		unpushable.delete(topic);
@@ -1492,7 +1522,10 @@ export function createCrdtCluster(client, options = {}) {
 		// the peer count for the request.
 		let pushed = update !== null && encoded === null ? publish(update, verdict, null) : Promise.resolve(0);
 		round.unpushable = unpushable.get(topic) ?? null;
-		if (round.unpushable !== null) unrelayed.set(topic, /** @type {number} */ (mark));
+		if (round.unpushable !== null) {
+			unrelayed.set(topic, /** @type {number} */ (mark));
+			round.peers = null;
+		}
 		const request = { v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, sv: EMPTY_BYTES, c: round.id, a: 1, h: round.digest };
 		// A round whose state cannot be pushed needs every peer's answer. On
 		// a Redis Cluster the subscribers are counted before the request and
@@ -1779,10 +1812,13 @@ export function createCrdtCluster(client, options = {}) {
 		let rawFence = 0;
 
 		if (sameSlot || countsReceivers) {
-			const reply = await evalCached(redis, PERSIST_ACQUIRE_FENCED_SCRIPT, 2, key, fenceKey, instanceId, owner, persistLeaseMs);
+			const reply = await evalCached(redis, PERSIST_ACQUIRE_FENCED_SCRIPT, 2, key, fenceKey, instanceId, owner, persistLeaseMs, lastFences.get(topic) ?? '');
 			acquiredNow = Number(reply[0]) === 1;
 			newlyAcquired = Number(reply[1]) === 1;
 			rawFence = reply[2];
+			// Taking it up again needs no sync, as a renewal would not. The caller
+			// still merges the stored snapshot.
+			if (Number(reply[3]) === 1) synced = true;
 		} else {
 			const reply = await evalCached(redis, PERSIST_ACQUIRE_SINGLE_SCRIPT, 1, key, instanceId, owner, persistLeaseMs);
 			acquiredNow = Number(reply[0]) === 1;
@@ -1854,6 +1890,7 @@ export function createCrdtCluster(client, options = {}) {
 			throw err;
 		}
 		const fresh = freshLeases.delete(topic);
+		if (known.has(topic)) lastFences.set(topic, String(fence));
 		return { acquired: true, fresh, fence, key, owner, sentAt };
 	}
 
@@ -2119,6 +2156,7 @@ export function createCrdtCluster(client, options = {}) {
 			owed.clear();
 			known.clear();
 			freshLeases.clear();
+			lastFences.clear();
 			for (const key of [...assemblies.keys()]) dropAssembly(key);
 			dropped.clear();
 			if (subscriber) {
