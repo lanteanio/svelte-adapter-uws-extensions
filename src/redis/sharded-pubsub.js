@@ -150,6 +150,11 @@ export function createShardedBus(client, options = {}) {
 	if (options.shardKey !== undefined && typeof options.shardKey !== 'function') {
 		throw new Error('sharded bus: shardKey must be a function');
 	}
+	// ioredis prefixes shard commands and Redis returns the full wire name.
+	// Keep logical channel names in the bus and hash the bytes Redis sees.
+	const driverPrefix = client.redis.options?.keyPrefix || '';
+	const wirePrefix = driverPrefix + channelPrefix;
+	const channelSlot = channel => keySlot(driverPrefix + channel);
 	const shardKey = options.shardKey || ((topic) => topic);
 	const subscribersAggregator = options.subscribersAggregator;
 	if (subscribersAggregator !== undefined && (
@@ -183,6 +188,7 @@ export function createShardedBus(client, options = {}) {
 	// where peers send their requests.
 	const announcesHealth = !!(b && typeof b.subscribe === 'function');
 	const hintShard = announcesHealth ? channelFor(HEALTH_TOPIC) : null;
+	const wireHint = hintShard === null ? null : driverPrefix + hintShard;
 	const healthSource = announcesHealth ? {
 		breaker: b,
 		relay: (data) => scheduleRelay(/** @type {string} */ (hintShard), JSON.stringify({ instanceId, topic: HEALTH_TOPIC, event: 'recovered', data, s: false }), [HEALTH_TOPIC]),
@@ -887,7 +893,7 @@ export function createShardedBus(client, options = {}) {
 		return failedTopics.size ? [...failedTopics] : null;
 	}
 	function handleSMessage(ch, message) {
-			if (!ch.startsWith(channelPrefix) || !validator.acceptRaw(message)) {
+			if (!ch.startsWith(wirePrefix) || !validator.acceptRaw(message)) {
 				mParseErrors?.inc();
 				return;
 			}
@@ -914,7 +920,7 @@ export function createShardedBus(client, options = {}) {
 				}
 				// A peer's refetch request: requests from several peers merge into
 				// one frame, published once this instance's breaker is healthy.
-				if (ch === hintShard && parsed.topic === HEALTH_TOPIC && isRefetchRequest(parsed)) {
+				if (ch === wireHint && parsed.topic === HEALTH_TOPIC && isRefetchRequest(parsed)) {
 					hints?.peerLost();
 					return;
 				}
@@ -922,7 +928,7 @@ export function createShardedBus(client, options = {}) {
 				// context only matters to a tracing provider: with one, delivery is a
 				// consumer operation parented on the producer's context; without one
 				// the trace fields are ignored and nothing is allocated for them.
-				const shard = ch.slice(channelPrefix.length);
+				const shard = ch.slice(wirePrefix.length);
 				// The whole envelope goes to the platform active when it arrived: a
 				// local publish may deactivate and reactivate the bus mid-envelope.
 				// The empty batch a peer's breaker probe sends delivers nothing,
@@ -993,9 +999,10 @@ export function createShardedBus(client, options = {}) {
 			}
 			if (generation !== subGeneration) return;
 			if (!subByNodeId.has(id)) {
+				// The bus replaces a lost socket on the current slot owner.
 				// The permit and command identity must be recorded in the
 				// same turn. An automatic pipeline queues its commands later.
-				const s = node.duplicate({ enableReadyCheck: false, enableAutoPipelining: false });
+				const s = node.duplicate({ enableReadyCheck: false, retryStrategy: null, enableAutoPipelining: false, keyPrefix: driverPrefix });
 				s.once?.('connect', () => watchUnsubscribes(id, s));
 				keepCommandDataOutOfErrors(s);
 				s.on('error', (err) => {
@@ -1004,9 +1011,6 @@ export function createShardedBus(client, options = {}) {
 				s.on('smessage', (ch, message) => {
 					if (subByNodeId.get(id) === s) handleSMessage(ch, message);
 				});
-				// ioredis gives cluster node connections no retry strategy and a
-				// duplicate inherits it, so this connection never reconnects: one
-				// the master drops ends for good.
 				s.on('end', () => masterEnded(id, s));
 				watchRedirects(id, s);
 				subByNodeId.set(id, s);
@@ -1154,7 +1158,7 @@ export function createShardedBus(client, options = {}) {
 		/** @type {Map<number, string[]>} */
 		const bySlot = new Map();
 		for (const channel of channels) {
-			const slot = keySlot(channel);
+			const slot = channelSlot(channel);
 			let list = bySlot.get(slot);
 			if (!list) {
 				list = [];
@@ -1257,20 +1261,21 @@ export function createShardedBus(client, options = {}) {
 				subscriber = value;
 				if (typeof value?.del !== 'function') return;
 				const remove = value.del;
-				value.del = function (kind, channel) {
-					remove.call(this, kind, channel);
+				value.del = function (kind, name) {
+					remove.call(this, kind, name);
 					if (kind !== 'sunsubscribe') return;
 					const queue = conn.commandQueue;
 					const head = queue.peekAt(0)?.command;
 					if (head?.name === 'sunsubscribe') {
 						const index = offsets.get(head) ?? 0;
-						if (head.args[index] === channel) {
+						if (head.args[index] === name) {
 							offsets.set(head, index + 1);
 							return;
 						}
 					}
 					queue.unshift(notification);
 					if (subByNodeId.get(id) !== conn) return;
+					const channel = name.slice(driverPrefix.length);
 					if (channelNode.get(channel) === id) lostChannel(channel);
 					topologyDirty = true;
 					scheduleReconcile();
@@ -1628,7 +1633,7 @@ export function createShardedBus(client, options = {}) {
 		awaitingMaster = false;
 		const moved = [];
 		for (const channel of subscribedChannels) {
-			const ownerId = ownerIdForSlot(keySlot(channel));
+			const ownerId = ownerIdForSlot(channelSlot(channel));
 			// A slot with no owner in the map is retried like a refused one.
 			if (ownerId !== null && channelNode.get(channel) === ownerId) continue;
 			// The old master cannot serve a returning follower, even
@@ -1701,7 +1706,7 @@ export function createShardedBus(client, options = {}) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_CHANNEL_RECONCILE, {
 			error: first.err,
 			redact: [first.channel],
-			attributes: { slot: keySlot(first.channel), failed }
+			attributes: { slot: channelSlot(first.channel), failed }
 		});
 		return false;
 	}
@@ -1827,7 +1832,7 @@ export function createShardedBus(client, options = {}) {
 					const [channel, id] = step.value;
 					if (!subscribedChannels.has(channel)) continue;
 					const hasChannel = reported.get(id);
-					if (hasChannel && !hasChannel(channel)) {
+					if (hasChannel && !hasChannel(driverPrefix + channel)) {
 						lostChannel(channel);
 						sweepLost = true;
 					}
@@ -2268,7 +2273,7 @@ export function createShardedBus(client, options = {}) {
 		if (!conn) return;
 		// Best-effort: a channel whose slot already migrated is gone from this
 		// node, and sunsubscribe on a non-owner would hang, so cap and ignore.
-		await unsubscribeOnConnection(conn, keySlot(channel), [channel]).catch(() => {});
+		await unsubscribeOnConnection(conn, channelSlot(channel), [channel]).catch(() => {});
 	}
 
 	function detachSubscribers() {
@@ -2465,7 +2470,7 @@ export function createShardedBus(client, options = {}) {
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_HEALTH_CHANNEL, {
 					error: err,
 					redact: [hintShard],
-					attributes: { slot: keySlot(hintShard) }
+					attributes: { slot: channelSlot(hintShard) }
 				});
 			}
 			healthRetryMs = healthRetryMs === 0 ? RECONCILE_RETRY_FIRST_MS : Math.min(healthRetryMs * 2, RECONCILE_RETRY_MAX_MS);
@@ -2737,7 +2742,7 @@ export function createShardedBus(client, options = {}) {
 		// A redirect on another connection can refresh the slot map
 		// before reconciliation or the old master's notification.
 		if (!count && channelNode.size && channelNode.has(channel) && subscribedChannels.has(channel)) {
-			const owner = ownerIdForSlot(keySlot(channel));
+			const owner = ownerIdForSlot(channelSlot(channel));
 			if (owner !== null && owner !== channelNode.get(channel)) lostChannel(channel);
 		}
 		follows.set(topic, { count: 1, channel, admitted: false });

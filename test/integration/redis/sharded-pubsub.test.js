@@ -28,7 +28,9 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import * as subscriptions from 'svelte-adapter-uws/subscriptions';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
+import { namedPubsubClients } from '../helpers/named-pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
+import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 import { createPublishRateAggregator } from '../../../src/redis/publish-rate.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 
@@ -87,6 +89,73 @@ describeIntegration('redis sharded pubsub bus (integration)', () => {
 	function uniqueChannelPrefix(label) {
 		return `inttest-sharded:${label}:${Date.now()}:${Math.random().toString(16).slice(2, 8)}:`;
 	}
+
+	it.skipIf(!nativeTestServer || isClusterBackend())('delivers prefixed shard channels before and after a standalone reconnect', async () => {
+		const name = randomUUID();
+		const receiver = createBackendClient({ options: { connectionName: name, keyPrefix: 'drv:' } });
+		const channelPrefix = uniqueChannelPrefix('prefixed');
+		const bus = createShardedBus(receiver, { channelPrefix, platformContract: TEST_PLATFORM_CONTRACT });
+		const topic = 'room';
+		const wire = 'drv:' + channelPrefix + topic;
+		const subscribers = () => namedPubsubClients([client.redis], name);
+		let server;
+		try {
+			server = await createTestServer({ handler: {
+				open(socket, ctx) { ctx.platform.subscribe(socket, topic); }
+			} });
+			await bus.activate(server.platform);
+			await bus.follow(topic);
+			const socket = server.track(new WebSocket(server.wsUrl));
+			const received = [];
+			socket.on('message', (raw, binary) => {
+				if (!binary) {
+					const frame = JSON.parse(raw.toString());
+					if (frame.event === 'msg') received.push(frame.data);
+				}
+			});
+			await once(socket, 'open');
+			const publish = data => client.redis.spublish(wire, JSON.stringify({ instanceId: 'peer', topic, event: 'msg', data }));
+			expect(await publish('before')).toBe(1);
+			await expect.poll(() => received.slice()).toEqual(['before']);
+			const [{ id }] = await subscribers();
+			expect(await client.redis.call('CLIENT', 'KILL', 'ID', id)).toBe(1);
+			await expect.poll(async () => (await subscribers()).some(sub => sub.id !== id)).toBe(true);
+			expect(await publish('after')).toBe(1);
+			await expect.poll(() => received.slice()).toEqual(['before', 'after']);
+			await bus.unfollow(topic);
+			expect(await publish('unused')).toBe(0);
+		} finally {
+			await bus.deactivate();
+			await server?.close();
+			await receiver.quit();
+		}
+	});
+
+	it.skipIf(isClusterBackend())('merges the refetch requests of several peers behind an ioredis keyPrefix', async () => {
+		const receiver = createBackendClient({ options: { keyPrefix: 'drv:' } });
+		const channelPrefix = uniqueChannelPrefix('hint');
+		const breaker = createCircuitBreaker();
+		const bus = createShardedBus(receiver, { channelPrefix, breaker });
+		const platform = mockPlatform();
+		const send = (instanceId, topic, event, data) => client.redis.spublish('drv:' + channelPrefix + topic,
+			JSON.stringify({ instanceId, topic, event, data }));
+		const events = event => platform.published.filter(frame => frame.event === event);
+		try {
+			await bus.activate(platform);
+			await bus.follow('room');
+			for (const peer of ['a', 'b']) {
+				expect(await send(peer, '__realtime', 'recovered', { at: 1, recovery: { refetch: true } })).toBe(1);
+			}
+			await send('a', 'room', 'msg', 1);
+			await waitFor(() => events('msg').length === 1);
+			await waitFor(() => events('recovered').length > 0);
+			expect(events('recovered')).toHaveLength(1);
+		} finally {
+			await bus.deactivate();
+			breaker.destroy();
+			await receiver.quit();
+		}
+	});
 
 	describe('activate version check (real INFO server)', () => {
 		it('activates against Redis 7 (the test stack image)', async () => {

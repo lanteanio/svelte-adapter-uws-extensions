@@ -480,7 +480,9 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 				if (disposed || !isMaster(node)) return;
 				keyspaceAddresses.set(id, address);
 				if (keyspaceSubs.has(id)) return;
-				const s = node.duplicate({ enableReadyCheck: false });
+				// A connection the master drops, or that stopped answering, ends for
+				// good and is replaced, also when the Cluster retries its nodes.
+				const s = node.duplicate({ enableReadyCheck: false, retryStrategy: null });
 				keepCommandDataOutOfErrors(s);
 				// Until the subscription stands, a failure of this connection (a
 				// refused login, a dropped connect) rejects the psubscribe below,
@@ -498,10 +500,6 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					scheduleKeyspaceReconcile();
 				});
 				s.on('pmessage', onKeyspaceDel);
-				// ioredis gives cluster node connections no retry strategy and a
-				// duplicate inherits it, so this connection never reconnects: one the
-				// master drops, or that stopped answering, ends for good and is
-				// replaced.
 				s.on('end', () => {
 					if (keyspaceSubs.get(id) !== s) return;
 					keyspaceSubs.delete(id);

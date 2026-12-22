@@ -62,9 +62,9 @@ describe('subscriber re-subscription after a reconnect (integration)', () => {
 	 * A client that connects as the test's ACL user. `readies()` counts the
 	 * 'ready' events of the subscriber connections the modules open from it.
 	 */
-	function userClient(keyPrefix) {
+	function userClient(keyPrefix, options) {
 		const auth = { username: user, password };
-		const client = createBackendClient({ keyPrefix, options: isClusterBackend() ? { redisOptions: auth } : auth });
+		const client = createBackendClient({ keyPrefix, options: isClusterBackend() ? { redisOptions: auth, ...options } : auth });
 		let readies = 0;
 		const duplicate = client.duplicate;
 		client.duplicate = (...args) => {
@@ -279,8 +279,10 @@ describe('subscriber re-subscription after a reconnect (integration)', () => {
 		expect(unhandled).not.toHaveBeenCalled();
 	});
 
-	it.skipIf(!hashFieldTtl)('presence: the keyspace pattern subscription comes back with the topic channel', async () => {
-		const client = userClient('inttest-resub-presence' + Date.now() + ':');
+	// A node connection that retries on its own must not carry its strategy over.
+	const nodeRetries = isClusterBackend() ? [{}, { clusterNodeRetryStrategy: () => 100 }] : [{}];
+	it.skipIf(!hashFieldTtl).each(nodeRetries)('presence: the keyspace pattern subscription comes back with the topic channel (%o)', async (options) => {
+		const client = userClient('inttest-resub-presence' + Date.now() + ':', options);
 		const presence = createPresence(client, { key: 'id', select: (ud) => ({ id: ud.id }), heartbeat: 60000, keyspaceNotifications: true });
 		cleanups.push(async () => presence.destroy?.());
 		await presence.join(mockWs({ id: 'u1' }), 'room', mockPlatform());

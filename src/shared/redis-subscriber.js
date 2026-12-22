@@ -1091,10 +1091,10 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
  * closes it. ioredis's own cluster subscriber is never given such a channel.
  *
  * The node is sampled from every node the Cluster knows once it is ready, as
- * ioredis does: a classic PUBLISH reaches every node of a cluster. Node
- * connections never reconnect (ioredis gives them no retry strategy), so one
- * that ends, goes silent, or whose node a refreshed slot map of the Cluster
- * no longer lists, is replaced by a connection to a sampled node and the held
+ * ioredis does: a classic PUBLISH reaches every node of a cluster. The
+ * guard owns retries on its subscriber socket, even when the pool retries
+ * individual nodes. A socket that ends, goes silent, or disappears from the
+ * slot map is replaced by a connection to a sampled node and the held
  * channels are restored there. The owner's calls
  * it had not answered go to the replacement in the order they were made, as
  * the Cluster would send them again; an undo with no subscribe ahead of it is
@@ -1294,7 +1294,7 @@ function guardCluster(cluster, owner, recovery = { failedAt: null, shared: false
 		const address = addressOf(node);
 		let conn;
 		try {
-			conn = node.duplicate({ enableReadyCheck: false, autoResubscribe: false });
+			conn = node.duplicate({ enableReadyCheck: false, autoResubscribe: false, retryStrategy: null });
 			keepCommandDataOutOfErrors(conn);
 		} catch (err) {
 			// Options the node's own connection was built from; this fails only

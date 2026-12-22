@@ -242,20 +242,22 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 	}, 30000);
 
 	// One receiving bus with many topics on one master, and a sender that
-	// publishes to all of them in turn without a pause.
+	// publishes to all of them in turn without a pause. The ioredis prefix of
+	// their clients is part of each slot.
+	const keyPrefix = 'drv:';
 	async function busyMaster(channelPrefix, redisOptions, count, work) {
 		const slots = await ctrl.cluster('SLOTS');
-		const fromId = slotOwner(slots, keySlot(channelPrefix + 't0'));
+		const fromId = slotOwner(slots, keySlot(keyPrefix + channelPrefix + 't0'));
 		const onMaster = (name, n) => {
 			const topics = [];
 			for (let i = 0; topics.length < n; i++) {
-				if (slotOwner(slots, keySlot(channelPrefix + name + i)) === fromId) topics.push(name + i);
+				if (slotOwner(slots, keySlot(keyPrefix + channelPrefix + name + i)) === fromId) topics.push(name + i);
 			}
 			return topics;
 		};
 		const topics = onMaster('t', count);
-		const sender = busClient(clusterClient());
-		const receiver = busClient(clusterClient(redisOptions ? { redisOptions } : {}));
+		const sender = busClient(clusterClient({ keyPrefix }));
+		const receiver = busClient(clusterClient({ keyPrefix, ...(redisOptions ? { redisOptions } : {}) }));
 		const a = mockPlatform(), b = mockPlatform();
 		const ws = mockWs({});
 		for (const topic of topics) b.subscribe(ws, topic);
@@ -322,15 +324,15 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 		const moves = [];
 		const { last, sentByTopic, received, receivedByTopic, gaps, subscribers } = await busyMaster(channelPrefix, null, 3000, async ({ startPublishing, fromId, onMaster, topics, busB }) => {
 			startPublishing();
-			const held = new Set(topics.map(topic => keySlot(channelPrefix + topic)));
+			const held = new Set(topics.map(topic => keySlot(keyPrefix + channelPrefix + topic)));
 			const free = onMaster('free', 400).filter(topic => {
-				const slot = keySlot(channelPrefix + topic);
+				const slot = keySlot(keyPrefix + channelPrefix + topic);
 				return !held.has(slot) && held.add(slot);
 			}).slice(0, 4);
 			expect(free).toHaveLength(4);
 			try {
 				for (const topic of free) {
-					const slot = keySlot(channelPrefix + topic);
+					const slot = keySlot(keyPrefix + channelPrefix + topic);
 					const toId = toIds.filter(id => id !== fromId)[moves.length % (toIds.length - 1)];
 					await importSlotKeys(mastersById, slot, fromId, toId);
 					await finishSlotMigration(mastersById, slot, fromId, toId);

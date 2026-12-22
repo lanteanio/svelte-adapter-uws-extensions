@@ -1749,9 +1749,10 @@ describe('sharded bus reconcile concurrency, health pendingChannels, and relay e
 		}
 	});
 
-	it('keeps healthy binary-keyed shard subscriptions and restores only a missing channel', async () => {
+	it.each(['', 'drv:'])('keeps healthy binary-keyed shard subscriptions and restores only a missing channel (ioredis keyPrefix "%s")', async driverPrefix => {
 		vi.useFakeTimers();
 		const client = mockRedisClient();
+		client.redis.options = { keyPrefix: driverPrefix };
 		const node = client.redis.duplicate();
 		const sub = node.duplicate();
 		const slots = [[0, 16383, ['127.0.0.1', 6379, 'master']]];
@@ -1764,7 +1765,7 @@ describe('sharded bus reconcile concurrency, health pendingChannels, and relay e
 		sub.status = 'ready';
 		sub.condition = { subscriber: { set: { ssubscribe: channels } } };
 		sub.ssubscribe = async (...names) => {
-			for (const name of names) { seen.push(name); channels.set(keyFor(name), name); }
+			for (const name of names) { seen.push(name); channels.set(keyFor(driverPrefix + name), driverPrefix + name); }
 			return channels.size;
 		};
 		const bus = createShardedBus(client);
@@ -1779,10 +1780,45 @@ describe('sharded bus reconcile concurrency, health pendingChannels, and relay e
 			// Its display name is still a binary map key for the other topic.
 			// Only the missing name should be admitted again.
 			const missing = 'uws:sharded:Ã¼';
-			channels.delete(keyFor(missing));
-			expect(channels.has(missing)).toBe(true);
+			channels.delete(keyFor(driverPrefix + missing));
+			expect(channels.has(driverPrefix + missing)).toBe(true);
 			await vi.advanceTimersByTimeAsync(2100);
 			expect(seen).toEqual([missing]);
+		} finally {
+			await bus.deactivate();
+			vi.useRealTimers();
+		}
+	});
+
+	it.each(['', 'drv:'])('restores a channel its master dropped without waiting for the next check (ioredis keyPrefix "%s")', async driverPrefix => {
+		vi.useFakeTimers();
+		const client = mockRedisClient();
+		client.redis.options = { keyPrefix: driverPrefix };
+		const node = client.redis.duplicate();
+		const sub = node.duplicate();
+		client.redis.nodes = () => [node];
+		node.cluster = async command => command === 'MYID' ? 'master' : [[0, 16383, ['127.0.0.1', 6379, 'master']]];
+		node.duplicate = () => sub;
+		sub.status = 'ready';
+		sub.condition = {};
+		sub.commandQueue = { peekAt() {}, unshift() {} };
+		sub.once = (event, listener) => { if (event === 'connect') listener(); };
+		const held = {};
+		const seen = [];
+		sub.ssubscribe = async (...names) => {
+			for (const name of names) { seen.push(name); held[driverPrefix + name] = true; }
+			return names.length;
+		};
+		const bus = createShardedBus(client);
+		try {
+			await bus.activate(mockPlatform());
+			sub.condition.subscriber = { set: { ssubscribe: held }, del(kind, name) { delete held[name]; } };
+			await bus.followBatch(['room', 'other']);
+			await vi.advanceTimersByTimeAsync(1100);
+			seen.length = 0;
+			sub.condition.subscriber.del('sunsubscribe', driverPrefix + 'uws:sharded:room');
+			await vi.advanceTimersByTimeAsync(500);
+			expect(seen).toEqual(['uws:sharded:room']);
 		} finally {
 			await bus.deactivate();
 			vi.useRealTimers();

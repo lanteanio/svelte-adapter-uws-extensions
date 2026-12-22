@@ -22,6 +22,9 @@ export const bus = createShardedBus(redis, {
 });
 ```
 
+If the ioredis client has a `keyPrefix` of its own, Redis sees it in front of
+`channelPrefix`. Topics stay as they are.
+
 ### Usage
 
 ```js
