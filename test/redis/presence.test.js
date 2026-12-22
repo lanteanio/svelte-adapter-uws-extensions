@@ -555,6 +555,38 @@ describe('redis presence', () => {
 			expect(statesOf(platform)).toHaveLength(1);
 		});
 
+		it('subscribe on __presence:{topic} asks the rule of the real topic and refuses invalid targets', async () => {
+			const member = mockWs({ id: '1' });
+			await presence.join(member, 'secret', platform);
+			await presence.join(member, 'open', platform);
+			platform.reset();
+			platform.checkSubscribe = async (_ws, topic) => {
+				if (topic === 'broken') throw new Error('rule failed');
+				return topic === 'secret' ? 'FORBIDDEN' : topic === 'off' ? false : null;
+			};
+
+			const outsider = mockWs({ id: 'outsider' });
+			const subscribe = topic => presence.hooks.subscribe(outsider, topic, { platform });
+			for (const topic of ['secret', 'off', 'broken']) {
+				expect(await subscribe('__presence:' + topic)).toBe('FORBIDDEN');
+				expect(outsider.isSubscribed('__presence:' + topic)).toBe(false);
+			}
+			expect(await subscribe('__presence:')).toBe('INVALID_TOPIC');
+			expect(await subscribe('__presence:__internal')).toBe('INVALID_TOPIC');
+			expect(statesOf(platform)).toHaveLength(0);
+
+			expect(await subscribe('__presence:open')).toBeUndefined();
+			expect(statesOf(platform)).toHaveLength(1);
+		});
+
+		it.each(['', '__internal', '__presence:room'])('message ignores a presence-snapshot for %j', async (topic) => {
+			const outsider = mockWs({ id: 'outsider' });
+			presence.hooks.message(outsider, { data: { type: 'presence-snapshot', topic }, platform });
+			await new Promise((r) => setTimeout(r, 5));
+			expect(platform.checkedSubscribe).toEqual([]);
+			expect(outsider.isSubscribed('__presence:' + topic)).toBe(false);
+		});
+
 		it('message keeps observer authorization read-only when the app subscribe hook joins presence', async () => {
 			const member = mockWs({ id: '1' });
 			await presence.join(member, 'room', platform);

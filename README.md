@@ -639,7 +639,7 @@ Same API as the core `createPresence` plugin, but backed by Redis hashes. Presen
 
 **Requires Redis 7.4+.** Uses the per-field hash TTL primitive (`HEXPIRE` family) so staleness is enforced atomically by Redis rather than by an application-side cleanup script. `createPresence` runs `INFO server` on first use and throws on older servers; fall back to the in-memory `createPresence` from `svelte-adapter-uws/plugins/presence` for single-instance deployments on older Redis.
 
-> **Authorization:** gate topic-subscribe in your handler. Client `presence-snapshot` frames routed through `presence.hooks.message` run `platform.checkSubscribe(ws, topic)` before subscribing the observer or sending the roster; a denial or authorization error fails closed. During this check, a reentrant `presence.hooks.subscribe(ws, topic)` call is treated as observer authorization rather than a join, so the existing zero-config and wrapped hooks below keep snapshot observers read-only. Direct `sync` and other server-side methods remain trusted primitives. The `select` callback only chooses which fields of `ws.getUserData()` to publish; it does not gate identity. See [Authorization model](#authorization-model).
+> **Authorization:** gate topic-subscribe in your handler. Client `presence-snapshot` frames routed through `presence.hooks.message` run `platform.checkSubscribe(ws, topic)` before subscribing the observer or sending the roster; a denial or authorization error fails closed. A `__presence:{topic}` subscribe that reaches `presence.hooks.subscribe` is checked the same way. A connection that passes the check can watch a room without joining it, so deny the topic in your subscribe hook if only members may see who is there. During this check, a reentrant `presence.hooks.subscribe(ws, topic)` call is treated as observer authorization rather than a join, so the existing zero-config and wrapped hooks below keep snapshot observers read-only. Direct `sync` and other server-side methods remain trusted primitives. The `select` callback only chooses which fields of `ws.getUserData()` to publish; it does not gate identity. See [Authorization model](#authorization-model).
 
 #### Wire shape
 
@@ -857,7 +857,7 @@ Compare-and-delete on `close`: a Lua-atomic check ensures the close hook only re
 | Option | Default | Description |
 |---|---|---|
 | `identify` | (required) | `(ws) => userId | null`. Anonymous connections are skipped. |
-| `attributes` | - | `(ws) => Record<string, string | number | boolean>`. Required for `sendTo(...)`. Captures per-user attributes at registration time for tenant- / role- / cohort-scoped broadcasts. Numbers and booleans are coerced to strings for index-key consistency; nested objects, arrays, and `null` values are dropped (shallow values only per credo rule 1). |
+| `attributes` | - | `(ws) => Record<string, string | number | boolean>`. Required for `sendTo(...)`. Captures per-user attributes at registration time for tenant- / role- / cohort-scoped broadcasts. Numbers and booleans are coerced to strings for index-key consistency; nested objects, arrays, and `null` values are dropped (shallow values only). |
 | `keyPrefix` | `''` | Prefix prepended to all registry keys and channels. Stacks with the underlying client's `keyPrefix`. |
 | `ttl` | `90` | Expiry on registry entries in seconds. Should be > `heartbeat * 3` so a missed beat doesn't drop a live user. |
 | `heartbeat` | `30000` | TTL refresh interval in ms. Each tick `EXPIRE`s every locally-owned entry. |

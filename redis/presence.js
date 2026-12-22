@@ -687,7 +687,7 @@ export function createPresence(client, options = {}) {
 	}
 
 	async function authorizeObserver(ws, topic, platform) {
-		if (!platform || typeof platform.checkSubscribe !== 'function') return false;
+		if (!platform || typeof platform.checkSubscribe !== 'function') return 'FORBIDDEN';
 		let topics = observerAuthorization.get(ws);
 		if (!topics) {
 			topics = new Map();
@@ -698,14 +698,15 @@ export function createPresence(client, options = {}) {
 		try {
 			denial = await platform.checkSubscribe(ws, topic);
 		} catch {
-			return false;
+			return 'FORBIDDEN';
 		} finally {
 			const remaining = (topics.get(topic) || 1) - 1;
 			if (remaining === 0) topics.delete(topic);
 			else topics.set(topic, remaining);
 			if (topics.size === 0) observerAuthorization.delete(ws);
 		}
-		return denial !== false && !denial;
+		if (denial === false) return 'FORBIDDEN';
+		return denial || null;
 	}
 
 	/**
@@ -1439,6 +1440,9 @@ export function createPresence(client, options = {}) {
 			async subscribe(ws, topic, { platform }) {
 				if (topic.startsWith('__presence:')) {
 					const realTopic = topic.slice('__presence:'.length);
+					if (realTopic.length === 0 || realTopic.startsWith('__')) return 'INVALID_TOPIC';
+					const denial = await authorizeObserver(ws, realTopic, platform);
+					if (denial) return denial;
 					await tracker.sync(ws, realTopic, platform);
 					return;
 				}
@@ -1465,9 +1469,11 @@ export function createPresence(client, options = {}) {
 				// which fires on every reconnect; per-board presence does
 				// not have an equivalent auto-rejoin.
 				if (data && data.type === 'presence-snapshot' && typeof data.topic === 'string') {
+					const topic = data.topic;
+					if (topic.length === 0 || topic.startsWith('__')) return;
 					(async () => {
-						if (!await authorizeObserver(ws, data.topic, platform)) return;
-						await tracker.sync(ws, data.topic, platform);
+						if (await authorizeObserver(ws, topic, platform)) return;
+						await tracker.sync(ws, topic, platform);
 					})().catch(() => { /* surfaced via breaker */ });
 				}
 			},

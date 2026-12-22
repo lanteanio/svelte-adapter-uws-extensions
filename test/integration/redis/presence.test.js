@@ -519,4 +519,31 @@ describe('redis presence (integration)', () => {
 			expect(diffFrames.length).toBeLessThanOrEqual(N);
 		});
 	});
+
+	describe('presence-snapshot from a connection outside the room', () => {
+		async function request(topic) {
+			const presence = makeTracker();
+			const ws = mockWs({ id: 'outsider', name: 'Outsider' });
+			presence.hooks.message(ws, { data: { type: 'presence-snapshot', topic }, platform });
+			await wait(100);
+			const [, count] = await client.redis.pubsub('NUMSUB', client.key('presence:events:' + topic));
+			return { presence, ws, channels: Number(count) };
+		}
+
+		it('opens no Redis channel and registers no observer when the subscribe rule refuses the topic', async () => {
+			platform.checkSubscribe = async () => 'FORBIDDEN';
+			const { ws, channels } = await request('members-only');
+			expect(channels).toBe(0);
+			expect(ws.isSubscribed('__presence:members-only')).toBe(false);
+			expect(platform.sent.filter((s) => s.event === 'state')).toEqual([]);
+		});
+
+		it('sends the list without listing the watcher when the rule allows the topic', async () => {
+			const { presence, ws, channels } = await request('lobby');
+			expect(channels).toBe(1);
+			expect(ws.isSubscribed('__presence:lobby')).toBe(true);
+			expect(platform.sent.filter((s) => s.event === 'state')).toHaveLength(1);
+			expect(await presence.list('lobby')).toEqual([]);
+		});
+	});
 });
