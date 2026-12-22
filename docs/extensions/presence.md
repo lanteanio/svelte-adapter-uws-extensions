@@ -73,7 +73,7 @@ next relay for that room while local delivery and TTL renewal continue.
 After worker loss, clients age out that worker's entries and Redis expires
 their fields. Keep the heartbeat interval below the client's `maxAge`.
 
-Cross-instance traffic on the dedicated `presence:events:{topic}` Redis pub/sub channel is `{instanceId, topic, event, payload}` with `event` in `'join' | 'leave' | 'updated' | 'fields' | 'heartbeat'` (`fields` carries a field-level `update()` delta as `{key, durable, transient}`). Member-hosting workers use private membership and revision fields on modern relays to keep their heartbeat and durable cache in commit order. A sync-only observer forwards live diffs and heartbeats without retaining a remote roster. After lost or reordered diffs, a fresh authorized `sync()` snapshot returns current membership and durable fields.
+Cross-instance traffic on the dedicated `presence:events:{topic}` Redis pub/sub channel is `{instanceId, topic, event, payload}` with `event` in `'join' | 'leave' | 'updated' | 'fields' | 'heartbeat'` (`fields` carries a field-level `update()` delta as `{key, durable, transient}`). Member-hosting workers use private membership and revision fields on modern relays to keep their heartbeat and durable cache in commit order. A sync-only observer forwards live diffs and heartbeats without retaining a remote roster. After lost or reordered field changes, a fresh authorized `sync()` snapshot returns current membership and durable fields.
 
 Joins are staged with full rollback on failure: local state is set up first, then the Redis hashes are written, then the WebSocket is subscribed. If any step fails (circuit breaker trips, Redis is down, WebSocket closed during an async gap), all prior steps are undone - local maps, the Redis state, and any buffered diff entry are reversed. Compensating join+leave ops on the same key in the same tick collapse to nothing on the wire.
 
@@ -237,6 +237,16 @@ the read, an erasure can go unnoticed. The roster then holds only members that
 Redis returned, and the [recovered roster](#redis-subscriber-recovery) brings
 the others. The first diff after a `state` frame can repeat a change the
 roster already has.
+
+#### One user on several servers
+
+When a user joins on two servers with different data, for example a new
+display name, every server ends with the data of the later join. Join and
+update events carry the number Redis gave that write, and a worker drops the
+lower one when they arrive in the other order. A field update leaves the
+selected data alone, and a row written back after a data loss gives way to
+any join. Events without a number, from an older version, apply in the order
+they arrive.
 
 #### Snapshot requests
 

@@ -477,6 +477,20 @@ export function createPresence(client, options = {}) {
 		return true;
 	}
 
+	/**
+	 * Redis numbers the identity writes of one incarnation, and two workers can
+	 * publish theirs in the opposite order.
+	 * @returns {boolean} whether this identity is newer than the last one known here
+	 */
+	function acceptIdentity(id, incarnation, revision) {
+		const member = recentMemberships.get(id);
+		if (!member || typeof incarnation !== 'string' || !Number.isSafeInteger(revision)) return true;
+		if (member.incarnation === incarnation && revision <= member.revision) return false;
+		member.incarnation = incarnation;
+		member.revision = revision;
+		return true;
+	}
+
 	// The subscriber ignores our own frames. Apply the same ordering to
 	// replies, which can arrive after a local or remote replacement joined.
 	function localDeparture(topic, key, data, joined, platform, fenceId) {
@@ -606,18 +620,17 @@ export function createPresence(client, options = {}) {
 		if (members.length === 0) return;
 		try {
 			const script = evalCachedName(redis, CONFIRM_MEMBER_SCRIPT);
-			const ts = wallEpoch();
 			const replies = await withBreaker(b, async () => {
 				const results = await execMultiSlot(redis, members.map(({ topic, key, entry, owner }) => {
 					const token = instanceId + ':' + (++joinSequence);
-					const stored = { data: entry.data, ts };
+					const stored = { data: entry.data, ts: 0 };
 					if (entry.fields) {
 						const durable = durableFields(entry);
 						if (Object.keys(durable).length > 0) stored.fields = durable;
 					}
 					return [script, 3, userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
 						owner, key, receiptField(key), entry.joined, token, JSON.stringify(stored),
-						entry.relayClock?.incarnation ?? token, entry.relayClock?.identity ?? 0, entry.authorityToken ?? '', ts, presenceTtlMs,
+						entry.relayClock?.incarnation ?? token, entry.relayClock?.identity ?? 0, entry.authorityToken ?? '', presenceTtlMs,
 						entry.after === undefined ? '' : String(entry.after)];
 				}));
 				const error = firstCommandError(results);
@@ -654,6 +667,7 @@ export function createPresence(client, options = {}) {
 		const [, raw, incarnation, revision, joined] = reply;
 		if (joined) entry.joined = Number(joined);
 		let current = entry;
+		const { heard } = entry;
 		if (entry.relayClock?.incarnation !== incarnation) {
 			// Another worker wrote this member again first. Its row is the
 			// authority, as it is for a join that finds an existing member.
@@ -664,6 +678,10 @@ export function createPresence(client, options = {}) {
 				current.remoteIdentity = true;
 				snapshotClock(current, incarnation, Number(revision));
 				mergeSnapshotFields(current, stored.fields, Number(revision));
+				// That worker can have announced a later identity already.
+				if (heard?.payload.incarnation === incarnation && heard.payload.revision > current.relayClock.identity) {
+					subscriberCtx.receive(topic, heard.event, heard.payload);
+				}
 				return;
 			}
 		}
@@ -1254,9 +1272,10 @@ export function createPresence(client, options = {}) {
 	 * newer data or bring back a member that already left.
 	 * @param {string} topic
 	 * @param {string} event
-	 * @param {{key: string, incarnation?: string, joined?: number}} payload
+	 * @param {{key: string, incarnation?: string, joined?: number, revision?: number}} payload
 	 */
-	function onRemoteMember(topic, event, { key, incarnation, joined }) {
+	function onRemoteMember(topic, event, payload) {
+		const { key, incarnation, joined } = payload;
 		const leaving = event === INTERNAL_EVENTS.LEAVE;
 		const record = heldMembers.get(topic)?.get(key);
 		if (leaving) {
@@ -1266,8 +1285,21 @@ export function createPresence(client, options = {}) {
 			const token = current?.relayClock?.incarnation;
 			if (token && incarnation ? token !== incarnation : current?.joined > joined) return false;
 		}
-		if (!acceptMembership(topic, key, joined, leaving)) return false;
+		const id = fingerprint(topic, key);
+		if (!acceptMembership(topic, key, joined, leaving, false, id)) return false;
 		if (record !== undefined) record.entry = null;
+		if (event !== INTERNAL_EVENTS.JOIN && event !== INTERNAL_EVENTS.UPDATED) return true;
+		const newer = acceptIdentity(id, incarnation, payload.revision);
+		// A member of this worker is compared with its own entry. A join that
+		// still waits for its reply has none and takes the event afterwards.
+		if (localData.get(topic)?.has(key)) return true;
+		if (!newer) return false;
+		if (localCounts.get(topic)?.has(key)) {
+			for (const ws of socketsFor(topic, key) ?? []) {
+				const reservation = wsTopics.get(ws)?.get(topic);
+				if (reservation?.key === key) reservation.heard = { event, payload };
+			}
+		}
 		return true;
 	}
 
@@ -2429,6 +2461,10 @@ export function createPresence(client, options = {}) {
 					if (!current?.[0]) {
 						expired = true;
 					} else {
+						// The row was missing when this join began. Another worker wrote it
+						// meanwhile, for example on a heartbeat after Redis lost its
+						// data, and this identity has just replaced that one.
+						if (isNewUser && current[1] !== 1 && current[2] === joinWrite.token) identityChanged = true;
 						isNewUser = current[1] === 1;
 						authorityToken = current[2];
 						joinWrite.epoch = current[3];
@@ -2535,6 +2571,7 @@ export function createPresence(client, options = {}) {
 			reservation.fenceId ??= fingerprint(topic, key);
 			committed.fenceId = reservation.fenceId;
 			acceptMembership(topic, key, committed.joined, false, false, reservation.fenceId);
+			acceptIdentity(reservation.fenceId, committed.relayClock?.incarnation, committed.relayClock?.identity);
 			reservation.committed = true;
 			activeTopics.add(topic);
 			if (reservation.after !== undefined) {
@@ -2550,20 +2587,28 @@ export function createPresence(client, options = {}) {
 				}
 			}
 
+			const { heard } = reservation;
 			// Buffer join only after the operation is fully committed.
 			// Prevents orphaned diffs when snapshot or subscribe fails - the
 			// compensating leave inside undoJoin would collapse with this
 			// join in the buffer anyway, but skipping the buffer entirely
 			// keeps the cross-instance pubsub clean.
+			let publishing;
 			if (isNewUser) {
 				mJoins?.inc({ topic: mt(topic) });
 				bufferDiff(topic, 'join', key, data, platform);
-				await publishEvent(topic, INTERNAL_EVENTS.JOIN, { ...identityPayload(key, topicData.get(key)), erased: reservation.after });
+				publishing = publishEvent(topic, INTERNAL_EVENTS.JOIN, { ...identityPayload(key, topicData.get(key)), erased: reservation.after });
 			} else if (identityChanged) {
 				const current = publicData(topicData.get(key));
 				bufferDiff(topic, 'join', key, current, platform);
-				await publishEvent(topic, INTERNAL_EVENTS.UPDATED, { ...identityPayload(key, topicData.get(key)), erased: reservation.after });
+				publishing = publishEvent(topic, INTERNAL_EVENTS.UPDATED, { ...identityPayload(key, topicData.get(key)), erased: reservation.after });
 			}
+			// Another worker's identity of this user arrived before this one was
+			// committed. It applies unless this one is newer.
+			if (heard && !(heard.payload.incarnation === committed.relayClock?.incarnation && heard.payload.revision <= committed.relayClock?.identity)) {
+				subscriberCtx.receive(topic, heard.event, heard.payload);
+			}
+			if (publishing) await publishing;
 
 			// Send current snapshot to this connection. Flat `{[key]: data}`
 			// shape mirrors the adapter's bundled presence plugin so a single

@@ -724,6 +724,129 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 		}
 	}
 
+	/** Apply one member event of another instance. */
+	function receive(topic, ev, payload) {
+		const identity = ev === INTERNAL_EVENTS.JOIN || ev === INTERNAL_EVENTS.UPDATED;
+		if (ev !== INTERNAL_EVENTS.LEAVE) {
+			const local = localData.get(topic)?.get(payload.key);
+			const clock = local?.relayClock;
+			if (clock && typeof payload.incarnation === 'string') {
+				if (identity && !Number.isSafeInteger(payload.revision)) return;
+				// Reject another incarnation before its stamp can advance the
+				// fence. After Redis lost its data it can be the current one,
+				// which the next heartbeat finds out.
+				if (payload.incarnation !== clock.incarnation) {
+					if (identity && payload.joined > local.joined) local.heard = { event: ev, payload };
+					return;
+				}
+			}
+		}
+		// Every event names one member another instance presents
+		// or retired, which ends a local hold's roster carry.
+		if (onRemoteMember?.(topic, ev, payload) === false) return;
+		// Relayed entry data gets the reserved-name rule of the local
+		// join and the Redis read-back. A peer's join and leave data is
+		// its select output after that rule, and its update data
+		// publicData, which drops these names too, so only a forged
+		// envelope loses anything.
+		if (identity) {
+			const localEntry = localData.get(topic)?.get(payload.key);
+			const clock = localEntry?.relayClock;
+			if (clock && typeof payload.incarnation === 'string') {
+				if (payload.revision <= clock.identity) {
+					// An erasure that fell into a gap of the subscription can
+					// have ended both. The next heartbeat finds out.
+					if (mayMissErasure()) return;
+					// The local identity is as new. A local join that found the
+					// row in place told nobody, so this is the announcement.
+					bufferDiff(topic, 'join', payload.key, publicData(localEntry), activePlatform);
+					return;
+				}
+				clock.identity = payload.revision;
+			}
+			// The combined public value may include fields allowed only
+			// on the sending worker. Project the separate identity and
+			// fields just as the Redis roster reader does.
+			const split = !localEntry && payload.identity && payload.identity !== true;
+			const snapshot = mergeFields(newFieldMap(), split ? payload.identity : payload.data);
+			if (split) mergeFields(snapshot, payload.fields, name => acceptsField(name) && !transientFields.has(name));
+			let reconcile = false;
+			if (localEntry) {
+				// Public roster values cannot identify fields shadowing selected
+				// data. New peers carry both independent parts explicitly.
+				localEntry.remoteIdentity = true;
+				localEntry.authorityToken = typeof payload.authority === 'string' ? payload.authority : undefined;
+				localEntry.serializedIdentity = undefined;
+				if (payload.identity !== undefined) {
+					localEntry.data = payload.identity === true ? snapshot : mergeFields(newFieldMap(), payload.identity);
+					delete localEntry.legacyData;
+					if (payload.fields) {
+						localEntry.fields ||= newFieldMap();
+						for (const name of Object.keys(payload.fields)) {
+							if (!acceptsField(name) || transientFields.has(name)) continue;
+							if (Object.hasOwn(localEntry.fields, name)) {
+								if (!deepEqual(localEntry.fields[name], payload.fields[name])) reconcile = true;
+							} else {
+								localEntry.fields[name] = payload.fields[name];
+								if (localEntry.fieldRevisions) localEntry.fieldRevisions[name] = (localEntry.fieldRevisions[name] || 0) + 1;
+							}
+						}
+					}
+				} else {
+					// Older peers expose only a public snapshot. Keep it separate
+					// from the last known identity until a local join reads Redis.
+					localEntry.legacyData = snapshot;
+					for (const name of Object.keys(localEntry.fields || {})) {
+						if (transientFields.has(name)) continue;
+						if (Object.prototype.hasOwnProperty.call(payload.data, name) && !deepEqual(localEntry.fields[name], payload.data[name])) reconcile = true;
+					}
+				}
+				localEntry.fieldsBytes = undefined;
+			}
+			bufferDiff(topic, 'join', payload.key, localEntry ? publicData(localEntry) : snapshot, activePlatform);
+			if (reconcile) reconcileFields(topic, payload.key, localEntry);
+		} else if (ev === INTERNAL_EVENTS.LEAVE) {
+			bufferDiff(topic, 'leave', payload.key, mergeFields(newFieldMap(), payload.data), activePlatform);
+		} else if (ev === INTERNAL_EVENTS.FIELDS) {
+			// Field-level update from another instance. Fan it out to this
+			// instance's local subscribers as an `updates` diff entry
+			// (durable + transient changed fields together). If this
+			// instance also presents the user (multi-instance multi-tab),
+			// merge into the local field view so this instance's heartbeat
+			// carries the durable value and its own change detection stays
+			// consistent (transient is held but stripped by publicData).
+			const key = payload?.key;
+			if (typeof key === 'string') {
+				const localEntry = localData.get(topic)?.get(key);
+				const clock = localEntry?.relayClock;
+				if (clock && typeof payload.incarnation === 'string' && payload.incarnation !== clock.incarnation) return;
+				const durable = (payload.durable && typeof payload.durable === 'object') ? payload.durable : {};
+				const transient = (payload.transient && typeof payload.transient === 'object') ? payload.transient : {};
+				// Filtered BEFORE the emptiness test, not after. A
+				// spread of the raw envelope is non-empty whenever it
+				// carries any key at all, including ones the policy
+				// rejects - so an all-reserved envelope passed the
+				// test and fanned an `update` diff carrying nothing
+				// out to every local subscriber.
+				const changed = mergeFields(newFieldMap(), durable, name => acceptsField(name) && acceptsDurable(clock, name, payload.revision));
+				mergeFields(changed, transient, acceptsField);
+				if (Object.keys(changed).length > 0) {
+					bufferUpdate(topic, key, changed, activePlatform);
+					if (localEntry) {
+						if (!localEntry.fields) localEntry.fields = newFieldMap();
+						// The server rule of update(): a forged envelope
+						// must not land a field name a server call cannot
+						// write, or the bus becomes a way to plant an
+						// identity or a private field in every roster frame.
+						mergeFields(localEntry.fields, changed, acceptsField);
+						if (localEntry.fieldRevisions) for (const name of Object.keys(changed)) localEntry.fieldRevisions[name] = (localEntry.fieldRevisions[name] || 0) + 1;
+						localEntry.fieldsBytes = undefined;
+					}
+				}
+			}
+		}
+	}
+
 	async function ensureSubscriber(platform) {
 		// Disposed for good: nothing would close what this opened.
 		if (disposed) return;
@@ -799,118 +922,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					// A join names the erasure it followed, whose own leave can
 					// arrive later from another node.
 					if (payload.erased !== undefined) observeErasure(topic, payload.key, payload.erased);
-					// Reject another incarnation before its stamp can advance the fence.
-					if (ev !== INTERNAL_EVENTS.LEAVE) {
-						const clock = localData.get(topic)?.get(payload.key)?.relayClock;
-						if (clock && typeof payload.incarnation === 'string') {
-							if (payload.incarnation !== clock.incarnation) return;
-							if ((ev === INTERNAL_EVENTS.JOIN || ev === INTERNAL_EVENTS.UPDATED) && !Number.isSafeInteger(payload.revision)) return;
-						}
-					}
-					// Every event names one member another instance presents
-					// or retired, which ends a local hold's roster carry.
-					if (onRemoteMember?.(topic, ev, payload) === false) return;
-					// Relayed entry data gets the reserved-name rule of the local
-					// join and the Redis read-back. A peer's join and leave data is
-					// its select output after that rule, and its update data
-					// publicData, which drops these names too, so only a forged
-					// envelope loses anything.
-					if (ev === INTERNAL_EVENTS.JOIN || ev === INTERNAL_EVENTS.UPDATED) {
-						const localEntry = localData.get(topic)?.get(payload.key);
-						const clock = localEntry?.relayClock;
-						if (clock && typeof payload.incarnation === 'string') {
-							if (payload.revision <= clock.identity) {
-								// An erasure that fell into a gap of the subscription can
-								// have ended both. The next heartbeat finds out.
-								if (mayMissErasure()) return;
-								// The local identity is as new. A local join that found the
-								// row in place told nobody, so this is the announcement.
-								bufferDiff(topic, 'join', payload.key, publicData(localEntry), activePlatform);
-								return;
-							}
-							clock.identity = payload.revision;
-						}
-						// The combined public value may include fields allowed only
-						// on the sending worker. Project the separate identity and
-						// fields just as the Redis roster reader does.
-						const split = !localEntry && payload.identity && payload.identity !== true;
-						const snapshot = mergeFields(newFieldMap(), split ? payload.identity : payload.data);
-						if (split) mergeFields(snapshot, payload.fields, name => acceptsField(name) && !transientFields.has(name));
-						let reconcile = false;
-						if (localEntry) {
-							// Public roster values cannot identify fields shadowing selected
-							// data. New peers carry both independent parts explicitly.
-							localEntry.remoteIdentity = true;
-							localEntry.authorityToken = typeof payload.authority === 'string' ? payload.authority : undefined;
-							localEntry.serializedIdentity = undefined;
-							if (payload.identity !== undefined) {
-								localEntry.data = payload.identity === true ? snapshot : mergeFields(newFieldMap(), payload.identity);
-								delete localEntry.legacyData;
-								if (payload.fields) {
-									localEntry.fields ||= newFieldMap();
-									for (const name of Object.keys(payload.fields)) {
-										if (!acceptsField(name) || transientFields.has(name)) continue;
-										if (Object.hasOwn(localEntry.fields, name)) {
-											if (!deepEqual(localEntry.fields[name], payload.fields[name])) reconcile = true;
-										} else {
-											localEntry.fields[name] = payload.fields[name];
-											if (localEntry.fieldRevisions) localEntry.fieldRevisions[name] = (localEntry.fieldRevisions[name] || 0) + 1;
-										}
-									}
-								}
-							} else {
-								// Older peers expose only a public snapshot. Keep it separate
-								// from the last known identity until a local join reads Redis.
-								localEntry.legacyData = snapshot;
-								for (const name of Object.keys(localEntry.fields || {})) {
-									if (transientFields.has(name)) continue;
-									if (Object.prototype.hasOwnProperty.call(payload.data, name) && !deepEqual(localEntry.fields[name], payload.data[name])) reconcile = true;
-								}
-							}
-							localEntry.fieldsBytes = undefined;
-						}
-						bufferDiff(topic, 'join', payload.key, localEntry ? publicData(localEntry) : snapshot, activePlatform);
-						if (reconcile) reconcileFields(topic, payload.key, localEntry);
-					} else if (ev === INTERNAL_EVENTS.LEAVE) {
-						bufferDiff(topic, 'leave', payload.key, mergeFields(newFieldMap(), payload.data), activePlatform);
-					} else if (ev === INTERNAL_EVENTS.FIELDS) {
-						// Field-level update from another instance. Fan it out to this
-						// instance's local subscribers as an `updates` diff entry
-						// (durable + transient changed fields together). If this
-						// instance also presents the user (multi-instance multi-tab),
-						// merge into the local field view so this instance's heartbeat
-						// carries the durable value and its own change detection stays
-						// consistent (transient is held but stripped by publicData).
-						const key = payload?.key;
-						if (typeof key === 'string') {
-							const localEntry = localData.get(topic)?.get(key);
-							const clock = localEntry?.relayClock;
-							if (clock && typeof payload.incarnation === 'string' && payload.incarnation !== clock.incarnation) return;
-							const durable = (payload.durable && typeof payload.durable === 'object') ? payload.durable : {};
-							const transient = (payload.transient && typeof payload.transient === 'object') ? payload.transient : {};
-							// Filtered BEFORE the emptiness test, not after. A
-							// spread of the raw envelope is non-empty whenever it
-							// carries any key at all, including ones the policy
-							// rejects - so an all-reserved envelope passed the
-							// test and fanned an `update` diff carrying nothing
-							// out to every local subscriber.
-							const changed = mergeFields(newFieldMap(), durable, name => acceptsField(name) && acceptsDurable(clock, name, payload.revision));
-							mergeFields(changed, transient, acceptsField);
-							if (Object.keys(changed).length > 0) {
-								bufferUpdate(topic, key, changed, activePlatform);
-								if (localEntry) {
-									if (!localEntry.fields) localEntry.fields = newFieldMap();
-									// The server rule of update(): a forged envelope
-									// must not land a field name a server call cannot
-									// write, or the bus becomes a way to plant an
-									// identity or a private field in every roster frame.
-									mergeFields(localEntry.fields, changed, acceptsField);
-									if (localEntry.fieldRevisions) for (const name of Object.keys(changed)) localEntry.fieldRevisions[name] = (localEntry.fieldRevisions[name] || 0) + 1;
-									localEntry.fieldsBytes = undefined;
-								}
-							}
-						}
-					}
+					receive(topic, ev, payload);
 				} catch {
 					// Malformed, skip
 				}
@@ -1069,6 +1081,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	}));
 
 	return {
+		receive,
 		reconcileFields,
 		cancelEmptyCheck: topic => emptyChecks.delete(topic),
 		subscribeToTopic,

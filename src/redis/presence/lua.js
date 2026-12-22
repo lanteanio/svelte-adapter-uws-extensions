@@ -190,7 +190,9 @@ elseif not sameIdentity(metadata.identity, value and value.data) then
   metadata.identity, metadata.ts = value.data, value.ts
   metadata.revision = (tonumber(metadata.revision) or 0) + 1
 end
-local reserved = ts >= math.max(tonumber(metadata.ts) or 0, value and tonumber(value.ts) or 0)
+-- The row's own timestamp also moves with field updates, which leave the
+-- identity alone, so only the time of the last identity counts.
+local reserved = ts >= (tonumber(metadata.ts) or 0)
 local version = 0
 if reserved then
   version = (tonumber(metadata.version) or 0) + 1
@@ -557,11 +559,11 @@ return {stamp, present and 1 or 0, refused or ''}
  * recorded after the member joined wins; without one Redis merely lost the rows
  * (a restart without persistence, an outage past the TTL, an eviction, another
  * worker's clear()) and the missing ones are written again. Rows another worker
- * wrote meanwhile are kept and returned, and a join still in flight can commit
- * over a restored entry.
+ * wrote meanwhile are kept and returned. A restored entry carries no time of
+ * its own, so a join on its way commits over it in either order.
  * KEYS: membership, topic, pending hashes. ARGV: owner, user, receipt field,
  * joined stamp, membership token, entry JSON, incarnation, revision, authority,
- * timestamp, TTL, optional erasure stamp this membership followed.
+ * TTL, optional erasure stamp this membership followed.
  * Returns {-1, erasure stamp, publicly visible} for an erased member, otherwise
  * {1, entry, incarnation, revision, joined}.
  */
@@ -576,10 +578,10 @@ local raw = redis.call('HGET', topicKey, user)
 local erasedNum = tonumber(erased)
 if erasedNum and erasedNum >= joined then return {-1, erased, raw and 1 or 0} end
 if not redis.call('HGET', userKey, owner) then redis.call('HSET', userKey, owner, ARGV[5]) end
-redis.call('HPEXPIRE', userKey, ARGV[11], 'FIELDS', 1, owner)
+redis.call('HPEXPIRE', userKey, ARGV[10], 'FIELDS', 1, owner)
 local metadata = privateRow(redis.call('HGET', pendingKey, user))
 local complete = raw and metadata
-if not metadata then metadata = {epoch=ARGV[7], version=0, committedVersion=0, ts=tonumber(ARGV[10])} end
+if not metadata then metadata = {epoch=ARGV[7], version=0, committedVersion=0, ts=0} end
 if not raw then
   raw = ARGV[6]
   redis.call('HSET', topicKey, user, raw)
@@ -589,7 +591,7 @@ if not complete then
   metadata.identity = (publicRow(raw, metadata.identity) or {}).data
   metadata.revision = math.max(tonumber(metadata.revision) or 0, tonumber(ARGV[8])) + 1
 end
-local after = math.max(tonumber(ARGV[12]) or 0, erasedNum or 0)
+local after = math.max(tonumber(ARGV[11]) or 0, erasedNum or 0)
 local afterUpdated = after > 0 and after > (tonumber(metadata.after) or 0)
 if afterUpdated then metadata.after = string.format('%.0f', after) end
 if not complete or not metadata.joined or afterUpdated then
@@ -601,7 +603,7 @@ if not complete or not metadata.joined or afterUpdated then
   else
     redis.call('HSET', pendingKey, user, cjson.encode(metadata))
   end
-  redis.call('HPEXPIRE', pendingKey, 2 * ARGV[11], 'FIELDS', 1, '__conn:left')
+  redis.call('HPEXPIRE', pendingKey, 2 * ARGV[10], 'FIELDS', 1, '__conn:left')
 end
 refreshRosterLease(userKey, topicKey, pendingKey, user)
 return {1, raw, metadata.epoch, tonumber(metadata.revision) or 0, string.format('%.0f', metadata.joined)}
