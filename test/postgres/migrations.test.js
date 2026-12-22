@@ -13,14 +13,20 @@ afterEach(() => {
 describe('PostgreSQL migration contracts', () => {
 	it('keeps published migration checksums immutable', () => {
 		const expected = {
-			replay: ['95cad9e6180f1ac2e0c2ec852f7999cbe93f6f8a93e1db3b7da36aab65dfd9ce', 'c2767b2b839b55691f7ed6f1765593557f6dac4df93fe0c135d33cfc0cbcc608'],
+			replay: [
+				'95cad9e6180f1ac2e0c2ec852f7999cbe93f6f8a93e1db3b7da36aab65dfd9ce',
+				'c2767b2b839b55691f7ed6f1765593557f6dac4df93fe0c135d33cfc0cbcc608',
+				'56a67eb06059997d56a3a8d7953bb5b28f87dc0d2285056c795b417a69df26f1',
+				'4a9e46dd529ed38614d0ff3dad7a70e554f36f728ee7d8e3488fd3c05804994e',
+				'71402cd6cc7bae1b1bb02445bb691dd0e2a39111fedc8a244eff93c0d7e64b21'
+			],
 			jobs: ['11f28312fe2e244e9ae6d46b047f4a2a7f9a55a41376be0feacd4004229c13c9', '5ef2532f61b39c4c9624b34b8cc9bc16688da0f6bc9a909db0bb98d7cc097faa'],
 			tasks: ['974a263bf65bdcaef75e66700a146bceb117b925eef1cad9435abafa2c5702ae', '0704682d4a9506e64c399c2a5df98b306c9200c89ab8d4ae7e0939a61eb678ce'],
 			idempotency: ['85bbe9cab20fccf9d78a3e0e95d16cb8ee0fd2958f8a48a5beef3ee2b576ba48', 'f7d87331da8e2891e9f9eea36489a3c0af90ac70b9a72acce89da068427ee499'],
 			'dead-letter': ['d71e2cd0374adc70f47e952165a315c1f1b0a0b9301cd71954a4d2d93c785a9d', '2391d3029698b6b26609c93cb1db6b8f976a2f47f71d4135d03e406a2ed75d7b'],
 			'alarm-store': ['95b27e2254ed8aeff9736649f151c5f4f9953ae985c597657ab62bcabb996ab2', '641d90e61f980753b9f05b92aed76a0d9ca05abfb542b0e944b0e0555fe74499']
 		};
-		for (const [store, checksums] of Object.entries(expected)) expect(postgresMigrations({ store }).slice(0, 2).map(entry => entry.checksum)).toEqual(checksums);
+		for (const [store, checksums] of Object.entries(expected)) expect(postgresMigrations({ store }).slice(0, checksums.length).map(entry => entry.checksum)).toEqual(checksums);
 	});
 	it('adds monotonic fence_seq to tasks as version 9 without changing earlier versions', () => {
 		const versions = postgresMigrations({ store: 'tasks' });
@@ -330,20 +336,14 @@ describe('PostgreSQL migration contracts', () => {
 
 	it('adds replay last use, seeded from the newest event of each topic, as version 3', () => {
 		const versions = postgresMigrations({ store: 'replay' });
-		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5]);
 		expect(versions[2].statements).toEqual([
 			'ALTER TABLE svti_replay_seq ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()',
 			'DO $migration$ BEGIN LOCK TABLE svti_replay_seq IN SHARE ROW EXCLUSIVE MODE; UPDATE svti_replay_seq s SET last_used_at = COALESCE((SELECT r.created_at FROM svti_replay r WHERE r.topic = s.topic ORDER BY r.seq DESC LIMIT 1), to_timestamp(0)); END $migration$'
 		]);
-		expect(versions[5].statements).toEqual([
-			'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_replay_last_used ON svti_replay_seq (last_used_at DESC, topic DESC) WHERE vacant_until IS NULL'
-		]);
+		expect(versions.flatMap(entry => entry.statements).filter(sql => /INDEX/.test(sql) && sql.includes('last_used_at'))).toEqual([]);
 		// The epoch keeps its version 1 column: random values are written by the store.
 		expect(versions.flatMap(entry => entry.statements).join(' ')).not.toMatch(/SEQUENCE|nextval/);
-		// Generated identifier stays within the 63-byte PostgreSQL limit for a 42-char table name.
-		const longest = postgresMigrations({ store: 'replay', table: 'a'.repeat(42) });
-		const idxName = /\bidx_[a-z0-9_]+/.exec(longest[5].statements[0])[0];
-		expect(idxName.length).toBeLessThanOrEqual(63);
 	});
 
 	it('refuses a manually provisioned column no version defines before running any DDL', async () => {

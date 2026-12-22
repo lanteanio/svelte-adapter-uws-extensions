@@ -890,6 +890,40 @@ describe('postgres replay (integration)', () => {
 			}
 		});
 
+		it('creates no index on last_used_at', async () => {
+			await replay.ready();
+			const { rows } = await client.query(`SELECT i.indexrelid::regclass::text AS name FROM pg_index i
+				JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+				WHERE i.indrelid = to_regclass($1) AND a.attname = 'last_used_at'`, [TABLE + '_seq']);
+			expect(rows).toEqual([]);
+		});
+
+		it.each(['publish', 'publishBatch'])('%s keeps the counter update of an existing topic heap-only', async (method) => {
+			// A connection reports only its own row counts, so everything runs on one.
+			const solo = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, options: { max: 1 } });
+			const store = createReplay(solo, { table: TABLE, size: 5, cleanupInterval: 0 });
+			const topics = Array.from({ length: 10 }, (_, i) => 'topic-' + i);
+			const updates = async () => {
+				await solo.query('SELECT pg_stat_force_next_flush()');
+				return (await solo.query('SELECT n_tup_upd::int AS total, n_tup_hot_upd::int AS hot FROM pg_stat_user_tables WHERE relid = to_regclass($1)', [TABLE + '_seq'])).rows[0];
+			};
+			try {
+				for (const topic of topics) await store.publish(platform, topic, 'msg', 0);
+				const before = await updates();
+				for (let round = 1; round <= 100; round++) {
+					if (method === 'publish') for (const topic of topics) await store.publish(platform, topic, 'msg', round);
+					else await store.publishBatch(platform, topics.map((topic) => ({ topic, event: 'msg', data: round })));
+				}
+				const after = await updates();
+				expect(await store.seq(topics[0])).toBe(101);
+				expect(after.total - before.total).toBe(1000);
+				expect(after.hot - before.hot).toBeGreaterThanOrEqual(900);
+			} finally {
+				store.destroy();
+				await solo.end();
+			}
+		});
+
 		it('a publish to a hot topic is not blocked by an eviction in flight', async () => {
 			const r = createReplay(client, { table: TABLE, size: 5, cleanupInterval: 0, maxTopics: 2 });
 			const texts = [];
