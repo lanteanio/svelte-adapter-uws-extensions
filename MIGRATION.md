@@ -1210,6 +1210,10 @@ generation and miss their first reconnect gap. Attach `platform.replay = replay`
 when activating a Redis bus (initial `subscribed` acknowledgements omit `epoch`
 without reading the store, and `resumeHook()` confirms the generation on
 reconnect), or set `platform.topicEpoch = () => undefined` without a bus.
+Attach it on workers that only receive as well. `platform.topicEpoch(topic)`
+then answers `undefined` outside a resume; read a number with
+`replay.cachedEpoch(topic)` or `bus.wrap(platform).topicEpoch(topic)`, which
+answer `0` for a topic the worker has not observed, as in `0.6.0-next.66`.
 
 ### Ordered alarm generations
 

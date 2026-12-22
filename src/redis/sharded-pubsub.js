@@ -61,9 +61,9 @@ import {
 } from '../shared/trace-context.js';
 import { openSubscriber, watchLiveness, closeConnection, heardSince, isReplyError, refusedShardSubscription, SUBSCRIBER_PARTIAL, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
-import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
+import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, carryEpoch, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
 import { passSlots } from '../shared/platform-slots.js';
-import { WRAPPED_PLATFORM, answerAcks, markReplayPlatform, wrapTopicEpoch } from '../shared/topic-generation.js';
+import { WRAPPED_PLATFORM, answerAcks, notePeerReplay, wrapTopicEpoch } from '../shared/topic-generation.js';
 import { defineOptions, option } from '../shared/options.js';
 import { markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { synchronous, synchronousMapper } from '../shared/callbacks.js';
@@ -631,12 +631,10 @@ export function createShardedBus(client, options = {}) {
 			if (codec && (receiving.publishWire || receiving.receive === 'deliverReceived')) {
 				wireCodecs.receiving(platform, parsed.topic);
 				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined, parsed.epoch);
-				if (opts.epoch !== undefined) markReplayPlatform(platform);
 				if (receiving.receive === 'deliverReceived') platform.deliverReceived(parsed.topic, parsed.event, parsed.data, { ...opts, wire: codec });
 				else platform.publishWire(parsed.topic, parsed.event, parsed.data, codec, opts);
 			} else {
 				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true, parsed.epoch);
-				if (opts.epoch !== undefined) markReplayPlatform(platform);
 				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, opts);
 			}
 			return;
@@ -648,17 +646,11 @@ export function createShardedBus(client, options = {}) {
 				if (!acceptInboundEnvelope(m ?? {}, receivedShard)) continue;
 				if (!admitInboundRefetch(m.topic, m.event, m.data)) continue;
 				mReceived?.inc({ topic: mt(m.topic) });
-				local.push({
-					topic: m.topic,
-					event: m.event,
-					data: m.data,
-					options: receivedOptions(m.s, m.j, parsed.compress === true ? true : undefined, m.epoch)
-				});
+				const options = receivedOptions(m.s, m.j, parsed.compress === true ? true : undefined, m.epoch);
+				if (m.r === 1) notePeerReplay(platform, m.topic, options);
+				local.push({ topic: m.topic, event: m.event, data: m.data, options });
 			}
 			if (local.length === 0) return;
-			for (let i = 0; i < local.length; i++) {
-				if (local[i].options?.epoch !== undefined) { markReplayPlatform(platform); break; }
-			}
 			// A peer's platform batched these; this one may not have the batched
 			// lane, and then each message goes out on its own. So does a batch of
 			// one: `publishBatched` counts against this instance's own egress
@@ -686,7 +678,7 @@ export function createShardedBus(client, options = {}) {
 			// Re-apply the de-herd window (`j`) and the origin's seq choice (`s`);
 			// `relay: false` stops the re-relay.
 			const opts = receivedOptions(parsed.s, parsed.j, parsed.compress, parsed.epoch);
-			if (opts.epoch !== undefined) markReplayPlatform(platform);
+			if (parsed.r === 1) notePeerReplay(platform, parsed.topic, opts);
 			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, opts);
 		}
 	}
@@ -710,7 +702,7 @@ export function createShardedBus(client, options = {}) {
 		}
 		const s = opts ? carriedSeq(opts.seq) : undefined;
 		if (s !== undefined) /** @type {any} */ (env).s = s;
-		if (s !== false && opts?.epoch != null) /** @type {any} */ (env).epoch = opts.epoch;
+		if (s !== false && opts?.epoch != null) carryEpoch(env, opts);
 		if (typeof opts?.compress === 'boolean') /** @type {any} */ (env).compress = opts.compress;
 		return signals.stamps ? signals.stamp(env, processId) : env;
 	}
@@ -2392,6 +2384,13 @@ export function createShardedBus(client, options = {}) {
 		}
 	}
 
+	// No open hook here. Either the worker or a connection may have
+	// installed a bound cache reader after activation.
+	function coordinateAck(ctx) {
+		try { answerAcks(ctx?.platform); }
+		catch { /* An optional epoch getter must not reject a subscription. */ }
+	}
+
 	async function activate(platform) {
 		if (platform !== activePlatform || !platform) receiving.assertWorker(platform);
 		startDashboard();
@@ -3097,7 +3096,6 @@ export function createShardedBus(client, options = {}) {
 				return !wire && queued && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
 			}
 			const publishTraced = (topic, event, data, opts) => {
-				if (opts?.epoch != null) markReplayPlatform(platform);
 				if (opts && opts.relay === false) return platform.publish(topic, event, data, opts.onCommit === undefined ? opts : containCommit(opts));
 				return traced((traceContext) => {
 					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
@@ -3120,14 +3118,7 @@ export function createShardedBus(client, options = {}) {
 				}
 				return false;
 			};
-			const markBatchEpochs = (messages) => {
-				if (!Array.isArray(messages)) return;
-				for (let i = 0; i < messages.length; i++) {
-					if (messages[i]?.options?.epoch != null) { markReplayPlatform(platform); return; }
-				}
-			};
 			const batchTraced = (messages, options) => {
-				markBatchEpochs(messages);
 				return !relaysAny(messages) ? platform.batch(containBatchCommits(messages), containCommit(options)) : traced((traceContext) => {
 					if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 						return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
@@ -3146,7 +3137,6 @@ export function createShardedBus(client, options = {}) {
 			const publishBatchedTraced = (messages, options) => {
 				if (!Array.isArray(messages)) return;
 				if (messages.length === 0) return;
-				markBatchEpochs(messages);
 				messages = collapseByCoalesceKey(messages);
 				if (!relaysAny(messages)) { platform.publishBatched(containBatchCommits(messages), containCommit(options)); return; }
 				traced((traceContext) => {
@@ -3179,7 +3169,6 @@ export function createShardedBus(client, options = {}) {
 				return traced((traceContext) => relayTraced(channelFor(topic), prepared.env, [topic], traceContext, prepared.json));
 			};
 			const publishWireTraced = (topic, event, data, wire, opts) => {
-				if (opts?.epoch != null) markReplayPlatform(platform);
 				if (!(wire && wire.shared === true && (!opts || opts.relay !== false))) {
 					if (opts?.onCommit !== undefined) opts = containCommit(opts);
 					return platform.publishWire(topic, event, data, wire, opts);
@@ -3200,7 +3189,6 @@ export function createShardedBus(client, options = {}) {
 			// `publishBatched` instead when you want one wire frame per
 			// subscriber per call.
 			const batchUntraced = (messages, options) => {
-				markBatchEpochs(messages);
 				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 					return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
 						m => scheduleRelay(channelFor(m.topic), stringifyRelayEnvelope(singleEnvelope(m.topic, m.event, m.data, m.options)), [m.topic]));
@@ -3221,7 +3209,6 @@ export function createShardedBus(client, options = {}) {
 			const publishBatchedUntraced = (messages, options) => {
 				if (!Array.isArray(messages)) return;
 				if (messages.length === 0) return;
-				markBatchEpochs(messages);
 				messages = collapseByCoalesceKey(messages);
 				for (let i = 0; i < messages.length; i++) {
 					if (!messages[i]) return platform.publishBatched(messages, options);
@@ -3260,7 +3247,6 @@ export function createShardedBus(client, options = {}) {
 				deliverReceivedBatch: receiving.receiveBatch && typeof platform.deliverReceivedBatch === 'function'
 					? (...args) => platform.deliverReceivedBatch(...args) : undefined,
 				publish(topic, event, data, opts) {
-					if (opts?.epoch != null) markReplayPlatform(platform);
 					if (opts && opts.relay === false) return platform.publish(topic, event, data, opts.onCommit === undefined ? opts : containCommit(opts));
 					// The bus is this publish's fan-out to every other worker and
 					// instance, so a multi-worker adapter's in-process relay stays off.
@@ -3303,7 +3289,6 @@ export function createShardedBus(client, options = {}) {
 				// when the underlying platform lacks per-frame binary wire, so the
 				// plugins' typeof guard degrades gracefully.
 				publishWire: typeof platform.publishWire === 'function' ? (topic, event, data, wire, opts) => {
-					if (opts?.epoch != null) markReplayPlatform(platform);
 					if (!(wire && wire.shared === true && (!opts || opts.relay !== false))) {
 						if (opts?.onCommit !== undefined) opts = containCommit(opts);
 						return platform.publishWire(topic, event, data, wire, opts);
@@ -3494,6 +3479,7 @@ export function createShardedBus(client, options = {}) {
 				if (ctx?.authorizationOnly) return;
 				const topic = ctx?.wireTopic ?? logicalTopic;
 				if (topic.startsWith('__') || closedSockets.has(ws)) return;
+				coordinateAck(ctx);
 				const held = wsFollows.get(ws)?.get(topic);
 				if (held) {
 					// The socket counts a topic once; until that count is admitted,
@@ -3534,6 +3520,7 @@ export function createShardedBus(client, options = {}) {
 			},
 			async subscribeBatch(ws, topics, ctx) {
 				if (ctx?.authorizationOnly || !Array.isArray(topics) || topics.length === 0 || closedSockets.has(ws)) return;
+				coordinateAck(ctx);
 				const held = wsFollows.get(ws);
 				const fresh = new Set();
 				/** @type {Set<Promise<void>> | null} */

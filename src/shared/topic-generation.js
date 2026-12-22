@@ -13,21 +13,33 @@
  */
 
 import { setImmediateTimer } from './runtime.js';
+import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from './caps.js';
 
 /** On a bus wrap: the platform whose connections it publishes to. */
 export const WRAPPED_PLATFORM = Symbol.for('svelte-adapter-uws-extensions.wrapped-platform.v1');
 const STATE = Symbol.for('svelte-adapter-uws-extensions.topic-generation-state.v1');
 // On a topicEpoch installed by this module: the wrapped method, or null on a bus wrap.
 const SOURCE = Symbol.for('svelte-adapter-uws-extensions.topic-epoch-source.v1');
+// The adapter installs this hook on the worker. Per-connection clones
+// inherit it even if an open hook binds publish or replaces topicEpoch.
+const SYNC_TOPIC_EPOCH = Symbol.for('adapter-uws.platform.sync-topic-epoch');
 
 /**
  * Shared across duplicate bundle copies of this module via globalThis.
- * @type {{ replayPlatforms: WeakSet<object>, resumeEpochs: WeakMap<object, Map<string, { epoch: number | null, token: object }>> }}
+ * @type {{
+ *   workers?: WeakSet<object>,
+ *   replayPlatforms: WeakSet<object>,
+ *   peerTopics?: WeakMap<object, Set<string> | null>,
+ *   resumeEpochs: WeakMap<object, Map<string, { epoch: number | null, token: object }>>
+ * }}
  */
 const state = /** @type {any} */ (globalThis)[STATE] ??= {
 	replayPlatforms: new WeakSet(),
 	resumeEpochs: new WeakMap()
 };
+
+const workers = state.workers ??= new WeakSet();
+const peerTopics = state.peerTopics ??= new WeakMap();
 
 /** @param {unknown} epoch @returns {epoch is number} */
 function isGeneration(epoch) {
@@ -42,30 +54,68 @@ function baseOf(platform) {
 }
 
 /**
- * The object whose `topicEpoch` every per-connection clone inherits: the
- * worker platform, also when a clone carries an assignment of its own.
+ * A connection can inherit a coordinated worker's reader or override it.
+ * An ordinary prototype method may be shared by unrelated workers.
  * @param {any} platform
  */
 function epochOwner(platform) {
-	let owner = null;
-	for (let p = platform; p !== null && p !== undefined; p = Object.getPrototypeOf(p)) {
-		if (Object.hasOwn(p, 'topicEpoch')) owner = p;
+	for (let p = Object.getPrototypeOf(platform); p !== null; p = Object.getPrototypeOf(p)) {
+		if (workers.has(p) || Object.hasOwn(p, SYNC_TOPIC_EPOCH)) return p;
 	}
-	return owner;
+	return platform;
 }
 
 /**
- * Whether `asked` or its owning platform carries a replay store or has been
- * marked as participating in durable replay.
+ * A receiver with just a resume hook may see a peer publish before its
+ * first subscription. Remember only that topic. The store could reset
+ * before the subscriber sees its first live frame.
+ */
+export function notePeerReplay(platform, topic, options) {
+	if (options.epoch === undefined || typeof options.seq !== 'number') return;
+	let topics = peerTopics.get(platform);
+	if (topics === undefined) topics = openPeerTopics(platform);
+	if (topics === null) return;
+	topics.add(topic);
+	// At the cache bound use the same policy as a local replay publisher.
+	// Evicting a topic would let a cold ack lose its first reconnect gap.
+	if (topics.size > MAX_REPLAY_EPOCH_CACHE_TOPICS) coverAllTopics(platform);
+}
+
+/**
+ * The topics noted for a platform's worker, or null once every topic of it
+ * counts as a replay topic. Also kept under a connection platform that
+ * inherits the worker, so a relayed frame costs one lookup.
+ * @param {any} platform
+ * @returns {Set<string> | null}
+ */
+function openPeerTopics(platform) {
+	const owner = workers.has(platform) ? platform : epochOwner(platform);
+	const topics = state.replayPlatforms.has(owner) ? null : peerTopics.get(owner) ?? new Set();
+	peerTopics.set(owner, topics);
+	if (owner !== platform) peerTopics.set(platform, topics);
+	return topics;
+}
+
+/** @param {any} platform */
+function coverAllTopics(platform) {
+	const owner = epochOwner(platform);
+	for (const target of [platform, owner]) {
+		state.replayPlatforms.add(target);
+		peerTopics.set(target, null);
+	}
+}
+
+/**
+ * Whether the receiver or its worker participates in replay for this topic.
  * @param {any} asked
  * @param {any} owner
+ * @param {string} topic
  * @returns {boolean}
  */
-function hasReplayStore(asked, owner) {
-	if (typeof asked?.replay?.cachedEpoch === 'function' || typeof owner?.replay?.cachedEpoch === 'function') return true;
-	if (asked && typeof asked === 'object' && state.replayPlatforms.has(asked)) return true;
-	if (owner && typeof owner === 'object' && state.replayPlatforms.has(owner)) return true;
-	return false;
+function hasReplayStore(asked, owner, topic) {
+	if (state.replayPlatforms.has(asked) || typeof asked?.replay?.cachedEpoch === 'function') return true;
+	if (owner !== asked && (state.replayPlatforms.has(owner) || typeof owner.replay?.cachedEpoch === 'function')) return true;
+	return peerTopics.get(owner)?.has(topic) === true;
 }
 
 /**
@@ -107,10 +157,12 @@ export function markReplayPlatform(platform) {
 	try {
 		const base = baseOf(platform);
 		if (base === null) return;
-		if (!state.replayPlatforms.has(base)) {
-			state.replayPlatforms.add(base);
-			const owner = epochOwner(base);
-			if (owner !== null) state.replayPlatforms.add(owner);
+		if (state.replayPlatforms.has(base)) {
+			// A publisher can replace its reader between writes. Recheck the
+			// method without walking a known worker's prototype chain again.
+			if (workers.has(base)) return installAckCoordinator(base, base);
+		} else {
+			coverAllTopics(base);
 		}
 		answerAcks(base);
 	} catch { /* best-effort coordination */ }
@@ -150,16 +202,21 @@ export function noteResumeGeneration(platform, topic, epoch) {
 function installAckCoordinator(target, owner) {
 	const source = target?.topicEpoch;
 	if (typeof source !== 'function' || source[SOURCE] !== undefined) return;
+	const inherited = !Object.hasOwn(target, 'topicEpoch');
 	/** @this {any} @param {string} topic */
 	function topicEpoch(topic) {
 		const asked = this ?? target;
-		const resumed = takeResumeGeneration(asked, topic);
-		if (resumed !== undefined) return resumed === null ? undefined : resumed;
-		if (hasReplayStore(asked, owner)) return undefined;
-		return source.call(asked, topic);
+		if (hasReplayStore(asked, owner, topic)) return takeResumeGeneration(asked, topic) ?? undefined;
+		// An inherited getter can select a different reader per connection
+		// and that reader can change after activation.
+		const reader = inherited ? Reflect.get(Object.getPrototypeOf(target), 'topicEpoch', asked) : source;
+		return reader.call(asked, topic);
 	}
 	topicEpoch[SOURCE] = source;
-	try { target.topicEpoch = topicEpoch; } catch { /* a frozen platform keeps its own answer */ }
+	try {
+		if (inherited) Object.defineProperty(target, 'topicEpoch', { value: topicEpoch, writable: true, configurable: true });
+		else target.topicEpoch = topicEpoch;
+	} catch { /* a frozen platform keeps its own answer */ }
 }
 
 /**
@@ -174,9 +231,10 @@ export function answerAcks(platform) {
 	const base = baseOf(platform);
 	if (base === null) return;
 	const owner = epochOwner(base);
-	if (owner !== null) installAckCoordinator(owner, owner);
+	workers.add(owner);
+	installAckCoordinator(owner, owner);
 	if (base !== owner && Object.hasOwn(base, 'topicEpoch')) {
-		installAckCoordinator(base, owner ?? base);
+		installAckCoordinator(base, owner);
 	}
 }
 
@@ -190,8 +248,8 @@ export function answerAcks(platform) {
  * the first live frame instead of locking onto a cold or stale cache entry.
  *
  * When called directly on the wrapped platform itself, returns the replay
- * store's positive cached generation when warm, `undefined` when a replay
- * store is attached with an unobserved topic, or delegates to `platform.topicEpoch`
+ * store's cached generation (0 for an unobserved topic) without consuming
+ * the connection's pending acknowledgement, or delegates to `platform.topicEpoch`
  * when no replay store is attached.
  *
  * @param {any} platform
@@ -201,22 +259,20 @@ export function wrapTopicEpoch(platform) {
 	const source = platform.topicEpoch;
 	if (typeof source !== 'function' && typeof platform.replay?.cachedEpoch !== 'function') return undefined;
 	const base = baseOf(platform) ?? platform;
-	const root = epochOwner(base) ?? base;
+	let root = epochOwner(base);
 	let asking = false;
 	/** @this {any} @param {string} topic */
 	function topicEpoch(topic) {
 		const asked = this;
-		const isPlatformCall = asked === root || (asked != null && typeof asked === 'object' && Object.prototype.isPrototypeOf.call(root, asked));
+		const direct = asked == null || asked[WRAPPED_PLATFORM] === base;
+		// A connection can be wrapped before its worker is activated.
+		if (!direct && root === base && !workers.has(base)) root = epochOwner(base);
+		const isPlatformCall = !direct && (asked === root || Object.prototype.isPrototypeOf.call(root, asked));
 		if (isPlatformCall) {
-			const resumed = takeResumeGeneration(asked, topic);
-			if (resumed !== undefined) return resumed === null ? undefined : resumed;
-			if (hasReplayStore(asked, root)) return undefined;
-		} else {
-			const resumed = takeResumeGeneration(base, topic);
-			if (resumed !== undefined) return resumed === null ? undefined : resumed;
-			const cached = cachedGeneration(platform, topic);
-			if (cached > 0) return cached;
-			if (hasReplayStore(platform, root)) return undefined;
+			if (hasReplayStore(asked, root, topic)) return takeResumeGeneration(asked, topic) ?? undefined;
+		} else if (hasReplayStore(base, root, topic)) {
+			// A cache read must never consume another receiver's acknowledgement.
+			return cachedGeneration(platform, topic);
 		}
 		// The result may itself be installed as the platform's method.
 		const own = asking ? source : platform.topicEpoch;

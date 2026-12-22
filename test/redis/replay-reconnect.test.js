@@ -9,6 +9,7 @@ import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
+import { subscribedWs } from '../helpers/mock-ws.js';
 import { replayEdgeCases, replayReconnectCases } from '../helpers/replay-reconnect.js';
 
 const WAIT = { timeout: 10000 };
@@ -250,17 +251,137 @@ describe('subscribe resilience under replay outages, scale storms, and concurren
 		}
 	});
 
-	it('wrapped.topicEpoch returns undefined for unobserved replay topics and never boxes numbers', () => {
-		const client = mockRedisClient();
-		for (const createBus of [createPubSubBus, createShardedBus]) {
-			const bus = createBus(client);
-			const platform = mockPlatform();
-			platform.replay = { cachedEpoch: (t) => (t === 'warm' ? 7 : 0) };
-			const wrapped = bus.wrap(platform);
-			expect(wrapped.topicEpoch('cold')).toBeUndefined();
+	it.each([['pub/sub', createPubSubBus], ['sharded', createShardedBus]])('%s keeps cache reads separate from pending acknowledgements', async (_, create) => {
+		const { noteResumeGeneration } = await import('../../src/shared/topic-generation.js?copy');
+		const bus = create(mockRedisClient());
+		const worker = mockPlatform();
+		worker.replay = { cachedEpoch: topic => topic === 'warm' ? 7 : 0 };
+		const first = Object.create(worker), second = Object.create(worker);
+		const wrapped = Object.freeze(bus.wrap(first));
+		const read = wrapped.topicEpoch;
+		try {
+			await bus.activate(worker);
+			// A reader created on one connection can be installed on the worker.
+			worker.topicEpoch = read;
+			Object.freeze(first);
+			noteResumeGeneration(first, 'warm', 456);
+			noteResumeGeneration(second, 'warm', 789);
+			noteResumeGeneration(first, 'cold', 42);
+			const readers = { read };
 			expect(wrapped.topicEpoch('warm')).toBe(7);
-			expect(typeof wrapped.topicEpoch('warm')).toBe('number');
+			expect(read('cold')).toBe(0);
+			expect(readers.read('warm')).toBe(7);
+			expect(wrapped.topicEpoch('cold')).toBe(0);
+			expect(worker.topicEpoch('warm')).toBeUndefined();
+			expect(second.topicEpoch('warm')).toBe(789);
+			expect(first.topicEpoch('warm')).toBe(456);
+			expect(first.topicEpoch('cold')).toBe(42);
+			expect(first.topicEpoch('warm')).toBeUndefined();
+			expect(second.topicEpoch('warm')).toBeUndefined();
+		} finally { await bus.deactivate(); }
+	});
+
+	it.each([['pub/sub', createPubSubBus], ['sharded', createShardedBus]])('%s isolates workers inheriting delivery methods', async (_, create) => {
+		const client = mockRedisClient();
+		const first = create(client), second = create(mockRedisClient());
+		const replay = createReplay(client, { size: 10, ttlSeconds: 60 });
+		const { publish, send } = mockPlatform();
+		const delivery = { publish, send };
+		function worker(requestId, epoch) {
+			const platform = mockPlatform();
+			delete platform.publish;
+			delete platform.send;
+			Object.setPrototypeOf(platform, delivery);
+			platform.requestId = requestId;
+			platform.topicEpoch = () => epoch;
+			return platform;
 		}
+		const a = worker('one', 73), b = worker('two', 91);
+		try {
+			await first.activate(a);
+			await second.activate(b);
+			const wrapped = second.wrap(b);
+			await replay.publish(first.wrap(a), 'room', 'change', 1);
+			expect(a.topicEpoch('room')).toBeUndefined();
+			expect([b.topicEpoch('other'), wrapped.topicEpoch('other')]).toEqual([91, 91]);
+			expect(Object.hasOwn(delivery, 'topicEpoch')).toBe(false);
+		} finally {
+			await first.deactivate();
+			await second.deactivate();
+			replay.destroy();
+		}
+	});
+
+	it.each([['pub/sub', createPubSubBus], ['sharded', createShardedBus]])('%s follows an inherited epoch getter after activation', async (_, create) => {
+		const bus = create(mockRedisClient());
+		const worker = mockPlatform();
+		delete worker.topicEpoch;
+		const parent = { get topicEpoch() { return this.reader; } };
+		Object.setPrototypeOf(worker, parent);
+		worker.reader = () => 73;
+		const wrapped = bus.wrap(worker);
+		try {
+			await bus.activate(worker);
+			worker.reader = () => 91;
+			expect([worker.topicEpoch('room'), wrapped.topicEpoch('room')]).toEqual([91, 91]);
+			const connection = Object.create(worker);
+			connection.reader = () => 42;
+			expect(connection.topicEpoch('room')).toBe(42);
+			worker.replay = { cachedEpoch: () => 37 };
+			expect(connection.topicEpoch('room')).toBeUndefined();
+			expect(wrapped.topicEpoch('room')).toBe(37);
+		} finally { await bus.deactivate(); }
+	});
+
+	it.each([false, true])('isolates workers sharing an inherited epoch reader (frozen=%s)', async frozen => {
+		const client = mockRedisClient(), platform = mockPlatform();
+		const replay = createReplay(client, { size: 10, ttlSeconds: 60 });
+		class Worker {
+			generation = 73;
+			topicEpoch() { return this.generation; }
+			publish = platform.publish;
+			send = platform.send;
+			checkSubscribe = platform.checkSubscribe;
+		}
+		if (frozen) Object.freeze(Worker.prototype);
+		const native = Worker.prototype.topicEpoch;
+		const worker = new Worker(), peer = new Worker();
+		peer.generation = 91;
+		try {
+			await replay.publish(worker, 'room', 'change', 1);
+			const epoch = await replay.currentEpoch('room');
+			const connection = Object.create(worker);
+			await replay.resumeHook()(subscribedWs('room'), {
+				platform: connection, lastSeenSeqs: { room: 1 }, lastSeenEpochs: { room: epoch }
+			});
+			expect(connection.topicEpoch('room')).toBe(epoch);
+			expect(connection.topicEpoch('room')).toBeUndefined();
+			expect(worker.topicEpoch('room')).toBeUndefined();
+			expect(peer.topicEpoch('room')).toBe(91);
+			expect(Worker.prototype.topicEpoch).toBe(native);
+		} finally { replay.destroy(); }
+	});
+
+	it.each(['worker', 'connection'])('coordinates a late bound sharded %s reader on subscribe', async target => {
+		const bus = createShardedBus(mockRedisClient());
+		const worker = mockPlatform();
+		worker.replay = { cachedEpoch: () => 8 };
+		const wrapped = bus.wrap(worker);
+		try {
+			await bus.activate(worker);
+			for (const batch of [false, true]) {
+				const connection = Object.create(worker);
+				const receiver = target === 'worker' ? worker : connection;
+				receiver.topicEpoch = wrapped.topicEpoch.bind(wrapped);
+				const ctx = { platform: connection };
+				if (batch) await bus.hooks.subscribeBatch({}, ['room'], ctx);
+				else await bus.hooks.subscribe({}, 'room', ctx);
+				expect(connection.topicEpoch('room')).toBeUndefined();
+				expect(wrapped.topicEpoch('room')).toBe(8);
+			}
+			const broken = Object.create(worker, { topicEpoch: { get() { throw new Error('unavailable'); } } });
+			await expect(bus.hooks.subscribe({}, 'other', { platform: broken })).resolves.toBeUndefined();
+		} finally { await bus.deactivate(); }
 	});
 
 	it('expires unconsumed resume epochs, isolates sibling sockets, and respects per-connection overrides', async () => {

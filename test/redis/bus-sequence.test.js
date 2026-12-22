@@ -14,6 +14,8 @@ import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
+import { createReplay } from '../../src/postgres/replay.js';
+import { mockPgClient } from '../helpers/mock-pg.js';
 import { MULTI_WORKER_RUNTIME, carriedSeq, receivedSeq } from '../../src/shared/sequence-authority.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -122,6 +124,45 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 			await close();
 		}
 		expect(a.traceOperations.length > 0).toBe(traced);
+	});
+
+	it('recognizes a replay publish and a stored batch without changing unrelated generations', async () => {
+		const { b, busB, wrapped, close } = await pair('peer-epochs:');
+		const store = createReplay(mockPgClient(), { cleanupInterval: 0, ttlSeconds: 60 });
+		const peer = busB.wrap(b);
+		const native = b.bumpTopicEpoch('other');
+		try {
+			await follow(busB, 'notes');
+			await store.publish(wrapped, 'chat', 'change', 1);
+			await store.publishBatch(wrapped, [1, 2].map(data => ({ topic: 'notes', event: 'change', data })));
+			await until(() => b.published.length === 3);
+			expect(b.topicEpoch('chat')).toBeUndefined();
+			expect(b.topicEpoch('notes')).toBeUndefined();
+			expect([b.topicEpoch('other'), peer.topicEpoch('other')]).toEqual([native, native]);
+			for (const frame of b.published) expect(frame.options).not.toHaveProperty('r');
+		} finally {
+			store.destroy();
+			await close();
+		}
+	});
+
+	it('ignores a replay marker without a valid sequence and epoch', async () => {
+		const { b, client, wrapped, close } = await pair('invalid-epochs:');
+		const native = b.bumpTopicEpoch('chat');
+		const message = { topic: 'chat', event: 'change', data: 1, r: 1, s: 1, epoch: 0 };
+		try {
+			// Application publish options cannot declare a stored write.
+			wrapped.publish('chat', 'change', 1, { seq: 1, epoch: 0, r: 1 });
+			await inject(client, { instanceId: 'peer', ...message, epoch: -1 });
+			await inject(client, { instanceId: 'peer', ...message, s: false });
+			await inject(client, { instanceId: 'peer', ...message, r: '1' });
+			await inject(client, { instanceId: 'peer', batch: [{ ...message, s: 0 }, { ...message, epoch: 0x100000000 }] });
+			await until(() => b.published.length === 6);
+			expect(b.topicEpoch('chat')).toBe(native);
+			await inject(client, { instanceId: 'peer', ...message });
+			await until(() => b.published.length === 7);
+			expect(b.topicEpoch('chat')).toBeUndefined();
+		} finally { await close(); }
 	});
 
 	it('takes the seq choice per entry from a batch and a wire-batched publish', async () => {

@@ -60,7 +60,8 @@ that connect real WebSocket clients:
   `membership-orders`, `platform-inventory`, `presence-grace-reconnect`,
   `presence-join-takeback`, `presence-observer-parity`, `presence-observers`,
   `registry-tabs`, `registry-tabs-cap`, `smooth-stalls`, `snapshot-rate-limit`,
-  `system-envelope`, `upgrade-admission-examples` and `watching-pages`;
+  `system-envelope`, `topic-generation`, `upgrade-admission-examples` and
+  `watching-pages`;
 - single cases of Redis `breaker-compatibility`, `cursor-purge-native`,
   `notify`, `presence`, `presence-recovery`, `ratelimit-doc-outage`,
   `relay-queue`, `replay`, `replay-stream`, `session` and `sharded-pubsub`.

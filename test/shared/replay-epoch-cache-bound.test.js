@@ -12,6 +12,8 @@ vi.mock('../../src/shared/caps.js', async (importOriginal) => ({
 
 const { createReplay: createRedisReplay } = await import('../../src/redis/replay.js');
 const { createReplay: createPgReplay } = await import('../../src/postgres/replay.js');
+const { createPubSubBus } = await import('../../src/redis/pubsub.js');
+const { mockPlatform } = await import('../helpers/mock-platform.js');
 
 const STORES = [
 	['redis sorted-set replay', () => createRedisReplay(mockRedisClient('epoch-zset:'), { size: 10 })],
@@ -20,6 +22,29 @@ const STORES = [
 ];
 
 describe('replay epoch cache is bounded in every store', () => {
+	it('keeps earlier peer topics recoverable when the worker reaches the topic limit', async () => {
+		const client = mockRedisClient('peer-limit:');
+		const sender = createPubSubBus(client), receiver = createPubSubBus(client);
+		const replay = createRedisReplay(client, { size: 10, ttlSeconds: 60 });
+		const worker = mockPlatform(), origin = mockPlatform();
+		const native = worker.bumpTopicEpoch('other');
+		try {
+			await sender.activate(origin);
+			await receiver.activate(worker);
+			const publisher = sender.wrap(origin);
+			for (const topic of ['one', 'two', 'three']) await replay.publish(publisher, topic, 'change', 1);
+			await expect.poll(() => worker.published.length).toBe(3);
+			expect(worker.topicEpoch('other')).toBe(native);
+			await replay.publish(publisher, 'four', 'change', 1);
+			await expect.poll(() => worker.published.length).toBe(4);
+			for (const topic of ['one', 'two', 'three', 'four', 'other']) expect(worker.topicEpoch(topic)).toBeUndefined();
+		} finally {
+			await sender.deactivate();
+			await receiver.deactivate();
+			replay.destroy();
+		}
+	});
+
 	for (const [name, create] of STORES) {
 		it(`${name}: the cache holds the bound and evicts the least recent past it`, async () => {
 			const replay = create();

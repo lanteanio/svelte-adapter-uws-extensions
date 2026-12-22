@@ -46,6 +46,28 @@ export const UNSEQUENCED_DELIVERY = RECEIVED_UNSEQUENCED;
 /** Options for a publish that makes no monotonic promise on any topology. */
 export const UNSEQUENCED_PUBLISH = Object.freeze({ seq: false });
 
+// A caller can supply both seq and epoch without a replay store, so the
+// store's own options are recognized by their prototype, across bundle copies.
+// The options a platform sees keep their two fields; only the Redis envelope
+// carries the replay marker (`r: 1`).
+const STORED = Symbol.for('svelte-adapter-uws-extensions.stored-publish.v1');
+
+/** Publish options for an event a replay store has written. */
+export class StoredPublishOptions {
+	/** @param {number} seq @param {number} epoch */
+	constructor(seq, epoch) {
+		this.seq = seq;
+		this.epoch = epoch;
+	}
+	get [STORED]() { return true; }
+}
+
+/** @param {any} envelope @param {any} options */
+export function carryEpoch(envelope, options) {
+	envelope.epoch = options.epoch;
+	if (options[STORED] === true) envelope.r = 1;
+}
+
 /**
  * Options for a frame that has no seq of its own and is published on this
  * worker's own fan-out: the counter on a single worker, unsequenced on a
@@ -177,7 +199,7 @@ export function relayEntry(m) {
 		if (typeof o.jitterMs === 'number' && o.jitterMs > 0) entry.j = o.jitterMs;
 		const s = carriedSeq(o.seq);
 		if (s !== undefined) entry.s = s;
-		if (s !== false && o.epoch != null) entry.epoch = o.epoch;
+		if (s !== false && o.epoch != null) carryEpoch(entry, o);
 	}
 	return entry;
 }

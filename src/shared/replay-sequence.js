@@ -1,3 +1,5 @@
+import { StoredPublishOptions } from './sequence-authority.js';
+
 // Public spellings match the adapter replay server's caller-numbered contract.
 export const features = Object.freeze({ callerSeq: true });
 const PLATFORM_PUBLISH_KEYS = new Set(['relay', 'compress', 'jitterMs']);
@@ -97,5 +99,5 @@ export function publishedSeq(reply, given) {
 // The generation must come from the write that allocated this sequence. A
 // later lookup can already see a reset or another writer's new generation.
 export function numberedReplayOptions(seq, epoch) {
-	return epoch == null ? { seq } : { seq, epoch: Number(epoch) };
+	return epoch == null ? { seq } : new StoredPublishOptions(seq, Number(epoch));
 }
