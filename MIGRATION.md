@@ -93,11 +93,12 @@ stored is lost.
    [Redis CRDT bus envelopes](#redis-crdt-bus-envelopes).
 9. **Database error wrapping.** Redis and PostgreSQL outages and timeouts now
    reject with `ConnectionError` (`CONNECTION_FAILED`) or `TimeoutError`
-   (`OPERATION_TIMEOUT`) with the redacted driver error in `error.cause`.
-   Missing connection settings throw `TypeError`. See
+   (`OPERATION_TIMEOUT`) with the redacted driver error in `error.cause`
+   if the driver reported one. Missing connection settings throw `TypeError`. See
    [Database error codes](#database-error-codes).
-10. **Shared circuit breaker admission.** Redis registry lookups fail fast
-    with `CircuitBrokenError` on an open circuit. Redis sessions, locks, leader
+10. **Shared circuit breaker admission.** On an open circuit, Redis registry
+    lookups still return `null` and requests to a user on another worker still
+    reject with `REGISTRY_TARGET_OFFLINE`. Redis sessions, locks, leader
     election, clock and skew samples, and publish-rate broadcasts still
     reach Redis. They report outcomes only when admitted, leaving another
     caller's recovery probe alone. See [breaker behavior](docs/extensions/breaker.md).
@@ -132,6 +133,11 @@ stored is lost.
       `upgrade_bucket_rejected_total` stays unlabelled and
       `upgrade_bucket_capacity_rejected_total` tracks local-capacity refusals.
     - PostgreSQL notifications preserve gap reason `'reconnect'`.
+    - The PostgreSQL idempotency store refuses keys, user IDs and tenant IDs
+      that contain NUL or unpaired surrogates or exceed the
+      [byte limits](docs/extensions/idempotency.md). `commit()` can store one
+      result per acquisition. A second call rejects with
+      `IdempotencyLeaseLostError`, and `abort()` after a commit keeps the result.
     - Test helpers: `_resetCountersForTesting` was removed from `/assert`, and
       calling `mockWs.close()` twice now throws like a real socket. See
       [Test-only](#5-test-only).
