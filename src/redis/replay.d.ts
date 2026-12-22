@@ -262,8 +262,9 @@ export interface RedisReplayBuffer {
 	 * one seq is checked. A seq missing further into the range (an entry stored
 	 * corrupt or removed between two retained entries, or at the newest end)
 	 * is not reported here; `replay()` reports it as `truncated`.
-	 * A vacant topic reports truncation for a nonzero position. For a caller-
-	 * numbered topic the retention floor and current sequence decide coverage.
+	 * A vacant topic reports truncation for a nonzero position, and so does a
+	 * position above the stored counter. For a caller-numbered topic the
+	 * retention floor and current sequence decide coverage.
 	 *
 	 * Useful for clients that want to decide between an incremental replay
 	 * and a full reload before opening a WebSocket. `lastSeenSeq` of 0

@@ -159,6 +159,36 @@ stored is lost.
     tables (`table`). Stop the older workers first, they refuse the newer
     ledger. `due(nowMs)` of the PostgreSQL alarm store now takes a finite number
     of epoch milliseconds only. Use `due(date.getTime())` for a `Date`.
+15. **Task takeover and lost fences.** `takeover(taskId)` now ends the running
+    attempt for good, its heartbeat can no longer renew the task. If a worker
+    cannot renew its fence, `run()` rejects with `TaskFenceLostError`
+    (`TASK_FENCE_LOST`) and keeps the earlier error in `cause`. Check
+    `error.code` instead of the text `fence lost` and retry. If the row was
+    deleted meanwhile, `run()` rejects with `TASK_NOT_FOUND`. Do not retry that
+    one. See [task errors](docs/extensions/tasks.md#errors).
+16. **Replay positions the store does not know.** `gap()` and `replay()` without
+    an epoch now report truncation when the client's position is above the
+    stored counter, for example after Redis lost data. They used to report that
+    nothing was missing. Reload the state, as for any other truncation.
+17. **Limits on client requests.** Redis presence and cursors answer one snapshot
+    request per topic and socket every 250 ms and up to 240 in a burst. Set
+    `snapshotRateLimit` if your clients need more. See
+    [snapshot requests](docs/extensions/presence.md#snapshot-requests). A server
+    that does not own a smooth room forwards up to 256 command batches per
+    player and room every 400 ms.
+18. **Numeric ids in the connection registry.** `identify` and
+    `sessionIdentify` may return a finite number or a `bigint` and register its
+    text. `identify` returning `0` used to mean anonymous, return `null` for
+    that. In TypeScript, code that calls the `identify` of a
+    `RegistryOptions` value now gets `string | number | bigint`.
+19. **Outbound URLs.** `safe-url` refuses embedded credentials, unknown modes and
+    more reserved address ranges. See
+    [Outbound URLs with embedded credentials](#outbound-urls-with-embedded-credentials).
+20. **Shutdown and envelope sizes.** `deactivate()` on both Redis buses sends
+    what is still queued before it closes. Allow it up to 2.5 seconds when
+    Redis does not answer. Presence messages between workers are a few bytes
+    longer. Raise a `maxEnvelopeBytes` that you set just above your largest
+    member.
 
 ### PostgreSQL JSON values
 
