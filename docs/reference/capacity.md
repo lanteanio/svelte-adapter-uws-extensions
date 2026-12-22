@@ -15,7 +15,7 @@ General caps live in `shared/caps.js`; relay queue limits are internal to the qu
 
 | Cap | Default | Saturation | Notes |
 |---|---|---|---|
-| `MAX_REGISTRY_SESSIONS_PER_INSTANCE` | 10_000_000 | reject new | `hooks.open` skips the registration past the cap |
+| `MAX_REGISTRY_SESSIONS_PER_INSTANCE` | 10_000_000 | reject new | includes retained tabs per user and per app session. At the cap a replacement drops the displaced tab and new registrations are skipped |
 | `MAX_REGISTRY_PENDING_REQUESTS` | 10_000_000 | reject new | `request(...)` rejects with "pending requests exceeded" |
 | `MAX_REGISTRY_USER_INDEX` | 100_000_000 | warn-only | cluster-wide; eviction would mis-route `sendTo` |
 | `MAX_REGISTRY_INDEX_VALUES_PER_KEY` | 10_000_000 | warn-only | per-attribute-key bucket in the secondary index |
