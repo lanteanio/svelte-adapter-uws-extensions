@@ -120,6 +120,15 @@ describe('platform capability activation contracts', () => {
 		expect(fallback.wrap(worker).deliverReceived).toBeUndefined();
 	});
 
+	// The default contract is the installed adapter's own, so a member it adds
+	// fails here until the wrap forwards it.
+	it.each([['standard', createPubSubBus], ['sharded', createShardedBus]])('activates a platform wrapped by the %s bus', async (_name, factory) => {
+		const wrapped = factory(mockRedisClient('pc-wrapped:')).wrap(mockPlatform());
+		const bridge = createNotifyBridge(mockPgClient(), { channel: 'events', autoReconnect: false });
+		cleanups.push(() => bridge.deactivate());
+		await expect(bridge.activate(wrapped)).resolves.toBeUndefined();
+	});
+
 	it('delivers remote messages through the declared receive method', async () => {
 		const redis = mockRedisClient('pc-received:');
 		const fn = { kind: 'function', context: 'worker' };
@@ -355,6 +364,25 @@ describe('platform capability activation contracts', () => {
 			await expect(testSharded.activate(server.platform)).resolves.toBeUndefined();
 			await expect(testNotify.activate(server.platform)).resolves.toBeUndefined();
 			await expect(testRate.activate(server.platform)).resolves.toBeUndefined();
+		});
+
+		it.each([['standard', createPubSubBus], ['sharded', createShardedBus]])('activates the platform of a running server wrapped by the %s bus', async (_name, factory) => {
+			const bus = factory(mockRedisClient('pc-uws-wrapped:'), { platformContract: TEST_PLATFORM_CONTRACT });
+			let wrapped;
+			const during = [];
+			const server = await createTestServer({ handler: { init({ platform }) {
+				wrapped = bus.wrap(platform);
+				during.push(platform.ready, wrapped.ready);
+			} } });
+			cleanups.push(() => server.close());
+			const bridge = createNotifyBridge(mockPgClient(), { channel: 'events', autoReconnect: false, platformContract: TEST_PLATFORM_CONTRACT });
+			cleanups.push(() => bridge.deactivate());
+			await expect(bridge.activate(wrapped)).resolves.toBeUndefined();
+
+			// The wrap of an adapter without `ready` has none either.
+			const known = Object.hasOwn(TEST_PLATFORM_CONTRACT.members, 'ready');
+			expect(during).toEqual(known ? [false, false] : [undefined, undefined]);
+			expect(wrapped.ready).toBe(known ? true : undefined);
 		});
 	});
 });

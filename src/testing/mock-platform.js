@@ -4,7 +4,7 @@ import { throwUncarryableSeq } from '../shared/replay-sequence.js';
 import { adapterModule } from '../shared/adapter.js';
 const { extractTraceContext } = await adapterModule('observability', () => import('svelte-adapter-uws/observability'));
 const { PLATFORM_MEMBERS } = await adapterModule('platform-contract', () => import('svelte-adapter-uws/platform-contract'));
-const { trackedSubscribe, trackedUnsubscribe } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
+const { trackedSubscribe, trackedUnsubscribe, isSubscriptionSettled } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
 import { WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
 import { assertEnvelopeName, isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';
@@ -234,6 +234,9 @@ export function mockPlatform({ sockets } = {}) {
 			p.metrics = registry;
 		},
 		connections: 0,
+		// Serving, as after startup. A test of a readiness route or of shutdown
+		// reassigns it, and the bus wraps forward the live value.
+		ready: true,
 		requestId: '',
 		traceContext: null,
 		// Structural trace surface. `enabled: false` mirrors an adapter with
@@ -838,9 +841,9 @@ export function mockPlatform({ sockets } = {}) {
 			p.checkedSubscribe.push({ ws, topic, options });
 			if (!isValidWireTopic(topic, !(options && options.requireGrant))) return 'INVALID_TOPIC';
 			if (options?.requireGrant) {
-				let granted;
-				try { granted = ws.getUserData()?.[WS_SUBSCRIPTIONS]; }
-				catch { p.closedWsAborts++; return 'FORBIDDEN'; }
+				// A closed socket still answers getUserData() with the topics it held.
+				if (isSubscriptionSettled(ws)) { p.closedWsAborts++; return 'FORBIDDEN'; }
+				const granted = ws.getUserData()?.[WS_SUBSCRIPTIONS];
 				if (p.wireSubscribeAuthorized && (!(granted instanceof Set) || !granted.has(topic))) return 'FORBIDDEN';
 			}
 			return p.checkSubscribeDenial;

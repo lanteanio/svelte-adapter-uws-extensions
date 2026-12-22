@@ -197,6 +197,8 @@ interface MockPlatformState {
 	 * the live value (`platform.protection = 'siege'`).
 	 */
 	protection: 'normal' | 'elevated' | 'siege';
+	/** Whether the worker takes traffic. Defaults to `true`; reassign directly to model startup or shutdown. */
+	ready: boolean;
 	publish(topic: string, event: string, data?: any, options?: any): boolean;
 	send(ws: WebSocket<any>, topic: string, event: string, data?: any, options?: any): number;
 	batch(messages: Array<{ topic: string; event: string; data?: any; options?: any }>): boolean[];

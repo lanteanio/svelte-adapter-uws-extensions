@@ -254,6 +254,8 @@ links to individual options and examples.
 - A relayed batch that holds one message no longer counts against the egress limits of the instance that receives it. It arrives as a single frame without a sequence number from the receiver's own counter, like a relayed `publish`.
 - Redis buses deliver a relayed batch of two or more through `platform.deliverReceivedBatch` when the adapter has it, so it no longer counts against the receiving instance's egress limits or publish rate, and its events carry no sequence number from the receiver's own counter, like a relayed `publish`. `mockPlatform()` adds `deliverReceivedBatch`.
 - Both Redis bus wrappers call the current `platform.deliverReceived` method, including observers installed after wrapping.
+- `bus.wrap(platform)` on both Redis buses forwards `platform.ready` as a live value. With an adapter that has it, activating another extension on the wrapped platform failed at startup with `ready: missing boolean`.
+- `mockPlatform()` has `ready`, and its `checkSubscribe(ws, topic, { requireGrant: true })` answers `FORBIDDEN` for a closed socket and counts it in `closedWsAborts`, as the adapter does.
 - Lock keys and multi-tenant channel overrides render with their backticks intact in the README.
 - The breaker reference explains the per-key `probeConcurrency` limit and its default of one.
 - The shutdown guide lists synchronous and asynchronous teardown calls and closes backend clients last.

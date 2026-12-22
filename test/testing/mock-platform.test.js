@@ -537,7 +537,6 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 					() => p.revokePublish(ws),
 					() => p.checkSubscribe(ws, 'bad"topic'),
 					() => p.checkSubscribe(ws, 'room-sub'),
-					() => p.checkSubscribe(ws, 'room-sub', { requireGrant: true }),
 					() => p.request(ws, 'ping', { ok: true }),
 					() => p.request(ws, 'bad', 10n),
 					() => p.send(ws, ROOM, 'x', 1),
@@ -552,11 +551,19 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 				}
 				return observations;
 			}
+			// The topics an observer check answers for, and the aborts it counts.
+			async function observe(p, ws) {
+				const before = p.closedWsAborts;
+				const verdicts = [];
+				for (const topic of ['held-before-close', 'unheld']) verdicts.push(await p.checkSubscribe(ws, topic, { requireGrant: true }));
+				return { verdicts, aborts: p.closedWsAborts - before };
+			}
 			expect(await sample(platform, mock)).toEqual(await sample(local.platform, real));
 			// Subscribe a topic before closing to test closed-socket held vs unheld branches.
 			expect(await outcomeOf(() => platform.subscribe(mock, 'held-before-close'))).toEqual(
 				await outcomeOf(() => local.platform.subscribe(real, 'held-before-close'))
 			);
+			expect(await observe(platform, mock)).toEqual(await observe(local.platform, real));
 			wsClient.close();
 			await close;
 			mock.close();
@@ -571,15 +578,16 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 			expect(await outcomeOf(() => platform.unsubscribe(mock, 'held-before-close'))).toEqual(
 				await outcomeOf(() => local.platform.unsubscribe(real, 'held-before-close'))
 			);
+			expect(platform.closedWsAborts).toBe(local.platform.closedWsAborts);
+			// The mock refuses an observer check on a closed socket and counts it.
+			// Adapters without `ready` answer from the topics the socket held.
+			const refused = { verdicts: ['FORBIDDEN', 'FORBIDDEN'], aborts: 2 };
+			expect(await observe(platform, mock)).toEqual(refused);
+			expect([refused, { verdicts: [null, null], aborts: 0 }]).toContainEqual(await observe(local.platform, real));
 			platform.authorizeWireSubscribe('strict');
 			local.platform.authorizeWireSubscribe('strict');
-			expect(await outcomeOf(() => platform.checkSubscribe(mock, 'unheld', { requireGrant: true }))).toEqual(
-				await outcomeOf(() => local.platform.checkSubscribe(real, 'unheld', { requireGrant: true }))
-			);
-			expect(await outcomeOf(() => platform.checkSubscribe(mock, 'held-before-close', { requireGrant: true }))).toEqual(
-				await outcomeOf(() => local.platform.checkSubscribe(real, 'held-before-close', { requireGrant: true }))
-			);
-			expect(platform.closedWsAborts).toBe(local.platform.closedWsAborts);
+			expect(await observe(platform, mock)).toEqual(refused);
+			expect([refused, { verdicts: [null, 'FORBIDDEN'], aborts: 0 }]).toContainEqual(await observe(local.platform, real));
 			// Open sample recorded 5 sends (send + sendWire + 2 in sendWireBatch + 1 in null-wire sendWireBatch);
 			// closed sample added none. Open sample recorded 2 requests (requestTopic + request); closed added none.
 			expect(platform.sent).toHaveLength(5);

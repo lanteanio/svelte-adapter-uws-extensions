@@ -3261,6 +3261,7 @@ export function createShardedBus(client, options = {}) {
 					platform.registerWireCodec(wire);
 				} : undefined,
 				get connections() { return platform.connections; },
+				get ready() { return platform.ready; },
 				get requestId() { return platform.requestId; },
 				get traceContext() { return platform.traceContext ?? null; },
 				get trace() { return platform.trace; },

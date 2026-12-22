@@ -117,6 +117,19 @@ describe('Platform parity: bus wraps expose every adapter Platform member', () =
 		expect(wrapped.protection).toBe('elevated');
 	});
 
+	it.each([['pubsub', createPubSubBus], ['sharded', createShardedBus]])('%s wrap forwards ready as a live getter', (_name, create) => {
+		const platform = mockPlatform();
+		const wrapped = create(mockRedisClient('test:')).wrap(platform);
+		expect(wrapped.ready).toBe(true);
+
+		platform.ready = false;
+		expect(wrapped.ready).toBe(false);
+
+		// An adapter without the member: a readiness route must not read a guess.
+		delete platform.ready;
+		expect(wrapped.ready).toBeUndefined();
+	});
+
 	it('pubsub wrap forwards now / monotonic / random as live getters', () => {
 		// The adapter projects its injectable clock and RNG onto the Platform
 		// (`now` / `monotonic` functions, `random` object) from the runtime
