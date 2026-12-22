@@ -1,4 +1,4 @@
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
@@ -124,5 +124,65 @@ it('checks every followed channel on each one-second tick, a bounded slice per e
 	} finally {
 		await bus.deactivate();
 		resetRuntimeEnv();
+	}
+});
+
+it('moves to a new master nobody announced, delivers from the old one until then and closes it', async () => {
+	vi.useFakeTimers();
+	setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
+	const client = mockRedisClient();
+	let owner = 'a', reads = 0, answer;
+	const slots = () => [[0, 16383, ['127.0.0.1', 6379, owner]]];
+	const subs = {};
+	const node = (id) => {
+		const conn = client.redis.duplicate();
+		conn.cluster = async (cmd) => cmd === 'MYID' ? id : slots();
+		const duplicate = conn.duplicate.bind(conn);
+		conn.duplicate = (...args) => {
+			const sub = duplicate(...args);
+			sub.status = 'ready';
+			sub.disconnect = vi.fn();
+			(subs[id] ??= []).push(sub);
+			return sub;
+		};
+		return conn;
+	};
+	const nodes = { a: node('a'), b: node('b') };
+	client.redis.nodes = () => [nodes.a, nodes.b];
+	client.redis.cluster = async () => { reads++; return slots(); };
+	client.redis.refreshSlotsCache = (cb) => cb?.();
+	const platform = mockPlatform();
+	const bus = createShardedBus(client);
+	const deliver = (sub, data) => sub._listeners.get('smessage')('uws:sharded:room', JSON.stringify({ instanceId: 'peer', topic: 'room', event: 'e', data }));
+	const got = () => platform.published.filter((f) => f.event === 'e').map((f) => f.data);
+	try {
+		await bus.activate(platform);
+		await bus.follow('room');
+		await vi.advanceTimersByTimeAsync(9000);
+		expect(reads).toBe(0);
+
+		owner = 'b';
+		const subscribe = subs.b[0].ssubscribe.bind(subs.b[0]);
+		subs.b[0].ssubscribe = async (...channels) => { await new Promise((resolve) => { answer = resolve; }); return subscribe(...channels); };
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(reads).toBe(1);
+		expect(subs.b).toHaveLength(1);
+		expect(subs.a[0].disconnect).not.toHaveBeenCalled();
+		deliver(subs.a[0], 'before');
+		answer();
+		await vi.advanceTimersByTimeAsync(0);
+		deliver(subs.a[0], 'old connection');
+		deliver(subs.b[0], 'after');
+		expect(got()).toEqual(['before', 'after']);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(subs.a[0].disconnect).toHaveBeenCalledTimes(1);
+		expect(subs.b[0].disconnect).not.toHaveBeenCalled();
+		subs.b[0].ssubscribe = subscribe;
+		await bus.follow('later');
+		expect(subs.a.concat(subs.b).filter((sub) => sub._shardedChannels.has('uws:sharded:later'))).toEqual([subs.b[0]]);
+	} finally {
+		await bus.deactivate();
+		resetRuntimeEnv();
+		vi.useRealTimers();
 	}
 });

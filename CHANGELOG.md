@@ -229,6 +229,7 @@ links to individual options and examples.
 - Redis pub/sub and sharded buses expose `resolvePublishData(data)` so [local middleware](docs/extensions/pubsub.md#local-publish-middleware) can observe the original application value of a publish that carries an `onCommit` callback.
 - Redis presence now preserves a [rejoin after erasure](docs/extensions/presence.md) across workers with different clocks. Late updates and leave replies cannot overwrite it, and delayed joins and heartbeats no longer bring back departed members. Redis and Valkey Cluster publish these changes through the roster's slot owner.
 - Redis presence heartbeats now reach remote subscribers on the same topic. Quiet members stay visible on both binary and JSON connections without extending a departed worker's leases.
+- After a Redis Cluster failover that kept the old master running, the sharded bus [moves to the new master](docs/extensions/sharded-pubsub.md) within about ten seconds and closes its connection to the old one. Channels could stay subscribed there, also after their last follower had left.
 - Return the sharded bus breaker probe when INFO replies but the local version check refuses activation.
 - Exclude final gap notices from local-only message counts and warn when queued relays expire without a metrics registry.
 - Discover sockets that plugins subscribe through the mock platform, reject a second socket close and keep wire calls out of publish spies.

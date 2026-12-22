@@ -82,6 +82,9 @@ const RECONCILE_RETRY_MAX_MS = 30000;
 // Compare a slice per turn, off the message path.
 const SHARD_STATE_CHECK_MS = 1000;
 const SHARD_STATE_SLICE = 2048;
+// A master demoted by a failover accepts subscriptions as a replica and says
+// nothing about its new role, so the owners are read at this distance.
+const OWNER_CHECK_MS = 10000;
 
 // Upper bound on how long a queued relay batch waits before expiring as lost.
 const MAX_PENDING_RELAY_MS = 5000;
@@ -285,6 +288,11 @@ export function createShardedBus(client, options = {}) {
 	let subStandalone = null;
 	/** @type {Map<string, import('ioredis').Redis>} nodeId -> subscriber connection */
 	const subByNodeId = new Map();
+	// Connections to nodes that own no slots any more. Each delivers a channel
+	// until the reconciliation has it on the new owner, then all are closed.
+	/** @type {Set<import('ioredis').Redis>} */
+	const retired = new Set();
+	let ownersReadAt = -Infinity;
 	// Asks each of those for a PING while the bus is open on a cluster; one that
 	// stopped answering is closed, and its end hands its channels to the
 	// reconciliation (see masterEnded).
@@ -1015,7 +1023,7 @@ export function createShardedBus(client, options = {}) {
 					if (subByNodeId.get(id) === s) subOnError(err);
 				});
 				s.on('smessage', (ch, message) => {
-					if (subByNodeId.get(id) === s) handleSMessage(ch, message);
+					if (subByNodeId.get(id) === s || (retired.has(s) && !channelNode.has(ch.slice(driverPrefix.length)))) handleSMessage(ch, message);
 				});
 				s.on('end', () => masterEnded(id, s));
 				watchRedirects(id, s);
@@ -1042,7 +1050,10 @@ export function createShardedBus(client, options = {}) {
 		}
 		if (generation !== subGeneration) return;
 		// Each entry: [startSlot, endSlot, [ip, port, nodeId], ...replicas].
+		const former = new Set(slotRanges?.map(range => range.nodeId));
 		slotRanges = slots.map((e) => ({ start: e[0], end: e[1], nodeId: e[2][2] }));
+		ownersReadAt = monotonicNow();
+		for (const range of slotRanges) former.delete(range.nodeId);
 		masterUnread = unread;
 		topologyDirty = false;
 		// A failed refresh left these sockets delivering existing channels,
@@ -1067,6 +1078,46 @@ export function createShardedBus(client, options = {}) {
 			}
 			if (!unchecked.size) uncheckedRequests.delete(id);
 		}
+		for (const id of former) retire(id);
+	}
+
+	// Stop using the connection to a node that lost its last slot. As a replica
+	// it would keep its shard channels, also those released meanwhile.
+	function retire(id) {
+		const conn = subByNodeId.get(id);
+		if (!conn) return;
+		subByNodeId.delete(id);
+		uncheckedRequests.delete(id);
+		retired.add(conn);
+		for (const [channel, nodeId] of channelNode) {
+			if (nodeId === id) lostChannel(channel);
+		}
+		cancelQueuedSubscriptions(conn);
+		scheduleReconcile();
+	}
+
+	function closeRetired() {
+		for (const conn of retired) closeConnection(conn);
+		retired.clear();
+	}
+
+	// Ask any node who owns the slots. A new owner goes to the reconciliation,
+	// once ioredis lists it as a master.
+	async function checkOwners() {
+		const generation = subGeneration;
+		ownersReadAt = monotonicNow();
+		let slots;
+		try {
+			slots = await withSubTimeout(client.redis.cluster('SLOTS'), 'CLUSTER SLOTS', 'the node did not answer');
+		} catch {
+			return; // the next check asks again
+		}
+		if (generation !== subGeneration || slots.every((e) => ownerIdForSlot(e[0]) === e[2][2])) return;
+		topologyDirty = true;
+		const redis = /** @type {any} */ (client.redis);
+		if (typeof redis.refreshSlotsCache !== 'function') return scheduleReconcile();
+		slotMapReadAt = monotonicNow();
+		redis.refreshSlotsCache(() => { if (generation === subGeneration) scheduleReconcile(); });
 	}
 
 	// A channel awaiting rollback can be taken over without subscribing only
@@ -1083,6 +1134,7 @@ export function createShardedBus(client, options = {}) {
 	// SSUBSCRIBE for a slot the master no longer owns is never answered, so the
 	// old owner is not assumed).
 	function masterEnded(id, conn) {
+		if (retired.delete(conn)) return;
 		if (subByNodeId.get(id) !== conn) return;
 		subByNodeId.delete(id);
 		cancelQueuedSubscriptions(conn);
@@ -1753,6 +1805,7 @@ export function createShardedBus(client, options = {}) {
 				return;
 			}
 			if (complete) {
+				closeRetired();
 				reconcileRetryMs = 0;
 				subscriberEndReported = false;
 				hints?.restoreEnded();
@@ -1785,6 +1838,8 @@ export function createShardedBus(client, options = {}) {
 				// Check the new role even when the pool kept the same nodes.
 				refreshSlotMap(RECONCILE_RETRY_FIRST_MS);
 				scheduleReconcile();
+			} else if (channelNode.size > 0 && !reconciling && reconcileTimer === null && monotonicNow() - ownersReadAt >= OWNER_CHECK_MS) {
+				void checkOwners();
 			}
 			// A sweep that outlasted the last second goes on rather than starting over.
 			if (shardStateCursor === null && channelNode.size > 0) {
@@ -2311,9 +2366,10 @@ export function createShardedBus(client, options = {}) {
 		channelsFailing = false;
 		reconcileRetryMs = 0;
 		const all = isCluster(client.redis)
-			? [...subByNodeId.values()]
+			? [...subByNodeId.values(), ...retired]
 			: (subStandalone ? [subStandalone] : []);
 		subByNodeId.clear();
+		retired.clear();
 		uncheckedRequests.clear();
 		channelNode.clear();
 		masterUnread = null;

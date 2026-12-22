@@ -1876,7 +1876,7 @@ describe('sharded bus reconcile concurrency, health pendingChannels, and relay e
 			owner = 'master-b';
 			client.redis._listeners.get('-node')?.();
 			const deadline = Date.now() + 2000;
-			while (Object.keys(subsByNode.get('master-b').condition.subscriber.set.ssubscribe).length < 140 && Date.now() < deadline) {
+			while (Object.keys(subsByNode.get('master-b')?.condition.subscriber.set.ssubscribe ?? {}).length < 140 && Date.now() < deadline) {
 				await new Promise((r) => setTimeout(r, 10));
 			}
 			expect(peak).toBeGreaterThan(0);

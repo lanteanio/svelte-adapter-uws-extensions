@@ -1166,10 +1166,9 @@ describe('cluster-only failure paths', () => {
 			await settle();
 			expect(nodeB.attempts).toBe(64);
 			cluster.setOwner('node-a');
-			const previous = nodeA.attempts;
 			gate.resolve();
-			await expect.poll(() => nodeA.attempts).toBeGreaterThan(previous);
-			await expect.poll(() => nodeA.subscribed.size).toBe(140);
+			// It lost every slot in between, so it gets a fresh connection.
+			await expect.poll(() => cluster.conns.get('node-a') !== nodeA && cluster.conns.get('node-a').subscribed.size).toBe(140);
 			expect(nodeB.attempts).toBeLessThanOrEqual(140);
 		} finally {
 			gate.resolve();

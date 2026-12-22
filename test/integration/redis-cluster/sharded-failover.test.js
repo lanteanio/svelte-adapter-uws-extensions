@@ -16,12 +16,20 @@ async function promote(replica, master, restore = false) {
 	await until(async () => expect(await replica.info('replication')).toContain('master_link_status:up'), 15000);
 	// Restore the original topology without waiting for a second election
 	// immediately after the first. The isolated cluster has no writers.
-	expect(await replica.cluster('FAILOVER', ...(restore ? ['TAKEOVER'] : []))).toBe('OK');
+	const ask = async () => expect(await replica.cluster('FAILOVER', ...(restore ? ['TAKEOVER'] : []))).toBe('OK');
+	await ask();
+	let asked = performance.now();
 	await until(async () => {
+		// The other masters vote for one node pair only once in a while, and
+		// Redis gives up on the request after five seconds.
+		if (performance.now() - asked > 6000 && (await replica.role())[0] !== 'master') {
+			asked = performance.now();
+			await ask();
+		}
 		expect((await replica.role())[0]).toBe('master');
 		expect((await master.role())[0]).toBe('slave');
 		expect(await master.info('replication')).toContain('master_link_status:up');
-	}, 15000);
+	}, 25000);
 }
 
 // Keep the old master unreachable by the bus throughout promotion. Control
@@ -98,3 +106,79 @@ it.skipIf(!shardedPubsub).each([false, true])('follows new rooms while their slo
 		}
 	}
 }, 60000);
+
+// A failover without a restart turns the master into a replica, which keeps
+// its shard channels and accepts new ones without a redirect.
+it.skipIf(!shardedPubsub)('leaves a master that a failover demoted, also the channels followed and released meanwhile', async () => {
+	const admin = clusterClient();
+	const prefix = randomUUID() + ':';
+	const slot = keySlot(prefix + '{switch}');
+	const natMap = JSON.parse(process.env.INTEGRATION_REDIS_CLUSTER_NAT_MAP);
+	const direct = [], clients = [], buses = [];
+	const open = async () => {
+		const redis = clusterClient();
+		const bus = createShardedBus({ redis, keyPrefix: '', key: k => k }, { channelPrefix: prefix });
+		const platform = mockPlatform();
+		clients.push(redis);
+		buses.push(bus);
+		await bus.activate(platform);
+		return { bus, platform };
+	};
+	let master, replica, moving = false, churn;
+	try {
+		const row = await until(async () => {
+			const found = (await admin.cluster('SLOTS')).find(([a, b]) => a <= slot && slot <= b);
+			expect(found?.[3]).toBeDefined();
+			return found;
+		}, 15000);
+		for (const node of row.slice(2, 4)) direct.push(new Redis(natMap[node[0] + ':' + node[1]]));
+		[master, replica] = direct;
+		const busy = await open(), late = await open();
+		const topic = name => '{switch}' + name;
+		const kept = Array.from({ length: 20 }, (_, i) => topic('kept' + i));
+		await busy.bus.followBatch(kept);
+
+		const live = new Set(kept);
+		const changes = [];
+		let next = 0;
+		moving = true;
+		churn = (async () => {
+			while (moving) {
+				const name = topic('churn' + next++ % 40);
+				changes.push(live.delete(name) ? busy.bus.unfollow(name) : (live.add(name), busy.bus.follow(name)));
+				await new Promise(resolve => setTimeout(resolve, 2));
+			}
+		})();
+		await promote(replica, master);
+		// This bus had nothing on the old master, so nobody told it of the change.
+		await late.bus.follow(topic('late'));
+		moving = false;
+		await churn;
+		await Promise.all(changes);
+
+		const channels = async node => (await node.call('PUBSUB', 'SHARDCHANNELS', prefix + '*')).sort();
+		await until(async () => {
+			expect(await channels(master)).toEqual([]);
+			expect(await channels(replica)).toEqual([...live, topic('late')].map(name => prefix + name).sort());
+		}, 20000);
+		for (const name of [...live, topic('late')]) {
+			expect(await replica.spublish(prefix + name, JSON.stringify({ instanceId: 'peer', topic: name, event: 'after', data: name }))).toBe(1);
+		}
+		const after = platform => platform.published.filter(f => f.event === 'after').map(f => f.data).sort();
+		await until(() => {
+			expect(after(busy.platform)).toEqual([...live].sort());
+			expect(after(late.platform)).toEqual([topic('late')]);
+		});
+	} finally {
+		moving = false;
+		await churn;
+		for (const bus of buses) await bus.deactivate();
+		for (const redis of clients) redis.disconnect();
+		try {
+			if (replica && (await replica.role())[0] === 'master') await promote(master, replica, true);
+		} finally {
+			for (const connection of direct) connection.disconnect();
+			admin.disconnect();
+		}
+	}
+}, 120000);

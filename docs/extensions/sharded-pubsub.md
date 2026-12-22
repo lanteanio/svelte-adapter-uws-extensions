@@ -98,6 +98,13 @@ and rolls back that call's counts.
 An inactive bus, the topic limit, a throwing `shardKey` and deactivation
 during the command still reject.
 
+**Failover.** A master that a failover turns into a replica still accepts
+shard subscriptions. The bus reads the slot owners from one node about every
+ten seconds while it holds a channel, moves its channels to the new master and
+closes the connection to the old one. Until a channel has moved, the old
+connection keeps delivering it. Messages published while Redis itself changes
+the master can be lost, and the bus sends a gap notice for each channel then.
+
 **Slot moves.** If the first follow of a channel reaches its old master,
 the bus refreshes the slot map and retries on the new owner. Other slots
 on the old connection stay subscribed. When a client `commandTimeout`
