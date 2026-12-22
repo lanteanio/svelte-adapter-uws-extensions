@@ -2102,6 +2102,29 @@ on('chat').subscribe((event) => {
 });
 ```
 
+### Pages that only watch a room stay empty
+
+**Symptom.** A page shows who is in a room, or where people point, without
+being in that room: an overview, a spectator view, a cursor layer. After the
+upgrade from 0.5 it lists nobody. The page gets no error.
+
+**Why.** Redis presence and cursors now ask the adapter before they answer a
+`presence-snapshot` or `cursor-snapshot` request, and 0.5 answered everybody.
+The connection has to hold the room's topic itself if `src/hooks.ws.js` exports
+a `subscribe` hook of your own (a wrapper around a plugin hook counts), or an
+`upgrade` hook without `websocket.authorizeWireSubscribe: false`.
+
+**Action.** Choose who may watch:
+
+| Watching | What to do |
+| --- | --- |
+| People who may join the room | Read the topic on the page too, with `on(topic)`, if your `subscribe` hook allows it. Without a `subscribe` hook, call `platform.subscribe(ws, topic)` on the server, for example in `open`. If your `subscribe` hook calls `presence.hooks.subscribe`, the watcher appears in the list. If a subscribe hook waits for Redis or a database, the page must not ask for the topic itself before that call is done. |
+| Watchers who stay out of the list | Call `trackedSubscribe(ws, topic)` from `svelte-adapter-uws/subscriptions` once you have checked them, for example in `open`. They also receive the events of the topic. |
+| Everybody. This makes every topic of the app public. | Export the `subscribe` hook of the plugin unchanged, or mark a hook of yours that refuses nobody with `markSideEffectHooks(hooks, ['subscribe'], { observerCheck: true })` from `svelte-adapter-uws/subscriptions`. A marked hook passes its whole `ctx` on to the plugin hook and does nothing else if `ctx.authorizationOnly` is set. Set [`authorizeWireSubscribe: false`](docs/operations/authorization.md#client-subscriptions-behind-an-upgrade-hook) as well if you export `upgrade`. |
+
+`ws.subscribe(topic)` and `ws.subscribe('__cursor:' + topic)` do not replace
+these. They receive later events but give no right to the current state.
+
 ### PostgreSQL task list and state-change errors
 
 **Symptom.** A failed task returned by `tasks.list()` or emitted on `onStateChange` exposes its error `name`, `message`, string or finite numeric `code`, and any boolean flags (`truncated`, `unserialisable`) by default, omitting `stack` and `cause`.
@@ -2336,8 +2359,9 @@ fields it needs.
 `presence.sync`, `cursor.snapshot` / `cursor.attach` and the replay resume gate
 previously skipped authorization entirely when the platform had no
 `checkSubscribe` - the gate disappeared rather than denying. They now deny. The
-adapter peer floor has provided `checkSubscribe` for many releases, so only a
-**custom platform** is affected; the fix there is to implement it.
+adapter peer floor has provided `checkSubscribe` for many releases. If you
+wrote a **custom platform**, implement it there. With the adapter's own platform
+this affects [pages that only watch a room](#pages-that-only-watch-a-room-stay-empty).
 
 ### `presence.hooks.subscribe` returns a denial reason
 
