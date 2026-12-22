@@ -258,10 +258,10 @@ return 1
 /**
  * @typedef {Object} ConnectionRegistry
  * @property {string} instanceId - Stable id for this instance, also the name of its push channel.
- * @property {(userId: string) => Promise<RegistryEntry | null>} lookup - Resolve a userId to its current owning instance, or null if offline.
- * @property {(sessionId: string) => Promise<{ instanceId: string, ts: number } | null>} lookupSession - Resolve an app session id to its current owning instance, or null if offline.
- * @property {<T = unknown>(target: string, event: string, data?: unknown, options?: { timeoutMs?: number }) => Promise<T>} request - Cluster-routed request/reply by userId. Resolves with the reply, rejects on timeout / offline / handler error.
- * @property {<T = unknown>(target: string, event: string, data?: unknown, options?: { timeoutMs?: number }) => Promise<T>} requestSession - Cluster-routed request/reply by app session id (resume-aware). Requires the `sessionIdentify` option. Resolves with the reply, rejects on timeout / offline / handler error.
+ * @property {(userId: string) => Promise<RegistryEntry | null>} lookup - Resolve a userId to its current owning instance, or null if it has no entry or the entry could not be read.
+ * @property {(sessionId: string) => Promise<{ instanceId: string, ts: number } | null>} lookupSession - Resolve an app session id to its current owning instance, or null if it has no entry or the entry could not be read.
+ * @property {<T = unknown>(target: string, event: string, data?: unknown, options?: { timeoutMs?: number }) => Promise<T>} request - Cluster-routed request/reply by userId. Resolves with the reply, rejects on timeout / offline / failed lookup / handler error.
+ * @property {<T = unknown>(target: string, event: string, data?: unknown, options?: { timeoutMs?: number }) => Promise<T>} requestSession - Cluster-routed request/reply by app session id (resume-aware). Requires the `sessionIdentify` option. Resolves with the reply, rejects on timeout / offline / failed lookup / handler error.
  * @property {() => number} size - Count of users registered to THIS instance (local view, scrape-time).
  * @property {{ open: (ws: any, ctx: { platform: import('#adapter').Platform }) => Promise<void>, close: (ws: any, ctx: { platform: import('#adapter').Platform }) => Promise<void> }} hooks
  * @property {() => Promise<void>} destroy - Stop the heartbeat and Redis subscriber.
@@ -1083,13 +1083,22 @@ export function createConnectionRegistry(client, options) {
 		if (txErr) throw txErr;
 	}
 
+	/** The row of an app session, or null without one. Rejects when it cannot be read. */
+	async function readSession(sessionId) {
+		const result = await withBreaker(breaker, () => redis.hgetall(sessionKey(sessionId)));
+		if (!result || !result.instanceId) return null;
+		return { instanceId: result.instanceId, ts: Number(result.ts) || 0 };
+	}
+
 	async function lookupSession(sessionId) {
-		try {
-			const result = await withBreaker(breaker, () => redis.hgetall(sessionKey(sessionId)));
-			if (!result || !result.instanceId) return null;
-			return { instanceId: result.instanceId, ts: Number(result.ts) || 0 };
-		} catch {
-			return null;
+		try { return await readSession(sessionId); } catch { return null; }
+	}
+
+	/** `locateUser` for an app session. */
+	async function locateSession(sessionId) {
+		try { return await readSession(sessionId); } catch (error) {
+			if (activePlatform && appSessionToWs.has(sessionId)) return { instanceId };
+			throw error;
 		}
 	}
 
@@ -1257,30 +1266,49 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	async function lookup(target) {
-		return lookupUser(qualified ? identityKey(targetIdentity(target, 'registry.lookup')) : target);
+		const userId = qualified ? identityKey(targetIdentity(target, 'registry.lookup')) : target;
+		try { return await readUser(userId); } catch { return null; }
 	}
 
-	async function lookupUser(userId) {
+	/** The row of a user, or null without one. Rejects when it cannot be read. */
+	async function readUser(userId) {
 		const observed = userIdAttrs.get(userId);
-		try {
-			const result = await withBreaker(breaker, () => redis.hgetall(userKey(userId)));
-			if (!result || !result.instanceId) {
-				if (!localUsers.has(userId) && userIdAttrs.get(userId) === observed) {
-					reconcileTouched?.add(userId);
-					indexChecks.delete(userId);
-					removeIndex(userId);
-				}
-				return null;
+		const result = await withBreaker(breaker, () => redis.hgetall(userKey(userId)));
+		if (!result || !result.instanceId) {
+			if (!localUsers.has(userId) && userIdAttrs.get(userId) === observed) {
+				reconcileTouched?.add(userId);
+				indexChecks.delete(userId);
+				removeIndex(userId);
 			}
-			return {
-				instanceId: result.instanceId,
-				sessionId: result.sessionId || '',
-				ts: Number(result.ts) || 0,
-				attrs: parseAttrsField(result.attrs)
-			};
-		} catch {
 			return null;
 		}
+		return {
+			instanceId: result.instanceId,
+			sessionId: result.sessionId || '',
+			ts: Number(result.ts) || 0,
+			attrs: parseAttrsField(result.attrs)
+		};
+	}
+
+	/**
+	 * Where to deliver to a user: the row, or null for a user without one.
+	 * When the row cannot be read, a socket on this instance is used in its
+	 * place. Without such a socket the read error is thrown, because the user
+	 * may be connected elsewhere.
+	 */
+	async function locateUser(userId) {
+		try { return await readUser(userId); } catch (error) {
+			const sessionId = localUsers.get(userId);
+			if (activePlatform && sessionToWs.has(sessionId)) return { instanceId, sessionId };
+			throw error;
+		}
+	}
+
+	/** Reject a request whose target could not be looked up. */
+	function lookupFailed(message, error) {
+		requireActive();
+		mRequests?.inc({ result: 'error' });
+		throw Object.assign(operationError('REGISTRY_LOOKUP_FAILED', message), { cause: withoutCommandData(error) });
 	}
 
 	/**
@@ -1992,7 +2020,8 @@ export function createConnectionRegistry(client, options) {
 		const timeoutMs = opts.timeoutMs ?? defaultRequestTimeoutMs;
 		validateRequestTimeout('registry: timeoutMs', timeoutMs);
 
-		const entry = await lookupUser(identity ? identityKey(identity) : target);
+		const entry = await locateUser(identity ? identityKey(identity) : target)
+			.catch(error => lookupFailed(extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_LOOKUP), error));
 		requireActive();
 		if (!entry) {
 			mRequests?.inc({ result: 'offline' });
@@ -2110,7 +2139,8 @@ export function createConnectionRegistry(client, options) {
 		const timeoutMs = opts.timeoutMs ?? defaultRequestTimeoutMs;
 		validateRequestTimeout('registry: timeoutMs', timeoutMs);
 
-		const entry = await lookupSession(target);
+		const entry = await locateSession(target)
+			.catch(error => lookupFailed(extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_LOOKUP), error));
 		requireActive();
 		if (!entry) {
 			mRequests?.inc({ result: 'offline' });
@@ -2199,7 +2229,12 @@ export function createConnectionRegistry(client, options) {
 		}
 		const { key, topic, event, data } = message;
 
-		const entry = await lookupUser(identity ? identityKey(identity) : target);
+		let entry;
+		try { entry = await locateUser(identity ? identityKey(identity) : target); } catch {
+			requireActive();
+			mCoalesced?.inc({ result: 'error' });
+			return;
+		}
 		requireActive();
 		if (!entry) {
 			mCoalesced?.inc({ result: 'offline' });
@@ -2257,7 +2292,12 @@ export function createConnectionRegistry(client, options) {
 			throw new Error('registry.send: event must be a non-empty string');
 		}
 
-		const entry = await lookupUser(identity ? identityKey(identity) : target);
+		let entry;
+		try { entry = await locateUser(identity ? identityKey(identity) : target); } catch {
+			requireActive();
+			mSends?.inc({ result: 'error' });
+			return;
+		}
 		requireActive();
 		if (!entry) {
 			mSends?.inc({ result: 'offline' });

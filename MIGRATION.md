@@ -99,9 +99,14 @@ stored is lost.
    if the driver reported one. Missing connection settings and a malformed
    Redis URL throw a `TypeError` without a `code`. See
    [Database error codes](#database-error-codes).
-10. **Shared circuit breaker admission.** On an open circuit, Redis registry
-    lookups still return `null` and requests to a user on another worker still
-    reject with `REGISTRY_TARGET_OFFLINE`. Redis sessions, locks, leader
+10. **Shared circuit breaker admission.** On an open circuit or a Redis
+    failure, `registry.request()` and `requestSession()` deliver to a socket
+    on the calling instance or reject with `REGISTRY_LOOKUP_FAILED` and the
+    underlying error in `cause`. `REGISTRY_TARGET_OFFLINE` now only means
+    that the target has no entry or that its socket is gone. `lookup()` still
+    returns `null` in both cases. See
+    [Lookups that fail](docs/extensions/registry.md#registry-failed-lookups).
+    Redis sessions, locks, leader
     election, clock and skew samples, and publish-rate broadcasts still
     reach Redis. They report outcomes only when admitted, leaving another
     caller's recovery probe alone. See [breaker behavior](docs/extensions/breaker.md).

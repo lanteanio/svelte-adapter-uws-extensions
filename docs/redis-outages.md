@@ -371,8 +371,9 @@ the stores before it connects (`lazyConnect: true`) to have every error cut.
 The package also applies the cut to the errors it hands over itself, whichever
 client it was given: every `onError` callback (leader, cluster clock,
 clock-skew sampler, CRDT, topic-broadcast and smooth coordinators), the `cause`
-of a `ReplayStorageError`, of `CRDT_RELAY_PENDING`, of an aggregate generation
-store error and of a registry, session or forget-store erasure failure (the
+of a `ReplayStorageError`, of `CRDT_RELAY_PENDING`, of `REGISTRY_LOOKUP_FAILED`,
+of an aggregate generation store error and of a registry, session or
+forget-store erasure failure (the
 forget store's `failures` too), and the rejections of the session store,
 `lock.withLock()`, the rate limiters' `consume()` and `peek()`,
 `registry.request()` and the replicated writes of replay buffers and the

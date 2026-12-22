@@ -137,7 +137,9 @@ export interface ConnectionRegistry<Target = string> {
 
 	/**
 	 * Resolve a userId (an identity in qualified mode) to its current owning
-	 * instance, or `null` if the user is offline (no live entry in Redis).
+	 * instance. `null` means that there is no live entry in Redis, or that it
+	 * could not be read (Redis did not answer or the circuit breaker is open),
+	 * so `null` alone does not prove that the user is offline.
 	 */
 	lookup(userId: Target): Promise<RegistryEntry | null>;
 
@@ -159,9 +161,9 @@ export interface ConnectionRegistry<Target = string> {
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 
 	/**
-	 * Resolve an app session id to its current owning instance, or `null`
-	 * if the session is offline. Only meaningful when the registry was
-	 * created with a `sessionIdentify` option.
+	 * Resolve an app session id to its current owning instance. `null` means
+	 * no live entry or an entry that could not be read, as in `lookup`. Only
+	 * meaningful when the registry was created with a `sessionIdentify` option.
 	 */
 	lookupSession(sessionId: string): Promise<{ instanceId: string; ts: number } | null>;
 
@@ -176,7 +178,12 @@ export interface ConnectionRegistry<Target = string> {
 	 * a local `platform.request(ws, ...)` without round-tripping Redis.
 	 *
 	 * Rejects on:
-	 *  - the target user being offline (no entry in Redis)
+	 *  - the target user being offline (no entry in Redis), with the code
+	 *    `REGISTRY_TARGET_OFFLINE`
+	 *  - the entry not being readable while this instance holds no socket of
+	 *    the user, with the code `REGISTRY_LOOKUP_FAILED` and the Redis error
+	 *    or `CircuitBrokenError` as `cause`. The user may be connected
+	 *    elsewhere, so ask again instead of treating the user as offline
 	 *  - the request timing out (`timeoutMs` exceeded waiting for reply)
 	 *  - the owning instance reporting a handler error
 	 *
@@ -207,9 +214,9 @@ export interface ConnectionRegistry<Target = string> {
 	 * option; without it no session is ever recorded and every target
 	 * reports offline.
 	 *
-	 * Rejects on the session being offline, the request timing out, or the
-	 * owning instance reporting a handler error - same surface as
-	 * `request`.
+	 * Rejects on the session being offline, its entry not being readable, the
+	 * request timing out, or the owning instance reporting a handler error -
+	 * same codes as `request`.
 	 *
 	 * @example
 	 * ```js
@@ -237,6 +244,10 @@ export interface ConnectionRegistry<Target = string> {
 	 * single Redis and on a Redis Cluster, so the newest one stays. The order
 	 * can break while the user moves to another instance, or while the Cluster
 	 * master that carries the messages fails or its slots change owner.
+	 *
+	 * When the entry of the user cannot be read, the message goes to a socket
+	 * of the user on this instance. Without one it drops with
+	 * `push_coalesced_total{result="error"}` and the call still resolves.
 	 *
 	 * Rejects when the encoded envelope exceeds `maxEnvelopeBytes` - every
 	 * peer enforces the same bound on the way in, so publishing past it
@@ -270,6 +281,9 @@ export interface ConnectionRegistry<Target = string> {
 	 * to a local `platform.send` with no Redis hop.
 	 *
 	 * Edge cases:
+	 *  - **Entry not readable:** delivers to a socket of the user on this
+	 *    instance. Without one it drops with
+	 *    `push_sends_total{result="error"}`.
 	 *  - **User offline:** silently drops. Callers who want a status signal
 	 *    should use `request(...)` instead.
 	 *  - **Mid-flight migration:** sender's envelope lands on the old owner,

@@ -56,11 +56,23 @@ Wire envelopes (internal):
 
 `request(...)` rejects on:
 
-- the target user being offline (no entry in Redis)
+- the target user being offline (no entry in Redis): `REGISTRY_TARGET_OFFLINE`
+- the lookup failing, because Redis did not answer or the circuit breaker is open: `REGISTRY_LOOKUP_FAILED`. See [Lookups that fail](#registry-failed-lookups)
 - the request timing out (`timeoutMs` exceeded)
 - the owning instance reporting a handler error from its `platform.request`
 
 Mid-flight migration (user reconnects to a different instance between lookup and reply) surfaces as a timeout on the origin; the owning instance's late reply lands on a missing pending entry and is dropped with a `push_late_replies_total` increment. See [Edge cases](#registry-edge-cases) below.
+
+<a id="registry-failed-lookups"></a>
+
+### Lookups that fail
+
+While Redis or the circuit breaker refuses the lookup, the registry cannot know whether a user is connected to another instance. It then delivers to the user's socket on the calling instance if there is one. Without such a socket:
+
+- `request` and `requestSession` reject with `REGISTRY_LOOKUP_FAILED`. `err.cause` is the Redis error or the `CircuitBrokenError`. Do not treat the user as offline; ask again after a few seconds.
+- `send` and `sendCoalesced` drop the message, count `result="error"` and resolve.
+
+`lookup` and `lookupSession` return `null` in this case, as they do for a user without an entry. `sendTo` reads the index in memory and is not affected.
 
 <a id="registry-after-an-outage"></a>
 
@@ -109,7 +121,7 @@ After resubscribing, a registry with `attributes` keeps routing through the curr
 
 | Method | Description |
 |---|---|
-| `lookup(userId)` | Resolve a userId to its current entry (`{instanceId, sessionId, ts}`) or `null`. |
+| `lookup(userId)` | Resolve a userId to its current entry (`{instanceId, sessionId, ts}`) or `null`. `null` means no entry, or one that [could not be read](#registry-failed-lookups). |
 | `request(target, event, data?, opts?)` | Cluster-routed request/reply. Resolves with the reply. |
 | `send(target, topic, event, data?)` | Cluster-routed `platform.send` counterpart. Fire-and-forget. See [Targeted sends](#registry-targeted-sends) below. |
 | `sendCoalesced(target, message)` | Cluster-routed coalesce-by-key send. Fire-and-forget. See [Coalesced sends](#registry-coalesced-sends) below. |
@@ -231,12 +243,12 @@ For exact targeting (audit log, billing, transactional broadcasts), use `request
 
 | Metric | Description |
 |---|---|
-| `push_requests_total{result="ok|offline|timeout|error"}` | Outcomes for `request(...)` calls. `ok` is a successful reply; `offline` is a missing or local-ws-gone entry; `timeout` is no reply within `timeoutMs`; `error` is a handler-thrown error or a Redis publish failure. |
+| `push_requests_total{result="ok|offline|timeout|error"}` | Outcomes for `request(...)` calls. `ok` is a successful reply; `offline` is a missing or local-ws-gone entry; `timeout` is no reply within `timeoutMs`; `error` is a handler-thrown error, a failed lookup or a Redis publish failure. |
 | `push_reply_latency_ms` | Histogram of request-publish to reply-receive in milliseconds (success path). |
 | `push_registry_size` | Gauge: connections registered to this instance. Scrape-time, no continuous accounting. |
 | `push_late_replies_total` | Counter: replies that arrived after their request expired or migrated. |
-| `push_coalesced_total{result="ok|self|offline|late|error"}` | Outcomes for `sendCoalesced(...)`. `ok` is a successful cross-instance publish; `self` is a successful self-target; `offline` is a missing entry or local-ws-gone; `late` is a receive-side miss (sessionId not in the local map - target migrated/closed between dispatch and arrival); `error` is a Redis publish failure or a thrown `platform.sendCoalesced` on either side. |
-| `push_sends_total{result="ok|self|offline|late|error"}` | Outcomes for `send(...)`. Same result space as `push_coalesced_total` - `ok` cross-instance, `self` short-circuited locally, `offline` entry missing or local-ws-gone, `late` receive-side miss after migration, `error` Redis publish or local `platform.send` threw. |
+| `push_coalesced_total{result="ok|self|offline|late|error"}` | Outcomes for `sendCoalesced(...)`. `ok` is a successful cross-instance publish; `self` is a successful self-target; `offline` is a missing entry or local-ws-gone; `late` is a receive-side miss (sessionId not in the local map - target migrated/closed between dispatch and arrival); `error` is a failed lookup, a Redis publish failure or a thrown `platform.sendCoalesced` on either side. |
+| `push_sends_total{result="ok|self|offline|late|error"}` | Outcomes for `send(...)`. Same result space as `push_coalesced_total` - `ok` cross-instance, `self` short-circuited locally, `offline` entry missing or local-ws-gone, `late` receive-side miss after migration, `error` lookup or Redis publish failed or local `platform.send` threw. |
 | `push_sendto_total{result="ok|empty|error|refused"}` | Outcomes for `sendTo(...)`. `ok` is "at least one match resolved, all publishes succeeded (or only self-matches)"; `empty` is "no matches resolved by the local index"; `error` is "at least one Redis publish failed." Per-call counter, not per-target - one `sendTo` produces exactly one increment regardless of how many matches it fans out to. `refused` counts an oversized remote envelope after local delivery. |
 | `push_bus_dropped_total{reason="instance_id|type|shape|reply_to"}` | Counter: messages from other instances dropped because a field was malformed: the sender's id, the event type, the request itself or the reply address. |
 | `push_sendto_recipients_total` | Dispatched recipients: completed local sends plus sender-index users on owners with successful Redis publishes. Excludes throwing local sends and failed publishes; includes local sends before an envelope refusal. Remote delivery is unacknowledged. No user, cohort or topic labels. |

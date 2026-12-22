@@ -31,11 +31,13 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	REGISTRY_REQUEST_TARGET: 'EXTENSIONS-ERR-REGISTRY-REQUEST-TARGET',
 	REGISTRY_REQUEST_EVENT: 'EXTENSIONS-ERR-REGISTRY-REQUEST-EVENT',
 	REGISTRY_REQUEST_OFFLINE: 'EXTENSIONS-ERR-REGISTRY-REQUEST-OFFLINE',
+	REGISTRY_REQUEST_LOOKUP: 'EXTENSIONS-ERR-REGISTRY-REQUEST-LOOKUP',
 	REGISTRY_REQUEST_PENDING: 'EXTENSIONS-ERR-REGISTRY-REQUEST-PENDING',
 	REGISTRY_REQUEST_TIMEOUT: 'EXTENSIONS-ERR-REGISTRY-REQUEST-TIMEOUT',
 	REGISTRY_SESSION_TARGET: 'EXTENSIONS-ERR-REGISTRY-SESSION-TARGET',
 	REGISTRY_SESSION_EVENT: 'EXTENSIONS-ERR-REGISTRY-SESSION-EVENT',
 	REGISTRY_SESSION_OFFLINE: 'EXTENSIONS-ERR-REGISTRY-SESSION-OFFLINE',
+	REGISTRY_SESSION_LOOKUP: 'EXTENSIONS-ERR-REGISTRY-SESSION-LOOKUP',
 	REGISTRY_SESSION_PENDING: 'EXTENSIONS-ERR-REGISTRY-SESSION-PENDING',
 	REGISTRY_SESSION_TIMEOUT: 'EXTENSIONS-ERR-REGISTRY-SESSION-TIMEOUT',
 	REGISTRY_SEND_TARGET: 'EXTENSIONS-ERR-REGISTRY-SEND-TARGET',
@@ -240,6 +242,15 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-request-offline'
 	}),
 	thrown({
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_LOOKUP, link: REGISTRY_HELP, code: 'REGISTRY_LOOKUP_FAILED',
+		event: 'registry.request.lookup-failed', messagePrefix: 'registry.request: cannot tell whether the target user is offline, the lookup failed',
+		cause: 'Redis did not answer the read of the registration, or the circuit breaker refused it, and this instance holds no socket of the user. The cause property carries the Redis error or the CircuitBrokenError.',
+		consequence: 'The request is not delivered and the caller promise rejects. The user may be connected to another instance.',
+		automaticRecovery: 'None for this call; later calls work again once Redis answers and the breaker admits them.',
+		nextAction: 'Do not treat the user as offline. Ask again after a few seconds and check Redis and the breaker.',
+		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-request-lookup'
+	}),
+	thrown({
 		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_PENDING, link: REGISTRY_HELP, code: 'REGISTRY_PENDING_LIMIT',
 		event: 'registry.request.pending-cap', messagePrefix: 'registry.request: pending requests exceeded ',
 		cause: 'This instance reached its bounded number of cluster requests awaiting replies.',
@@ -285,6 +296,15 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'None; the registry waits for a future connection open event.',
 		nextAction: 'Treat the session as offline and retry only after a new registry open event.',
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-session-offline'
+	}),
+	thrown({
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_LOOKUP, link: REGISTRY_HELP, code: 'REGISTRY_LOOKUP_FAILED',
+		event: 'registry.request-session.lookup-failed', messagePrefix: 'registry.requestSession: cannot tell whether the target session is offline, the lookup failed',
+		cause: 'Redis did not answer the read of the session registration, or the circuit breaker refused it, and this instance holds no socket of the session. The cause property carries the Redis error or the CircuitBrokenError.',
+		consequence: 'The request is not delivered and the caller promise rejects. The session may be connected to another instance.',
+		automaticRecovery: 'None for this call; later calls work again once Redis answers and the breaker admits them.',
+		nextAction: 'Do not treat the session as offline. Ask again after a few seconds and check Redis and the breaker.',
+		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-session-lookup'
 	}),
 	thrown({
 		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_PENDING, link: REGISTRY_HELP, code: 'REGISTRY_PENDING_LIMIT',

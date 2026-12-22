@@ -26,11 +26,13 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-REGISTRY-REQUEST-TARGET](#extensions-err-registry-request-target) | `registry.request.invalid-target` | `registry.request: target must be a non-empty userId string` |
 | [EXTENSIONS-ERR-REGISTRY-REQUEST-EVENT](#extensions-err-registry-request-event) | `registry.request.invalid-event` | `registry.request: event must be a non-empty string` |
 | [EXTENSIONS-ERR-REGISTRY-REQUEST-OFFLINE](#extensions-err-registry-request-offline) | `REGISTRY_TARGET_OFFLINE` | `registry.request: target user is offline` |
+| [EXTENSIONS-ERR-REGISTRY-REQUEST-LOOKUP](#extensions-err-registry-request-lookup) | `REGISTRY_LOOKUP_FAILED` | `registry.request: cannot tell whether the target user is offline, the lookup failed` |
 | [EXTENSIONS-ERR-REGISTRY-REQUEST-PENDING](#extensions-err-registry-request-pending) | `REGISTRY_PENDING_LIMIT` | `registry.request: pending requests exceeded ` |
 | [EXTENSIONS-ERR-REGISTRY-REQUEST-TIMEOUT](#extensions-err-registry-request-timeout) | `REGISTRY_REQUEST_TIMEOUT` | `registry.request: timed out after ` |
 | [EXTENSIONS-ERR-REGISTRY-SESSION-TARGET](#extensions-err-registry-session-target) | `registry.request-session.invalid-target` | `registry.requestSession: target must be a non-empty sessionId string` |
 | [EXTENSIONS-ERR-REGISTRY-SESSION-EVENT](#extensions-err-registry-session-event) | `registry.request-session.invalid-event` | `registry.requestSession: event must be a non-empty string` |
 | [EXTENSIONS-ERR-REGISTRY-SESSION-OFFLINE](#extensions-err-registry-session-offline) | `REGISTRY_TARGET_OFFLINE` | `registry.requestSession: target session is offline` |
+| [EXTENSIONS-ERR-REGISTRY-SESSION-LOOKUP](#extensions-err-registry-session-lookup) | `REGISTRY_LOOKUP_FAILED` | `registry.requestSession: cannot tell whether the target session is offline, the lookup failed` |
 | [EXTENSIONS-ERR-REGISTRY-SESSION-PENDING](#extensions-err-registry-session-pending) | `REGISTRY_PENDING_LIMIT` | `registry.requestSession: pending requests exceeded ` |
 | [EXTENSIONS-ERR-REGISTRY-SESSION-TIMEOUT](#extensions-err-registry-session-timeout) | `REGISTRY_REQUEST_TIMEOUT` | `registry.requestSession: timed out after ` |
 | [EXTENSIONS-ERR-REGISTRY-SEND-TARGET](#extensions-err-registry-send-target) | `registry.send.invalid-target` | `registry.send: target must be a non-empty userId string` |
@@ -204,6 +206,19 @@ The adapter ships its own reference for its runtime at
 - **Packaged reference:** `docs/errors.md#extensions-err-registry-request-offline`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
+<a id="extensions-err-registry-request-lookup"></a>
+## `EXTENSIONS-ERR-REGISTRY-REQUEST-LOOKUP`
+
+- **Code/event:** `REGISTRY_LOOKUP_FAILED`
+- **Message prefix:** `registry.request: cannot tell whether the target user is offline, the lookup failed`
+- **Cause:** Redis did not answer the read of the registration, or the circuit breaker refused it, and this instance holds no socket of the user. The cause property carries the Redis error or the CircuitBrokenError.
+- **Consequence:** The request is not delivered and the caller promise rejects. The user may be connected to another instance.
+- **Automatic recovery:** None for this call; later calls work again once Redis answers and the breaker admits them.
+- **Next action:** Do not treat the user as offline. Ask again after a few seconds and check Redis and the breaker.
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-request-lookup`
+- **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
+
 <a id="extensions-err-registry-request-pending"></a>
 ## `EXTENSIONS-ERR-REGISTRY-REQUEST-PENDING`
 
@@ -267,6 +282,19 @@ The adapter ships its own reference for its runtime at
 - **Next action:** Treat the session as offline and retry only after a new registry open event.
 - **Operator shortlink:** `https://svti.me/registry-index`
 - **Packaged reference:** `docs/errors.md#extensions-err-registry-session-offline`
+- **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
+
+<a id="extensions-err-registry-session-lookup"></a>
+## `EXTENSIONS-ERR-REGISTRY-SESSION-LOOKUP`
+
+- **Code/event:** `REGISTRY_LOOKUP_FAILED`
+- **Message prefix:** `registry.requestSession: cannot tell whether the target session is offline, the lookup failed`
+- **Cause:** Redis did not answer the read of the session registration, or the circuit breaker refused it, and this instance holds no socket of the session. The cause property carries the Redis error or the CircuitBrokenError.
+- **Consequence:** The request is not delivered and the caller promise rejects. The session may be connected to another instance.
+- **Automatic recovery:** None for this call; later calls work again once Redis answers and the breaker admits them.
+- **Next action:** Do not treat the session as offline. Ask again after a few seconds and check Redis and the breaker.
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-session-lookup`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-session-pending"></a>
