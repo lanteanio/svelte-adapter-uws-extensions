@@ -56,6 +56,15 @@ export interface PgReplayOptions {
 	 * mean no user. Without it, buffered events are not user-purgeable.
 	 */
 	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | number | bigint | null | undefined;
+	/**
+	 * Right-to-erasure on topics that every tenant shares (`@s/...`): the tenant
+	 * of the event's author, or `null` for an author without a tenant. Such a
+	 * topic names no tenant, so `purgeUser` needs it to tell two tenants' users
+	 * with the same id apart. With both extractors, a publish to a shared topic
+	 * rejects with a `TypeError` when they name a user but no valid tenant, and
+	 * with the extractor's error when one throws. Not called for other topics.
+	 */
+	forgetTenantId?: (event: { topic: string; event: string; data: unknown }) => string | null;
 	/** Prometheus metrics registry. */
 	metrics?: MetricsRegistry;
 	/** Circuit breaker instance. */
@@ -150,6 +159,8 @@ export type ResumeHook = (
 export interface PgReplayBuffer extends PostgresStoreReadiness {
 	/** Only expose this capability on wrappers that forward the sequence option. */
 	readonly features: typeof features;
+	/** True with both `forgetUserId` and `forgetTenantId`: `purgeUser` then tells tenants apart on shared (`@s/...`) topics. */
+	readonly sharedParticipantKeys: boolean;
 	recheck(): Promise<PostgresStoreStatus>;
 	/**
 	 * On one store instance, publish and publishBatch store events and call
@@ -254,7 +265,9 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	/**
 	 * Right-to-erasure: delete a user's buffered events from every topic (needs
 	 * `forgetUserId`). Leaves the seq space intact (holes read as truncation on
-	 * resume). A no-op without the extractor. Rejects with `TypeError` when
+	 * resume). A no-op without the extractor. Rejects with `ERASURE_INCOMPLETE`,
+	 * `legacyResidue: true` and the count in `removed` while a shared (`@s/...`)
+	 * event of this user id names no tenant. Rejects with `TypeError` when
 	 * `tenantId` is neither `null` nor 1-64 characters of `[a-zA-Z0-9_.:-]`.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;

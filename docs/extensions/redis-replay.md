@@ -160,6 +160,8 @@ The same `resumeHook()` and the same reset-detection are available on the Postgr
 | `durability` | - | Set to `'replicated'` for per-publish replication signalling. See [Replicated durability](#replicated-durability). |
 | `minReplicas` | `1` | Minimum replicas that must ack (only with `durability: 'replicated'`). |
 | `replicationTimeoutMs` | `1000` | Replication timeout in ms. `0` waits indefinitely at Redis. The store closes its writer connection if the reply misses the client deadline of `replicationTimeoutMs` plus 5 seconds. |
+| `forgetUserId` | - | `({ topic, event, data }) => userId`: names the author of an event so that `purgeUser` can erase it ([right to erasure](erasure.md)) |
+| `forgetTenantId` | - | `({ topic, event, data }) => tenantId`, or `null` for an author without a tenant. Needed beside `forgetUserId` for [shared topics with tenants](erasure.md#shared-replay-topics); setting both makes `sharedParticipantKeys` true |
 
 ### Stream backend
 
@@ -278,6 +280,6 @@ All methods except `cachedEpoch` are async (they hit Redis). The core plugin's `
 | `cachedEpoch(topic)` | Sync read of the epoch from the in-process cache (`0` until observed in this process) |
 | `clear()` | Delete all replay data, epochs and the topic registry, one whole topic at a time; a topic published during or after the call starts a new epoch |
 | `clearTopic(topic)` | Clear one topic. A written topic starts a new epoch. An empty topic keeps its current epoch |
-| `purgeUser(tenantId, userId)` | Erase one user's buffered messages (needs `forgetUserId`); returns the count removed, or rejects with `ERASURE_INCOMPLETE` (with `removed`) on storage, decode or extractor failure |
+| `purgeUser(tenantId, userId)` | Erase one user's buffered messages (needs `forgetUserId`); returns the count removed, or rejects with `ERASURE_INCOMPLETE` (with `removed`) on storage, decode or extractor failure, and while a [shared event](erasure.md#shared-replay-topics) of that user names no tenant |
 | `resumeHook()` | Returns a hook for the WebSocket `resume` export; see [Session resumption](#session-resumption-resumehook) |
 | `publishIdempotent(platform, topic, event, data, options)` | Stream backend only: publish at most once per idempotency key; see above |

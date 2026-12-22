@@ -15,6 +15,9 @@
 /** Namespace prefix of a tenant-scoped wire topic. */
 export const TENANT_TOPIC_NS = '@t/';
 
+/** Namespace prefix of a wire topic that every tenant shares. It names no tenant. */
+export const SHARED_TOPIC_NS = '@s/';
+
 /**
  * With a tenantId: true iff the topic carries that tenant's namespace prefix.
  * With null: true iff the topic carries NO tenant prefix. So an untenanted

@@ -85,6 +85,8 @@ The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` 
 | `maxTopics` | `100` | Max topics holding replay state in the table, across every instance; the least recently used topic (publishes and reads count) is evicted past it ([topic limit](../replay-topics.md)) |
 | `autoMigrate` | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
 | `cleanupInterval` | `60000` | Maximum jitter delay between bounded cleanup passes in ms (0 disables); [retention limits](../postgres-retention.md) |
+| `forgetUserId` | - | `({ topic, event, data }) => userId`: names the author of an event so that `purgeUser` can erase it ([right to erasure](erasure.md)) |
+| `forgetTenantId` | - | `({ topic, event, data }) => tenantId`, or `null` for an author without a tenant. Needed beside `forgetUserId` for [shared topics with tenants](erasure.md#shared-replay-topics); setting both makes `sharedParticipantKeys` true |
 
 ### API
 
@@ -92,6 +94,7 @@ Same as [Replay buffer (Redis)](redis-replay.md#api) - including `currentEpoch(t
 
 | Method | Description |
 |---|---|
+| `purgeUser(tenantId, userId)` | Erase one user's buffered events (needs `forgetUserId`) and return their count. Rejects with `ERASURE_INCOMPLETE` while a [shared event](erasure.md#shared-replay-topics) of that user names no tenant |
 | `recheck()` | Re-validate the live PostgreSQL schema against the expected contract |
 | `destroy()` | Stop the cleanup timer |
 

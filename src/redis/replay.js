@@ -33,7 +33,7 @@ import { createLruMap } from '../shared/lru-map.js';
 import { ScriptWrite, evalWrite } from '../shared/script-write.js';
 import { trackWriteShutdown } from '../shared/redis-lifecycle.js';
 import { createReplayTopics, parseMaxTopics, CREATED_EPOCH } from './_replay-topics.js';
-import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
+import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook, sharedReplayOwner } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, SERVER_NOW, STAMP_REPLAY } from './_replay-sequence.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
@@ -46,6 +46,7 @@ import { markReplayPlatform } from '../shared/topic-generation.js';
 import { decodeSortedSetMember, replayHasHole, replayGap } from '../shared/replay-envelope.js';
 import { eraseReplayUser } from './_replay-maintenance.js';
 import { userIdExtractor } from '../shared/forget-identity.js';
+import { SHARED_TOPIC_NS } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
@@ -196,6 +197,7 @@ const validateOptions = defineOptions({
 	localFanoutOnStorageFailure: option.known,
 	maxDataBytes: option.known,
 	forgetUserId: option.known,
+	forgetTenantId: option.known,
 	breaker: option.collaborator,
 	metrics: option.collaborator
 });
@@ -223,6 +225,13 @@ export function createReplay(client, options = {}) {
 	// an event to its authoring userId so `live.forget` drops the user's buffered
 	// events at purge time (per-topic buffers are bounded, so a scan is cheap).
 	const forgetUserId = userIdExtractor('redis replay', options.forgetUserId);
+	const { forgetTenantId } = options;
+	const sharedOwner = sharedReplayOwner('redis replay', options.forgetUserId, forgetTenantId);
+	// Refuse a shared event no purge could attribute. A purge reads the stored
+	// JSON, so this check does too.
+	function checkSharedOwner(topic, event, payload) {
+		if (sharedOwner && topic.startsWith(SHARED_TOPIC_NS)) sharedOwner({ topic, event, data: JSON.parse(payload) });
+	}
 
 	const { maxSize, ttl, replicated, minReplicas, replicationTimeoutMs, maxDataBytes, localFanoutOnStorageFailure } =
 		parseReplayOptions('redis replay', options);
@@ -406,6 +415,7 @@ export function createReplay(client, options = {}) {
 
 	const tracker = {
 		get features() { return features; },
+		sharedParticipantKeys: sharedOwner !== null,
 		destroy() { topics.destroy(); writer?.destroy(); },
 		async publish(platform, topic, event, data, options) {
 			const given = publishSeq(options);
@@ -436,6 +446,7 @@ export function createReplay(client, options = {}) {
 			if (Buffer.byteLength(payload) > maxDataBytes) {
 				throw new ReplaySerializationError('publish', new Error(`redis replay: data exceeds maxDataBytes (${maxDataBytes} bytes)`));
 			}
+			checkSharedOwner(topic, event, payload);
 
 			const publish = replayPublisher(platform);
 			markReplayPlatform(platform);
@@ -587,13 +598,13 @@ export function createReplay(client, options = {}) {
 		 * event, data}), maps it through `forgetUserId`, and ZREMs the matches.
 		 * Leaves the seq space intact - the resulting seq holes read as truncation
 		 * on resume (a full rehydrate), which is the safe outcome. A no-op without a
-		 * `forgetUserId` extractor.
+		 * `forgetUserId` extractor. On a shared topic `forgetTenantId` names the tenant.
 		 * @param {string | null} tenantId
 		 * @param {string} userId
 		 * @returns {Promise<number>} buffered events removed
 		 */
 		purgeUser(tenantId, userId) {
-			return eraseReplayUser(client, tenantId, userId, forgetUserId, inputDropped, vacantKey, false, decodeSortedSetMember);
+			return eraseReplayUser(client, tenantId, userId, forgetUserId, forgetTenantId, inputDropped, vacantKey, false, decodeSortedSetMember);
 		},
 
 		/**

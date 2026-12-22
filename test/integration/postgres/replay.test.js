@@ -86,9 +86,8 @@ describe('postgres replay (integration)', () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 5, resetTimeout: 100 });
 		const jobsTable = TABLE + '_jobs';
 		const jobs = createJobQueue(client, { table: jobsTable, breaker });
-		// The extracted user is a text parameter even when the payload is valid JSON.
-		const store = createReplay(client, { table: TABLE, size: 5, cleanupInterval: 0, breaker, forgetUserId: () => 'bad\0id' });
-		const refused = () => expect(store.publish(platform, 'chat', 'message', 'hello')).resolves.toMatchObject({
+		const store = createReplay(client, { table: TABLE, size: 5, cleanupInterval: 0, breaker });
+		const refused = () => expect(store.publish(platform, 'chat', 'bad\0event', 'hello')).resolves.toMatchObject({
 			outcome: 'storage-rejected', persisted: false, error: { severity: 'ERROR', code: '22021' }
 		});
 		try {

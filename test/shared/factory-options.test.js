@@ -436,7 +436,7 @@ describe('qualified session identity options', () => {
 const nullDefaults = [
 	['createPubSubBus', (o) => createPubSubBus(redis, o), ['onDegraded', 'onRecovered', 'degradationPolicy', 'maxEnvelopeBytes']],
 	['createShardedBus', (o) => createShardedBus(redis, o), ['shardKey', 'subscribersAggregator', 'maxEnvelopeBytes']],
-	['redis createReplay', (o) => createReplay(redis, o), ['storage', 'size', 'ttlSeconds', 'durability', 'localFanoutOnStorageFailure', 'maxDataBytes', 'forgetUserId']],
+	['redis createReplay', (o) => createReplay(redis, o), ['storage', 'size', 'ttlSeconds', 'durability', 'localFanoutOnStorageFailure', 'maxDataBytes', 'forgetUserId', 'forgetTenantId']],
 	['redis createReplay (stream)', (o) => createReplay(redis, { storage: 'stream', ...o }), ['size', 'ttlSeconds', 'idempotencyTtl', 'maxDataBytes']],
 	['createPresence', (o) => createPresence(redis, o), ['clientUpdateFields', 'selfPreservation', 'maxEnvelopeBytes']],
 	['createCursor', (o) => createCursor(redis, o), ['position', 'maxEnvelopeBytes']],
@@ -462,7 +462,7 @@ const nullDefaults = [
 	['createTaskRunner', (o) => createTaskRunner(pg, { autoMigrate: false, recoveryInterval: 0, dispatchInterval: 0, cleanupInterval: 0, ...o }),
 		['fenceTtl', 'recoveryInterval', 'recoveryBatchSize', 'dispatchInterval', 'dispatchBatchSize', 'awaitPollInterval', 'awaitTimeout', 'cleanupInterval', 'rowTtl', 'maxPayloadBytes', 'forgetUserId', 'onStateChange']],
 	['createNotifyBridge', (o) => createNotifyBridge(pg, { channel: 'test', ...o }), ['maxEnvelopeBytes']],
-	['postgres createReplay', (o) => createPgReplay(pg, { autoMigrate: false, cleanupInterval: 0, ...o }), ['size', 'ttlSeconds', 'cleanupInterval', 'localFanoutOnStorageFailure', 'maxDataBytes', 'forgetUserId']],
+	['postgres createReplay', (o) => createPgReplay(pg, { autoMigrate: false, cleanupInterval: 0, ...o }), ['size', 'ttlSeconds', 'cleanupInterval', 'localFanoutOnStorageFailure', 'maxDataBytes', 'forgetUserId', 'forgetTenantId']],
 	['postgres createDeadLetter', (o) => createPgDeadLetter(pg, { autoMigrate: false, cleanupInterval: 0, ...o }), ['max', 'ttlMs', 'cleanupInterval', 'forgetUserId']],
 	['createDegradationPolicy', (o) => createDegradationPolicy(o), ['jitterMs', 'recoveryJitterMs']],
 	['createBusValidator', (o) => createBusValidator(o), ['maxBytes']],

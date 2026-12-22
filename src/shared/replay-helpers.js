@@ -11,6 +11,7 @@
  * @module svelte-adapter-uws-extensions/shared/replay-helpers
  */
 import { operationError } from './errors.js';
+import { isTenantId, legacyResidueError, userIdExtractor } from './forget-identity.js';
 import { redactConnectionUrl } from './sensitive.js';
 import { MAX_RESUME_TOPICS, MAX_STORE_PAYLOAD_BYTES } from './caps.js';
 import { describeValue } from './options.js';
@@ -29,6 +30,37 @@ export function incompleteReplayErasure(removed) {
 		erasureIncomplete: true,
 		removed
 	});
+}
+
+/**
+ * A purge that met a shared event of this user id without knowing its tenant.
+ * Deleting it could take another tenant's data, so it stays and the purge fails.
+ */
+export function unscopedReplayErasure(store, removed) {
+	return legacyResidueError('ERASURE_INCOMPLETE', `${store}: a shared event names no tenant and may hold this user`, removed);
+}
+
+/**
+ * Reads whose event an event on a shared topic is, or null for an event without
+ * a user. Throws for one it cannot attribute: once stored, no erasure could
+ * tell whose it is. Null unless both extractors are set.
+ * @returns {((message: { topic: string, event: string, data: unknown }) => { tenantId: string | null, userId: string } | null) | null}
+ */
+export function sharedReplayOwner(store, forgetUserId, forgetTenantId) {
+	if (forgetTenantId !== undefined && typeof forgetTenantId !== 'function') {
+		throw new Error(`${store}: forgetTenantId must be a function ({ topic, event, data }) => tenantId | null`);
+	}
+	if (!forgetUserId || !forgetTenantId) return null;
+	const userOf = userIdExtractor(store, forgetUserId, true);
+	return (message) => {
+		const userId = userOf(message);
+		if (userId === null) return null;
+		const tenantId = forgetTenantId(message);
+		if (!isTenantId(tenantId)) {
+			throw new TypeError(`${store}: forgetTenantId must return null or 1-64 characters of [a-zA-Z0-9_.:-] for a shared topic`);
+		}
+		return { tenantId, userId };
+	};
 }
 
 /** In-flight authorization checks per resume frame. */

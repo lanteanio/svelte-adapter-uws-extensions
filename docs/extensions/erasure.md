@@ -67,6 +67,49 @@ With the extractor, the session indexes each token per user at write time, the R
 
 A replay buffer or dead-letter store created with neither a TTL (`ttlSeconds`, or `ttlMs` for dead letters) nor `forgetUserId` keeps payloads it can neither expire nor erase, and reports that once per process per store kind as a warning (see the [error reference](../errors.md#extensions-err-redis-replay-retention-unbounded)).
 
+### Shared replay topics
+
+A stream with `scope: 'shared'` uses one topic (`@s/<name>`) for all tenants,
+so the topic does not say whose user wrote an event. With tenants, put the
+author's tenant into the event on the server and set both extractors on the
+Redis, Redis stream or PostgreSQL replay store:
+
+<!-- doc-code: ambient names="createReplay,redis" -->
+```js
+const replay = createReplay(redis, {
+  forgetUserId: ({ data }) => data.authorId,
+  forgetTenantId: ({ data }) => data.authorTenant // null for an author without a tenant
+});
+```
+
+`replay.sharedParticipantKeys` is then `true`. `purgeUser('acme', 'ann')` erases
+the shared events of ann in `acme` and nobody else's, and `purgeUser(null, 'ann')`
+only those of an ann without a tenant. On `@t/<tenantId>/` topics the tenant still
+comes from the topic.
+
+A publish to a shared topic rejects with a `TypeError` when the event names a user
+but no valid tenant, because no erasure could find it. An event for which
+`forgetUserId` returns `null`, `undefined` or `''` has no author and stays. That
+differs from [shared dead letters](dead-letter.md#shared-outbound-webhooks), which
+need an explicit `null`: a stream also carries events without an author, such as
+the removal of a row by its ID.
+
+Without tenants, `forgetUserId` alone is enough: `purgeUser(null, 'ann')` erases
+ann's shared events by the user ID.
+
+When the store finds a shared event of this user ID but cannot tell its tenant,
+it keeps the event, erases everything else and rejects with `ERASURE_INCOMPLETE`,
+`legacyResidue: true` and the count in `removed`. That happens
+
+- for events stored before `forgetTenantId` was set. On Redis the extractor reads
+  the stored event, so this affects only events without a tenant in their data;
+  on PostgreSQL it affects all of them. The erasure succeeds once they have
+  expired or newer events have pushed them out, or after `clearTopic` on that topic;
+- for an erasure with a tenant on a store without `forgetTenantId`.
+
+Versions before `forgetTenantId` miss shared events that a newer instance stored
+with it in PostgreSQL. Update every instance before you set it.
+
 ### Deliveries in flight
 
 An outstanding webhook can fail after `purgeUser` and put the erased

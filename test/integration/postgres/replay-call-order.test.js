@@ -17,7 +17,7 @@ const batch = 'replay_publishbatch_' + table;
 const options = { table, size: 1000, maxTopics: 100, cleanupInterval: 0 };
 // A text parameter cannot hold NUL. PostgreSQL refuses the write of this event only.
 const refused = 'refused';
-const refusing = { ...options, forgetUserId: ({ data }) => data === refused ? 'bad\0id' : null };
+const step = data => data === refused ? 'step\0' : 'step';
 let client, store, platform;
 
 beforeEach(async () => {
@@ -51,7 +51,7 @@ function intercept(db, run) {
 	});
 }
 
-const message = (topic, data) => ({ topic, event: 'step', data });
+const message = (topic, data) => ({ topic, event: step(data), data });
 
 it.each([false, true])('keeps the first call first when its checkout is delayed (batch %s)', async batched => {
 	let writes = 0;
@@ -132,10 +132,10 @@ it('bounds groups by UTF-8 bytes including event names and continues with the ne
 });
 
 it('isolates a PostgreSQL data exception without splitting explicit batches', async () => {
-	const replay = createReplay(client, refusing);
+	const replay = createReplay(client, options);
 	const writes = captureWrites();
 	try {
-		const results = await Promise.all([0, 1, refused, 3].map(data => replay.publish(platform, 'room', 'step', data)));
+		const results = await Promise.all([0, 1, refused, 3].map(data => replay.publish(platform, 'room', step(data), data)));
 		expect(results.map(r => r.seq)).toEqual([1, 2, undefined, 3]);
 		expect(results[2]).toMatchObject({ persisted: false, outcome: 'storage-rejected', error: { code: '22021' } });
 		expect(writes.map(w => w.name)).toEqual([single, batch, single, single, single]);
@@ -163,10 +163,10 @@ it('keeps NUL and unpaired surrogates in grouped and batched events', async () =
 
 it('leaves the breaker closed when PostgreSQL refuses values in groups', async () => {
 	const breaker = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
-	const replay = createReplay(client, { ...refusing, breaker });
+	const replay = createReplay(client, { ...options, breaker });
 	try {
 		for (let i = 0; i < 3; i++) {
-			const results = await Promise.all([1, refused, refused, refused, 2].map(data => replay.publish(platform, 'room', 'step', data)));
+			const results = await Promise.all([1, refused, refused, refused, 2].map(data => replay.publish(platform, 'room', step(data), data)));
 			expect(results.map(r => r.outcome)).toEqual(['committed', ...Array(3).fill('storage-rejected'), 'committed']);
 		}
 		expect([breaker.state, breaker.failures]).toEqual(['healthy', 0]);
@@ -846,9 +846,9 @@ it.each([false, true])('uses one slot across cold startup, count, erasure and pu
 
 it('retains the admission limit through a grouped rollback and releases all slots', async () => {
 	const db = createPgClient({ pool: client.pool, maxInFlight: 4, metrics: createMetrics() });
-	const replay = createReplay(db, refusing);
+	const replay = createReplay(db, options);
 	try {
-		const pending = [0, 1, refused, 3].map(data => replay.publish(platform, 'room', 'step', data));
+		const pending = [0, 1, refused, 3].map(data => replay.publish(platform, 'room', step(data), data));
 		await expect(db.connect().then(lease => lease.release())).rejects.toMatchObject({ code: 'PG_CAPACITY_EXCEEDED' });
 		const results = await Promise.all(pending);
 		expect(results.map(r => r.seq)).toEqual([1, 2, undefined, 3]);

@@ -25,7 +25,7 @@ import { createReplayTopics, parseMaxTopics, CREATED_EPOCH } from './_replay-top
 import { evalCached } from '../shared/eval-cached.js';
 import { ScriptWrite, evalWrite } from '../shared/script-write.js';
 import { trackWriteShutdown } from '../shared/redis-lifecycle.js';
-import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
+import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook, sharedReplayOwner } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, SERVER_NOW, STAMP_REPLAY } from './_replay-sequence.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
@@ -36,6 +36,7 @@ import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { eraseReplayUser } from './_replay-maintenance.js';
 import { userIdExtractor } from '../shared/forget-identity.js';
+import { SHARED_TOPIC_NS } from '../shared/tenant-topic.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
@@ -308,6 +309,7 @@ const validateOptions = defineOptions({
 	localFanoutOnStorageFailure: option.known,
 	maxDataBytes: option.known,
 	forgetUserId: option.known,
+	forgetTenantId: option.known,
 	breaker: option.collaborator,
 	metrics: option.collaborator
 });
@@ -336,6 +338,13 @@ export function createStreamReplay(client, options = {}) {
 	// Right-to-erasure: maps a buffered event to its authoring userId so
 	// `live.forget` can XDEL the user's stream entries. Unset => not purgeable.
 	const forgetUserId = userIdExtractor('redis stream replay', options.forgetUserId);
+	const { forgetTenantId } = options;
+	const sharedOwner = sharedReplayOwner('redis stream replay', options.forgetUserId, forgetTenantId);
+	// Refuse a shared event no purge could attribute. A purge reads the stored
+	// JSON, so this check does too.
+	function checkSharedOwner(topic, event, payload) {
+		if (sharedOwner && topic.startsWith(SHARED_TOPIC_NS)) sharedOwner({ topic, event, data: JSON.parse(payload) });
+	}
 	const redis = client.redis;
 	trackWriteShutdown(redis);
 	const tagRequired = needsClusterTag(client);
@@ -526,6 +535,7 @@ export function createStreamReplay(client, options = {}) {
 
 	const tracker = {
 		get features() { return features; },
+		sharedParticipantKeys: sharedOwner !== null,
 		destroy() { topics.destroy(); writer?.destroy(); },
 		async publishIdempotent(platform, topic, event, data, opts) {
 			assertPublishNames(topic, event);
@@ -561,6 +571,7 @@ export function createStreamReplay(client, options = {}) {
 			if (Buffer.byteLength(payload) > maxDataBytes) {
 				throw new ReplaySerializationError('publishIdempotent', new Error(`redis stream replay: data exceeds maxDataBytes (${maxDataBytes} bytes)`));
 			}
+			checkSharedOwner(topic, event, payload);
 
 			// Resolve the per-field-TTL capability (cached after the first probe;
 			// the first publish awaits one INFO round trip, subsequent ones read
@@ -662,6 +673,7 @@ export function createStreamReplay(client, options = {}) {
 			if (Buffer.byteLength(payload) > maxDataBytes) {
 				throw new ReplaySerializationError('publish', new Error(`redis stream replay: data exceeds maxDataBytes (${maxDataBytes} bytes)`));
 			}
+			checkSharedOwner(topic, event, payload);
 
 			const publish = replayPublisher(platform);
 			markReplayPlatform(platform);
@@ -821,7 +833,7 @@ export function createStreamReplay(client, options = {}) {
 		 * @returns {Promise<number>} buffered events removed
 		 */
 		purgeUser(tenantId, userId) {
-			return eraseReplayUser(client, tenantId, userId, forgetUserId, inputDropped, vacantKey, true,
+			return eraseReplayUser(client, tenantId, userId, forgetUserId, forgetTenantId, inputDropped, vacantKey, true,
 				([id, fields], topic) => decodeStreamFields(fieldsToObject(fields), seqFromId(id), topic));
 		},
 

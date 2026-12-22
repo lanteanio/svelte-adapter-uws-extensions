@@ -57,11 +57,11 @@ import { withTransaction } from '../shared/pg-tx.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
-import { ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
+import { ReplayStorageError, ReplaySerializationError, createResumeHook, sharedReplayOwner, unscopedReplayErasure } from '../shared/replay-helpers.js';
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
-import { tenantTopicSql } from '../shared/tenant-topic.js';
-import { isTenantId, userIdExtractor } from '../shared/forget-identity.js';
+import { SHARED_TOPIC_NS, tenantTopicSql } from '../shared/tenant-topic.js';
+import { identityTuple, isTenantId, userIdExtractor } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
@@ -159,9 +159,16 @@ const validateOptions = defineOptions({
 	localFanoutOnStorageFailure: option.known,
 	maxDataBytes: option.known,
 	forgetUserId: option.known,
+	forgetTenantId: option.known,
 	breaker: option.collaborator,
 	metrics: option.collaborator
 });
+
+// PostgreSQL text cannot hold NUL, and the driver sends a lone surrogate as
+// U+FFFD, which can be another user's id.
+function userIdColumn(userId) {
+	return userId.includes('\0') || !userId.isWellFormed() ? JSON.stringify(userId) : userId;
+}
 
 /**
  * Create a Postgres-backed replay buffer.
@@ -208,6 +215,20 @@ export function createReplay(client, options = {}) {
 	// forgotten user's buffered events (else a resume/gap-fill replays them).
 	// Unset => buffered events are not user-purgeable.
 	const forgetUserId = userIdExtractor('postgres replay', options.forgetUserId);
+	const sharedOwner = sharedReplayOwner('postgres replay', options.forgetUserId, options.forgetTenantId);
+	// The user_id of one event. A shared topic names no tenant, so with both
+	// extractors its rows hold the pair [tenantId, userId] instead.
+	function ownerColumn(topic, event, data, payload) {
+		if (!forgetUserId) return null;
+		if (sharedOwner && topic.startsWith(SHARED_TOPIC_NS)) {
+			const owner = sharedOwner({ topic, event, data: decodeJsonb(JSON.parse(payload)) });
+			return owner && identityTuple(owner);
+		}
+		try {
+			const userId = forgetUserId({ topic, event, data });
+			return userId && userIdColumn(userId);
+		} catch { return null; /* extractor best-effort */ }
+	}
 
 	const rawTable = options.table || 'svti_replay';
 	assertSafeTableName(rawTable, 'postgres replay');
@@ -984,6 +1005,7 @@ export function createReplay(client, options = {}) {
 
 	const tracker = {
 		get features() { return features; },
+		sharedParticipantKeys: sharedOwner !== null,
 		ready: schema.ready,
 		status: schema.status,
 		recheck: schema.recheck,
@@ -995,10 +1017,7 @@ export function createReplay(client, options = {}) {
 			const payload = encodeReplayPayload(data, 'publish', maxDataBytes);
 			const publish = replayPublisher(platform);
 			markReplayPlatform(platform);
-			let userId = null;
-			if (forgetUserId) {
-				try { userId = forgetUserId({ topic, event, data }); } catch { /* extractor best-effort */ }
-			}
+			const userId = ownerColumn(topic, event, data, payload);
 			return enqueue({ platform, topic, event, data, given, payload, publish, userId });
 		},
 
@@ -1033,11 +1052,7 @@ export function createReplay(client, options = {}) {
 				payloads[i] = encodeReplayPayload(data[i], 'publishBatch', maxDataBytes);
 				topics[i] = topic;
 				events[i] = event;
-				let userId = null;
-				if (forgetUserId) {
-					try { userId = forgetUserId({ topic, event, data: data[i] }); } catch { /* extractor best-effort */ }
-				}
-				userIds[i] = userId;
+				userIds[i] = ownerColumn(topic, event, data[i], payloads[i]);
 				if (!drawn.has(topic)) drawn.set(topic, drawEpoch());
 				epochs[i] = drawn.get(topic);
 			}
@@ -1146,10 +1161,16 @@ export function createReplay(client, options = {}) {
 			// deployment is unaffected - no topic carries the prefix, so the null
 			// scope still matches all of them.
 			const scope = tenantTopicSql(tenantId, 2);
-			const scopedOnR = scope.sql.replace(/\btopic\b/g, 'r.topic');
+			// A shared row holds the pair when the store that wrote it had both
+			// extractors. Its plain id names a user without a tenant, but only
+			// where no store has a tenant extractor; elsewhere the row stays and
+			// fails the purge.
+			const shared = `left(topic, ${SHARED_TOPIC_NS.length}) = '${SHARED_TOPIC_NS}'`;
+			const owned = `((user_id = $3::text AND ${shared}) OR (user_id = $1 AND ${scope.sql}${sharedOwner ? ` AND NOT ${shared}` : ''}))`;
+			const unscoped = sharedOwner || tenantId !== null ? `EXISTS (SELECT 1 FROM ${table} WHERE user_id = $1 AND ${shared})` : 'FALSE';
 			// Deleting one user's events can take a while on a full store. Only
 			// the writes made before this call have to come first.
-			return erasePast(slot => withBreaker(b, async () => {
+			const result = await erasePast(slot => withBreaker(b, async () => {
 				await ensureTable(slot);
 				// Lock every affected topic's sequence row in deterministic topic order
 				// before deleting event rows, matching publish and trimCallerTopic so
@@ -1157,11 +1178,11 @@ export function createReplay(client, options = {}) {
 				const res = await client.query(
 					`WITH locked AS MATERIALIZED (
 						SELECT s.topic, s.caller_floor FROM ${seqTable} s
-						 WHERE s.topic IN (SELECT DISTINCT topic FROM ${table} WHERE user_id = $1 AND ${scope.sql})
+						 WHERE s.topic IN (SELECT DISTINCT topic FROM ${table} WHERE ${owned})
 						 ORDER BY s.topic FOR UPDATE
 					), removed_replay AS (
 						DELETE FROM ${table} r
-						 WHERE r.user_id = $1 AND ${scopedOnR}
+						 WHERE ${owned.replace(/\b(topic|user_id)\b/g, 'r.$1')}
 						   AND (r.topic IN (SELECT topic FROM locked) OR NOT EXISTS (SELECT 1 FROM ${seqTable} s WHERE s.topic = r.topic))
 						 RETURNING r.topic, r.seq
 					), raised AS (
@@ -1169,11 +1190,14 @@ export function createReplay(client, options = {}) {
 						  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
 						        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
 						 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
-					) SELECT count(*)::bigint AS removed FROM removed_replay`,
-					[userId, scope.value], slot && { slot }
+					) SELECT count(*)::bigint AS removed, ${unscoped} AS unscoped FROM removed_replay`,
+					[userIdColumn(userId), scope.value, identityTuple({ tenantId, userId })], slot && { slot }
 				);
-				return Number(res.rows[0]?.removed) || 0;
+				return res.rows[0];
 			}));
+			const removed = Number(result?.removed) || 0;
+			if (result?.unscoped) throw unscopedReplayErasure('postgres replay', removed);
+			return removed;
 		},
 
 		async clear() {

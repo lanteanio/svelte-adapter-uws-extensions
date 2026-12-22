@@ -104,6 +104,15 @@ export interface RedisReplayOptions {
 	 * user-purgeable.
 	 */
 	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | number | bigint | null | undefined;
+	/**
+	 * Right-to-erasure on topics that every tenant shares (`@s/...`): the tenant
+	 * of the event's author, or `null` for an author without a tenant. Such a
+	 * topic names no tenant, so `purgeUser` needs it to tell two tenants' users
+	 * with the same id apart. With both extractors, a publish to a shared topic
+	 * rejects with a `TypeError` when they name a user but no valid tenant, and
+	 * with the extractor's error when one throws. Not called for other topics.
+	 */
+	forgetTenantId?: (event: { topic: string; event: string; data: unknown }) => string | null;
 	/** Prometheus metrics registry. */
 	metrics?: MetricsRegistry;
 	/** Circuit breaker instance. */
@@ -222,6 +231,8 @@ export type ResumeHook = (
 export interface RedisReplayBuffer {
 	/** Only expose this capability on wrappers that forward the sequence option. */
 	readonly features: typeof features;
+	/** True with both `forgetUserId` and `forgetTenantId`: `purgeUser` then tells tenants apart on shared (`@s/...`) topics. */
+	readonly sharedParticipantKeys: boolean;
 	/** Release owned scan and replication sockets and reject outstanding replicated writes. Idempotent. */
 	destroy(): void;
 	/**
@@ -335,7 +346,9 @@ export interface RedisReplayBuffer {
 	 * Right-to-erasure: drop a user's buffered events from every topic (needs
 	 * `forgetUserId`). The resulting seq holes read as truncation on resume (a
 	 * full rehydrate). A no-op without the extractor. Rejects with ERASURE_INCOMPLETE
-	 * and a confirmed deletion count in removed when erasure must be retried.
+	 * and a confirmed deletion count in removed when erasure must be retried, and
+	 * with `legacyResidue: true` while a shared (`@s/...`) event of this user id
+	 * names no tenant.
 	 * Rejects with `TypeError` when `tenantId` is neither `null` nor 1-64
 	 * characters of `[a-zA-Z0-9_.:-]`.
 	 */
