@@ -66,7 +66,9 @@ export interface RedisCursorOptions {
 	 * The wire/relay path runs on the per-flush cadence (`topicThrottle`) and
 	 * does not wait for storage. This timer only governs the Redis snapshot used
 	 * for new-joiner reconcile and cross-instance startup reconcile. 100ms
-	 * staleness on the reconcile path is fine for cursors.
+	 * staleness on the reconcile path is fine for cursors. An instance that
+	 * missed a user's first move shows that user once this instance has
+	 * stored it, after about one interval.
 	 * 0 disables coalescing and stores a snapshot on every flush.
 	 * @default 100
 	 */

@@ -47,7 +47,7 @@ const SWEEP_ROWS = "if redis.call('HGET', KEYS[1], '\\0cursor.active') then retu
  *   client: import('../index.js').RedisClient, redis: import('ioredis').Redis,
  *   channel: string, instanceId: string, b: any, validator: any,
  *   cursorTtl: number, snapshotIntervalMs: number, activeTopics: Set<string>, mergeRoster: Function, restoreLocal: Function, watchedTopics: Function, recoverTopic: Function,
- *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, rememberErasure: Function, localEntry?: Function, invalidateConfirmations?: Function, relayLost?: Function, activationOf?: Function, erasureApplies: Function,
+ *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, rememberErasure: Function, localEntry?: Function, announce?: Function, invalidateConfirmations?: Function, relayLost?: Function, activationOf?: Function, erasureApplies: Function,
  *   inUse: () => boolean, invalidateRead?: (topic: string) => void, inputDropped?: (reason: string, stage: string) => void
  * }} deps
  */
@@ -68,6 +68,7 @@ export function createRedisIo({
 	relayLost,
 	activationOf,
 	localEntry,
+	announce,
 	restoreLocal,
 	watchedTopics,
 	recoverTopic,
@@ -443,31 +444,34 @@ export function createRedisIo({
 		return { command: [prepare, 3, hash, state, key, cursorTtl], started, prepare: true };
 	}
 
+	// Answers whether every row of the command is stored, which a prepared
+	// write knows only once its second command has answered.
 	function observeSnapshot(topic, reply, command, started) {
-		if (disposed || command[0] === 'hset') return;
+		if (command[0] === 'hset') return true;
+		if (disposed) return false;
 		const current = generations.get(topic);
 		if (!Array.isArray(reply)) {
 			if (current?.key === command[4]) generations.delete(topic);
-			return;
+			return reply === (command.length - 7) / 2;
 		}
 		const [written, token, now, nonce] = reply;
 		const hash = hashKey(topic), key = token ? generationKey(hash, token) : null;
 		const sampled = monotonicNow();
 		// Reject reservations that waited beyond the minimum erasure lifetime
 		// before issuing a write, even if a different worker has a shorter TTL.
-		if (!written && sampled - started >= 1000) return;
+		if (!written && sampled - started >= 1000) return false;
 		if (!current || current.key === key || current.key === command[4]) {
 			if (!key || sampled - started >= cursorTtlMs / 2) generations.delete(topic);
 			else if (activeTopics.has(topic)) generations.set(topic, { key, sampled, now });
 		}
-		if (written) return;
+		if (written) return true;
 		// Charge the whole reservation round trip to the one-second window.
 		const issued = now - Math.ceil(Math.max(0, sampled - started));
 		const first = command[1] === 1 ? 5 : 6;
 		return retrySnapshot(topic, key, command, first, nonce ? nonce + '.' + issued : issued);
 	}
 
-	function retrySnapshot(topic, key, command, first, issued = '') {
+	async function retrySnapshot(topic, key, command, first, issued = '') {
 		// A peer reserved or retired this generation first. Send only entries
 		// still owned by this worker, through the original receipt check.
 		const entries = [];
@@ -477,10 +481,44 @@ export function createRedisIo({
 			if (!entry || entry.removing || entry.activation !== submitted.activation) continue;
 			entries.push(field, JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation, renew: entry.renew || undefined }));
 		}
-		if (!entries.length) return;
+		if (!entries.length) return true;
 		const hash = hashKey(topic);
 		const keys = key ? [3, hash, erasureStateKey(hash), key] : [1, hash];
-		return evalCached(redis, SNAPSHOT_SCRIPT, ...keys, ERASE_FIELD + issued, cursorTtl, ...entries);
+		const reply = await evalCached(redis, SNAPSHOT_SCRIPT, ...keys, ERASE_FIELD + issued, cursorTtl, ...entries);
+		return (Array.isArray(reply) ? reply[0] : reply) === entries.length / 2;
+	}
+
+	// A JOIN is relayed before its row is written. An instance that starts to
+	// listen in between and reads the room before the row exists has missed
+	// both, so name these movers again once every reader finds the row.
+	// A failed write (null) is already with the recovery, which starts over.
+	function settleJoined(topic, joined, stored) {
+		if (!joined || stored === null || disposed) return;
+		const movers = [];
+		for (const [key, activation] of joined) {
+			const entry = localEntry(topic, key);
+			if (!entry || entry.stored || entry.removing || entry.activation !== activation) continue;
+			entry.stored = stored;
+			movers.push([key, entry]);
+		}
+		if (!movers.length) return;
+		if (!stored) retryRefused(topic, movers);
+		// While the relay opens, the JOIN itself still waits and follows the row.
+		else if (!subscriberParked) announce(topic, movers);
+	}
+
+	// The reservation ran out, or the write carried a mover whose erasure this
+	// worker has yet to hear of. Its removal arrives before the next attempt.
+	function retryRefused(topic, movers) {
+		const timer = setTimer(() => {
+			if (disposed) return;
+			// The catch-up after a gap in the relay checks erasures itself.
+			if (!relayOnline) { localRefreshNeeded = true; return; }
+			for (const [key, entry] of movers) {
+				if (!entry.stored && localEntry(topic, key) === entry) queueSnapshot(topic, key, entry.user, entry.data);
+			}
+		}, snapshotIntervalMs || 100);
+		timer?.unref?.();
 	}
 
 	function snapshotFailed(error, release) {
@@ -500,19 +538,21 @@ export function createRedisIo({
 	// A retired generation is a normal race, not a Redis outage. Confirm
 	// the marker before treating WRONGTYPE as an expected refusal. The
 	// receipt check filters erased movers even before their relay arrives.
+	// Answers as observeSnapshot does, or null when it reported a failure.
 	async function refusedSnapshot(topic, command, error, release, releaseOnRetire = true, admission = null) {
 		generations.delete(topic);
 		if (command[0] === 'hset' && error.message?.startsWith('WRONGTYPE')) {
 			try {
 				if (await evalCached(redis, REFRESH_RETIREMENT, 1, command[1], cursorTtl * 2)) {
-					if (!disposed && activeTopics.has(topic)) await retrySnapshot(topic, command[1], command, 2);
+					const stored = !disposed && activeTopics.has(topic) && await retrySnapshot(topic, command[1], command, 2);
 					if (releaseOnRetire) release?.();
-					return;
+					return stored;
 				}
 			} catch { /* Report the original command refusal. */ }
 		}
 		if (admission) reportCycleFailure(error, admission);
 		else snapshotFailed(error, release);
+		return null;
 	}
 
 	// A topic's pending values stay in redisPending, merging the newest ones
@@ -531,24 +571,28 @@ export function createRedisIo({
 			const { command, ts, started, prepare } = snapshotCommand(topic);
 			const firstField = command.length;
 			const activations = activationOf ? [] : null;
+			let joined = null;
 			for (const [field, entry] of entries) {
 				try {
 					command.push(field, encodeSnapshot(entry.user, entry.data, entry.activation, entry.renew, ts));
 					activations?.push(entry.activation);
+					if (entry.stored === false) (joined ??= []).push([field, entry.activation]);
 				}
 				catch { inputDropped('serialization_failed', 'snapshot_write'); }
 			}
 			if (command.length === firstField) return;
 			writing.add(key);
 			const sent = prepare ? command.slice(0, firstField) : command;
-			snapshotOwners.set(sent, { topic, activations, firstField, started, command, epoch: clearEpoch });
+			snapshotOwners.set(sent, { topic, activations, firstField, started, command, joined, epoch: clearEpoch });
 			out.push(sent);
 			if (ts !== undefined) out.push(['expire', command[1], cursorTtl]);
 		},
 		currentCommand: activationOf ? sent => {
 			if (sent[0] === 'expire') return true;
-			const { topic, activations, firstField, command, epoch } = snapshotOwners.get(sent);
+			const owner = snapshotOwners.get(sent);
+			const { topic, activations, firstField, command, epoch } = owner;
 			if (epoch !== clearEpoch) return false;
+			if (owner.joined) owner.joined = owner.joined.filter(([field, activation]) => activationOf(topic, field) === activation);
 			let kept = 0;
 			for (let i = 0; i < activations.length; i++) {
 				const index = firstField + i * 2;
@@ -592,25 +636,31 @@ export function createRedisIo({
 					continue;
 				}
 				if (owner.epoch !== clearEpoch) continue;
-				const { topic, command, started } = owner;
-				let pending;
+				const { topic, command, started, joined } = owner;
+				let stored;
 				if (result?.[0]?.message?.startsWith('WRONGTYPE')) {
 					if (admission) admission.pending++;
-					pending = refusedSnapshot(topic, command, result[0], admission?.release, false, admission).finally(() => {
+					stored = refusedSnapshot(topic, command, result[0], admission?.release, false, admission).finally(() => {
 						if (admission && --admission.pending === 0 && admission.completed) admission.release?.();
 					});
 				} else if (result?.[0]) {
 					generations.delete(topic);
 					reportCycleFailure(result[0], admission);
+					stored = null;
 				} else {
-					pending = observeSnapshot(topic, result?.[1], command, started);
+					stored = observeSnapshot(topic, result?.[1], command, started);
 				}
-				if (pending) pending.catch(error => reportCycleFailure(error, admission)).finally(() => {
+				if (stored instanceof Promise) stored.then(all => {
+					if (owner.epoch === clearEpoch) settleJoined(topic, joined, all);
+				}).catch(error => reportCycleFailure(error, admission)).finally(() => {
 					if (owner.epoch !== clearEpoch) return;
 					writing.delete(hashKey(topic));
 					if (redisPending.has(topic) && (!b || b.isHealthy)) flushSnapshot();
 				});
-				else writing.delete(hashKey(topic));
+				else {
+					writing.delete(hashKey(topic));
+					settleJoined(topic, joined, stored);
+				}
 			}
 		},
 		onComplete(write) {
@@ -641,19 +691,25 @@ export function createRedisIo({
 			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return; }
 			try {
 				const { command, ts, started, prepare } = snapshotCommand(topic);
+				const joined = entry?.stored === false ? [[key, activation]] : null;
 				let value;
 				try { value = encodeSnapshot(user, data, activation, renew, ts); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
 				command.push(key, value);
 				const epoch = clearEpoch;
 				const result = ts === undefined
-					? redis[command[0]](...command.slice(1, prepare ? -2 : undefined)).then(reply => epoch === clearEpoch ? observeSnapshot(topic, reply, command, started) : undefined)
+					? redis[command[0]](...command.slice(1, prepare ? -2 : undefined)).then(reply => epoch === clearEpoch ? observeSnapshot(topic, reply, command, started) : false)
 					: redis.pipeline().hset(command[1], key, value).expire(command[1], cursorTtl).exec().then(results => {
 						const error = firstCommandError(results);
 						if (error) throw error;
+						return true;
 					});
-				const settled = result.then(() => admittedBreaker(b, release)?.success(), error => {
-					if (epoch === clearEpoch) return refusedSnapshot(topic, command, error, release);
-					release();
+				const settled = result.then(stored => {
+					admittedBreaker(b, release)?.success();
+					if (epoch === clearEpoch) settleJoined(topic, joined, stored);
+				}, async error => {
+					if (epoch !== clearEpoch) { release(); return; }
+					const stored = await refusedSnapshot(topic, command, error, release);
+					if (epoch === clearEpoch) settleJoined(topic, joined, stored);
 				});
 				if (prepare) {
 					// Keep immediate reads ordered behind both steps of the initial
@@ -671,7 +727,7 @@ export function createRedisIo({
 			topicPending = new Map();
 			redisPending.set(topic, topicPending);
 		}
-		topicPending.set(key, { user, data, activation, renew });
+		topicPending.set(key, { user, data, activation, renew, stored: entry?.stored });
 	}
 
 	function hashKey(topic) {

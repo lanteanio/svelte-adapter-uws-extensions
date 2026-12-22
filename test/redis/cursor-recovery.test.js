@@ -1,5 +1,5 @@
 import { ERASE_FIELD, PREPARE_SNAPSHOT, SNAPSHOT_SCRIPT, parseSnapshot } from '../../src/redis/cursor/erase.js';
-import { snapshotRows } from '../helpers/cursor-erasure.js';
+import { snapshotRows, storageKey } from '../helpers/cursor-erasure.js';
 import { EventEmitter } from 'node:events';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createCursor } from '../../src/redis/cursor.js';
@@ -369,6 +369,23 @@ describe('cursor relay recovery', () => {
 		const joins = publish.mock.calls.map(([, raw]) => JSON.parse(raw)).filter(frame => frame.event === 'join');
 		expect(joins.map(frame => frame.payload.user.id)).toEqual(['kept']);
 		expect((await cursor.list('board')).map(entry => entry.user.id)).toEqual(['kept']);
+	});
+
+	it.each([['kept', 0], ['lost', 1]])('names restored movers a second time only when Redis %s their rows', async (_name, times) => {
+		const { cursor, client, platform, pause, reconnect } = setup({ snapshotIntervalMs: 0 });
+		const hash = client.key('cursor:{board}');
+		await cursor.attach(mockWs({ id: 'viewer' }), 'board', platform);
+		cursor.update(mockWs({ id: 'mover' }), 'board', { x: 1 }, platform);
+		await expect.poll(async () => Object.keys(await snapshotRows(client.redis, hash))).toHaveLength(1);
+		pause();
+		if (times) await client.redis.del(await storageKey(client.redis, hash), hash);
+		const publish = vi.spyOn(client.redis, 'publish');
+		const relayed = event => publish.mock.calls.map(([, raw]) => JSON.parse(raw)).filter(frame => frame.event === event);
+		reconnect();
+		await expect.poll(() => relayed('join').length).toBe(1);
+		for (let i = 0; i < 20; i++) await flush();
+		expect(Object.keys(await snapshotRows(client.redis, hash))).toHaveLength(1);
+		expect(relayed('stored').map(({ payload }) => payload.map(({ user, data }) => ({ user, data })))).toEqual(Array(times).fill([{ user: { id: 'mover' }, data: { x: 1 } }]));
 	});
 	it('does not spend a breaker probe when no provisional peer remains for confirmation', async () => {
 		virtualClock();

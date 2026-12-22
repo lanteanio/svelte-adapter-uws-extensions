@@ -34,7 +34,8 @@
  *     renewal flag. A positive `snapshotIntervalMs` coalesces writes. New joiners
  *     reading the hash see at most `snapshotIntervalMs`-stale data, which is
  *     fine for cursor reconcile.
- *   - Channel `{prefix}cursor:events` - pub/sub for join/update/bulk/remove relay.
+ *   - Channel `{prefix}cursor:events` - pub/sub for join/update/bulk/remove relay,
+ *     and for `stored`, which names movers again once their first row exists.
  *
  * Hash entries expire via TTL so stale cursors from crashed instances
  * get cleaned up automatically.
@@ -577,7 +578,7 @@ export function createCursor(client, options = {}) {
 	 * Per-topic local cursor state. Drives the per-(ws,topic) throttle and the
 	 * post-disconnect timer cleanup. The Redis snapshot is the cross-replica
 	 * source of truth; this map is the local-replica cache.
-	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, renew: boolean, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settleTimer?: any, removing?: boolean }>>}
+	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, renew: boolean, stored: boolean, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settleTimer?: any, removing?: boolean }>>}
 	 */
 	const topics = new Map();
 
@@ -782,6 +783,9 @@ export function createCursor(client, options = {}) {
 			}
 		}
 		const watched = hasLocalInterest(parsed.topic, platform);
+		// A read in flight may have missed these rows. A watcher that
+		// arrives now must not join it.
+		if (!watched && parsed.event === EVENTS.STORED) pendingReads.delete(parsed.topic);
 		if (!watched && !roster.follows(parsed.topic)) return;
 		const payload = roster.record(parsed.topic, parsed.event, parsed.payload, parsed.activation);
 		if (!watched || (parsed.event === EVENTS.ROSTER && !payload.length)) return;
@@ -814,6 +818,12 @@ export function createCursor(client, options = {}) {
 			// The same key can return after local room eviction on its owner.
 			cancelRemove(parsed.topic, payload.key);
 			enqueueJoin(parsed.topic, payload, platform);
+		} else if (parsed.event === EVENTS.STORED) {
+			for (const { data, ...member } of payload) {
+				cancelRemove(parsed.topic, member.key);
+				enqueueJoin(parsed.topic, member, platform);
+				if (data !== undefined) enqueueInbound(parsed.topic, member.key, data, platform);
+			}
 		} else if (parsed.event !== EVENTS.JOIN && parsed.event !== EVENTS.REMOVE) {
 			emit('__cursor:' + parsed.topic, parsed.event, payload, platform);
 		}
@@ -840,6 +850,7 @@ export function createCursor(client, options = {}) {
 			const entry = topics.get(topic)?.get(field);
 			return entry?.removing ? undefined : entry?.activation;
 		},
+		announce: (topic, movers) => renewals.announce(topic, movers, relay),
 		mergeRoster: roster.merge,
 		invalidateRead: topic => pendingReads.delete(topic),
 		invalidateConfirmations: roster.invalidateConfirmations,
@@ -859,6 +870,8 @@ export function createCursor(client, options = {}) {
 						continue;
 					}
 				}
+				// A row that outlived the gap was there for every reader.
+				if (!(key in snapshots.get(topic).all)) entry.stored = false;
 				queueSnapshot(topic, key, entry.user, entry.data, true);
 				// Local watchers get the complete catalog in recoverTopic.
 				// Keep individual activations on Redis for removal and erasure.
@@ -1453,11 +1466,12 @@ export function createCursor(client, options = {}) {
 			const nowTs = monotonicNow();
 			const rejoining = entry && nowTs - entry.lastBroadcast >= cursorTtl * 1000;
 			if (!entry) {
-				entry = { user: state.user, data, activation: ++nextActivation, renew: false, lastBroadcast: 0, timer: null, memberships: state.topics, platform };
+				entry = { user: state.user, data, activation: ++nextActivation, renew: false, stored: false, lastBroadcast: 0, timer: null, memberships: state.topics, platform };
 				topicMap.set(state.key, entry);
 				cancelRemove(topic, state.key);
 			} else if (rejoining) {
 				entry.activation = ++nextActivation;
+				entry.stored = false;
 				cancelRemove(topic, state.key);
 			}
 			if (isFirstOnTopic || rejoining) entry.renew = renewals.fits(topic, state.key, state.user, entry.activation);

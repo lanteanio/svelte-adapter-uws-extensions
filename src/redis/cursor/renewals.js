@@ -1,4 +1,5 @@
 import { clearTimer, setTimer } from '../../shared/runtime.js';
+import { EVENTS } from './events.js';
 
 const INTERVAL = 30_000;
 export const ROSTER_LIFETIME = INTERVAL * 3;
@@ -9,9 +10,9 @@ export function createRenewals(topics, publish, maxEnvelopeBytes, instanceId) {
 	let timer = null;
 	let sweep = null;
 
-	function budget(topic) {
+	function budget(topic, frameBytes = ROSTER_FRAME_BYTES) {
 		const header = { instanceId, topic, event: 'roster', payload: [], activation: [] };
-		return Math.min(ROSTER_FRAME_BYTES, maxEnvelopeBytes) - Buffer.byteLength(JSON.stringify(header));
+		return Math.min(frameBytes, maxEnvelopeBytes) - Buffer.byteLength(JSON.stringify(header));
 	}
 	function memberBytes(member, generation) {
 		return Buffer.byteLength(JSON.stringify(member)) + String(generation).length;
@@ -19,6 +20,45 @@ export function createRenewals(topics, publish, maxEnvelopeBytes, instanceId) {
 	function fits(topic, key, user, generation) {
 		try { return memberBytes({ key, user }, generation) <= budget(topic); }
 		catch { return false; }
+	}
+
+	/**
+	 * Name movers with their positions in as few relay frames as the size
+	 * limit allows. One that no shared frame can hold goes out on its own, and
+	 * one that no envelope can hold with its position as a join and a move.
+	 * @param {string} topic
+	 * @param {Array<[string, { user: any, data: any, renew: boolean, activation: number }]>} movers
+	 * @param {(topic: string, event: string, payload: any, activation?: any) => void} relay
+	 */
+	function announce(topic, movers, relay) {
+		const limit = budget(topic);
+		let members = [], generations = [], bytes = 0;
+		function flush() {
+			if (members.length) relay(topic, EVENTS.STORED, members, generations);
+			members = [];
+			generations = [];
+			bytes = 0;
+		}
+		for (const [key, { user, data, renew, activation }] of movers) {
+			const member = { key, user, renew: renew || undefined };
+			let size;
+			try { size = memberBytes({ ...member, data }, activation); }
+			catch { continue; }
+			if (size > limit && size <= budget(topic, maxEnvelopeBytes)) {
+				relay(topic, EVENTS.STORED, [{ ...member, data }], [activation]);
+				continue;
+			}
+			if (size > limit) {
+				relay(topic, EVENTS.JOIN, member, activation);
+				relay(topic, EVENTS.UPDATE, { key, data });
+				continue;
+			}
+			if (members.length === ROSTER_MEMBERS || (members.length && bytes + 2 + size > limit)) flush();
+			bytes += size + (members.length ? 2 : 0);
+			members.push({ ...member, data });
+			generations.push(activation);
+		}
+		flush();
 	}
 
 	function* rooms() {
@@ -87,5 +127,5 @@ export function createRenewals(topics, publish, maxEnvelopeBytes, instanceId) {
 		timer = null;
 		sweep = null;
 	}
-	return { start, stop, fits };
+	return { start, stop, fits, announce };
 }

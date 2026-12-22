@@ -90,7 +90,7 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 			if (Number.isSafeInteger(activation) && activation > 0) entry.activation = activation;
 			delete entry.user;
 			delete entry.data;
-		} else if (event === EVENTS.JOIN || event === EVENTS.ROSTER) {
+		} else if (event === EVENTS.JOIN || event === EVENTS.ROSTER || event === EVENTS.STORED) {
 			const joined = Number.isSafeInteger(activation) && activation > 0 ? activation : undefined;
 			if (joined && (entry.activation > joined || (entry.withdrawn && entry.activation === joined))) return false;
 			if (joined && entry.activation && joined !== entry.activation) delete entry.data;
@@ -101,6 +101,10 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 			entry.user = item.user;
 			entry.renew = event === EVENTS.ROSTER || item.renew === true;
 			entry.activation = joined;
+			if (event === EVENTS.STORED && 'data' in item) {
+				entry.data = item.data;
+				entry.dataAt = ts;
+			}
 		} else {
 			// A move can arrive after a different worker has erased this key.
 			// Only a JOIN can start a new activation after a known removal.
@@ -114,20 +118,24 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 		return true;
 	}
 	function record(topic, event, payload, activation = undefined) {
-		if (event !== EVENTS.JOIN && event !== EVENTS.UPDATE && event !== EVENTS.BULK && event !== EVENTS.REMOVE && event !== EVENTS.ROSTER) return payload;
-		if (event === EVENTS.ROSTER && (!Array.isArray(payload) || payload.length > 64 || !Array.isArray(activation) || payload.length !== activation.length)) return [];
+		const grouped = event === EVENTS.ROSTER || event === EVENTS.STORED;
+		if (event !== EVENTS.JOIN && event !== EVENTS.UPDATE && event !== EVENTS.BULK && event !== EVENTS.REMOVE && !grouped) return payload;
+		if (grouped && (!Array.isArray(payload) || payload.length > 64 || !Array.isArray(activation) || payload.length !== activation.length)) return [];
 		if (event === EVENTS.BULK && !Array.isArray(payload)) return [];
 		let entries = live.get(topic);
 		if (!entries) live.set(topic, entries = new Map());
 		const ts = monotonicNow();
 
 		arm();
-		if (event === EVENTS.ROSTER) {
+		if (grouped) {
 			const renewed = [];
 			for (let i = 0; i < payload.length; i++) {
 				const item = payload[i], generation = activation[i];
 				if (!item || typeof item.key !== 'string' || !Number.isSafeInteger(generation) || generation <= 0) continue;
-				if (recordOne(item, EVENTS.ROSTER, entries, ts, generation)) renewed.push(item);
+				// Local viewers already have a mover whose join and position arrived live.
+				const known = event === EVENTS.STORED ? entries.get(item.key) : undefined;
+				const shown = known?.activation === generation && 'user' in known && 'data' in known;
+				if (recordOne(item, event, entries, ts, generation) && !shown) renewed.push(item);
 			}
 			return renewed;
 		}
