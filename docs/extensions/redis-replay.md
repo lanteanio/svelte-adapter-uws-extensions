@@ -93,7 +93,7 @@ export async function message(ws, { data, platform }) {
 
 ### Session resumption (`resumeHook`)
 
-The adapter's WebSocket `resume` hook fires on reconnect when the client presents per-topic `lastSeenSeqs` from `sessionStorage`. `resumeHook()` returns a hook function that drives gap-fill across every topic the client cared about, in one line:
+The adapter calls the `resume` hook when a reconnecting client subscribes again and names the last sequence it saw of each topic (`lastSeenSeqs`). `resumeHook()` returns a hook function that drives gap-fill across every topic the client cared about, in one line:
 
 <!-- doc-code: ambient names="createReplay,redis" -->
 ```js
@@ -127,21 +127,14 @@ The hook resolves the **covered watermark** - `{ [topic]: highestSeqCovered }` f
 
 A topic the hook did not gap-fill (a `rehydrate` mismatch, a denied replay, an unverifiable offset) is absent from the map, and the adapter falls back to its conservative pre-window floor for it.
 
-For finer control - custom truncation handling, gathering several gap-fills before flushing, mixing in other resume work - compose by hand. A custom hook also assumes responsibility for bounding the hostile wire map; iterate and stop instead of materializing all entries with `Object.entries`. Keep returning the per-topic watermark so the cutover dedup stays exact:
+To run other work on reconnect as well, call the hook from your own `resume` and return its result, so the cutover dedup stays exact. The adapter calls `resume` for every subscribe frame that asks for missed events, and a client with many topics sends several, so this work can run more than once per reconnect. Do not call `replay.replay()` there: it waits for the subscription, and a subscribe with recovery completes only after `resume` has returned.
 
 <!-- doc-code: ambient names="replay" -->
 ```js
-export async function resume(ws, { lastSeenSeqs, platform }) {
-  const covered = Object.create(null);
-  let accepted = 0;
-  for (const topic in lastSeenSeqs) {
-    if (!Object.prototype.hasOwnProperty.call(lastSeenSeqs, topic)) continue;
-    if (accepted >= 10_000) break; // use a deployment-appropriate hard cap
-    accepted++;
-    const sinceSeq = lastSeenSeqs[topic];
-    const seq = await replay.replay(ws, topic, sinceSeq, platform);
-    if (typeof seq === 'number') covered[topic] = seq;
-  }
+const replayResume = replay.resumeHook();
+
+export async function resume(ws, ctx) {
+  const covered = await replayResume(ws, ctx);
   // ... your own resume work alongside replay
   return covered;
 }
