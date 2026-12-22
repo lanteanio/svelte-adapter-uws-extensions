@@ -1,7 +1,7 @@
 import type { UpgradeContext, CloseContext, WebSocket } from '#adapter';
 import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
-import type { BreakerObserver } from '../shared/breaker.js';
+import type { BreakerObserver, CircuitBreaker } from '../shared/breaker.js';
 import type { ForgetIdentity } from '../shared/forget-identity.js';
 
 export type { ForgetIdentity };
@@ -16,7 +16,7 @@ export interface SessionWsHooks {
 	close?(ws: WebSocket<any>, ctx: CloseContext): void | Promise<void>;
 }
 
-export interface DistributedSessionOptions<T = unknown> {
+export interface DistributedSessionOptions<T = unknown, B extends BreakerObserver = CircuitBreaker> {
 	/**
 	 * Prefix prepended (after the client `keyPrefix`) to every session key.
 	 * @default 'sess:'
@@ -149,7 +149,7 @@ export interface DistributedSessionOptions<T = unknown> {
 	 * Session operations reach Redis even while open and report outcomes only when admitted.
 	 * The final update on disconnect bypasses the breaker without a verdict and cannot recreate a deleted session.
 	 */
-	breaker?: BreakerObserver;
+	breaker?: B;
 	metrics?: MetricsRegistry;
 }
 
@@ -319,5 +319,5 @@ export interface DistributedSession<T = unknown> {
  */
 export function createDistributedSession<T = unknown>(
 	client: RedisClient | RedisClusterClient,
-	options?: DistributedSessionOptions<T>
+	options?: DistributedSessionOptions<T, BreakerObserver>
 ): DistributedSession<T>;

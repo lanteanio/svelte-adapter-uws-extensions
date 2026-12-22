@@ -1,8 +1,8 @@
 import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
-import type { BreakerObserver } from '../shared/breaker.js';
+import type { BreakerObserver, CircuitBreaker } from '../shared/breaker.js';
 
-export interface ClockSkewSamplerOptions {
+export interface ClockSkewSamplerOptions<B extends BreakerObserver = CircuitBreaker> {
 	/**
 	 * How often to sample, in milliseconds.
 	 * @default 30000
@@ -55,7 +55,7 @@ export interface ClockSkewSamplerOptions {
 	/** Called on every fence-state transition. */
 	onFence?: (fenced: boolean) => void;
 	/** Skew samples continue while open, reporting results only when admitted. */
-	breaker?: BreakerObserver;
+	breaker?: B;
 	metrics?: MetricsRegistry;
 }
 
@@ -101,5 +101,5 @@ export function attachClockFence(
  */
 export function createClockSkewSampler(
 	client: RedisClient | RedisClusterClient,
-	options?: ClockSkewSamplerOptions
+	options?: ClockSkewSamplerOptions<BreakerObserver>
 ): ClockSkewSampler;

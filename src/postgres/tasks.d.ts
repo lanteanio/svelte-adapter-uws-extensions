@@ -2,6 +2,7 @@ import type { PostgresStoreReadiness, PostgresStoreStatus, PostgresSweepFailure 
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
+import type { FenceProvider, TaskFenceProvider } from '../redis/fence.js';
 import type { RedisIdempotencyStore } from '../redis/idempotency.js';
 import type { PgIdempotencyStore } from './idempotency.js';
 import type { TraceContext, TracePlatform } from '../shared/trace-context.js';
@@ -84,13 +85,13 @@ export interface TaskStateChangeEvent {
 	error?: TaskError;
 }
 
-export interface TaskRunnerOptions {
+export interface TaskRunnerOptions<F extends TaskFenceProvider = FenceProvider> {
 	/** Table name. Must match `[a-zA-Z_][a-zA-Z0-9_]*`. @default 'svti_tasks' */
 	table?: string;
 	/** Optional cache for committed run() results. enqueue() does not consult this store. */
 	idempotency?: RedisIdempotencyStore | PgIdempotencyStore;
 	/** Optional external fence provider (e.g. createRedisFence). Pairs with the Postgres heartbeat for force-takeover detection. */
-	fence?: import('../redis/fence.js').FenceProvider;
+	fence?: F;
 	/**
 	 * Local-worker callback fired AFTER each state-machine transition
 	 * commits. Use for UI dashboards, metrics, structured logs, webhooks
@@ -578,4 +579,4 @@ export class TaskEnqueueUnsettledError extends Error {
 /**
  * Create a Postgres-backed durable task runner.
  */
-export function createTaskRunner(client: PgClient, options?: TaskRunnerOptions): TaskRunner;
+export function createTaskRunner(client: PgClient, options?: TaskRunnerOptions<TaskFenceProvider>): TaskRunner;

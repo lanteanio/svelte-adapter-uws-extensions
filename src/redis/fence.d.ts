@@ -10,7 +10,7 @@ export interface RedisFenceOptions {
  * `fence` option. All three methods are called by the runner's state
  * machine; the runner pairs them with its own Postgres operations.
  */
-export interface FenceProvider {
+export interface TaskFenceProvider {
 	/**
 	 * Set the fence in the external store with the given TTL. Called once per
 	 * attempt right after the Postgres row is inserted, claimed, or rearmed.
@@ -26,14 +26,23 @@ export interface FenceProvider {
 	release(taskId: string, fence: string): Promise<void>;
 }
 
-export interface RedisFenceProvider extends FenceProvider {
+/** A provider without generations, or a wrapper that forwards three arguments. */
+export interface FenceProvider extends TaskFenceProvider {
+	acquire(taskId: string, fence: string, ttlSec: number): Promise<void>;
+}
+
+export interface RedisFenceProvider extends FenceProvider {}
+
+export interface GenerationFenceProvider extends RedisFenceProvider {
 	/**
 	 * Set the fence in Redis with the given TTL. When `generation` is provided,
 	 * atomically fences the write against lower or conflicting generations and
 	 * returns `false` if rejected. Without `generation`, performs an unfenced
-	 * plain-string overwrite and returns `true`.
+	 * plain-string overwrite.
 	 */
-	acquire(taskId: string, fence: string, ttlSec: number, generation?: number): Promise<boolean>;
+	acquire(taskId: string, fence: string, ttlSec: number, generation?: undefined): Promise<void>;
+	acquire(taskId: string, fence: string, ttlSec: number, generation: number): Promise<boolean>;
+	acquire(taskId: string, fence: string, ttlSec: number, generation?: number): Promise<boolean | void>;
 }
 
 /**
@@ -43,4 +52,4 @@ export interface RedisFenceProvider extends FenceProvider {
  * refreshed by heartbeat. The runner consults both sources on every
  * heartbeat tick; either reporting "lost" aborts the handler.
  */
-export function createRedisFence(client: RedisClient | RedisClusterClient, options?: RedisFenceOptions): RedisFenceProvider;
+export function createRedisFence(client: RedisClient | RedisClusterClient, options?: RedisFenceOptions): GenerationFenceProvider;

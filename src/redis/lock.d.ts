@@ -1,8 +1,8 @@
 import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
-import type { BreakerObserver } from '../shared/breaker.js';
+import type { BreakerObserver, CircuitBreaker } from '../shared/breaker.js';
 
-export interface DistributedLockOptions {
+export interface DistributedLockOptions<B extends BreakerObserver = CircuitBreaker> {
 	/**
 	 * Pass a persistent monotonic fence as the callback's second argument.
 	 * The protected sink must atomically reject fences not greater than its
@@ -62,7 +62,7 @@ export interface DistributedLockOptions {
 	mapKey?: (key: string) => string;
 
 	/** Acquisition and fencing run while open and report only admitted results. Renewal and release bypass the breaker. */
-	breaker?: BreakerObserver;
+	breaker?: B;
 	metrics?: MetricsRegistry;
 }
 
@@ -175,9 +175,9 @@ export interface FencedDistributedLock extends DistributedLock {
  */
 export function createDistributedLock(
 	client: RedisClient | RedisClusterClient,
-	options: DistributedLockOptions & { fence: true }
+	options: DistributedLockOptions<BreakerObserver> & { fence: true }
 ): FencedDistributedLock;
 export function createDistributedLock(
 	client: RedisClient | RedisClusterClient,
-	options?: DistributedLockOptions
+	options?: DistributedLockOptions<BreakerObserver>
 ): DistributedLock;

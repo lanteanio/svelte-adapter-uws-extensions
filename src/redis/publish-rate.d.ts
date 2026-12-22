@@ -2,7 +2,7 @@ import type { Platform } from '#adapter';
 import type { PlatformContract } from '#adapter/platform-contract';
 import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
-import type { BreakerObserver } from '../shared/breaker.js';
+import type { BreakerObserver, CircuitBreaker } from '../shared/breaker.js';
 
 export interface ClusterSubject {
 	topic: string;
@@ -10,7 +10,7 @@ export interface ClusterSubject {
 	count: number;
 }
 
-export interface PublishRateAggregatorOptions {
+export interface PublishRateAggregatorOptions<B extends BreakerObserver = CircuitBreaker> {
 	/** Receiving adapter's worker capabilities. Defaults to the active adapter's production contract. */
 	platformContract?: PlatformContract;
 	/**
@@ -63,7 +63,7 @@ export interface PublishRateAggregatorOptions {
 	subjects?: () => ClusterSubject[];
 
 	/** Rate broadcasts continue while open, reporting results only when admitted. */
-	breaker?: BreakerObserver;
+	breaker?: B;
 	metrics?: MetricsRegistry;
 }
 
@@ -151,5 +151,5 @@ export interface PublishRateAggregator {
  */
 export function createPublishRateAggregator(
 	client: RedisClient | RedisClusterClient,
-	options?: PublishRateAggregatorOptions
+	options?: PublishRateAggregatorOptions<BreakerObserver>
 ): PublishRateAggregator;

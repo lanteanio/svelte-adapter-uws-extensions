@@ -37,6 +37,47 @@ function check(exports, files) {
 }
 
 describe('check-types', () => {
+	it.each(['NodeNext', 'Preserve'])('keeps existing options and forwarding wrappers under %s', mode => {
+		const entry = join(root, 'test', 'fence-consumer.mts');
+		const options = { module: ts.ModuleKind[mode], strict: true, noEmit: true, skipLibCheck: true, types: [] };
+		const host = ts.createCompilerHost(options);
+		const read = host.readFile;
+		host.readFile = file => resolve(file) === entry ? [
+			"import type { FenceProvider, RedisFenceProvider, createRedisFence } from '../src/redis/fence.js';",
+			"import type { TaskRunnerOptions, createTaskRunner } from '../src/postgres/tasks.js';",
+			"declare const legacy: FenceProvider, redis: ReturnType<typeof createRedisFence>;",
+			"const provider: RedisFenceProvider = { ...legacy, acquire: (...args) => legacy.acquire(...args) };",
+			"const options: TaskRunnerOptions = { fence: provider };",
+			"const configured: Promise<void> = options.fence!.acquire('job', 'token', 30);",
+			"const forwardedRedis: Promise<void> = provider.acquire.call(provider, 'job', 'token', 30);",
+			"declare const leader: import('../src/redis/leader.js').LeaderOptions;",
+			"declare const clock: import('../src/redis/clock.js').ClusterClockOptions;",
+			"declare const skew: import('../src/redis/clock-skew.js').ClockSkewSamplerOptions;",
+			"declare const session: import('../src/redis/session.js').DistributedSessionOptions<string>;",
+			"declare const rate: import('../src/redis/publish-rate.js').PublishRateAggregatorOptions;",
+			"declare const lock: import('../src/redis/lock.js').DistributedLockOptions;",
+			"for (const opts of [leader, clock, skew, session, rate, lock]) opts.breaker?.reset();",
+			"const a: Promise<void> = legacy.acquire('job', 'token', 30);",
+			"const b: Promise<void> = redis.acquire('job', 'token', 30);",
+			"const c: Promise<boolean> = redis.acquire('job', 'token', 30, 2);",
+			"const d: Promise<void> = redis.acquire('job', 'token', 30, undefined);",
+			"const args: Parameters<typeof redis.acquire> = ['job', 'token', 30];",
+			"redis.acquire.call(redis, 'job', 'token', 30);",
+			"const accept = (f: NonNullable<Parameters<typeof createTaskRunner>[1]>['fence']) => {};",
+			"accept(legacy); accept(redis);",
+			"const wrapped: FenceProvider = { ...redis, acquire: (...args) => redis.acquire(...args) };",
+			"const forwarded: Promise<void> = wrapped.acquire.call(wrapped, 'job', 'token', 30);",
+			"const delayed: Parameters<FenceProvider['acquire']> = ['job', 'token', 30];",
+			"const result: Promise<void> = wrapped.acquire(...delayed);",
+			"accept({ ...redis, acquire: async () => true });",
+			"accept({ ...redis, acquire: async (id, value, ttl, generation) => generation ? false : undefined });",
+			"// @ts-expect-error a refusal must be a boolean",
+			"accept({ ...redis, acquire: async () => 'no' });"
+		].join('\n') : read(file);
+		const program = ts.createProgram([entry], options, host);
+		expect(ts.getPreEmitDiagnostics(program).map(d => d.messageText)).toEqual([]);
+	});
+
 	it('passes the real package', () => {
 		const result = spawnSync(process.execPath, [script], { encoding: 'utf8' });
 		expect(result.stdout + result.stderr).toContain('0 undeclared');

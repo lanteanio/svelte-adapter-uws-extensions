@@ -1,8 +1,8 @@
 import type { RedisClient, RedisClusterClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
-import type { BreakerObserver } from '../shared/breaker.js';
+import type { BreakerObserver, CircuitBreaker } from '../shared/breaker.js';
 
-export interface LeaderOptions {
+export interface LeaderOptions<B extends BreakerObserver = CircuitBreaker> {
 	/**
 	 * Redis key for the lease (prefixed by the client's `keyPrefix`).
 	 * @default 'leader'
@@ -41,7 +41,7 @@ export interface LeaderOptions {
 	 * New claims and `currentLeader` run while open, reporting results only when admitted.
 	 * Lease renewal, bounded reclaim after a failed or late renewal, and release bypass the breaker without a verdict.
 	 */
-	breaker?: BreakerObserver;
+	breaker?: B;
 	metrics?: MetricsRegistry;
 }
 
@@ -73,4 +73,4 @@ export interface Leader {
 /**
  * Create a cluster-wide leader-election primitive.
  */
-export function createLeader(client: RedisClient | RedisClusterClient, options?: LeaderOptions): Leader;
+export function createLeader(client: RedisClient | RedisClusterClient, options?: LeaderOptions<BreakerObserver>): Leader;

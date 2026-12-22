@@ -18,11 +18,11 @@
  * admission control via the `{clockTripped}` rule.
  */
 import type { RedisClient, RedisClusterClient } from './index.js';
-import type { BreakerObserver } from '../shared/breaker.js';
+import type { BreakerObserver, CircuitBreaker } from '../shared/breaker.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { NtpSource } from './ntp-source.js';
 
-export interface ClusterClockOptions {
+export interface ClusterClockOptions<B extends BreakerObserver = CircuitBreaker> {
 	/** Background sampling cadence in milliseconds. @default 30000 */
 	intervalMs?: number;
 	/** Redis TIME reads per round (median-reduced to reject jitter). @default 5 */
@@ -79,7 +79,7 @@ export interface ClusterClockOptions {
 	/** Redis/NTP/leader read-write failures. The last good state is retained. */
 	onError?: (err: Error) => void;
 	/** Redis samples and leader offsets continue while open, reporting results only when admitted. */
-	breaker?: BreakerObserver;
+	breaker?: B;
 	metrics?: MetricsRegistry;
 }
 
@@ -105,7 +105,7 @@ export interface ClusterClock {
 }
 
 /** Create a cluster clock. Starts sampling immediately; call stop() on shutdown. */
-export function createClusterClock(client: RedisClient | RedisClusterClient, options?: ClusterClockOptions): ClusterClock;
+export function createClusterClock(client: RedisClient | RedisClusterClient, options?: ClusterClockOptions<BreakerObserver>): ClusterClock;
 
 /**
  * Attach a cluster clock to the platform as the `clusterClock` convention
