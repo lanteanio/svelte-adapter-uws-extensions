@@ -333,7 +333,7 @@ return count
  * @property {() => Promise<number>} count - Total members across all instances
  * @property {(ws: any) => boolean} has
  * @property {(platform: import('#adapter').Platform) => Promise<void>} close
- * @property {() => void} destroy - Stop subscriber
+ * @property {() => void} destroy - Stop the subscriber and the heartbeat, and cancel joins in progress
  */
 
 const validateOptions = defineOptions({
@@ -427,7 +427,8 @@ export function createGroup(client, name, options = {}) {
 	// Local member tracking (ws objects on this instance). The heartbeat
 	// writes every entry here back into the roster, so leave() removes the
 	// entry before anything else and no later beat can name the member.
-	/** @type {Map<any, { role: GroupRole, memberId: string }>} */
+	// `joining` stays true until join() resolves true for the entry.
+	/** @type {Map<any, { role: GroupRole, memberId: string, joining: boolean }>} */
 	const localMembers = new Map();
 	// leave() calls still running, by ws. A second leave() waits for it
 	// instead of racing it; a join() waits at most one beat interval (see
@@ -912,13 +913,24 @@ export function createGroup(client, name, options = {}) {
 		const count = await removeMember(entry.memberId);
 
 		mGroupLeaves?.inc({ group: metricGroup });
-		const leavePayload = { role: entry.role, count: count ?? localMembers.size };
+		await announceLeave(ws, entry.role, count, platform);
+	}
+
+	/** Tell this instance, its peers and onLeave that an announced member is gone. */
+	async function announceLeave(ws, role, count, platform) {
+		const leavePayload = { role, count: count ?? localMembers.size };
 		platform.publish(internalTopic, EVENTS.LEAVE, leavePayload, FRAME_OPTIONS);
 		await publishEvent(EVENTS.LEAVE, leavePayload).catch(() => {});
 
-		if (onLeave) onLeave(ws, entry.role);
+		if (onLeave) onLeave(ws, role);
 	}
 
+	/**
+	 * Undo the roster write of a join that did not complete. Skips the breaker:
+	 * destroy() may already have stopped the heartbeat that retries a refused
+	 * removal.
+	 * @returns {Promise<number | null>} members left in the roster, null if unknown
+	 */
 	async function rollbackMemberBestEffort(memberId, waitBeats = false) {
 		let beatTimedOut = false;
 		if (waitBeats && beatsInFlight.size > 0) {
@@ -927,10 +939,12 @@ export function createGroup(client, name, options = {}) {
 				beatTimedOut = true;
 			}
 		}
-		let failed = false;
-		try { await redis.hdel(membersKey, memberId); } catch { failed = true; }
-		try { await redis.zrem(expKey, memberId); } catch { failed = true; }
-		if ((failed || beatTimedOut) && !destroyed) queueRemoval(memberId);
+		let count = null;
+		try {
+			count = await evalCached(redis, LEAVE_SCRIPT, 2, membersKey, expKey, memberId, memberTtlMs);
+		} catch { /* queued below */ }
+		if ((count === null || beatTimedOut) && !destroyed) queueRemoval(memberId);
+		return count;
 	}
 
 	async function runJoin(ws, platform, role, enterLeaveEpoch) {
@@ -1036,7 +1050,8 @@ export function createGroup(client, name, options = {}) {
 			return false;
 		}
 
-		localMembers.set(ws, { role, memberId });
+		const entry = { role, memberId, joining: true };
+		localMembers.set(ws, entry);
 
 		try {
 			if (!addWsSubscription(ws, internalTopic)) throw operationError('SUBSCRIBE_DENIED', 'group subscription refused');
@@ -1065,38 +1080,30 @@ export function createGroup(client, name, options = {}) {
 			try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
 			throw err;
 		}
-		if (cancelled()) {
-			localMembers.delete(ws);
-			removeWsSubscription(ws, internalTopic);
-			await rollbackMemberBestEffort(memberId, true);
+		const undoJoin = async (announced) => {
+			// A leave() or close already ended the subscription. A second
+			// unsubscribe would cancel a subscribe the client has sent since.
+			if (localMembers.delete(ws)) removeWsSubscription(ws, internalTopic);
+			const count = await rollbackMemberBestEffort(memberId, true);
+			// Clients add an entry to their member list on join and remove one on
+			// leave, so an announced join needs its leave. A close clears the list.
+			if (announced && !isClosed) await announceLeave(ws, role, count, platform);
 			return false;
-		}
+		};
+		if (cancelled()) return undoJoin(false);
 
-		// Publish join event only after the snapshot succeeded.
-		// Roll back local and Redis membership if platform.publish throws or
-		// if a re-entrant close/destroy/leave landed during publish.
+		// Publish join event only after the snapshot succeeded. The peers get it
+		// even if a re-entrant leave or destroy landed during the local publish,
+		// so both sides see the same join and leave.
 		const joinPayload = { role, count: result[1] };
 		try {
 			platform.publish(internalTopic, EVENTS.JOIN, joinPayload, FRAME_OPTIONS);
 		} catch (err) {
-			localMembers.delete(ws);
-			removeWsSubscription(ws, internalTopic);
-			await rollbackMemberBestEffort(memberId, true);
+			await undoJoin(false);
 			throw err;
 		}
-		if (cancelled()) {
-			localMembers.delete(ws);
-			removeWsSubscription(ws, internalTopic);
-			await rollbackMemberBestEffort(memberId, true);
-			return false;
-		}
-		await publishEvent(EVENTS.JOIN, joinPayload).catch(() => {});
-		if (cancelled()) {
-			localMembers.delete(ws);
-			removeWsSubscription(ws, internalTopic);
-			await rollbackMemberBestEffort(memberId, true);
-			return false;
-		}
+		if (!isClosed) await publishEvent(EVENTS.JOIN, joinPayload).catch(() => {});
+		if (cancelled()) return undoJoin(true);
 
 		const membersList = [];
 		for (const [, v] of Object.entries(freshAll)) {
@@ -1112,7 +1119,9 @@ export function createGroup(client, name, options = {}) {
 		} catch {
 			// ws closed after subscribe
 		}
+		if (cancelled()) return undoJoin(true);
 
+		entry.joining = false;
 		mJoins?.inc({ group: metricGroup });
 		return true;
 	}
@@ -1200,6 +1209,12 @@ export function createGroup(client, name, options = {}) {
 			// Invalidate any in-flight or waiting join for this socket and wait
 			// for it to settle or roll back before reading localMembers.
 			bumpLeaveEpoch(ws);
+			// The join undoes its own roster entry, but the socket stops receiving
+			// group frames now, not once Redis has answered.
+			if (localMembers.get(ws)?.joining) {
+				localMembers.delete(ws);
+				removeWsSubscription(ws, internalTopic);
+			}
 			while (joinsInFlight.has(ws)) {
 				await joinsInFlight.get(ws);
 			}

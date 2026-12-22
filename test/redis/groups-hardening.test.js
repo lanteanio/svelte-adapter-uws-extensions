@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createGroup } from '../../src/redis/groups.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { mockRedisClient, mockPlatform, mockWs } from '../../src/testing/index.js';
@@ -333,6 +333,48 @@ describe('redis groups concurrency and role-broadcast hardening', () => {
 			expect(platform.sent.filter((s) => s.event === 'members')).toHaveLength(0);
 			expect(await client.redis.hgetall(membersKey)).toEqual({});
 			expect(await client.redis.zcard(expKey)).toBe(0);
+		});
+
+		it.each(['leave', 'destroy'])('sends peers the same join and leave when %s runs inside the local join publish', async (action) => {
+			const g = track(createGroup(client, 'cancel-in-publish', { memberTtl: 120 }));
+			const ws = mockWs();
+			const local = [];
+			const relayed = [];
+			const origPub = client.redis.publish.bind(client.redis);
+			client.redis.publish = (ch, msg) => {
+				relayed.push(JSON.parse(msg).event);
+				return origPub(ch, msg);
+			};
+			platform.publish = (_topic, event) => {
+				local.push(event);
+				if (event !== 'join') return;
+				if (action === 'leave') void g.leave(ws, platform);
+				else g.destroy();
+			};
+			expect(await g.join(ws, platform)).toBe(false);
+			expect(local).toEqual(['join', 'leave']);
+			expect(relayed).toEqual(['join', 'leave']);
+			expect(await client.redis.hgetall(client.key('group:{cancel-in-publish}:members'))).toEqual({});
+		});
+
+		it('sends no leave for a join that the group closed over', async () => {
+			const onLeave = vi.fn();
+			const g = track(createGroup(client, 'close-in-join', { memberTtl: 120, onLeave }));
+			const ws = mockWs();
+			const relayed = [];
+			const origPub = client.redis.publish.bind(client.redis);
+			client.redis.publish = async (ch, msg) => {
+				const { event } = JSON.parse(msg);
+				relayed.push(event);
+				if (event === 'join') await g.close(platform);
+				return origPub(ch, msg);
+			};
+			expect(await g.join(ws, platform)).toBe(false);
+			expect(platform.published.map((p) => p.event)).toEqual(['join', 'close']);
+			expect(relayed).toEqual(['join', 'close']);
+			expect(onLeave).not.toHaveBeenCalled();
+			expect(ws._topics.has('__group:close-in-join')).toBe(false);
+			expect(await client.redis.hgetall(client.key('group:{close-in-join}:members'))).toEqual({});
 		});
 
 		it('rolls back local and Redis membership if platform.publish(EVENTS.JOIN) throws', async () => {

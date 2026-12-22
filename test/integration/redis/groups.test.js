@@ -8,7 +8,9 @@
  * suite at test/redis/groups.test.js stays as-is; this file is additive.
  */
 import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
-import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
+import { createCircuitBreaker } from '../../../src/shared/breaker.js';
+import { createMetrics } from '../../../src/prometheus/index.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createGroup } from '../../../src/redis/groups.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -43,6 +45,7 @@ describeIntegration('redis groups (integration)', () => {
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		for (const g of groups) g.destroy();
 	});
 
@@ -241,6 +244,73 @@ describeIntegration('redis groups (integration)', () => {
 			);
 
 			expect(await group.count()).toBe(1);
+		});
+	});
+
+	describe('a join cancelled before it resolves', () => {
+		const roster = (p) => p.published.filter((f) => f.data?.role === 'member').map((f) => [f.event, f.data.count]);
+
+		it.each(['leave', 'destroy'])('frees the slot and tells every client when %s runs during the member list send', async (action) => {
+			const name = 'cancel-' + action;
+			const remote = mockPlatform();
+			const peer = makeGroup(name, { maxMembers: 2 });
+			await peer.join(mockWs(), remote, 'viewer');
+			const left = [];
+			// An open circuit must not keep the slot taken: after destroy()
+			// no heartbeat is left to retry the removal.
+			const breaker = createCircuitBreaker({ failureThreshold: 1 });
+			const metrics = createMetrics();
+			const g = makeGroup(name, { maxMembers: 2, breaker, metrics, onLeave: (ws, role) => left.push([ws, role]) });
+			const ws = mockWs();
+			let leaving;
+			platform.send = () => {
+				breaker.failure();
+				if (action === 'leave') leaving = g.leave(ws, platform);
+				else g.destroy();
+			};
+			try {
+				expect(await g.join(ws, platform)).toBe(false);
+				await leaving;
+			} finally {
+				breaker.destroy();
+			}
+			expect(g.has(ws)).toBe(false);
+			expect(ws.isSubscribed('__group:' + name)).toBe(false);
+			expect(left).toEqual([[ws, 'member']]);
+			expect(metrics.serialize()).not.toMatch(/group_(joins|leaves)_total\{/);
+			expect(await client.redis.hlen(client.key(`group:{${name}}:members`))).toBe(1);
+			expect(await client.redis.zcard(client.key(`group:{${name}}:exp`))).toBe(1);
+			expect(roster(platform)).toEqual([['join', 2], ['leave', 1]]);
+			await expect.poll(() => roster(remote)).toEqual([['join', 2], ['leave', 1]]);
+			expect(await peer.join(mockWs(), remote)).toBe(true);
+		});
+
+		it('stops delivery to a socket that leaves while its join still waits for Redis', async () => {
+			const g = makeGroup('cancel-delivery');
+			const read = client.redis.hgetall.bind(client.redis);
+			const paused = Promise.withResolvers();
+			const gate = Promise.withResolvers();
+			vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async (key) => {
+				paused.resolve();
+				await gate.promise;
+				return read(key);
+			});
+			const ws = mockWs();
+			const unsubscribe = vi.spyOn(ws, 'unsubscribe');
+			const joining = g.join(ws, platform);
+			await paused.promise;
+			expect(g.has(ws)).toBe(true);
+			const leaving = g.leave(ws, platform);
+			await g.publish(platform, 'news', 1, 'member');
+			expect(platform.sent).toEqual([]);
+			expect(g.has(ws)).toBe(false);
+			expect(ws.isSubscribed('__group:cancel-delivery')).toBe(false);
+			gate.resolve();
+			await leaving;
+			expect(await joining).toBe(false);
+			expect(unsubscribe).toHaveBeenCalledTimes(1);
+			expect(roster(platform)).toEqual([]);
+			expect(await g.count()).toBe(0);
 		});
 	});
 

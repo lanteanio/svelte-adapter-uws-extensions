@@ -44,7 +44,7 @@ export async function close(ws, { platform }) {
 | `meta` | `{}` | Initial group metadata |
 | `memberTtl` | `120` | Member entry TTL in seconds. |
 | `closedRetentionMs` | Permanent | Keep the closure for at least this long after closing. Across handles the longest requested deadline wins, including permanent closure. Use a unique name per room lifetime. Retire admission before closing and drain live handles on every worker before the deadline. |
-| `onJoin` | - | Called after a member joins |
+| `onJoin` | - | Synchronous admission decision, called before the join |
 | `onLeave` | - | Called after a member leaves |
 | `onFull`, `onClose` | - | `onFull` receives the requested role on capacity refusal. `onClose` runs when the group closes. |
 
@@ -52,8 +52,8 @@ export async function close(ws, { platform }) {
 
 | Method | Description |
 |---|---|
-| `join(ws, platform, role?)` | Add a member (returns false if full/closed). The join event is `{ role, count }`, where `count` is the cluster-wide live roster size returned by the atomic join script |
-| `leave(ws, platform)` | Remove a member. The leave event is `{ role, count }`; after a successful atomic removal, `count` is the cluster-wide roster size. The local membership ends at once even when Redis cannot be reached; in that case the event reports the remaining local count, and the roster entry is retried by the heartbeat and otherwise expires after `memberTtl`. A second `leave()` for the same ws waits for a leave in progress; a `join()` waits for it for at most one heartbeat interval, so while Redis is slow enough that a leave outlasts that interval, `onLeave` for the old membership can fire after `onJoin` for the new one |
+| `join(ws, platform, role?)` | Add a member. Returns false if refused, full, closed or cancelled by `leave()` or `destroy()`. The join event is `{ role, count }`, where `count` is the cluster-wide live roster size returned by the atomic join script |
+| `leave(ws, platform)` | Remove a member. The leave event is `{ role, count }`; after a successful atomic removal, `count` is the cluster-wide roster size. See [leaving and destroying](#leaving-and-destroying) |
 | `publish(platform, event, data, role?)` | Broadcast to all or filter by role |
 | `send(platform, ws, event, data)` | Send to a single member |
 | `localMembers()` | Members on this instance |
@@ -62,4 +62,14 @@ export async function close(ws, { platform }) {
 | `maxMembers` | The resolved member cap (read-only), including the default |
 | `getMeta()` / `setMeta(meta)` | Read/write group metadata |
 | `close(platform)` | Dissolve the group |
-| `destroy()` | Stop the Redis subscriber |
+| `destroy()` | Stop the Redis subscriber and the heartbeat, and cancel joins in progress |
+
+### Leaving and destroying
+
+`leave()` ends the local membership at once, even while the join is still running or Redis cannot be reached. If Redis did not confirm the removal, the leave event reports the remaining local count, the heartbeat retries, and the entry otherwise expires after `memberTtl`.
+
+A cancelled join gives its slot back. If its join event had already gone out, a leave event and `onLeave` follow.
+
+A second `leave()` for the same socket waits for the first. A `join()` waits for it for at most one heartbeat interval, so if Redis is slower than that, `onLeave` for the old membership can run after `onJoin` for the new one.
+
+`destroy()` does not remove established members. They hold their slots until `memberTtl` passes, so call `leave()` for each of them first.

@@ -58,7 +58,7 @@ export interface RedisGroup {
 	/** Set group metadata in Redis. */
 	setMeta(meta: Record<string, any>): Promise<void>;
 
-	/** Add a member. Returns true on success, false if full or closed. */
+	/** Add a member. Returns true on success, false if refused, full, closed or cancelled by `leave()` or `destroy()`. */
 	join(ws: WebSocket<any>, platform: Platform, role?: GroupRole): Promise<boolean>;
 
 	/** Remove a member. */
@@ -90,7 +90,7 @@ export interface RedisGroup {
 	/** Dissolve the group, notify all members, clean up. */
 	close(platform: Platform): Promise<void>;
 
-	/** Stop the Redis subscriber. */
+	/** Stop the Redis subscriber and the heartbeat, and cancel joins in progress. Established members expire after `memberTtl`. */
 	destroy(): void;
 
 	/**
