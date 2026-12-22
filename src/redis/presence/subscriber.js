@@ -802,8 +802,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 						const clock = localData.get(topic)?.get(payload.key)?.relayClock;
 						if (clock && typeof payload.incarnation === 'string') {
 							if (payload.incarnation !== clock.incarnation) return;
-							if ((ev === INTERNAL_EVENTS.JOIN || ev === INTERNAL_EVENTS.UPDATED) &&
-								(!Number.isSafeInteger(payload.revision) || payload.revision <= clock.identity)) return;
+							if ((ev === INTERNAL_EVENTS.JOIN || ev === INTERNAL_EVENTS.UPDATED) && !Number.isSafeInteger(payload.revision)) return;
 						}
 					}
 					// Every event names one member another instance presents
@@ -816,17 +815,22 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					// envelope loses anything.
 					if (ev === INTERNAL_EVENTS.JOIN || ev === INTERNAL_EVENTS.UPDATED) {
 						const localEntry = localData.get(topic)?.get(payload.key);
+						const clock = localEntry?.relayClock;
+						if (clock && typeof payload.incarnation === 'string') {
+							if (payload.revision <= clock.identity) {
+								// The local identity is as new. A local join that found the
+								// row in place told nobody, so this is the announcement.
+								bufferDiff(topic, 'join', payload.key, publicData(localEntry), activePlatform);
+								return;
+							}
+							clock.identity = payload.revision;
+						}
 						// The combined public value may include fields allowed only
 						// on the sending worker. Project the separate identity and
 						// fields just as the Redis roster reader does.
 						const split = !localEntry && payload.identity && payload.identity !== true;
 						const snapshot = mergeFields(newFieldMap(), split ? payload.identity : payload.data);
 						if (split) mergeFields(snapshot, payload.fields, name => acceptsField(name) && !transientFields.has(name));
-						const clock = localEntry?.relayClock;
-						if (clock && typeof payload.incarnation === 'string') {
-							if (payload.incarnation !== clock.incarnation || !Number.isSafeInteger(payload.revision) || payload.revision <= clock.identity) return;
-							clock.identity = payload.revision;
-						}
 						let reconcile = false;
 						if (localEntry) {
 							// Public roster values cannot identify fields shadowing selected

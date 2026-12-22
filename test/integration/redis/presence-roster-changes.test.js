@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it } from 'vitest';
-import { FINALIZE_JOIN_SCRIPT } from '../../../src/redis/presence/lua.js';
+import { FINALIZE_JOIN_SCRIPT, JOIN_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 import { subscriberGap } from '../helpers/subscriber-gap.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+import { parkFrame } from '../../helpers/park-frame.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 
 const ROOM = '__presence:room';
@@ -42,11 +44,11 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 	afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 	/** Two servers on one Redis. */
-	function start(options = {}) {
+	function start(options = {}, park) {
 		const keyPrefix = 'roster-changes:' + randomUUID() + ':';
 		return [0, 1].map(() => {
 			const client = createBackendClient({ keyPrefix });
-			const gap = subscriberGap(client);
+			const gap = subscriberGap(client), parked = park?.(client);
 			const platform = mockPlatform();
 			const views = new Map();
 			const { publish, send } = platform;
@@ -77,7 +79,7 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 				return view;
 			}
 			return {
-				client, gap, tracker, platform, open,
+				client, gap, parked, tracker, platform, open,
 				async join(id, name) {
 					const view = open(id, name);
 					await tracker.join(view.ws, 'room', platform);
@@ -193,5 +195,95 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 		await poll(() => host.platform.published.findLast(f => f.topic === ROOM && f.event === 'state')?.data).toEqual(after);
 		read.release();
 		expect((await viewing).roster).toEqual(after);
+	});
+
+	it.each(['before', 'after'])('show a member whose first join is given up %s another server joined', async order => {
+		const [host, peer] = start();
+		const watchers = [await host.watch(), await peer.watch()];
+		const { redis } = host.client;
+		const reply = holdReply(redis, evalCachedName(redis, FINALIZE_JOIN_SCRIPT));
+		const abandoned = host.open('alice');
+		const joining = host.tracker.join(abandoned.ws, 'room', host.platform);
+		await reply.arrived;
+		if (order === 'after') await peer.join('alice');
+		await host.leave(abandoned);
+		if (order === 'before') await peer.join('alice');
+		reply.release();
+		await expect(joining).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		const alice = { alice: { id: 'alice', name: 'alice' } };
+		expect(await members(host)).toEqual(alice);
+		for (const watcher of watchers) await poll(() => watcher.roster).toEqual(alice);
+	});
+
+	it.each(['join', 'rename'])('show the %s of another server that arrives after a local join of the same user', async change => {
+		const [host, peer] = start({}, client => parkFrame(client, frame => frame.event === (change === 'join' ? 'join' : 'updated')));
+		const watcher = await host.watch();
+		const first = change === 'rename' && await peer.join('alice', 'Old');
+		if (first) await poll(() => watcher.roster).toEqual({ alice: { id: 'alice', name: 'Old' } });
+		await peer.join('alice', 'New');
+		const deliver = await host.parked;
+		// The row is in place, so this join has nothing to announce.
+		await host.join('alice', 'New');
+		deliver();
+		await poll(() => watcher.roster).toEqual({ alice: { id: 'alice', name: 'New' } });
+	});
+
+	it.each(['leave', 'close'])('take off a member whose last connection goes by %s before its join is answered', async how => {
+		const [host, peer] = start();
+		const watchers = [await host.watch(), await peer.watch()];
+		// Servers already know an earlier membership of this user.
+		await peer.leave(await peer.join('alice'));
+		const first = await peer.join('alice');
+		for (const watcher of watchers) await poll(() => Object.keys(watcher.roster)).toEqual(['alice']);
+		const { redis } = host.client;
+		const reply = holdReply(redis, evalCachedName(redis, JOIN_SCRIPT));
+		const second = host.open('alice');
+		const joining = host.tracker.join(second.ws, 'room', host.platform);
+		await reply.arrived;
+		await peer.leave(first);
+		const leaving = how === 'leave' ? host.leave(second) : host.tracker.hooks.close(second.ws, { platform: host.platform, code: 1000 });
+		reply.release();
+		await expect(joining).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		await leaving;
+		expect(await members(peer)).toEqual({});
+		for (const watcher of watchers) await poll(() => watcher.roster).toEqual({});
+	});
+
+	it('leave no viewer or member with a wrong roster in a random run', async () => {
+		let seed = 20;
+		const random = n => {
+			seed = seed + 0x6D2B79F5 | 0;
+			let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+			t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+			return ((t ^ t >>> 14) >>> 0) % n;
+		};
+		const servers = start();
+		const seats = servers.flatMap(server => Array.from({ length: 5 }, (_, i) => ({ server, id: 'user' + i, view: null })));
+		const viewers = [], pending = [];
+		for (let round = 0; round < 60; round++) {
+			for (let i = 0; i < 8; i++) {
+				const seat = seats[random(seats.length)], { server } = seat, op = random(4);
+				if (op === 0) {
+					const view = server.open('viewer');
+					viewers.push({ server, view });
+					pending.push(server.tracker.sync(view.ws, 'room', server.platform));
+				} else if (op === 1 && seat.view) pending.push(server.update(seat.view, { step: round * 8 + i }));
+				else if (seat.view) {
+					pending.push(server.leave(seat.view));
+					seat.view = null;
+				} else {
+					seat.view = server.open(seat.id);
+					pending.push(server.tracker.join(seat.view.ws, 'room', server.platform).catch(error => {
+						if (error.code !== 'WS_CLOSED') throw error;
+					}));
+				}
+				if (random(3) === 0) await delay(random(3));
+			}
+			await Promise.all(pending.splice(0));
+			const stored = await members(servers[0]);
+			const watching = [...viewers.map(({ view }) => view), ...seats.filter(seat => seat.view).map(seat => seat.view)];
+			await poll(() => watching.map(view => Object.keys(view.roster).sort().join())).toEqual(watching.map(() => Object.keys(stored).sort().join()));
+			for (const { server, view } of viewers.splice(8)) await server.leave(view);
+		}
 	});
 });

@@ -1542,6 +1542,8 @@ export function createPresence(client, options = {}) {
 				} else if (restored && result[1] === 1) {
 					snapshotClock(restored, result[3], result[4]);
 					restored.joined = joined;
+					restored.authorityToken = result[6];
+					if (acceptMembership(topic, key, joined, false, false, reservation.fenceId)) bufferDiff(topic, 'join', key, publicData(restored), platform);
 					await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
 				}
 			}
@@ -1617,7 +1619,8 @@ export function createPresence(client, options = {}) {
 		// roster does not freeze); an observer-only leave removes the observer role.
 		const wasParticipant = !!(connTopics && connTopics.has(topic));
 		if (wasParticipant) {
-			const { key, data, owner, joined: reservedStamp, fenceId: reservedFenceId } = connTopics.get(topic);
+			const reservation = connTopics.get(topic);
+			const { key, data, owner } = reservation;
 			connTopics.delete(topic);
 			if (connTopics.size === 0) wsTopics.delete(ws);
 			indexRemove(topic, key, ws);
@@ -1637,7 +1640,7 @@ export function createPresence(client, options = {}) {
 
 					const topicData = localData.get(topic);
 					const prevEntry = topicData?.get(key);
-					const joined = prevEntry?.joined ?? reservedStamp;
+					const joined = prevEntry?.joined ?? reservation.joined;
 					const incarnation = prevEntry?.relayClock?.incarnation;
 					if (topicData) {
 						topicData.delete(key);
@@ -1680,7 +1683,8 @@ export function createPresence(client, options = {}) {
 					}
 					if (released) await released;
 
-					if (userGone === 1) localDeparture(topic, key, data, joined, platform, prevEntry?.fenceId ?? reservedFenceId);
+					// The reply of a join still under way is here before this one.
+					if (userGone === 1) localDeparture(topic, key, data, joined ?? reservation.joined, platform, prevEntry?.fenceId ?? reservation.fenceId);
 				} else {
 					counts.set(key, current - 1);
 					const topicData = localData.get(topic);
@@ -1737,14 +1741,15 @@ export function createPresence(client, options = {}) {
 			}
 		}
 
-		/** @type {Array<{ topic: string, key: string, data: Record<string, any>, owner: string, joined?: number, fenceId?: string, incarnation?: string, heldOwner?: string, needsUnsub: boolean }>} */
+		/** @type {Array<{ topic: string, key: string, data: Record<string, any>, owner: string, joined?: number, reservation: any, fenceId?: string, incarnation?: string, heldOwner?: string, needsUnsub: boolean }>} */
 		const pendingLeaves = [];
 		const pendingHolds = [];
 		const pendingUpdatedRelays = [];
 		const deferredRestores = [];
 
 		if (connTopics) {
-			for (const [topic, { key, data, committed, matchable, owner, joined, fenceId }] of connTopics) {
+			for (const [topic, reservation] of connTopics) {
+				const { key, data, committed, matchable, owner } = reservation;
 				const counts = localCounts.get(topic);
 				if (!counts) continue;
 
@@ -1780,7 +1785,7 @@ export function createPresence(client, options = {}) {
 					}
 
 					if (hold) continue;
-					pendingLeaves.push({ topic, key, data, owner, joined: entry?.joined ?? joined, fenceId: entry?.fenceId ?? fenceId, incarnation: entry?.relayClock?.incarnation, heldOwner: previous?.owner, needsUnsub });
+					pendingLeaves.push({ topic, key, data, owner, joined: entry?.joined ?? reservation.joined, reservation, fenceId: entry?.fenceId ?? reservation.fenceId, incarnation: entry?.relayClock?.incarnation, heldOwner: previous?.owner, needsUnsub });
 				} else {
 					counts.set(key, current - 1);
 					const topicData = localData.get(topic);
@@ -1883,8 +1888,8 @@ export function createPresence(client, options = {}) {
 		for (let i = 0; i < pendingLeaves.length; i++) {
 			const userGone = results ? (!results[i][0] && results[i][1] === 1) : false;
 			if (!userGone) continue;
-			const { topic, key, data, joined, fenceId } = pendingLeaves[i];
-			localDeparture(topic, key, data, joined, platform, fenceId);
+			const { topic, key, data, joined, reservation, fenceId } = pendingLeaves[i];
+			localDeparture(topic, key, data, joined ?? reservation.joined, platform, fenceId ?? reservation.fenceId);
 		}
 		if (pendingUpdatedRelays.length > 0) await Promise.all(pendingUpdatedRelays);
 

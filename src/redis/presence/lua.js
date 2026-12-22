@@ -262,7 +262,10 @@ return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committ
  * Remove only the failed operation's membership. Identity is already committed
  * or has never been visible, so compensation never rewrites it. Private state
  * expires per user even when unrelated users keep the topic active.
- * Returns {currentOrRemovedEntry, ownCommittedToken, removedVisibleEntry, incarnation, revision, joined}.
+ * An operation that created or last changed the public row fails before it
+ * announced that, and a later join of the same member found the row in place.
+ * The caller announces it, under a revision newer than any worker holds.
+ * Returns {currentOrRemovedEntry, unannounced, removedVisibleEntry, incarnation, revision, joined, authority}.
  * KEYS: membership, topic, pending hashes, optional lease witness hash (KEYS[4]).
  * ARGV: instance, user, token, remove, TTL.
  */
@@ -270,12 +273,12 @@ export const ROLLBACK_JOIN_SCRIPT = `
 -- PRESENCE_ROLLBACK
 ${LEASE_HELPERS}
 ${DEPARTURE_HELPER}
-${DECODE_HELPER}
+${ROW_HELPERS}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local instance, user, token = ARGV[1], ARGV[2], ARGV[3]
 if ARGV[4] == '1' and redis.call('HGET', userKey, instance) == token then redis.call('HDEL', userKey, instance) end
 local remaining = KEYS[4] and refreshRosterLease(userKey, topicKey, pendingKey, user) or #redis.call('HKEYS', userKey)
-local metadata = decode(redis.call('HGET', pendingKey, user)) or {}
+local metadata = privateRow(redis.call('HGET', pendingKey, user)) or {}
 local epoch, revision = metadata.epoch or '', tonumber(metadata.revision) or 0
 local joined = metadata.joined and string.format('%.0f', metadata.joined) or ''
 local raw = redis.call('HGET', topicKey, user)
@@ -286,8 +289,15 @@ if remaining == 0 then
   if raw and KEYS[4] then redis.call('DEL', KEYS[4]) end
   return {raw or false, 0, raw and 1 or 0, epoch, revision, joined}
 end
-local committed = metadata.committedToken == token
-return {raw or false, committed and 1 or 0, 0, epoch, revision, joined}
+local unannounced = raw and (metadata.committedToken == token or metadata.createdToken == token)
+if unannounced then
+  revision = revision + 1
+  metadata.revision = revision
+  local pendingTTL = redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1]
+  redis.call('HSET', pendingKey, user, cjson.encode(metadata))
+  if pendingTTL > 0 then redis.call('HPEXPIRE', pendingKey, pendingTTL, 'FIELDS', 1, user) end
+end
+return {raw or false, unannounced and 1 or 0, 0, epoch, revision, joined, metadata.committedToken or ''}
 `;
 
 /**
@@ -337,7 +347,9 @@ return {raw, ARGV[8], metadata.epoch, metadata.revision}
  *           committed public row is removed (or a retired hold announces departure)
  * ARGV[5] = optional retire flag ('1' retires all held leases on intentional leave)
  * ARGV[6] = optional prior local held owner retired alongside this leave
- * ARGV[7], ARGV[8] = membership stamp and its retention in ms
+ * ARGV[7], ARGV[8] = membership stamp and its retention in ms. The stamp is ''
+ *           for a join whose reply is not here yet; the leave then carries the
+ *           stamp that join was given, or receivers could not place it.
  *
  * Returns 1 if this instance was the last one presenting this user on the
  * topic -> the per-topic hash entry is removed and the leave event, when
@@ -359,6 +371,7 @@ export const LEAVE_SCRIPT = `
 -- PRESENCE_LEAVE
 ${LEASE_HELPERS}
 ${DEPARTURE_HELPER}
+${DECODE_HELPER}
 local userKey = KEYS[1]
 local topicKey = KEYS[2]
 local instanceId = ARGV[1]
@@ -378,11 +391,19 @@ end
 local remaining = KEYS[4] and refreshRosterLease(userKey, topicKey, KEYS[3], userKeyStr) or #redis.call('HKEYS', userKey)
 if remaining == 0 then
   local removed = redis.call('HDEL', topicKey, userKeyStr)
+  local joined, envelope = ARGV[7], ARGV[4]
+  if joined == '' and KEYS[3] then
+    local metadata = decode(redis.call('HGET', KEYS[3], userKeyStr))
+    if metadata and metadata.joined then
+      joined = string.format('%.0f', metadata.joined)
+      if envelope ~= '' then envelope = string.sub(envelope, 1, -3) .. ',"joined":' .. joined .. '}}' end
+    end
+  end
   local pendingRemoved = KEYS[3] and redis.call('HDEL', KEYS[3], userKeyStr) or 0
   local announce = removed == 1 or hadHold
-  if announce and pendingRemoved == 0 then recordDeparture(KEYS[3], ARGV[7], ARGV[8]) end
+  if announce and pendingRemoved == 0 then recordDeparture(KEYS[3], joined, ARGV[8]) end
   if announce and KEYS[4] then redis.call('DEL', KEYS[4]) end
-  if announce and ARGV[4] and ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[3], ARGV[4]) end
+  if announce and envelope and envelope ~= '' then redis.call('PUBLISH', ARGV[3], envelope) end
   return announce and 1 or 0
 end
 return 0
