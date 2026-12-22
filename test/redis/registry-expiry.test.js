@@ -266,6 +266,7 @@ it('retries Cluster bootstrap once masters appear after an initial empty nodes("
 	const clusterClient = Object.create(client);
 	clusterClient.redis = Object.create(client.redis);
 	clusterClient.redis.nodes = (role) => role === 'master' && mastersReady ? [client.redis] : [];
+	clusterClient.redis.sendCommand = ({ args }) => client.redis.publish(...args);
 	const reg = createConnectionRegistry(clusterClient, {
 		identify: ws => ws.getUserData().userId,
 		attributes: ws => ws.getUserData().attrs,

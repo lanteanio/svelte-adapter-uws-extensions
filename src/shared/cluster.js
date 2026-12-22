@@ -4,7 +4,7 @@
 
 import { MAX_REDIS_PIPELINE_COMMANDS, MAX_REDIS_INFLIGHT_BATCHES } from './caps.js';
 import { isCachedCommand } from './eval-cached.js';
-import { monotonicNow } from './runtime.js';
+import { clearTimer, monotonicNow, setTimer } from './runtime.js';
 
 /**
  * True when the client is an ioredis Cluster (vs a standalone Redis).
@@ -15,6 +15,76 @@ import { monotonicNow } from './runtime.js';
  */
 export function isCluster(redis) {
 	return redis !== null && typeof redis === 'object' && typeof (/** @type {any} */ (redis).nodes) === 'function';
+}
+
+const SLOT_READ_INTERVAL_MS = 1000;
+const followed = new WeakSet();
+/**
+ * Make a Cluster client look up the slot owners again when it loses a node.
+ *
+ * ioredis drops the connection of a dead master and asks for the new owner
+ * only once a command fails or is redirected. A PUBLISH never is: without a
+ * connection to the owner of its slot it takes a random node each time, so
+ * the order would stay lost after the failover.
+ *
+ * Until a replica takes over, the slot map still names the dead master, and
+ * reading it makes ioredis connect to that master and lose it again. Reads
+ * therefore start at least a second apart. They go on until the lost master
+ * is connected again or the map names another one.
+ *
+ * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
+ * @returns {boolean} whether messages can be sent through the owner of a slot
+ */
+export function followSlotOwners(redis) {
+	const cluster = /** @type {any} */ (redis);
+	if (!isCluster(redis) || typeof cluster.sendCommand !== 'function') return false;
+	if (followed.has(redis) || typeof cluster.refreshSlotsCache !== 'function' || typeof cluster.on !== 'function') return true;
+	followed.add(redis);
+	/** @type {any} */
+	let timer = null;
+	let lastRead = -Infinity;
+	/** @type {Set<string>} */
+	const lost = new Set();
+	function readSoon() {
+		if (timer !== null || cluster.status !== 'ready') return;
+		timer = setTimer(read, Math.max(0, lastRead + SLOT_READ_INTERVAL_MS - monotonicNow()));
+		timer?.unref?.();
+	}
+	function read() {
+		timer = null;
+		if (cluster.status !== 'ready') return;
+		lastRead = monotonicNow();
+		// A read already under way can have started before the loss, and ioredis starts no second one.
+		if (cluster.isRefreshing) readSoon();
+		else cluster.refreshSlotsCache((/** @type {unknown} */ error) => { if (error) readSoon(); else reopen(); });
+	}
+	// ioredis opens a connection with the first command for it. If the map still
+	// names a lost master, open it now, also while the application sends nothing.
+	// Do not wait for the connection to fail before the next read: a host that
+	// hangs can accept it and never answer.
+	function reopen() {
+		const named = new Set();
+		for (const node of cluster.nodes('master')) {
+			const address = node.options.host + ':' + node.options.port;
+			if (node.status === 'ready' || !lost.has(address)) continue;
+			named.add(address);
+			if (node.status === 'wait') node.connect().catch(() => {});
+		}
+		for (const address of lost) if (!named.has(address)) lost.delete(address);
+		if (lost.size > 0) readSoon();
+	}
+	cluster.on('-node', (/** @type {any} */ node) => {
+		if (node?.options) lost.add(node.options.host + ':' + node.options.port);
+		readSoon();
+	});
+	// After losing every connection the client starts over, with a map that can
+	// still name the lost master.
+	cluster.on('ready', () => { if (lost.size > 0) readSoon(); });
+	cluster.on('disconnecting', () => {
+		if (timer !== null) clearTimer(timer);
+		timer = null;
+	});
+	return true;
 }
 
 /** ioredis can select a replica for read-only commands, including via a custom selector. */

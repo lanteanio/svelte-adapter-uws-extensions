@@ -142,9 +142,26 @@ registry.sendCoalesced('user-123', {
 
 Routing follows the same shape as `request(...)`: lookup the owning instance, self-target short-circuits to a local `platform.sendCoalesced(ws, ...)`, otherwise a fire-and-forget envelope `{type:'coalesced', sessionId, key, topic, event, data}` ships on the owner's push channel and the receiver calls `platform.sendCoalesced` locally.
 
-Per-`(connection, key)` replacement happens on the receiver via the adapter's existing coalesce semantics, so a duplicate or out-of-order envelope from a flaky link is collapsed on arrival rather than producing a stutter on the wire. Ordering is preserved within a `(user, key)` tuple as long as the user does not move instances mid-flight; instance migration triggers one transient out-of-order moment that the per-connection coalesce collapses on the new instance.
+Per-`(connection, key)` replacement happens on the receiver via the adapter's existing coalesce semantics: the value that arrives last wins. Values sent one after the other arrive in that order, so the newest one stays, with the exceptions under [Order of messages](#registry-message-order).
 
 Best fit: targeted latest-value streams where the target is a *user*, not a topic. Cursor positions inside a doc, typing indicators between two users, presence-state pushes from a moderator to a single subscriber. Topic-broadcast coalesce (every subscriber sees the same stream) already works cluster-wide via `bus.wrap(platform).publish(...)` on either bus with per-receiver aggregation; this method covers the remaining gap.
+
+<a id="registry-message-order"></a>
+
+### Order of messages
+
+Messages from one instance to one user arrive in the order they were sent. This covers `request`, `requestSession`, `send`, `sendCoalesced` and `sendTo`, on a single Redis and on a Redis Cluster. On a Cluster all messages for one instance go through the master that owns the hash slot of its push channel.
+
+The methods find the user in different ways, so await one call before the next when you mix them. Do the same with a Cluster client that reads from replicas (`scaleReads`), because two lookups can then take different nodes.
+
+The order is not guaranteed:
+
+- while the user moves to another instance,
+- while the connection to that Cluster master is lost or its slots change owner. The instance then sends through one other master that is ready. A message whose answer was lost can arrive twice, and one that the old master still held arrives late, after newer ones, or is lost. Once the client knows the new owner, about a second after the takeover, the order holds again without a restart.
+- after a master hung until a replica took over. While it hangs with its connections open, every message to the instances whose channel it owns waits, and `request` to their users can time out. The held messages then arrive late, after newer ones.
+- between messages from different instances.
+
+If an older value must never replace a newer one in these cases either, put a counter into the data and drop lower values in the client.
 
 <a id="registry-sendto"></a>
 

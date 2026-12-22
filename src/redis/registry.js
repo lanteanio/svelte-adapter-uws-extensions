@@ -45,7 +45,8 @@ import {
 } from '../shared/runtime.js';
 import { assert } from '../shared/assert.js';
 import { createBusValidator } from '../shared/bus-validate.js';
-import { execMultiSlot, firstCommandError, coalescedByOwner } from '../shared/cluster.js';
+import { execMultiSlot, firstCommandError, coalescedByOwner, keySlot, followSlotOwners } from '../shared/cluster.js';
+import { publishOnSlot } from '../shared/topic-publish.js';
 import { coalescedWork } from '../shared/coalesced-work.js';
 import { withBreaker } from '../shared/breaker.js';
 import { admittedBreaker, guardBreaker, sendRegardless } from '../shared/breaker-admission.js';
@@ -54,6 +55,7 @@ import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/
 import {
 	MAX_REGISTRY_SESSIONS_PER_INSTANCE,
 	MAX_REGISTRY_PENDING_REQUESTS,
+	MAX_REGISTRY_PUSH_SLOT_CACHE_INSTANCES,
 	MAX_REGISTRY_USER_INDEX,
 	MAX_REGISTRY_INDEX_VALUES_PER_KEY
 } from '../shared/caps.js';
@@ -522,6 +524,21 @@ export function createConnectionRegistry(client, options) {
 
 	function pushChannel(targetInstanceId) {
 		return client.key(keyPrefix + (qualified ? 'identity:v1:push:' : '__push:') + targetInstanceId);
+	}
+	/** @type {Map<string, number> | null} target instance -> slot of its push channel */
+	const pushSlots = followSlotOwners(redis) ? new Map() : null;
+	// On a Cluster everything for one instance takes the master that owns the
+	// slot of its push channel, so a later message cannot overtake an earlier one.
+	function publishPush(targetInstanceId, raw) {
+		const channel = pushChannel(targetInstanceId);
+		if (pushSlots === null) return redis.publish(channel, raw);
+		let slot = pushSlots.get(targetInstanceId);
+		if (slot === undefined) {
+			slot = keySlot(channel);
+			if (pushSlots.size >= MAX_REGISTRY_PUSH_SLOT_CACHE_INSTANCES) pushSlots.delete(pushSlots.keys().next().value);
+			pushSlots.set(targetInstanceId, slot);
+		}
+		return publishOnSlot(redis, channel, raw, slot);
 	}
 	function userKeyPattern() {
 		return escapeScanLiteral((redis.options?.keyPrefix || '') + client.key(keyPrefix + usersNs)) + '*';
@@ -1897,7 +1914,8 @@ export function createConnectionRegistry(client, options) {
 		}
 		try {
 			// Finish an accepted request even if a different operation opened
-			// the circuit. A reply is never a probe for our own breaker.
+			// the circuit. A reply is never a probe for our own breaker. It is
+			// matched by its ref, so on a Cluster any master may carry it.
 			await redis.publish(pushChannel(replyTo), raw);
 		} catch {
 			// The origin will time out; cluster latency / Redis failure here
@@ -2000,7 +2018,7 @@ export function createConnectionRegistry(client, options) {
 			if (timer.unref) timer.unref();
 			pending.set(ref, { resolve, reject, timer, startTime: monotonicNow() });
 
-			sendRegardless(breaker, () => redis.publish(pushChannel(entry.instanceId), raw))
+			sendRegardless(breaker, () => publishPush(entry.instanceId, raw))
 				.catch((err) => {
 					if (!pending.delete(ref)) return;
 					clearTimer(timer);
@@ -2100,7 +2118,7 @@ export function createConnectionRegistry(client, options) {
 			if (timer.unref) timer.unref();
 			pending.set(ref, { resolve, reject, timer, startTime: monotonicNow() });
 
-			sendRegardless(breaker, () => redis.publish(pushChannel(entry.instanceId), raw))
+			sendRegardless(breaker, () => publishPush(entry.instanceId, raw))
 				.catch((err) => {
 					if (!pending.delete(ref)) return;
 					clearTimer(timer);
@@ -2151,8 +2169,7 @@ export function createConnectionRegistry(client, options) {
 		// Cross-instance: publish a fire-and-forget envelope on the owning
 		// instance's push channel. No reply path, no per-message ref --
 		// per-key replacement happens on the receiver via the existing
-		// platform.sendCoalesced semantics, so a duplicate or out-of-order
-		// envelope from a flaky link just gets coalesced on arrival.
+		// platform.sendCoalesced semantics: the last envelope to arrive wins.
 		// Publishing needs no subscription of our own; start it for the
 		// inbound side without making this call wait on or fail with it.
 		startSubscriber(activePlatform);
@@ -2164,7 +2181,7 @@ export function createConnectionRegistry(client, options) {
 		// caller is told nothing about.
 		const raw = encodeRoute(envelope);
 		try {
-			await sendRegardless(breaker, () => redis.publish(pushChannel(entry.instanceId), raw));
+			await sendRegardless(breaker, () => publishPush(entry.instanceId, raw));
 			mCoalesced?.inc({ result: 'ok' });
 		} catch {
 			mCoalesced?.inc({ result: 'error' });
@@ -2224,7 +2241,7 @@ export function createConnectionRegistry(client, options) {
 		// contract (see encodeEnvelope), so it belongs to the caller.
 		const raw = encodeRoute(envelope);
 		try {
-			await sendRegardless(breaker, () => redis.publish(pushChannel(entry.instanceId), raw));
+			await sendRegardless(breaker, () => publishPush(entry.instanceId, raw));
 			mSends?.inc({ result: 'ok' });
 		} catch {
 			mSends?.inc({ result: 'error' });
@@ -2356,7 +2373,7 @@ export function createConnectionRegistry(client, options) {
 			}
 			requireActive();
 			remotePublishes.push(
-				sendRegardless(breaker, () => redis.publish(pushChannel(owner), raw))
+				sendRegardless(breaker, () => publishPush(owner, raw))
 					.then(() => {
 						recipients += userIds.length;
 					})

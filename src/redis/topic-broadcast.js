@@ -36,7 +36,8 @@
  *   - **Single-slot presence on Redis Cluster.** The presence key carries a
  *     `{...}` hash tag so its ZADD / ZRANGEBYSCORE land on one slot on a Cluster
  *     client (the pub/sub channel needs no tag - classic PUBLISH/SUBSCRIBE
- *     broadcasts cluster-wide).
+ *     broadcasts cluster-wide). Requests take the master that owns the channel's
+ *     slot, so two requests from one instance arrive in the order they were sent.
  *
  * The replies carried back are the opaque per-subscriber outcomes the adapter
  * already produced (`{ ok, reply } | { ok: false, error }`), so nothing here
@@ -49,6 +50,8 @@
 
 import { monotonicNow, randomBytes, setTimer, clearTimer, setImmediateTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
+import { keySlot, followSlotOwners } from '../shared/cluster.js';
+import { publishOnSlot } from '../shared/topic-publish.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { MAX_REGISTRY_PENDING_REQUESTS } from '../shared/caps.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -211,6 +214,11 @@ export function createTopicBroadcast(client, options = {}) {
 	// channels + presence sets.
 	const keyPrefix = options.keyPrefix ?? '';
 	const channel = client.key(keyPrefix + 'topic-broadcast:events');
+	// Replies are matched by ref and need no order, so any master may carry them.
+	const requestSlot = followSlotOwners(redis) ? keySlot(channel) : null;
+	function publishRequest(raw) {
+		return requestSlot === null ? redis.publish(channel, raw) : publishOnSlot(redis, channel, raw, requestSlot);
+	}
 	// Hash-tagged so ZADD / ZRANGEBYSCORE stay on one slot on a Cluster client.
 	const presenceKey = client.key(keyPrefix + '{topic-broadcast}:instances');
 	let presenceGeneration = 0;
@@ -318,7 +326,7 @@ export function createTopicBroadcast(client, options = {}) {
 			}
 			const left = deadline - monotonicNow();
 			try {
-				const ack = redis.publish(channel, encodeRequest ? encodeRequest(left) : msg).then(
+				const ack = (encodeRequest ? publishRequest(encodeRequest(left)) : redis.publish(channel, msg)).then(
 					() => { admittedBreaker(b, release)?.success(); return true; },
 					err => { admittedBreaker(b, release)?.failure(err); return false; }
 				);

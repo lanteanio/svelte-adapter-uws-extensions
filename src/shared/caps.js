@@ -27,6 +27,9 @@ export const MAX_REGISTRY_SESSIONS_PER_INSTANCE = 10_000_000;
 /** In-flight `registry.request(...)` calls awaiting a reply. */
 export const MAX_REGISTRY_PENDING_REQUESTS = 10_000_000;
 
+/** Push channel hash slots cached by each Redis Cluster connection registry. */
+export const MAX_REGISTRY_PUSH_SLOT_CACHE_INSTANCES = 4_096;
+
 /** Topics this instance follows on the sharded bus. */
 export const MAX_SHARDED_BUS_TOPICS = 10_000_000;
 

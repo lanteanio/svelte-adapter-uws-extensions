@@ -226,6 +226,7 @@ links to individual options and examples.
 - The presence guide lists Redis key families and update permissions in tables. Related guides separate subscription, delivery and diagnostic behavior.
 - Admission and metrics examples configure the adapter in Vite for SvelteKit 3. Cursor, group and presence hook examples use the starter's `#lib` imports and explicit JavaScript extensions.
 - Redis identity revocation retries a failed presence release after a synchronous close and continues closing other identities while the failed record remains unacknowledged.
+- On a Redis Cluster, messages from one server to a user on another arrive in the order they were sent. `registry.sendCoalesced` could end on an older value, and `registry.send`, `sendTo`, `request`, `live.push` and `live.notify` could swap two messages. The order can still break [while the user moves or a master fails](docs/extensions/registry.md#registry-message-order).
 - The Redis connection registry keeps routing to the active socket if the replacement socket's attribute extractor throws.
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.
 - Redis rate limit, presence and cursor clears treat application and driver prefixes literally. Presence, cursor and room erasure now find stored keys under those prefixes even when they contain glob characters.

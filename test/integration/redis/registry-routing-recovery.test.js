@@ -155,8 +155,8 @@ it('announces a row restored after a peer close from the script, so peers route 
 		return sub;
 	};
 	const peer = registry(options, observed);
-	const publish = vi.spyOn(client.redis, 'publish');
-	onTestFinished(() => publish.mockRestore());
+	const commands = vi.spyOn(client.redis, 'sendCommand');
+	onTestFinished(() => commands.mockRestore());
 	const open = owner => JSON.stringify({ type: 'open', userId: 'user', instanceId: owner.instanceId, attrs: { role: 'reader' } });
 	const close = owner => JSON.stringify({ type: 'close', userId: 'user', instanceId: owner.instanceId });
 	const expected = [];
@@ -187,7 +187,7 @@ it('announces a row restored after a peer close from the script, so peers route 
 	expect(pa.sent).toMatchObject([delivery(wa, 'initial'), delivery(wa, 'restored')]);
 	expect(pb.sent).toMatchObject([delivery(wb, 'replacement')]);
 	const push = client.key(keyPrefix + '__push:');
-	expect(publish.mock.calls.filter(([channel]) => channel.startsWith(push)).map(([channel]) => channel))
+	expect(commands.mock.calls.filter(([{ name }]) => name === 'publish').map(([{ args }]) => args[0]).filter(channel => channel.startsWith(push)))
 		.toEqual([push + a.instanceId, push + b.instanceId, push + a.instanceId]);
 });
 

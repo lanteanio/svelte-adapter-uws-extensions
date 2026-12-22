@@ -167,7 +167,8 @@ export interface ConnectionRegistry<Target = string> {
 	 * Cluster-routed request/reply. Looks up the owning instance, forwards
 	 * the request envelope on the per-instance push channel, and resolves
 	 * with the reply when the owning instance answers via the origin's own
-	 * push channel.
+	 * push channel. Requests from one instance reach the user in the order
+	 * they were sent, with the exceptions named at `sendCoalesced`.
 	 *
 	 * Self-targeting (the origin instance owns the user) short-circuits to
 	 * a local `platform.request(ws, ...)` without round-tripping Redis.
@@ -198,7 +199,7 @@ export interface ConnectionRegistry<Target = string> {
 	 * instance owns the session, short-circuits to a local
 	 * `platform.request` when that is this instance, else forwards a
 	 * `request-session` envelope on the owner's push channel and awaits
-	 * the reply.
+	 * the reply. Requests keep their order like `request`.
 	 *
 	 * Requires the registry to have been created with a `sessionIdentify`
 	 * option; without it no session is ever recorded and every target
@@ -224,16 +225,16 @@ export interface ConnectionRegistry<Target = string> {
 	 * Cluster-routed coalesce-by-key send. No reply path: routes to the
 	 * owning instance, which calls `platform.sendCoalesced(ws, message)`
 	 * locally. Per-`(connection, key)` replacement happens on the receiver
-	 * side via the adapter's existing coalesce semantics, so a duplicate
-	 * or out-of-order envelope from a flaky link is collapsed on arrival.
+	 * side via the adapter's existing coalesce semantics: the value that
+	 * arrives last wins.
 	 *
 	 * Self-targeting (the origin instance owns the user) short-circuits
 	 * to a local `platform.sendCoalesced` with no Redis hop.
 	 *
-	 * Ordering is preserved within a `(user, key)` tuple as long as the
-	 * user does not move instances mid-flight; instance migration triggers
-	 * one transient out-of-order moment that the per-connection coalesce
-	 * collapses on the new instance.
+	 * Values sent by one instance arrive in the order they were sent, on a
+	 * single Redis and on a Redis Cluster, so the newest one stays. The order
+	 * can break while the user moves to another instance, or while the Cluster
+	 * master that carries the messages fails or its slots change owner.
 	 *
 	 * Rejects when the encoded envelope exceeds `maxEnvelopeBytes` - every
 	 * peer enforces the same bound on the way in, so publishing past it
@@ -259,7 +260,9 @@ export interface ConnectionRegistry<Target = string> {
 	/**
 	 * Cluster-routed counterpart to `platform.send(ws, topic, event, data)`.
 	 * No reply path: routes to the owning instance, which calls
-	 * `platform.send(ws, topic, event, data)` locally.
+	 * `platform.send(ws, topic, event, data)` locally. Messages from one
+	 * instance arrive in the order they were sent, with the exceptions named
+	 * at `sendCoalesced`.
 	 *
 	 * Self-targeting (the origin instance owns the user) short-circuits
 	 * to a local `platform.send` with no Redis hop.
@@ -289,7 +292,8 @@ export interface ConnectionRegistry<Target = string> {
 	 * option), groups them by their owning instance, and ships one
 	 * envelope per owning instance on the existing per-instance push
 	 * channel. Each receiver re-resolves its own local matches and calls
-	 * `platform.send(ws, topic, event, data)` for each.
+	 * `platform.send(ws, topic, event, data)` for each. Broadcasts from one
+	 * instance keep their order like `send`.
 	 *
 	 * Match shape is shallow equality only: one literal value per
 	 * attribute key, AND across keys. No regex, no array containment, no
