@@ -18,6 +18,7 @@ import { MAX_REDIS_DUPLICATES_PER_CLIENT } from '../shared/caps.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { credential, defineOptions, option } from '../shared/options.js';
+import { tlsConnector } from '../shared/redis-reset.js';
 import { guardRedisConnection, reportRedisErrors } from '../shared/redis-connection.js';
 import { quitCluster, stopSlotRefresh } from './cluster-lifecycle.js';
 
@@ -131,6 +132,7 @@ export function createRedisClient(options = {}) {
 		reconnectOnError: reconnectOnReadonly,
 		...(options.options || {})
 	};
+	redisOpts.Connector = tlsConnector(redisOpts, url);
 
 	let redis;
 	try {
@@ -151,7 +153,8 @@ export function createRedisClient(options = {}) {
 	guardRedisConnection(redis, options.options?.enableOfflineQueue === true);
 	return manageClient(redis, keyPrefix, autoShutdown, overrides => {
 		// Subscriber connections must buffer their initial/reconnect admission.
-		const dup = redis.duplicate({ enableOfflineQueue: true, ...overrides });
+		const Connector = tlsConnector({ ...redis.options, ...overrides });
+		const dup = redis.duplicate({ enableOfflineQueue: true, ...overrides, Connector });
 		guardRedisConnection(dup, true);
 		return dup;
 	});

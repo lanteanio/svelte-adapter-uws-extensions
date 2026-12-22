@@ -56,7 +56,9 @@ export const redis = createRedisClusterClient(new Cluster([
 The options are `keyPrefix` and `autoShutdown`, as above. Everything about the
 connection, such as authentication, TLS, timeouts and retries, belongs to the
 Cluster. The [defaults for outages](../redis-outages.md) of the standalone
-client do not apply, so set your own timeouts. With `lazyConnect: true` the
+client do not apply, so set your own timeouts. With `socketTimeout` a write the
+driver gave up can [arrive after a newer one](../redis-outages.md#rejected-writes-that-arrive-late),
+`commandTimeout` alone keeps the order. With `lazyConnect: true` the
 first command connects, and [command data stays out of errors](../redis-outages.md#what-a-redis-error-carries)
 from the first connection on. Use ioredis 5 as this package does
 (`npm install ioredis@5`). ioredis 6 is not supported.

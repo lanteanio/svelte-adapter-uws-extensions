@@ -22,14 +22,15 @@ The queue cap also applies during initial setup and to subscriber duplicates.
 A rejected command that is still in the offline queue is removed; if it belongs
 to a pipeline, every still-unsent member is rejected together. Startup writes
 whose deadlines expire are not sent after recovery. When a sent command times
-out, the client fails all work pending on that connection and retires its socket
+out, the client fails all work pending on that connection and resets it
 before reconnecting. This preserves reply ordering and prevents rejected writes
 or blocking WAIT commands from being resent. A timeout cannot prove that Redis
 did not execute a command already sent;
-use idempotency or fencing for effects whose repetition would be unsafe.
+use idempotency or fencing for effects whose repetition would be unsafe. See
+[Rejected writes that arrive late](#rejected-writes-that-arrive-late).
 
-A connection reset, including a socket deadline, rejects unanswered sent commands
-with `ConnectionError` before reconnect. A drop during the startup handshake
+A lost connection rejects unanswered sent commands with `ConnectionError` before
+reconnect, a socket deadline with `TimeoutError`. A drop during the startup handshake
 rejects only the sent commands that are not part of the handshake: ioredis
 writes commands valid while Redis loads, such as `PUBLISH` or `SUBSCRIBE`, and
 application commands named like handshake commands (`INFO`, `SELECT`, `CLIENT`,
@@ -61,6 +62,32 @@ Driver failures are available as a redacted `cause`. Redis command replies such 
 an explicit application choice; its allowance is per process. Store durable work
 in the task or outbox store instead of using an offline connection queue as a
 reliable delivery mechanism.
+
+### Rejected writes that arrive late
+
+After a command or socket deadline the client drops what was not delivered yet,
+so a write it gave up cannot overtake a later one on a direct TCP or TLS
+connection. `quit()` and `disconnect()` still deliver what was written before
+them. A rejected write can take effect in these cases:
+
+- Redis executed it before the deadline and only the reply was lost. Of a
+  pipeline without `MULTI`, any number of the first commands can have run.
+- It had already reached the Redis machine, but Redis was not reading.
+- A proxy in between, such as a load balancer or a TLS tunnel, delivers it late.
+  So does the operating system after the server process was killed.
+- The connection uses a Unix socket, a `Connector` of your own or a socket passed
+  in `tls`. These close the ordinary way. So do the nodes of a Cluster you built,
+  apart from the connection that `durability: 'replicated'` opens.
+
+Give writes that must not go back a version or a fencing token, and let a Lua
+script refuse an older one.
+
+A clean-up that misses its deadline does not arrive later either. Locks,
+idempotency slots and group members repeat theirs, everything else stays until
+its TTL ends. Presence keeps listing a user who left while Redis did not answer,
+and other instances get no leave event. The connection registry keeps the row of
+a closed connection, and `request()` to that user fails with
+`REGISTRY_REMOTE_ERROR`. Both end after `ttlSeconds`, 90 seconds by default.
 
 `client.duplicate()` is intended for subscriber connections. It keeps bounded
 offline buffering across reconnects, with the same finite deadlines. The bundled

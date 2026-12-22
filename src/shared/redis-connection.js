@@ -6,6 +6,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from './diagnostic.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { clearSocketTimeout, endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
+import { isSocketDeadline, resetOnSocketDeadline, resetSocket } from './redis-reset.js';
 
 // Verify the private completion seam once per connection. If ioredis changes
 // it, keep its native per-command timers instead of risking lost deadlines.
@@ -267,7 +268,7 @@ function redisFailure(redis, error) {
 
 function socketDeadline(redis) {
 	const cause = redis.stream?.errored;
-	if (cause?.message?.startsWith('Socket timeout. Expecting data,')) {
+	if (isSocketDeadline(cause)) {
 		return new TimeoutError('redis', 'socket', redis.options.socketTimeout, withoutCommandData(cause));
 	}
 	if (cause?.code === 'ETIMEDOUT') {
@@ -332,7 +333,10 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 		}
 		// A reconnect delay already has a retry scheduled and no live socket
 		// to retire. Preserve that native retry and only close live connections.
-		if (redis.status !== 'reconnecting' && redis.stream && !redis.stream.destroyed) redis.disconnect(true);
+		if (redis.status !== 'reconnecting' && redis.stream && !redis.stream.destroyed) {
+			resetSocket(redis.stream);
+			redis.disconnect(true);
+		}
 	}
 	function wasSent(command) {
 		for (const queue of [redis.commandQueue, redis.prevCommandQueue]) {
@@ -486,6 +490,7 @@ export function guardRedisConnection(redis, keepOfflineQueue) {
 	boundOfflineQueue(redis, keepOfflineQueue);
 	if (typeof redis.sendCommand === 'function') {
 		classifyConnectionFailures(redis);
+		resetOnSocketDeadline(redis);
 		endOnDisconnectBetweenAttempts(redis);
 	}
 	guarded.add(redis);

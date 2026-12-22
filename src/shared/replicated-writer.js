@@ -29,6 +29,7 @@ import { emitRegisteredFailure } from './diagnostic.js';
 import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { ReplicationTimeoutError } from './replay-helpers.js';
 import { closeConnection } from './redis-subscriber.js';
+import { resetOnSocketDeadline, resetSocket, tlsConnector } from './redis-reset.js';
 import { followQueued, writesClosed } from './script-write.js';
 import { watchWriterShutdown } from './redis-write-lifecycle.js';
 
@@ -156,6 +157,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			return action === 2 ? 1 : action;
 		} : null
 	};
+	if (onCluster) connectionOptions.Connector = tlsConnector(inherited ?? {});
 	const socketTimeout = inherited?.socketTimeout;
 	if (typeof socketTimeout === 'number' && socketTimeout > 0 && socketTimeout < deadline) connectionOptions.socketTimeout = deadline;
 
@@ -166,7 +168,10 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	let connectionFailing = false;
 	/** @type {Map<string, any>} host:port -> connection for ASK redirects to that node */
 	const askConnections = new Map();
-	const askInFlight = new Map();
+	/** @type {Map<any, number>} connection -> its pipelines without a reply */
+	const inFlight = new Map();
+	/** Connections given up, open until their last pipeline has settled. */
+	const leaving = new Set();
 
 	// One report per failure streak; without a listener ioredis prints its
 	// own unindexed line with the connection error unredacted.
@@ -191,25 +196,37 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		if (conn.status !== 'end') closeConnection(conn);
 	}
 
-	function closeAskConnections() {
-		for (const conn of askConnections.values()) {
-			releaseConnection(conn);
-		}
+	// Closing a connection fails what it still carries, so it stays open for
+	// that. Every pipeline settles within the command deadline.
+	function leaveConnection(conn) {
+		if (inFlight.has(conn)) leaving.add(conn);
+		else releaseConnection(conn);
+	}
+
+	function leaveAskConnections() {
+		for (const conn of askConnections.values()) leaveConnection(conn);
 		askConnections.clear();
 	}
 
-	function retireWriterConnection(conn) {
+	function retireWriterConnection(conn, pipe) {
 		// A driver deadline only settles the command promise. Redis may still
 		// be executing WAIT and would hold subsequent writes on that socket.
+		// The write given up must not arrive behind the next one, while the
+		// other nodes of a Cluster finish theirs.
+		const node = isCluster(conn) ? nodeCarrying(conn, pipe) : conn;
+		if (node) {
+			resetSocket(node.stream);
+			if (node !== conn) closeConnection(node);
+		}
 		if (own === conn) {
 			own = null;
-			closeAskConnections();
+			leaveAskConnections();
 		} else {
-			for (const [address, node] of askConnections) {
-				if (node === conn) { askConnections.delete(address); break; }
+			for (const [address, target] of askConnections) {
+				if (target === conn) { askConnections.delete(address); break; }
 			}
 		}
-		releaseConnection(conn);
+		leaveConnection(conn);
 	}
 
 	// A Cluster's node connections take their options from its `redisOptions`,
@@ -230,10 +247,12 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			}
 		}
 		groups.clear();
-		const conn = own;
+		const open = [...leaving, ...askConnections.values()];
+		if (own) open.push(own);
 		own = null;
-		closeAskConnections();
-		if (conn) releaseConnection(conn);
+		leaving.clear();
+		askConnections.clear();
+		for (const conn of open) releaseConnection(conn);
 	}
 
 	function stoppedError() {
@@ -246,7 +265,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		if (own === null || writesClosed(own)) {
 			let conn;
 			if (onCluster) {
-				closeAskConnections();
+				leaveAskConnections();
 				// ioredis can redirect a single EVAL out of its pipeline. Its
 				// original WAIT would then confirm the wrong master's offset.
 				// Handle redirects here by resending the write and WAIT together.
@@ -259,8 +278,10 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				});
 				sentByPrimary.clear();
 				conn.on('-node', forgetPrimary);
+				conn.on('+node', resetOnSocketDeadline);
 			} else {
 				conn = client.duplicate(connectionOptions);
+				resetOnSocketDeadline(conn);
 			}
 			unwatch ??= watchWriterShutdown(shared, closeOwned);
 			// A client the application built may open the duplicate itself.
@@ -406,7 +427,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			if (node === undefined && askConnections.size >= MAX_ASK_CONNECTIONS) {
 				let freed = false;
 				for (const [address, idle] of askConnections) {
-					if (askInFlight.has(idle)) continue;
+					if (inFlight.has(idle)) continue;
 					askConnections.delete(address);
 					releaseConnection(idle);
 					freed = true;
@@ -416,6 +437,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			}
 			node = template.duplicate({ host, port, keyPrefix: '' });
 			keepCommandDataOutOfErrors(node);
+			resetOnSocketDeadline(node);
 			node.on('error', reportConnectionError);
 			node.on('ready', connectionReady);
 		}
@@ -434,12 +456,12 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		let results;
 		let conn;
 		let transport;
-		let askNode;
+		let pipe;
+		let sent = false;
 		let scripts;
 		try {
 			conn = connection();
 			transport = conn;
-			let pipe;
 			let prefix = '';
 			const ask = batch[0].ask;
 			if (ask !== null) {
@@ -454,8 +476,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 					enqueue(batch[0], true);
 					return;
 				}
-				transport = askNode = target.node;
-				askInFlight.set(askNode, (askInFlight.get(askNode) ?? 0) + 1);
+				transport = target.node;
 				pipe = transport.pipeline();
 				pipe.asking();
 				prefix = target.prefix;
@@ -471,14 +492,17 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				if (write.follow) followQueued(pipe, write.follow);
 			}
 			pipe.wait(minReplicas, timeoutMs);
+			inFlight.set(transport, (inFlight.get(transport) ?? 0) + 1);
+			sent = true;
 			results = await pipe.exec();
 			if (batch[0].cancelled) return;
 			if (!Array.isArray(results)) throw new Error('the pipeline returned no replies');
+			if (commandDeadline(results.at(-1)?.[0])) retireWriterConnection(transport, pipe);
 			if (ask !== null) results = results.slice(1);
 			else if (!scripts) scripts = scriptsFor(conn, batch[0].slot);
 		} catch (err) {
 			if (batch[0].cancelled) return;
-			if (transport && commandDeadline(err)) retireWriterConnection(transport);
+			if (sent && commandDeadline(err)) retireWriterConnection(transport, pipe);
 			// The slot map moved between grouping and sending; nothing was
 			// written, so group each write again on the new map.
 			if (onCluster && batch.length > 1 && messageOf(err) === SPLIT_PIPELINE) {
@@ -493,15 +517,17 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			for (const write of batch) write.reject(err);
 			return;
 		} finally {
-			if (askNode) {
-				const remaining = askInFlight.get(askNode) - 1;
-				if (remaining) askInFlight.set(askNode, remaining);
-				else askInFlight.delete(askNode);
+			if (sent) {
+				const remaining = inFlight.get(transport) - 1;
+				if (remaining) inFlight.set(transport, remaining);
+				else {
+					inFlight.delete(transport);
+					if (leaving.delete(transport)) releaseConnection(transport);
+				}
 			}
 		}
 		const waitReply = results[batch.length];
 		const waitError = waitReply ? waitReply[0] : new Error('the pipeline returned no WAIT reply');
-		if (waitError && commandDeadline(waitError)) retireWriterConnection(transport);
 		const ack = waitReply && !waitReply[0] ? Number(waitReply[1]) : 0;
 		/** @type {PendingWrite[]} */
 		const again = [];
@@ -625,6 +651,18 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			mReplications?.inc();
 		}
 	};
+}
+
+/**
+ * The node connection of a Cluster that holds `pipe`, sent or not. ioredis
+ * keeps a command that missed its deadline in the queue of its connection.
+ * @param {any} cluster
+ * @param {any} pipe
+ */
+function nodeCarrying(cluster, pipe) {
+	const last = pipe._queue?.at(-1);
+	return cluster.nodes().find((node) => [node.commandQueue, node.offlineQueue]
+		.some((queue) => queue?.toArray().some((entry) => entry.command === last)));
 }
 
 /**
