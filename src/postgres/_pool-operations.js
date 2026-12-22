@@ -7,6 +7,12 @@ const poolCollectors = new WeakMap();
 const atCapacity = Symbol.for('svti.pg.atCapacity');
 const capacityRefusal = Symbol.for('svti.pg.capacityRefusal');
 
+// Passed as `slot` by writes that belong to work already admitted, such as
+// the result of a task whose handler has finished. They count toward the
+// limit but are not refused by it. The caller bounds their number. Told by
+// its symbol, because a bundler can keep a second copy of this module.
+export const pastLimit = Object.freeze({ slot: Symbol.for('svti.pg.pastLimit') });
+
 // A replay call reserves one of the same slots as query() and connect().
 export const replayAdmission = new WeakMap();
 
@@ -120,7 +126,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 		const reserved = slot instanceof Reservation && !slot.active && !slot.released;
 		if (reserved) slot.active = true;
 		else {
-			if (maxInFlight && inFlight >= maxInFlight) return Promise.reject(capacityError(operation));
+			if (maxInFlight && inFlight >= maxInFlight && slot !== pastLimit.slot) return Promise.reject(capacityError(operation));
 			inFlight++;
 		}
 		function free() {

@@ -2,7 +2,7 @@ import { createServer } from 'node:net';
 import { getEventListeners } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPgClient } from '../../src/postgres/index.js';
-import { poolAtCapacity } from '../../src/postgres/_pool-operations.js';
+import { pastLimit, poolAtCapacity } from '../../src/postgres/_pool-operations.js';
 import { ConnectionError, TimeoutError } from '../../src/shared/errors.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
@@ -140,6 +140,29 @@ describe('PostgreSQL pool admission and deadlines', () => {
 		await expect(client.query('SELECT 2')).resolves.toBeDefined();
 		expect(lease.release).not.toHaveBeenCalled();
 		lease.release();
+	});
+
+	it.each([false, true])('lets writes of a running task pass the limit and counts them, metrics %s', async metrics => {
+		// A bundler can keep a second copy of the package beside the client's.
+		const copy = await import('../../src/postgres/_pool-operations.js?copy');
+		expect(copy.pastLimit).not.toBe(pastLimit);
+		const replies = [];
+		const pool = { ...poolWith(deferred()), query: vi.fn(() => { const reply = deferred(); replies.push(reply); return reply.promise; }) };
+		const client = createPgClient({ pool, maxInFlight: 1, metrics: metrics ? createMetrics() : undefined });
+		const admitted = [client.query('one'), client.query('renew', [], pastLimit), client.query('store', [], copy.pastLimit)];
+		const refused = { code: 'PG_CAPACITY_EXCEEDED' };
+		await expect(client.query('new')).rejects.toMatchObject(refused);
+		replies[0].resolve('one');
+		replies[1].resolve('renewed');
+		expect(await Promise.all(admitted.slice(0, 2))).toEqual(['one', 'renewed']);
+		// The third still holds the only slot.
+		await expect(client.query('new')).rejects.toMatchObject(refused);
+		replies[2].reject(new Error('refused by a trigger'));
+		await expect(admitted[2]).rejects.toThrow('refused by a trigger');
+		expect(poolAtCapacity(client)).toBe(false);
+		const next = client.query('new');
+		replies[3].resolve('new');
+		expect(await next).toBe('new');
 	});
 
 	it('keeps default external ownership and unbounded admission unchanged', async () => {

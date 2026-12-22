@@ -18,7 +18,7 @@ import { createStoreSchema } from './migrations.js';
 import { serialiseError, unserialisableErrorShape } from './_tasks-errors.js';
 import { MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
-import { rejectedStatement } from './_pool-operations.js';
+import { pastLimit, rejectedStatement } from './_pool-operations.js';
 import { withTransaction } from '../shared/pg-tx.js';
 
 /**
@@ -325,7 +325,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              (SELECT count(*)::int FROM cached) AS cache_commits,
 			              EXISTS (SELECT 1 FROM released) AS removed`,
 			values
-		});
+		}, undefined, pastLimit);
 		const row = res.rows[0] ?? {};
 		const cacheCommits = Number(row.cache_commits ?? 0);
 		receipt.inlineResult = true;
@@ -353,7 +353,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			             )
 			       SELECT EXISTS (SELECT 1 FROM released) AS removed FROM cached WHERE status = 'committed'`,
 			values
-		});
+		}, undefined, pastLimit);
 		try {
 			const res = await write(true);
 			receipt.removed = res.rows[0]?.removed === true;
@@ -367,7 +367,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			return await write(false);
 		} catch (error) {
 			if (!rejectedStatement(error)) throw error;
-			return client.query(statement);
+			return client.query(statement, undefined, pastLimit);
 		}
 	}
 
@@ -482,7 +482,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              updated_at = now()
 			        WHERE svti_tasks_id = $1 AND fence = $2 AND status = 'running'`,
 			values: [taskId, priorFence, nextFence, fenceTtl, attempt]
-		});
+		}, undefined, pastLimit);
 		return res.rowCount > 0;
 	}
 
@@ -495,7 +495,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              updated_at = now()
 			        WHERE svti_tasks_id = $1 AND fence = $2 AND status = 'running'`,
 			values: [taskId, fence, fenceTtl]
-		});
+		}, undefined, pastLimit);
 		return res.rowCount > 0;
 	}
 
@@ -516,7 +516,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              updated_at = now()
 			        WHERE svti_tasks_id = $1 AND fence = $2 AND status = 'running'`,
 			values: [taskId, fence, encodeJsonb(encodedResult)]
-		});
+		}, undefined, pastLimit);
 		return res.rowCount > 0;
 	}
 
@@ -529,16 +529,16 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              updated_at = now()
 			        WHERE svti_tasks_id = $1 AND fence = $2 AND status = 'running'`,
 			values: [taskId, fence, encodeErrorJsonb(encodedError)]
-		});
+		}, undefined, pastLimit);
 		return res.rowCount > 0;
 	}
 
-	async function readRow(taskId) {
+	async function readRow(taskId, options) {
 		const res = await client.query({
 			name: 'tasks_read_' + table,
 			text: `SELECT status, result, error, attempts, request_id, fence FROM ${table} WHERE svti_tasks_id = $1`,
 			values: [taskId]
-		});
+		}, undefined, options);
 		return res.rows[0] || null;
 	}
 

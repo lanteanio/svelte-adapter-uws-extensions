@@ -73,7 +73,7 @@ import { DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
 import { decodeErrorJsonb, decodeJsonb } from './_jsonb.js';
 import { createTaskSql, encodeTaskError, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES, receiptInput } from './_tasks-sql.js';
 import { withBreaker, pgFailure } from './_breaker.js';
-import { rejectedStatement } from './_pool-operations.js';
+import { pastLimit, rejectedStatement } from './_pool-operations.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { MAX_TASK_HANDLERS, MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
@@ -1051,7 +1051,7 @@ export function createTaskRunner(client, options = {}) {
 			}
 			// A BEFORE UPDATE trigger can return NULL without raising an
 			// error. Only our own still-running fence proves suppression.
-			const row = await sql.readRow(taskId);
+			const row = await sql.readRow(taskId, pastLimit);
 			if (row?.status !== 'running' || row.fence !== fence) return { recorded: false, row };
 			suppressed = true;
 			throw operationError('TASK_OUTCOME_NOT_RECORDED', 'postgres tasks: outcome update affected no rows but this attempt still owns the running task. Check table triggers and update policies.');
