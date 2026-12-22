@@ -97,7 +97,7 @@ Every join sends the whole member list to the client, and the join and the leave
 
 A joining client receives the `members` list once, then a `join` or `leave` event for every change. When members join or leave on several servers at the same moment, a client can count one of them twice. The server notices and sends that client the complete list again, 100 ms after the last change or within 5 seconds while members keep coming and going. If Redis cannot be read then, it tries again until Redis answers. Treat every `members` frame as the new complete list, as the adapter's group client does.
 
-A list read while a join is still running already names that member. If the join is then cancelled, there is no event, and the servers send the clients who got such a list a new one.
+A list read while a join is still running already names that member. If the join is then cancelled or fails, there is no event, and the servers send the clients who got such a list a new one.
 
 The list is sent again only to the clients concerned, and it costs one roster read for all of them. A join that nothing overlaps adds no Redis call, and `publish()` never does. A cancelled join adds one message to the other servers.
 
@@ -106,6 +106,8 @@ The list is sent again only to the clients concerned, and it costs one roster re
 `leave()` ends the local membership at once, even while the join is still running or Redis cannot be reached. If Redis did not confirm the removal, the leave event reports the remaining local count, the heartbeat retries, and the entry otherwise expires after `memberTtl`.
 
 A cancelled join gives its slot back. If its join event had already gone out, a leave event and `onLeave` follow.
+
+A `join()` that rejects because Redis did not answer in time can still have taken a slot, because Redis runs the join once it answers again. The next heartbeat (at most 5 seconds later) frees that slot. With a [circuit breaker](breaker.md) the heartbeat pauses until another call to Redis succeeds. The slot stays taken until then, so the first join afterwards can still be refused as full.
 
 A second `leave()` for the same socket waits for the first. A `join()` waits for it for at most one heartbeat interval, so if Redis is slower than that, `onLeave` for the old membership can run after `onJoin` for the new one.
 

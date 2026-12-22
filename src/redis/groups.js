@@ -484,11 +484,11 @@ export function createGroup(client, name, options = {}) {
 		leaveEpochs.set(ws, next);
 		return next;
 	}
-	// Roster fields whose leave-time HDEL could not be sent or failed, with the
-	// time each was queued. The heartbeat retries them. One older than
-	// memberTtl is dropped: nothing refreshes it, so the cleanup pass has
-	// already reaped it.
-	// `seat` is set if no join event named the member; see seatsGone.
+	// Roster fields whose HDEL could not be sent or failed, and those of joins
+	// that failed after they were sent, with the time each was queued. The
+	// heartbeat retries them. `seat` is set if no join event named the member;
+	// see seatsGone. One without it is dropped after memberTtl: nothing refreshes
+	// it, so the cleanup pass has already reaped it.
 	/** @typedef {{ id: string, from: number | undefined, sentAt: number }} Seat */
 	/** @type {Map<string, { queuedAt: number, seat: Seat | null }>} */
 	const pendingRemovals = new Map();
@@ -1230,10 +1230,24 @@ export function createGroup(client, name, options = {}) {
 		const seat = { id: memberId, from: undefined, sentAt: monotonicNow() };
 
 		const effectiveMax = Number.isFinite(maxMembers) ? maxMembers : 999999999;
-		const result = await withBreaker(b, () => evalCached(redis,
-			JOIN_SCRIPT, 3, membersKey, closedKey, expKey,
-			effectiveMax, memberId, memberData, memberTtlMs
-		));
+		let result, sent = false;
+		try {
+			result = await withBreaker(b, () => {
+				sent = true;
+				return evalCached(redis,
+					JOIN_SCRIPT, 3, membersKey, closedKey, expKey,
+					effectiveMax, memberId, memberData, memberTtlMs
+				);
+			});
+		} catch (err) {
+			// Redis may have run the script and only its reply been lost, or it
+			// may run the script once it answers again. Free the seat.
+			if (sent) {
+				if (destroyed) await rollbackMemberBestEffort(seat);
+				else queueRemoval(memberId, seat);
+			}
+			throw err;
+		}
 		if (result[0] === -1) {
 			isClosed = true;
 			return false;
@@ -1288,6 +1302,7 @@ export function createGroup(client, name, options = {}) {
 			try {
 				await redis.hdel(membersKey, memberId);
 			} catch (rollbackErr) {
+				queueRemoval(memberId, seat);
 				throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
 			}
 			seatRemoved(seat);
@@ -1304,6 +1319,7 @@ export function createGroup(client, name, options = {}) {
 			try {
 				await redis.hdel(membersKey, memberId);
 			} catch (rollbackErr) {
+				queueRemoval(memberId, seat);
 				throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
 			}
 			seatRemoved(seat);
