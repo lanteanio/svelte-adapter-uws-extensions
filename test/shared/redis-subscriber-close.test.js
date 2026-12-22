@@ -10,7 +10,13 @@ import { createRedisClient, createRedisClusterClient } from '../../src/redis/ind
 import { createTopicBroadcast } from '../../src/redis/topic-broadcast.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
+import { createCrdtCluster } from '../../src/redis/crdt.js';
+import { createCursor } from '../../src/redis/cursor.js';
+import { createGroup } from '../../src/redis/groups.js';
+import { createPresence } from '../../src/redis/presence.js';
+import { createConnectionRegistry } from '../../src/redis/registry.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
+import { mockWs } from '../helpers/mock-ws.js';
 
 const HANG = Symbol('hang');
 const within = (promise, ms = 2000) => Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ms, HANG))]);
@@ -463,5 +469,55 @@ describe('client quit with queued reconnecting connections', () => {
 
 		expect(dups[0].offlineQueue.length).toBe(0);
 		expect(dups[0].status).toBe('end');
+	});
+});
+
+describe('stores destroyed while their first SUBSCRIBE is queued', () => {
+	const member = () => mockWs({ id: 'u1' });
+	const stores = {
+		crdt(client) {
+			const store = createCrdtCluster(client);
+			store.onMessage({ onUpdate() {} });
+			return store;
+		},
+		cursor(client, platform) {
+			const store = createCursor(client);
+			store.attach(member(), 'room', platform).catch(() => {});
+			return store;
+		},
+		groups(client, platform) {
+			const store = createGroup(client, 'lobby');
+			store.join(member(), platform).catch(() => {});
+			return store;
+		},
+		presence(client, platform) {
+			const store = createPresence(client, { key: 'id' });
+			store.sync(member(), 'room', platform).catch(() => {});
+			return store;
+		},
+		registry(client, platform) {
+			const store = createConnectionRegistry(client, { identify: () => ({ userId: 'u1' }) });
+			store.hooks.open(member(), { platform }).catch(() => {});
+			return store;
+		}
+	};
+
+	it.each(Object.keys(stores))('%s makes no further connection attempt', async (name) => {
+		const { client, dups } = trackedClient(await closedPort(), { retryStrategy: () => 20, maxRetriesPerRequest: null, commandTimeout: undefined });
+		cleanup.push(() => client.quit());
+		client.redis.on('error', () => {});
+		const store = stores[name](client, mockPlatform());
+		await until(() => dups[0]?.offlineQueue.length > 0);
+		const [sub] = dups;
+		let attempts = 0;
+		sub.on('connecting', () => { attempts++; });
+		await until(() => attempts > 1);
+
+		expect(await within(Promise.resolve(store.destroy()))).not.toBe(HANG);
+		attempts = 0;
+		await new Promise((resolve) => setTimeout(resolve, 200));
+
+		expect(attempts).toBe(0);
+		expect(sub.status).toBe('end');
 	});
 });

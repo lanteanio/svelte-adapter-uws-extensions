@@ -66,14 +66,14 @@ describe('redis groups concurrency and role-broadcast hardening', () => {
 
 		it('clears subscriberPromise when subscribe rejects, records one breaker failure, and recovers on retry', async () => {
 			let attempts = 0;
-			let quitCount = 0;
+			let closeCount = 0;
 			const origDuplicate = client.duplicate.bind(client);
 			client.duplicate = (...args) => {
 				attempts++;
 				const dup = origDuplicate(...args);
 				const origSubscribe = dup.subscribe.bind(dup);
-				const origQuit = dup.quit.bind(dup);
-				dup.quit = async () => { quitCount++; return origQuit(); };
+				const origDisconnect = dup.disconnect.bind(dup);
+				dup.disconnect = () => { closeCount++; return origDisconnect(); };
 				if (attempts === 1) {
 					dup.subscribe = async () => { throw new Error('transient subscribe failure'); };
 				} else {
@@ -93,7 +93,7 @@ describe('redis groups concurrency and role-broadcast hardening', () => {
 				const settled = await Promise.allSettled([g.join(ws1, platform), g.join(ws2, platform), g.join(ws3, platform)]);
 				expect(settled.every((r) => r.status === 'rejected')).toBe(true);
 				expect(attempts).toBe(1);
-				expect(quitCount).toBe(1);
+				expect(closeCount).toBe(1);
 				expect(breaker.failures).toBe(1);
 				expect(breaker.state).toBe('healthy');
 
@@ -107,17 +107,17 @@ describe('redis groups concurrency and role-broadcast hardening', () => {
 		});
 
 		it('closes an in-flight hanging subscriber immediately when destroy() runs and resolves join to false without tripping breaker', async () => {
-			let quitCalls = 0;
+			let closeCalls = 0;
 			let rejectSub;
 			const origDuplicate = client.duplicate.bind(client);
 			client.duplicate = (...args) => {
 				const dup = origDuplicate(...args);
-				const origQuit = dup.quit.bind(dup);
+				const origDisconnect = dup.disconnect.bind(dup);
 				dup.subscribe = () => new Promise((_, reject) => { rejectSub = reject; });
-				dup.quit = async () => {
-					quitCalls++;
+				dup.disconnect = () => {
+					closeCalls++;
 					rejectSub?.(new Error('Connection is closed.'));
-					return origQuit();
+					return origDisconnect();
 				};
 				return dup;
 			};
@@ -131,7 +131,7 @@ describe('redis groups concurrency and role-broadcast hardening', () => {
 
 				// destroy() closes the connecting subscriber immediately; the resulting subscribe rejection resolves join to false with 0 breaker failures.
 				g.destroy();
-				expect(quitCalls).toBe(1);
+				expect(closeCalls).toBe(1);
 				expect(await joinPromise).toBe(false);
 				expect(breaker.failures).toBe(0);
 			} finally {
@@ -164,17 +164,17 @@ describe('redis groups concurrency and role-broadcast hardening', () => {
 		it('closes a late-resolving subscriber if destroy() runs before subscribe settles', async () => {
 			let resolveSub;
 			const subGate = new Promise((r) => { resolveSub = r; });
-			let quitCalls = 0;
+			let closeCalls = 0;
 			const origDuplicate = client.duplicate.bind(client);
 			client.duplicate = (...args) => {
 				const dup = origDuplicate(...args);
 				const origSubscribe = dup.subscribe.bind(dup);
-				const origQuit = dup.quit.bind(dup);
+				const origDisconnect = dup.disconnect.bind(dup);
 				dup.subscribe = async (...subArgs) => {
 					await subGate;
 					return origSubscribe(...subArgs);
 				};
-				dup.quit = async () => { quitCalls++; return origQuit(); };
+				dup.disconnect = () => { closeCalls++; return origDisconnect(); };
 				return dup;
 			};
 
@@ -188,7 +188,7 @@ describe('redis groups concurrency and role-broadcast hardening', () => {
 			resolveSub();
 
 			expect(await joinPromise).toBe(false);
-			expect(quitCalls).toBeGreaterThanOrEqual(1);
+			expect(closeCalls).toBeGreaterThanOrEqual(1);
 			expect(await client.redis.hgetall(membersKey)).toEqual({});
 		});
 	});

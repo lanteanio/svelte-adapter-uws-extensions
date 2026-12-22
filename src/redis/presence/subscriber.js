@@ -974,7 +974,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					if (subscribedChannels.size === 0 && subscribing.size === 0 && !keyspaceSubscribed && subscriber) {
 						const sub = subscriber;
 						subscriber = null;
-						sub.quit().catch(() => sub.disconnect());
+						closeConnection(sub);
 					}
 				}, 30000);
 				if (idleTimer.unref) idleTimer.unref();
@@ -1035,7 +1035,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 		if (subscriber) {
 			const sub = subscriber;
 			subscriber = null;
-			sub.quit().catch(() => sub.disconnect());
+			closeConnection(sub);
 		}
 		for (const s of keyspaceSubs.values()) {
 			// Drop the error handler first so a close-time socket error cannot

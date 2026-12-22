@@ -59,7 +59,7 @@ import {
 	MAX_REGISTRY_USER_INDEX,
 	MAX_REGISTRY_INDEX_VALUES_PER_KEY
 } from '../shared/caps.js';
-import { openSubscriber, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
+import { openSubscriber, closeConnection, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { initialTargets, escapeScanLiteral } from '../shared/redis-scan.js';
 import { registrationHistory } from './registry-history.js';
 import { raceDeadline } from './_relay-queue.js';
@@ -1332,7 +1332,7 @@ export function createConnectionRegistry(client, options) {
 				const backoff = SUBSCRIBE_RETRY_BASE_MS * 2 ** Math.min(subscribeFailures - 1, 20);
 				nextSubscribeAt = monotonicNow() + Math.min(backoff, heartbeatInterval);
 			}
-			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
+			closeConnection(sub);
 			throw err;
 		});
 		// A caller that does not await the attempt must not surface an
@@ -2573,7 +2573,7 @@ export function createConnectionRegistry(client, options) {
 			if (subscriber) {
 				const sub = subscriber;
 				subscriber = null;
-				try { await sub.quit(); } catch { try { sub.disconnect(); } catch { /* ignore */ } }
+				closeConnection(sub);
 			}
 			activePlatform = null;
 		}

@@ -32,7 +32,7 @@ import { needsClusterTag, clusterTag, firstCommandError, followSlotOwners, keySl
 import { TopicPublish } from '../shared/topic-publish.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { openSubscriber } from '../shared/redis-subscriber.js';
+import { openSubscriber, closeConnection } from '../shared/redis-subscriber.js';
 import { createSnapshotRateLimit } from '../shared/snapshot-rate-limit.js';
 import { operationError } from '../shared/errors.js';
 import { assertEnvelopeName, isFramableTopic } from '../shared/frame-topic.js';
@@ -821,14 +821,14 @@ export function createGroup(client, name, options = {}) {
 			try {
 				await sub.subscribe(eventChannel);
 				if (destroyed) {
-					sub.quit().catch(() => sub.disconnect());
+					closeConnection(sub);
 					release();
 					return;
 				}
 				subscriber = sub;
 				admittedBreaker(b, release)?.success();
 			} catch (err) {
-				sub.quit().catch(() => sub.disconnect());
+				closeConnection(sub);
 				if (destroyed) {
 					release();
 					return;
@@ -1384,12 +1384,12 @@ export function createGroup(client, name, options = {}) {
 			if (connectingSubscriber) {
 				const sub = connectingSubscriber;
 				connectingSubscriber = null;
-				sub.quit().catch(() => sub.disconnect());
+				closeConnection(sub);
 			}
 			if (subscriber) {
 				const sub = subscriber;
 				subscriber = null;
-				sub.quit().catch(() => sub.disconnect());
+				closeConnection(sub);
 			}
 			subscribedPlatform = null;
 		},

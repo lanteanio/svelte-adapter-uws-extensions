@@ -113,7 +113,7 @@ import { LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../shared/lease-script
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, reportCommandError, withoutCommandData } from '../shared/command-errors.js';
-import { openSubscriber, createSubscriberRecovery, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
+import { openSubscriber, closeConnection, createSubscriberRecovery, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { followSlotOwners, isCluster, keySlot } from '../shared/cluster.js';
 import { TopicPublish } from '../shared/topic-publish.js';
 import { operationError } from '../shared/errors.js';
@@ -1216,7 +1216,7 @@ export function createCrdtCluster(client, options = {}) {
 		}, (err) => {
 			// Failed subscribe: tear down so the retry below re-subscribes
 			// fresh, then resyncs what peers published meanwhile.
-			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
+			closeConnection(sub);
 			if (subscriber === sub) { subscriber = null; subscriberReady = null; }
 			inboundLost = true;
 			scheduleRetry();
@@ -2174,7 +2174,7 @@ export function createCrdtCluster(client, options = {}) {
 				const s = subscriber;
 				subscriber = null;
 				subscriberReady = null;
-				try { s.quit().catch(() => s.disconnect()); } catch { /* already gone */ }
+				closeConnection(s);
 			}
 		}
 	};

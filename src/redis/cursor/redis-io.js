@@ -27,7 +27,7 @@ import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
 import { createInputDropReporter } from '../../shared/input-drops.js';
-import { openSubscriber, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../shared/redis-subscriber.js';
+import { openSubscriber, closeConnection, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../shared/redis-subscriber.js';
 
 // Backoff for reopening a relay subscription that could not open.
 const SUBSCRIBE_RETRY_MIN_MS = 1000;
@@ -317,7 +317,7 @@ export function createRedisIo({
 			return catchUp();
 		}, (err) => {
 			localRefreshNeeded = true;
-			sub.quit().catch(() => sub.disconnect());
+			closeConnection(sub);
 			if (subscriber === sub) {
 				subscriber = null;
 			}
@@ -1123,7 +1123,7 @@ export function createRedisIo({
 		if (subscriber) {
 			const sub = subscriber;
 			subscriber = null;
-			sub.quit().catch(() => sub.disconnect());
+			closeConnection(sub);
 		}
 		activePlatform = null;
 	}
