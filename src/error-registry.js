@@ -148,6 +148,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	TOPIC_BROADCAST_SUBSCRIBER: 'EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBER',
 	POSTGRES_NOTIFY_CONNECTION: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION',
 	POSTGRES_NOTIFY_GAP_TOPICS: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS',
+	POSTGRES_TASKS_WORKER_FILE: 'EXTENSIONS-ERR-POSTGRES-TASKS-WORKER-FILE',
 	SINK_FAILED: 'EXTENSIONS-ERR-SINK-FAILED',
 	INVARIANT: 'EXTENSIONS-ERR-INVARIANT',
 	DIAGNOSTIC_RECORD_SHAPE: 'EXTENSIONS-ERR-DIAGNOSTIC-RECORD-SHAPE',
@@ -1390,6 +1391,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'The bridge retries with a backoff capped at thirty seconds while it is listening. It publishes the notices once the provider returns a topic list.',
 		nextAction: 'Check the gapTopics provider and its dependencies. Use a static catalog if the channel affects a fixed set of topics.',
 		sources: ['src/postgres/_notify-gaps.js'], anchor: 'extensions-err-postgres-notify-gap-topics'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_WORKER_FILE,
+		event: 'postgres.tasks.worker-file.missing', component: 'runtime.postgres.tasks', severity: 'warn',
+		problemPrefix: 'A task worker file does not exist; every run of the task fails until it does.',
+		cause: 'register() got a worker path without a file behind it. A server build does not include a file named by new URL(..., import.meta.url), and a path from the working directory depends on where the server was started. The attributes name the task and the path.',
+		consequence: 'Runs of the task fail with ERR_MODULE_NOT_FOUND. Reported once per register() call; registration itself succeeds.',
+		automaticRecovery: 'The file is loaded when a run needs a new thread, so a file added after registration is used.',
+		nextAction: 'Deploy the worker file and start the server from the project directory, as shown for worker threads on the tasks page. During a build you can ignore this if a later step creates the file.',
+		sources: ['src/postgres/_tasks-worker-pool.js'], anchor: 'extensions-err-postgres-tasks-worker-file'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.SINK_FAILED,

@@ -396,12 +396,22 @@ Errors thrown by the handler are reconstructed from the stored row (`name`, `mes
 
 By default the handler runs in the current process. For CPU-bound work that would otherwise block the event loop - image resize, hashing, large JSON parse, anything that genuinely consumes a CPU core for long enough to matter - you can opt in to running the handler in a worker thread.
 
-The handler lives in a separate file whose default export is the handler. Pass the handler's file URL to `worker.path`, either as a `URL` object or as its `file://` href. To use a filesystem path, convert it with Node's `pathToFileURL`. The runner spawns a thread pool per task; each thread imports the handler file once at startup and reuses the import across runs. Database and Redis clients cannot be shared across worker threads (native handles do not cross thread boundaries), so the worker file boots its own. Worker input and output go through the task row as JSON, within `maxPayloadBytes`. Pass and return references such as object-store keys, not a `Buffer`.
+The handler lives in a separate file whose default export is the handler. Pass the handler's file URL to `worker.path`, either as a `URL` object or as its `file://` href. To use a filesystem path, convert it with Node's `pathToFileURL`. The runner spawns a thread pool per task; each thread imports the handler file once at startup and reuses the import across runs. Database and Redis clients cannot be shared across worker threads (native handles do not cross thread boundaries), so the worker file boots its own.
+
+Keep worker files in a folder of their own in the project directory, outside `src`. `vite build` does not include a file that server code names with `new URL('./resize.js', import.meta.url)`: that works under `vite dev`, but after a build the path points next to the built chunk, where nothing was written. `pathToFileURL('workers/resize.js')` starts from the working directory and names the same file in both. For this to work in production:
+
+- Deploy `workers/` next to `build/` and start the server from the project directory, as `node build` does.
+- Write the worker and what it imports as plain JavaScript with relative imports. Vite does not process these files, so `$env` modules are not available. Read settings from `process.env`.
+- List `svelte-adapter-uws-extensions` and the packages that the worker imports in `dependencies`. The adapter bundles every other package into the server, and a bundled runner cannot start its threads.
+
+`register()` logs [`EXTENSIONS-ERR-POSTGRES-TASKS-WORKER-FILE`](../errors.md#extensions-err-postgres-tasks-worker-file) when the file does not exist. It does not throw, because SvelteKit already runs this code during a build, when a later step may still have to compile or copy the file.
+
+Worker input and output go through the task row as JSON, within `maxPayloadBytes`. Pass and return references such as object-store keys, not a `Buffer`.
 
 ```js
-// src/lib/server/workers/resize.js
+// workers/resize.js
 import sharp from 'sharp';
-import { readObject, writeObject } from '../storage.js';
+import { readObject, writeObject } from './storage.js';
 
 export default async function resize({ input, signal }) {
   const image = await readObject(input.key);
@@ -417,11 +427,12 @@ export default async function resize({ input, signal }) {
 
 ```js
 // src/lib/server/thumbnails.js
+import { pathToFileURL } from 'node:url';
 import { tasks } from './tasks.js';
 
 tasks.register('resize-image', null, {
   worker: {
-    path: new URL('./workers/resize.js', import.meta.url),
+    path: pathToFileURL('workers/resize.js'),
     pool: { size: 4, idleTimeout: 30000 }  // optional: `worker` also takes the URL itself
   }
 });

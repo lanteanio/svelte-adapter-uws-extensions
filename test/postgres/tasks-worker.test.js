@@ -1,4 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
+import { registeredRecord } from '../helpers/diagnostic-line.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { runTogether } from '../helpers/workers/overlap.js';
 import { createTaskRunner } from '../../src/postgres/tasks.js';
@@ -54,6 +60,34 @@ describe('postgres tasks (worker thread executor)', () => {
 		it('throws on invalid worker.path', () => {
 			expect(() => runner.register('echo', null, { worker: { path: 42 } }))
 				.toThrow('worker.path');
+		});
+
+		it('reports a missing worker file at once and still uses a file added later', async () => {
+			const dir = mkdtempSync(join(tmpdir(), 'late-worker-'));
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			try {
+				const file = join(dir, 'late.mjs');
+				const late = pathToFileURL(file);
+				runner.register('late', null, { worker: late });
+				expect(warn).toHaveBeenCalledTimes(1);
+				expect(registeredRecord(warn.mock.calls[0][0], EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_WORKER_FILE).attributes)
+					.toEqual({ task: 'late', path: late.href });
+				writeFileSync(file, 'export default async ({ input }) => input * 2;');
+				await expect(runner.run('late', { input: 21 })).resolves.toBe(42);
+			} finally {
+				warn.mockRestore();
+				runner.destroy();
+				rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+			}
+		});
+
+		it('says nothing about a worker file that exists, with or without a query', () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			try {
+				runner.register('echo', null, { worker: echoUrl });
+				runner.register('echo-query', null, { worker: echoUrl.href + '?v=1' });
+				expect(warn).not.toHaveBeenCalled();
+			} finally { warn.mockRestore(); }
 		});
 
 		it('throws on non-positive worker.pool.size', () => {

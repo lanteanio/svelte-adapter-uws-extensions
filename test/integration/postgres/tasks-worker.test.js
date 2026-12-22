@@ -79,8 +79,8 @@ describe('postgres tasks worker-thread mode (integration)', () => {
 		};
 		write('package.json', '{"type":"module"}');
 		write('workers/resize.js', docExample(page, 'export default async function resize'));
-		write('storage.js', `import { mkdir, readFile, writeFile } from 'node:fs/promises';
-			const file = key => new URL('objects/' + key, import.meta.url);
+		write('workers/storage.js', `import { mkdir, readFile, writeFile } from 'node:fs/promises';
+			const file = key => new URL('../objects/' + key, import.meta.url);
 			export const readObject = key => readFile(file(key));
 			export async function writeObject(key, bytes) {
 				await mkdir(new URL('.', file(key)), { recursive: true });
@@ -93,9 +93,11 @@ describe('postgres tasks worker-thread mode (integration)', () => {
 			return { resize: (width, height) => ({ toBuffer: async () => Buffer.alloc(300_000, image + width + 'x' + height) }) };
 		}`);
 		runner = createTaskRunner(client, { recoveryInterval: 0, cleanupInterval: 0, dispatchInterval: 50, awaitPollInterval: 50 });
+		const cwd = process.cwd();
 		try {
+			process.chdir(dir);
 			const { createThumbnail } = await loadDocExample(page, 'function createThumbnail', {
-				modules: { './tasks.js': { tasks: runner } }, url: new URL('thumbnails.js', base)
+				modules: { './tasks.js': { tasks: runner }, 'node:url': { pathToFileURL } }
 			});
 			write('objects/uploads/123.jpg', 'first');
 			expect(await createThumbnail('uploads/123.jpg')).toEqual({ key: 'thumbs/uploads/123.jpg' });
@@ -107,6 +109,7 @@ describe('postgres tasks worker-thread mode (integration)', () => {
 			expect(readFileSync(new URL('objects/thumbs/uploads/456.jpg', base), 'utf8')).toMatch(/^second16x9second/);
 			await expect(createThumbnail('uploads/missing.jpg')).rejects.toMatchObject({ code: 'ENOENT' });
 		} finally {
+			process.chdir(cwd);
 			runner.destroy();
 			rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 		}

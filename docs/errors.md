@@ -143,6 +143,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-REDIS-AUTH-PASSWORDLESS-DEFAULT](#extensions-err-redis-auth-passwordless-default) | `redis.auth.passwordless-default` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.auth.passwordless-default severity=error] Redis refused password-only authentication because the default user has no password.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION](#extensions-err-postgres-notify-connection) | `postgres.notify.connection.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.connection.failed severity=error] The Postgres LISTEN connection of a NOTIFY bridge reported an error and was closed.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS](#extensions-err-postgres-notify-gap-topics) | `postgres.notify.gap-topics.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.gap-topics.failed severity=error] The Postgres NOTIFY bridge could not load its recovery topics.` |
+| [EXTENSIONS-ERR-POSTGRES-TASKS-WORKER-FILE](#extensions-err-postgres-tasks-worker-file) | `postgres.tasks.worker-file.missing` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.worker-file.missing severity=warn] A task worker file does not exist; every run of the task fails until it does.` |
 | [EXTENSIONS-ERR-SINK-FAILED](#extensions-err-sink-failed) | `operational.sink.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.observability event=operational.sink.failed severity=error] The configured operational event sink failed; console fallback was restored for this event.` |
 | [EXTENSIONS-ERR-INVARIANT](#extensions-err-invariant) | `invariant.violated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.assertion event=invariant.violated severity=` |
 | [EXTENSIONS-ERR-DIAGNOSTIC-RECORD-SHAPE](#extensions-err-diagnostic-record-shape) | `observability.diagnostic.record-shape` | `[extensions] operational event dropped, invalid record shape` |
@@ -1611,6 +1612,18 @@ The adapter ships its own reference for its runtime at
 - **Next action:** Check the gapTopics provider and its dependencies. Use a static catalog if the channel affects a fixed set of topics.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-notify-gap-topics`
 - **Runtime sources:** [src/postgres/_notify-gaps.js](../src/postgres/_notify-gaps.js)
+
+<a id="extensions-err-postgres-tasks-worker-file"></a>
+## `EXTENSIONS-ERR-POSTGRES-TASKS-WORKER-FILE`
+
+- **Code/event:** `postgres.tasks.worker-file.missing`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.worker-file.missing severity=warn] A task worker file does not exist; every run of the task fails until it does.`
+- **Cause:** register() got a worker path without a file behind it. A server build does not include a file named by new URL(..., import.meta.url), and a path from the working directory depends on where the server was started. The attributes name the task and the path.
+- **Consequence:** Runs of the task fail with ERR_MODULE_NOT_FOUND. Reported once per register() call; registration itself succeeds.
+- **Automatic recovery:** The file is loaded when a run needs a new thread, so a file added after registration is used.
+- **Next action:** Deploy the worker file and start the server from the project directory, as shown for worker threads on the tasks page. During a build you can ignore this if a later step creates the file.
+- **Runtime help:** `docs/errors.md#extensions-err-postgres-tasks-worker-file`
+- **Runtime sources:** [src/postgres/_tasks-worker-pool.js](../src/postgres/_tasks-worker-pool.js)
 
 <a id="extensions-err-sink-failed"></a>
 ## `EXTENSIONS-ERR-SINK-FAILED`

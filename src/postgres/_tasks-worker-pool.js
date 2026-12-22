@@ -10,7 +10,11 @@
  * @module svelte-adapter-uws-extensions/postgres/_tasks-worker-pool
  */
 
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
+import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { randomUuid, setTimer, clearTimer } from '../shared/runtime.js';
 import { deserialiseError } from './_tasks-errors.js';
 import { TimeoutError, operationError } from '../shared/errors.js';
@@ -27,6 +31,10 @@ export class WorkerShutdownError extends Error {
 		// shutdown wins, even a thread still importing cannot run this job.
 		this.started = job.start !== undefined && Atomics.exchange(job.start, 0, 1) !== 0;
 	}
+}
+
+function fileIsMissing(href) {
+	try { return !existsSync(fileURLToPath(href)); } catch { return false; }
 }
 
 /**
@@ -46,8 +54,7 @@ export function createWorkerPool(workerOption, taskName, { metrics, maxPayloadBy
 	if (!handlerPath.startsWith('file://')) {
 		throw new Error(
 			`postgres tasks: worker.path for "${taskName}" must be a file: URL ` +
-			`(typically \`new URL('./handler.js', import.meta.url)\` or the string returned ` +
-			`by \`import.meta.resolve('./handler.js')\`). Received: ${JSON.stringify(handlerPath.slice(0, 80))}.`
+			`(typically \`pathToFileURL('workers/handler.js')\` from node:url). Received: ${JSON.stringify(handlerPath.slice(0, 80))}.`
 		);
 	}
 	const poolCfg = workerOption.pool || {};
@@ -59,6 +66,12 @@ export function createWorkerPool(workerOption, taskName, { metrics, maxPayloadBy
 	}
 	if (!Number.isInteger(idleTimeout) || idleTimeout < 0) {
 		throw new Error(`postgres tasks: worker.pool.idleTimeout for "${taskName}" must be a non-negative integer`);
+	}
+
+	// Reported, not refused: SvelteKit imports server modules during a build,
+	// before a later step may have compiled or copied the worker file.
+	if (fileIsMissing(handlerPath)) {
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_WORKER_FILE, { attributes: { task: taskName, path: handlerPath } });
 	}
 
 	const maxJobs = size + 256;

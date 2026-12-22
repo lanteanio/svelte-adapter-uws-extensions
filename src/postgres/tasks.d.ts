@@ -267,7 +267,11 @@ export interface TaskRetryPolicy {
  * otherwise block the event loop.
  */
 export interface TaskWorkerOption {
-	/** A file: URL or its file:// href. Default-export the handler from that file. */
+	/**
+	 * A file: URL or its file:// href. Default-export the handler from that file.
+	 * A server build does not include the file. `pathToFileURL('workers/resize.js')`
+	 * names it from the working directory, in development and in production.
+	 */
 	path: URL | string;
 	/** Internally bounded to size + 256 admitted jobs and 8 MiB of input reservations (or maxPayloadBytes if larger); queued execution expires after 30 seconds. */
 	pool?: {
