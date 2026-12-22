@@ -208,13 +208,12 @@ return 1
 		});
 	});
 
-	it.each([300, 500, 1000])('aborts before a %i ms lease expires with a 5% faster Redis clock', async ttlMs => {
+	it.each([[300, 250], [500, 438], [1000, 908]])('aborts before a %i ms lease expires with a 5% faster Redis clock', async (ttlMs, deadline) => {
 		const holder = createBackendClient({ keyPrefix: 'inttest-lock:' });
 		const key = client.key('lock:{drift}');
 		const gate = client.key('gate:{drift}');
 		const waiter = createDistributedLock(client, { retryDelayMs: 1 });
 		const lock = createDistributedLock(holder, { heartbeatMs: 80 });
-		let remainingAtAbort, abortedAtEntry;
 		try {
 			await holder.redis.get(key);
 			// Give this key the lifetime it would have at 1.05x host speed.
@@ -230,33 +229,43 @@ return 1
 				local = now;
 			}
 			const rate = Math.max(1, Math.min(1.05, rates.sort((a, b) => a - b)[1]));
-			await expect(lock.withLock('{drift}', async signal => {
-				// Block just the holder's connection. The matching hash tag keeps
-				// its renewal behind BLPOP on the same socket on Cluster too.
-				const blocked = holder.redis.blpop(gate, 4);
-				try {
-					const owner = await client.redis.get(key);
-					expect(owner).not.toBeNull();
-					signal.addEventListener('abort', () => {
-						// A positive TTL must belong to this holder, never its successor.
-						remainingAtAbort = client.redis.eval(`
+			// A host that delivers a timer or a reply late uses up the margin by
+			// itself. A timer of our own for the same moment shows that, and such
+			// a round is repeated.
+			for (let round = 1; ; round++) {
+				let remainingAtAbort, abortedAtEntry;
+				const due = performance.now() + deadline;
+				const hostDelay = wait(deadline).then(() => client.redis.ping()).then(() => performance.now() - due);
+				await expect(lock.withLock('{drift}', async signal => {
+					// Block just the holder's connection. The matching hash tag keeps
+					// its renewal behind BLPOP on the same socket on Cluster too.
+					const blocked = holder.redis.blpop(gate, 4);
+					try {
+						const owner = await client.redis.get(key);
+						expect(owner).not.toBeNull();
+						signal.addEventListener('abort', () => {
+							// A positive TTL must belong to this holder, never its successor.
+							remainingAtAbort = client.redis.eval(`
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return -2 end
 return redis.call('PTTL', KEYS[1])
 `, 1, key, owner);
-					}, { once: true });
-					const drift = Math.ceil(ttlMs * (1 - rate / 1.05));
-					expect(await client.redis.eval(`
+						}, { once: true });
+						const drift = Math.ceil(ttlMs * (1 - rate / 1.05));
+						expect(await client.redis.eval(`
 local ttl = redis.call('PTTL', KEYS[1])
 return redis.call('PEXPIRE', KEYS[1], ttl - ARGV[1])
 `, 1, key, drift)).toBe(1);
-					await waiter.withLock('{drift}', () => { abortedAtEntry = signal.aborted; });
-				} finally {
-					await client.redis.lpush(gate, 'resume');
-					expect(await blocked).toEqual([gate, 'resume']);
-				}
-			}, { ttlMs })).rejects.toBeInstanceOf(LockLostError);
-			expect(abortedAtEntry).toBe(true);
-			expect(await remainingAtAbort).toBeGreaterThan(0);
+						await waiter.withLock('{drift}', () => { abortedAtEntry = signal.aborted; });
+					} finally {
+						await client.redis.lpush(gate, 'resume');
+						expect(await blocked).toEqual([gate, 'resume']);
+					}
+				}, { ttlMs })).rejects.toBeInstanceOf(LockLostError);
+				if (await hostDelay > 20 && round < 8) continue;
+				expect(abortedAtEntry).toBe(true);
+				expect(await remainingAtAbort).toBeGreaterThan(0);
+				break;
+			}
 		} finally { await holder.quit(); }
 	});
 

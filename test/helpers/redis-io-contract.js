@@ -119,6 +119,8 @@ export function redisIOContract(makeClient, { presence = true } = {}) {
 				const meter = countRedisIO(raw);
 				const replay = createReplay(meter.client, { size: 20 });
 				try {
+					// The one-time search for older topics runs in the background.
+					await raw.redis.hset(raw.key('replay:seed:{replay-topics}'), 'seeded', '1');
 					await replay.clearTopic('room');
 					for (let i = 0; i < size; i++) await replay.publish(mockPlatform(), 'room', 'value', i);
 					meter.reset();
