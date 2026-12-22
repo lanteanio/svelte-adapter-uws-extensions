@@ -42,7 +42,7 @@ function scanTargets(redis) {
 
 // A newly created ioredis Cluster can have no master connections until its
 // first slot discovery. Use its normal command queue and connection policy.
-async function initialTargets(redis) {
+export async function initialTargets(redis) {
 	if (isCluster(redis) && ['wait', 'connecting', 'connect'].includes(redis.status) && !redis.nodes('master').length) {
 		await redis.ping();
 	}

@@ -1673,6 +1673,79 @@ describe('redis connection registry', () => {
 		});
 	});
 
+	describe('attributes / sendTo: first call on an instance without sockets', () => {
+		let cold, scan;
+
+		beforeEach(async () => {
+			await client.redis.hset(client.key('conns:admin'), 'instanceId', 'aaaaaaaaaaaaaaaa', 'sessionId', 's', 'ts', 1, 'attrs', '{"role":"admin"}');
+			scan = vi.spyOn(client.redis, 'scan');
+		});
+
+		afterEach(async () => {
+			vi.useRealTimers();
+			vi.restoreAllMocks();
+			await cold.destroy();
+		});
+
+		const open = heartbeat => cold = createConnectionRegistry(client, { identify: () => null, attributes: () => ({}), heartbeat });
+		const call = () => cold.sendTo({ role: 'admin' }, 'alerts', 'warning');
+
+		it('waits for one scan shared by concurrent calls and reads nothing afterwards', async () => {
+			open(60000);
+			expect(await Promise.all([call(), call()])).toEqual([1, 1]);
+			const read = vi.spyOn(client.redis, 'pipeline');
+			expect(await call()).toBe(1);
+			expect(await cold.sendTo({ role: 'nobody' }, 'alerts', 'warning')).toBe(0);
+			expect(scan).toHaveBeenCalledTimes(1);
+			expect(read).not.toHaveBeenCalled();
+		});
+
+		it.each(['scan', 'row'])('leaves retries of a refused %s to the heartbeat', async refused => {
+			vi.useFakeTimers();
+			if (refused === 'scan') scan.mockRejectedValueOnce(new Error('NOPERM'));
+			else vi.spyOn(client.redis, 'pipeline').mockReturnValueOnce({ hgetall() {}, exec: async () => [[new Error('NOPERM')]] });
+			open(20);
+			expect([await call(), await call(), await call()]).toEqual([0, 0, 0]);
+			expect(scan).toHaveBeenCalledTimes(1);
+			// The heartbeat has started the next scan, which the call waits for.
+			vi.advanceTimersByTime(20);
+			expect(await call()).toBe(1);
+		});
+
+		it('does not reject when Redis refuses the subscription', async () => {
+			const duplicate = client.redis.duplicate.bind(client.redis);
+			vi.spyOn(client.redis, 'duplicate').mockImplementationOnce((...args) =>
+				Object.assign(duplicate(...args), { subscribe: async () => { throw new Error('NOPERM channel'); } }));
+			open(20);
+			expect(await call()).toBe(0);
+			await expect.poll(call).toBe(1);
+		});
+
+		it('answers after 5 seconds while Redis does not', async () => {
+			vi.useFakeTimers();
+			scan.mockReturnValueOnce(new Promise(() => {}));
+			open(60000);
+			const settled = vi.fn();
+			call().then(settled);
+			// More calls share the wait. Each would stay behind it in memory otherwise.
+			const timers = vi.getTimerCount();
+			const others = Array.from({ length: 10 }, call);
+			expect(vi.getTimerCount()).toBe(timers);
+			await vi.advanceTimersByTimeAsync(4999);
+			expect(settled).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(settled).toHaveBeenCalledWith(0);
+			expect(new Set(await Promise.all(others))).toEqual(new Set([0]));
+		});
+
+		it('rejects a call that destroy() overtakes', async () => {
+			open(60000);
+			const pending = call();
+			await cold.destroy();
+			await expect(pending).rejects.toMatchObject({ code: 'REGISTRY_DESTROYED' });
+		});
+	});
+
 	describe('attributes / sendTo: routing', () => {
 		it('self-targeting matches deliver via local platform.send without a Redis hop', async () => {
 			const local = createConnectionRegistry(client, {

@@ -58,8 +58,9 @@ import {
 	MAX_REGISTRY_INDEX_VALUES_PER_KEY
 } from '../shared/caps.js';
 import { openSubscriber, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
-import { escapeScanLiteral } from '../shared/redis-scan.js';
+import { initialTargets, escapeScanLiteral } from '../shared/redis-scan.js';
 import { registrationHistory } from './registry-history.js';
+import { raceDeadline } from './_relay-queue.js';
 import { defineOptions, option, interval, timerCeiling, wholeExpiry } from '../shared/options.js';
 import { readIdentity, purgeIdentity, identityKey, identityFromKey, legacyResidueError } from '../shared/forget-identity.js';
 
@@ -266,6 +267,8 @@ const DEFAULT_HEARTBEAT_MS = 30000;
 /** First retry delay after a refused registry SUBSCRIBE; doubles per refusal up to the heartbeat. */
 const SUBSCRIBE_RETRY_BASE_MS = 1000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
+/** Longest a `sendTo` waits for the first load of the attribute index. */
+const INDEX_WAIT_MS = 5000;
 
 /**
  * Ceiling for a bus-supplied request timeout, independent of
@@ -833,6 +836,10 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	let bootstrapped = false;
+	/** Whether a scan has filled the index once. It stays usable from then on. */
+	let indexLoaded = false;
+	/** @type {Promise<unknown> | null} The wait for the first scan, shared by all calls. */
+	let indexWait = null;
 
 	// One-shot warn flags for the cluster-wide caps. The adapter's
 	// equivalent (`topicSeqsWarnFired` in handler.js) uses the same
@@ -1334,7 +1341,10 @@ export function createConnectionRegistry(client, options) {
 		const reconcile = needsReconcile;
 		needsReconcile = false;
 		bootstrapped = true;
-		bootstrapPromise = bootstrapIndex(reconcile).catch(() => {
+		bootstrapPromise = bootstrapIndex(reconcile).then(() => {
+			// A scan with unreadable rows has cleared the flag again.
+			if (bootstrapped) indexLoaded = true;
+		}, () => {
 			bootstrapped = false;
 			if (reconcile) needsReconcile = true;
 		}).finally(() => {
@@ -1344,6 +1354,16 @@ export function createConnectionRegistry(client, options) {
 				startBootstrap();
 			}
 		});
+	}
+
+	/**
+	 * Subscribe and let the first scan finish, so an instance without sockets
+	 * does not answer from an empty index. Never throws. After a refusal the
+	 * heartbeat retries, and callers use the index as it is.
+	 */
+	async function loadIndex() {
+		await settleSubscriber();
+		while (!indexLoaded && bootstrapPromise) await bootstrapPromise;
 	}
 
 	function reconcileIndex() {
@@ -1425,18 +1445,8 @@ export function createConnectionRegistry(client, options) {
 
 	async function bootstrapIndex(reconcile = false) {
 		const pattern = userKeyPattern();
-		// Cluster-aware iteration mirrors shared/redis-scan.js. On a Cluster
-		// client, SCAN routes to a randomly-sampled node and the remaining
-		// masters are silently skipped; iterating `nodes('master')` covers
-		// the full keyspace. On standalone the targets array is just [redis].
-		const targets = typeof /** @type {any} */ (redis).nodes === 'function'
-			? /** @type {any} */ (redis).nodes('master')
-			: [redis];
-		if (targets.length === 0) {
-			bootstrapped = false;
-			if (reconcile) needsReconcile = true;
-			return;
-		}
+		// Every master of a Cluster, also when this is the client's first command.
+		const targets = await initialTargets(redis);
 		const seen = new Set();
 		if (!reconcile) {
 			for (const node of targets) {
@@ -2250,6 +2260,11 @@ export function createConnectionRegistry(client, options) {
 			throw new Error('registry.sendTo: criteria must include at least one attribute key');
 		}
 
+		if (!indexLoaded) {
+			await (indexWait ??= raceDeadline(loadIndex(), INDEX_WAIT_MS).finally(() => { indexWait = null; }));
+			requireActive();
+		}
+
 		const matches = resolveMatches(norm);
 		if (matches.size === 0) {
 			mSendTo?.inc({ result: 'empty' });
@@ -2267,10 +2282,6 @@ export function createConnectionRegistry(client, options) {
 			}
 			bucket.push(userId);
 		}
-
-		// Publishing needs no subscription of our own; start it for the
-		// inbound side without making this call wait on or fail with it.
-		startSubscriber(activePlatform);
 
 		// Self bucket first, and never gated on the envelope encode. The
 		// encode bounds the REDIS envelope, so refusing an oversized payload

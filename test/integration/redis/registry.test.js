@@ -11,7 +11,7 @@ import { hashFieldTtl } from '../helpers/capabilities.js';
  * test/redis/registry.test.js stays as the exhaustive surface; this file
  * pins what only a real server can prove.
  */
-import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, onTestFinished } from 'vitest';
 import { createBackendClient, resetBackendKeys, countBackendKeys } from '../helpers/backend.js';
 import { waitRedisMs } from '../helpers/backend-clock.js';
 import { createConnectionRegistry } from '../../../src/redis/registry.js';
@@ -275,8 +275,8 @@ describe('redis connection registry (integration)', () => {
 	});
 
 	describe('sendTo (cross-instance attribute filter)', () => {
-		function makeRegistryWithAttrs(opts = {}) {
-			const r = createConnectionRegistry(client, {
+		function makeRegistryWithAttrs(opts = {}, own = client) {
+			const r = createConnectionRegistry(own, {
 				identify: (ws) => ws.getUserData()?.userId,
 				attributes: (ws) => ws.getUserData()?.attrs,
 				heartbeat: 60000,
@@ -441,6 +441,27 @@ describe('redis connection registry (integration)', () => {
 			const hits = platform.sent.filter((s) => s.ws === wsLocal && s.event === 'e');
 			expect(hits).toHaveLength(1);
 			expect(hits[0].data).toEqual({ v: 1 });
+		});
+
+		it('reaches users of other instances on the first call of an instance without sockets', async () => {
+			const targets = [];
+			for (const name of ['alice', 'carol']) {
+				const platform = mockPlatform();
+				const ws = wsWithAttrs(name, 's-' + name, { role: 'admin' });
+				await makeRegistryWithAttrs().hooks.open(ws, { platform });
+				targets.push({ platform, ws });
+			}
+			// Nothing has connected its client yet either.
+			const own = createBackendClient({ keyPrefix: 'inttest-registry:', options: { lazyConnect: true } });
+			onTestFinished(() => own.quit());
+			const cold = makeRegistryWithAttrs({}, own);
+			expect(await cold.sendTo({ role: 'admin' }, 'alerts', 'warning', 1)).toBe(2);
+			for (const { platform, ws } of targets) {
+				await expect.poll(() => platform.sent).toEqual([expect.objectContaining({ ws, topic: 'alerts', event: 'warning', data: 1 })]);
+			}
+			// Its subscriber is live now, so the index also follows later opens.
+			await makeRegistryWithAttrs().hooks.open(wsWithAttrs('dave', 's-dave', { role: 'admin' }), { platform: mockPlatform() });
+			await expect.poll(() => cold.sendTo({ role: 'admin' }, 'alerts', 'warning', 2)).toBe(3);
 		});
 
 		it('sendTo with no matches no-ops without throwing', async () => {

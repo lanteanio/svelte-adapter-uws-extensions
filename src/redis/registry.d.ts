@@ -318,6 +318,9 @@ export interface ConnectionRegistry<Target = string> {
 	 * means no recipient was dispatched. `push_sendto_recipients_total` records
 	 * the same count, including local sends before an envelope refusal.
 	 *
+	 * Until the first scan of Redis has filled the index, a call waits for it,
+	 * at most 5 seconds. Later calls read no data from Redis.
+	 *
 	 * @example
 	 * ```js
 	 * registry.sendTo({ tenantId: 't42' }, 'announcements', 'created', payload);
