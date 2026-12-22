@@ -1066,9 +1066,10 @@ describe('postgres tasks core (integration)', () => {
 			});
 			let started;
 			const aStarted = new Promise((resolve) => { started = resolve; });
+			const refused = Promise.withResolvers();
 			runnerA.register('slow', async () => {
 				started();
-				await wait(300);
+				await refused.promise;
 				return { ok: true };
 			});
 			runnerB.register('slow', async () => {
@@ -1084,6 +1085,7 @@ describe('postgres tasks core (integration)', () => {
 			await expect(
 				runnerB.run('slow', { input: null, idempotencyKey: 'idem-inflight' })
 			).rejects.toBeInstanceOf(TaskInFlightError);
+			refused.resolve();
 
 			// A's promise still completes successfully.
 			const aResult = await aPromise;
