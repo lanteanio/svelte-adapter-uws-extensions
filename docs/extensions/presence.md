@@ -233,8 +233,10 @@ The worker therefore keeps the last join, leave or durable field change of
 each member that arrives while the roster is read from Redis and applies it to
 that roster. A member erased during the read is left out, and a rejoin after
 the erasure appears with its new data. If the Redis subscription drops during
-the read, the [recovered roster](#redis-subscriber-recovery) replaces the rows. The
-first diff after a `state` frame can repeat a change the roster already has.
+the read, an erasure can go unnoticed. The roster then holds only members that
+Redis returned, and the [recovered roster](#redis-subscriber-recovery) brings
+the others. The first diff after a `state` frame can repeat a change the
+roster already has.
 
 #### Snapshot requests
 

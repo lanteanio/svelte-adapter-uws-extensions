@@ -197,6 +197,43 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 		expect((await viewing).roster).toEqual(after);
 	});
 
+	it.each(['an update', 'a rename'])('by %s do not show a member whose erasure the subscriber missed', async change => {
+		const [host, peer] = start();
+		const alice = await host.join('alice', 'Old');
+		await peer.join('bob');
+		const { redis } = host.client;
+		const bob = { bob: { id: 'bob', name: 'bob' } };
+		await host.gap.reconnect(async () => {
+			// The answer to this join is on its way while the user is erased.
+			const reply = change === 'a rename' && holdReply(redis, evalCachedName(redis, FINALIZE_JOIN_SCRIPT));
+			const renaming = reply && host.join('alice', 'Renamed');
+			if (reply) await reply.arrived;
+			expect(await peer.tracker.purgeUser(null, 'alice')).toBe(1);
+			const read = holdReply(redis, 'hgetall');
+			const viewing = host.watch();
+			await read.arrived;
+			if (reply) reply.release(); else await host.update(alice, { color: 'red' });
+			await renaming;
+			read.release();
+			expect((await viewing).frames[0]).toEqual({ event: 'state', data: bob });
+		});
+		await poll(() => host.platform.published.findLast(f => f.topic === ROOM && f.event === 'state')?.data).toEqual(bob);
+	});
+
+	it('do not show an erased member again when the announcement of its join arrives after the gap', async () => {
+		const [host, peer] = start({}, client => parkFrame(client, frame => frame.event === 'join' && frame.payload.key === 'alice'));
+		await host.join('bob');
+		await peer.join('alice');
+		const deliver = await host.parked;
+		await host.join('alice');
+		await host.gap.reconnect(async () => { expect(await peer.tracker.purgeUser(null, 'alice')).toBe(1); });
+		const viewer = await host.watch();
+		deliver();
+		await peer.join('carol');
+		await poll(() => viewer.roster).toEqual({ bob: { id: 'bob', name: 'bob' }, carol: { id: 'carol', name: 'carol' } });
+		expect(JSON.stringify(viewer.frames)).not.toContain('alice');
+	});
+
 	it.each(['before', 'after'])('show a member whose first join is given up %s another server joined', async order => {
 		const [host, peer] = start();
 		const watchers = [await host.watch(), await peer.watch()];

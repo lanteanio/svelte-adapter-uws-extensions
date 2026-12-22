@@ -922,3 +922,32 @@ it('omits erased PII from an in-flight sync when a local rejoin overtakes the er
 	release();
 	expect(host.roster().alice).toEqual({ id: 'alice', name: 'Old' });
 });
+
+it.each(['erased', 'joined again elsewhere'])('keeps the old data of a member who was %s out of a roster when an old tab updates before the erasure arrives', async state => {
+	const { peer: host, parked, ready } = delayed(frame => announcesErasure(frame) || frame.payload?.data?.name === 'New', { topicThrottle: 0 });
+	const oldTab = await host.join('alice', 'Old');
+	await host.join('bob');
+	ready();
+	const eraser = worker();
+	expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(1);
+	const release = await parked;
+	if (state !== 'erased') {
+		client.redis.publish = async () => 1;
+		await eraser.join('alice', 'New');
+	}
+	const read = Promise.withResolvers(), hgetall = client.redis.hgetall.bind(client.redis);
+	vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async key => {
+		const rows = await hgetall(key);
+		await read.promise;
+		return rows;
+	});
+	const viewer = mockWs({ id: 'viewer' });
+	const syncing = host.tracker.sync(viewer, 'room', host.platform);
+	await vi.advanceTimersByTimeAsync(0);
+	await host.tracker.update(oldTab, 'room', { color: 'red' }, host.platform);
+	read.resolve();
+	await syncing;
+	const { data } = host.platform.sent.find(f => f.ws === viewer && f.event === 'state');
+	expect(data).toEqual({ bob: { id: 'bob', name: 'bob' }, ...(state === 'erased' ? {} : { alice: { id: 'alice', name: 'New', color: 'red' } }) });
+	release();
+});

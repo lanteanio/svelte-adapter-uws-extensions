@@ -324,9 +324,16 @@ export function createPresence(client, options = {}) {
 	// change per member from the start of each roster read until every reader
 	// of it has its state.
 	/** @typedef {{ op: 'join' | 'leave' | 'update', data: any, fields: Record<string, any> | null }} RosterChange */
-	/** @typedef {{ topic: string, read: Promise<any>, readers: number, rows: Map<string, any> | null, changes: Map<string, RosterChange> }} OpenRoster */
+	/** @typedef {{ topic: string, read: Promise<any>, readers: number, gap: boolean, rows: Map<string, any> | null, changes: Map<string, RosterChange> }} OpenRoster */
 	/** @type {Map<string, Map<Promise<any>, OpenRoster>>} */
 	const openRosters = new Map();
+	// Gaps of the subscription so far, and up to which one a heartbeat has
+	// looked for the erasures that fell into it.
+	let gaps = 0, checkedGaps = 0;
+	function beginGap() {
+		gaps++;
+		for (const rosters of openRosters.values()) for (const roster of rosters.values()) roster.gap = true;
+	}
 	function releaseRoster(roster) {
 		if (--roster.readers) return;
 		const rosters = openRosters.get(roster.topic);
@@ -341,7 +348,7 @@ export function createPresence(client, options = {}) {
 		if (!roster) {
 			// Others can still share the read when its first reader has gone, so
 			// it counts as a reader itself until Redis answers.
-			rosters.set(read, roster = { topic, read, readers: 1, rows: null, changes: new Map() });
+			rosters.set(read, roster = { topic, read, readers: 1, gap: subscriberCtx.interrupted, rows: null, changes: new Map() });
 			const settle = () => releaseRoster(roster);
 			read.then(settle, settle);
 		}
@@ -381,6 +388,7 @@ export function createPresence(client, options = {}) {
 	function replaceRows(topic, rows) {
 		for (const roster of openRosters.get(topic)?.values() ?? []) {
 			roster.rows = rows;
+			roster.gap = false;
 			roster.changes.clear();
 		}
 	}
@@ -763,6 +771,7 @@ export function createPresence(client, options = {}) {
 			// A tick that reached no owner returns the probe it was admitted with.
 			cycle.context.release();
 			reportHeartbeatLatency(cycle.context.tickStart);
+			if (cycle.error === null && !pendingMissing) checkedGaps = Math.max(checkedGaps, cycle.context.gap);
 			if (pendingMissing) {
 				const missing = pendingMissing;
 				pendingMissing = null;
@@ -930,7 +939,7 @@ export function createPresence(client, options = {}) {
 				if (publishFailed++ === 0) { firstPublishError = err; firstFailedTopic = topic; }
 			}
 		}
-		refreshTopics(topics, { tickStart, release });
+		refreshTopics(topics, { tickStart, release, gap: subscriberCtx.interrupted ? 0 : gaps });
 		if (publishFailed === 0) {
 			heartbeatPublishReported = false;
 		} else if (!heartbeatPublishReported) {
@@ -1025,9 +1034,11 @@ export function createPresence(client, options = {}) {
 		eventChannel,
 		reconcileTopic,
 		cancelReconcile(topic) {
-			if (topic === undefined) restoring.clear();
-			else restoring.delete(topic);
+			if (topic !== undefined) { restoring.delete(topic); return; }
+			restoring.clear();
+			beginGap();
 		},
+		mayMissErasure: () => gaps !== checkedGaps,
 		onEmpty(topic, platform) {
 			restoring.delete(topic);
 			hgetallInflight.delete(topicHashKey(topic));
@@ -1983,12 +1994,17 @@ export function createPresence(client, options = {}) {
 		if (!changes?.size) return state;
 		const members = localData.get(topic);
 		for (const [userKey, { op, data, fields }] of changes) {
-			// As in a diff, a member of this worker has its newest data here.
-			const local = members?.get(userKey);
-			if (local) state[userKey] = copyRosterData(publicData(local));
-			else if (op === 'join') state[userKey] = copyRosterData({ ...data, ...fields });
-			else if (op === 'leave') delete state[userKey];
-			else if (state[userKey]) state[userKey] = copyRosterData({ ...state[userKey], ...fields });
+			if (op === 'leave') delete state[userKey];
+			else if (op === 'join' && !roster.gap) {
+				// As in a diff, a member of this worker has its newest data here.
+				const local = members?.get(userKey);
+				state[userKey] = copyRosterData(local ? publicData(local) : { ...data, ...fields });
+			} else if (state[userKey]) {
+				// The member can have been erased without this worker hearing of it.
+				// Only the row shows that it is there. After a gap this is also
+				// true of a join, and the recovered roster brings it.
+				state[userKey] = copyRosterData({ ...state[userKey], ...fields });
+			}
 		}
 		return state;
 	}
