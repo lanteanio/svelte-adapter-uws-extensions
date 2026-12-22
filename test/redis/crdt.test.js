@@ -2648,6 +2648,49 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 		expect(result).toEqual({ acquired: true, fresh: true, fence: expect.any(Number), aborted: true, value: 'done' });
 	}));
 
+	it.each([[6000, 120000], [200000, 200000], [2147483648, 2147483647]])('gives a lease of %i ms back after %i ms when the callback never settles', (persistLeaseMs, limit) => withLeaseClock(async () => {
+		const client = mockRedisClient('crdtstuck:');
+		const [a, b] = [createCrdtCluster(client, { persistLeaseMs }), createCrdtCluster(client, { persistLeaseMs })];
+		let signal;
+		try {
+			const stuck = a.persistWithLease('board:stuck', {
+				store: (_topic, _state, options) => { signal = options.signal; return new Promise(() => {}); }
+			}, () => new Uint8Array([1])).then(() => 'stored', error => error);
+			await vi.advanceTimersByTimeAsync(limit - 1);
+			expect(signal.aborted).toBe(false);
+			expect((await b.withPersistLease('board:stuck', () => 'early')).acquired).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(await stuck).toMatchObject({ code: 'CRDT_PERSIST_LEASE_LOST', message: expect.stringContaining('time limit') });
+			expect(signal.reason).toBe(await stuck);
+			expect(await b.withPersistLease('board:stuck', () => 'saved')).toMatchObject({ acquired: true, value: 'saved' });
+		} finally { a.destroy(); b.destroy(); }
+	}));
+
+	it('keeps one lease for a callback that finishes just inside the time limit and leaves no timer', () => withLeaseClock(async () => {
+		const a = createCrdtCluster(mockRedisClient('crdtslow:'), { persistLeaseMs: 6000 });
+		try {
+			const timers = vi.getTimerCount();
+			const result = a.withPersistLease('board:slow', ({ signal }) => new Promise(resolve => setTimeout(() => resolve(signal.aborted), 119999)));
+			await vi.advanceTimersByTimeAsync(119999);
+			expect(await result).toMatchObject({ acquired: true, aborted: false, value: false });
+			expect(vi.getTimerCount()).toBe(timers);
+		} finally { a.destroy(); }
+	}));
+
+	it('ignores what a callback does after the time limit', () => withLeaseClock(async () => {
+		const a = createCrdtCluster(mockRedisClient('crdtlate:'), { persistLeaseMs: 6000 });
+		const loading = Promise.withResolvers(), store = vi.fn();
+		try {
+			const result = expect(a.persistWithLease('board:late', { load: () => loading.promise, store }, () => new Uint8Array([1])))
+				.rejects.toMatchObject({ code: 'CRDT_PERSIST_LEASE_LOST' });
+			await vi.advanceTimersByTimeAsync(120000);
+			await result;
+			loading.resolve(null);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(store).not.toHaveBeenCalled();
+		} finally { a.destroy(); }
+	}));
+
 	it('does not store a state whose encoding outlasted the lease', () => withLeaseClock(async () => {
 		const a = createCrdtCluster(mockRedisClient('crdtencode:'), { persistLeaseMs: 6000 });
 		const store = vi.fn();

@@ -89,8 +89,9 @@ export interface CrdtPersistLeaseContext {
 	readonly fence: number;
 	/**
 	 * Aborted with code `CRDT_PERSIST_LEASE_LOST` if periodic lease renewal
-	 * observes lease loss, the local lease deadline expires, or the coordinator
-	 * is destroyed.
+	 * observes lease loss, the local lease deadline expires, the coordinator is
+	 * destroyed, or the work takes longer than 120 seconds (`persistLeaseMs` if
+	 * that is longer). In the last case the call rejects with the same error.
 	 */
 	readonly signal: AbortSignal;
 }
@@ -113,7 +114,7 @@ export interface CrdtPersistLeaseResult<T> {
 export interface CrdtPersistStoreOptions {
 	/** Grows with every lease of the topic. Write only when it is larger than the stored one. */
 	readonly fence: number;
-	/** Abort signal fired if lease renewal detects lease loss. */
+	/** Aborted when the lease is lost and after the time limit of the whole run. */
 	readonly signal: AbortSignal;
 }
 

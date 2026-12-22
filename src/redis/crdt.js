@@ -211,6 +211,11 @@ const PART_DROPPED_MAX = 1024;
 /** startRound's answer when the breaker refused the round. */
 const REFUSED = Symbol('refused');
 
+// A persist callback that never settles would renew its lease for good and keep
+// every other worker from saving. svelte-realtime gives its hooks 60 seconds.
+const PERSIST_LIMIT_MS = 120000;
+const MAX_TIMER_MS = 2147483647;
+
 // Retry cadence for a resync the relay could not carry, when no breaker
 // transition or subscriber restore signals recovery first.
 const RESYNC_RETRY_FIRST_MS = 1000;
@@ -1895,7 +1900,7 @@ export function createCrdtCluster(client, options = {}) {
 	 * Run `fn({ fresh, fence, signal }, owned)` while holding and periodically renewing
 	 * the per-topic persist lease. Releases the lease with an owner-checked Lua
 	 * script in `finally` so a slow holder whose lease expired never deletes a
-	 * successor's live lease.
+	 * successor's live lease. Rejects when `fn` outlasts the time limit.
 	 * @template T
 	 * @param {string} topic
 	 * @param {(ctx: { fresh: boolean, fence: number, signal: AbortSignal }, owned: () => boolean) => Promise<T> | T} fn
@@ -1925,12 +1930,12 @@ export function createCrdtCluster(client, options = {}) {
 			}
 		}
 
-		function markLost() {
+		function markLost(message = 'crdt: persist lease lost before persistence completed') {
 			if (lost) return;
 			lost = true;
 			stopTimer();
 			mLeaseLost?.inc();
-			controller.abort(operationError('CRDT_PERSIST_LEASE_LOST', 'crdt: persist lease lost before persistence completed'));
+			controller.abort(operationError('CRDT_PERSIST_LEASE_LOST', message));
 		}
 
 		// Encoding a large document can block the renewal timer past the deadline.
@@ -1963,13 +1968,21 @@ export function createCrdtCluster(client, options = {}) {
 		}, renewIntervalMs);
 		if (renewTimer && renewTimer.unref) renewTimer.unref();
 
+		const { promise: overdue, reject: giveUp } = Promise.withResolvers();
+		const limitTimer = setTimer(() => {
+			markLost('crdt: persistence did not finish within the time limit');
+			giveUp(controller.signal.reason);
+		}, Math.min(Math.max(PERSIST_LIMIT_MS, persistLeaseMs), MAX_TIMER_MS));
+		limitTimer?.unref?.();
+
 		activePersistLeases.add(markLost);
 		try {
-			const value = await fn({ fresh, fence, signal: controller.signal }, owned);
+			const value = await Promise.race([fn({ fresh, fence, signal: controller.signal }, owned), overdue]);
 			return { acquired: true, fresh, fence, aborted: !owned(), value };
 		} finally {
 			stopped = true;
 			stopTimer();
+			clearTimer(limitTimer);
 			activePersistLeases.delete(markLost);
 			await releaseOwner(key, owner);
 		}

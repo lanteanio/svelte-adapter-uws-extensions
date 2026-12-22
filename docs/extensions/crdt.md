@@ -58,19 +58,49 @@ atomically, or refuse a late write by its fence.
 
 `withPersistLease` and `persistWithLease` renew the lease while your callback
 runs and hand it a `fence`, a number that grows with every lease of the topic.
-Store it next to the snapshot and write only when it is larger:
+Store it next to the snapshot and write only when it is larger. Also require
+the revision that `load` read under the same lease. That stops a stalled writer
+whose fence is larger because Redis lost its data and its clock was set back.
 
-```sql
-INSERT INTO documents (topic, state, fence) VALUES ($1, $2, $3)
-ON CONFLICT (topic) DO UPDATE SET state = EXCLUDED.state, fence = EXCLUDED.fence
-WHERE documents.fence < EXCLUDED.fence
+```js
+import { pool } from './pg.js';
+
+const revisions = new WeakMap();
+
+export const persist = {
+  async load(topic, { signal }) {
+    const { rows: [saved] } = await pool.query(
+      'SELECT state, revision FROM documents WHERE topic = $1', [topic]);
+    revisions.set(signal, saved?.revision);
+    return saved?.state;
+  },
+  async store(topic, bytes, { fence, signal }) {
+    const revision = revisions.get(signal);
+    const { rowCount } = revision === undefined
+      ? await pool.query(`INSERT INTO documents (topic, state, fence, revision)
+          VALUES ($1, $2, $3, 1) ON CONFLICT DO NOTHING`, [topic, bytes, fence])
+      : await pool.query(`UPDATE documents SET state = $2, fence = $3, revision = revision + 1
+          WHERE topic = $1 AND fence < $3 AND revision = $4`, [topic, bytes, fence, revision]);
+    if (rowCount === 0) throw new Error('Another worker saved this document');
+  }
+};
 ```
 
-Throw from `store` when no row was written, or the caller takes the snapshot
-for saved. Fences skip numbers and need a 64-bit column (`BIGINT`). Redis
-keeps the last one for a day. After that, or after Redis lost its data, the
-next fence starts at the server time in microseconds, which is above every
-earlier one unless the clock of the new server is behind.
+`topic` is the primary key, and `fence` and `revision` are `BIGINT`. Fences skip
+numbers. If you call `persistWithLease` yourself, pass `alwaysLoad: true` so that
+`load` reads the revision before every write. Throw from `store` when no row was
+written, or the caller takes the snapshot for saved. Redis keeps the last fence
+for a day. After that, or after Redis lost its data, the next fence starts at the
+server time in microseconds.
+
+### How long a write can take
+
+Both methods stop renewing after 120 seconds, or after `persistLeaseMs` if that
+is longer. The signal aborts, the lease goes back so another worker can save, and
+the call rejects with `CRDT_PERSIST_LEASE_LOST`. A write already sent can still
+finish later, which is what the fence and the revision are for. Give your storage
+calls a shorter deadline of their own. `svelte-realtime` stops its hooks after 60
+seconds.
 
 ### When a write can proceed
 
