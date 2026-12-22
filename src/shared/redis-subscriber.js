@@ -34,12 +34,17 @@ import { operationError } from './errors.js';
  * minute, since a node removed from the cluster keeps its connections open and
  * answering while PUBLISH no longer reaches it.
  *
+ * A Cluster opened with ioredis's `shardedSubscribers` also holds shard
+ * channels, on a connection to each master, which is asked for a PING as well.
+ * Every shard channel is confirmed on the connection that owns its slot before
+ * SUBSCRIBER_RESTORED is emitted (see trackShards).
+ *
  * @module svelte-adapter-uws-extensions/shared/redis-subscriber
  */
 
 import Redis from 'ioredis';
-import { setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, setImmediateTimer, randomFloat, monotonicNow } from './runtime.js';
-import { isCluster } from './cluster.js';
+import { microtask, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, setImmediateTimer, randomFloat, monotonicNow } from './runtime.js';
+import { isCluster, keySlot } from './cluster.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from './diagnostic.js';
 import { keepCommandDataOutOfErrors } from './command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -59,7 +64,7 @@ const KINDS = Object.freeze([
 const RESTORE_CHUNK_SIZE = 512;
 
 // A shard channel lives on the node owning its slot, which one node
-// connection cannot follow, so a Cluster's SSUBSCRIBE is left to ioredis.
+// connection cannot follow, so trackShards() handles a Cluster's SSUBSCRIBE.
 const CLUSTER_KINDS = Object.freeze(KINDS.filter((kind) => kind.name !== 'ssubscribe'));
 const UNDO_NAMES = new Set(CLUSTER_KINDS.map((kind) => kind.undo));
 
@@ -87,6 +92,11 @@ const MEMBERSHIP_ROUNDS = 2;
 /** What a cluster node connection receives and the Cluster re-emits. */
 const MESSAGE_EVENTS = Object.freeze(['message', 'messageBuffer']);
 const PATTERN_EVENTS = Object.freeze(['pmessage', 'pmessageBuffer']);
+
+// After these a Cluster's shard channels may have to be subscribed again. An
+// unsubscribe nobody asked for, which Redis sends when a slot changes hands,
+// reaches the owner as a 'nodeError'.
+const SHARD_EVENTS = Object.freeze(['refresh', 'subscribersReady', 'nodeError']);
 
 /** ioredis's message for a command on a connection that has ended. */
 const CLOSED = 'Connection is closed.';
@@ -803,11 +813,13 @@ export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared
  *   handshakeSocket?: () => unknown,
  *   keepShard?: (channel: string) => boolean,
  *   onSubscribed?: () => void,
- *   onReleased?: () => void
+ *   onReleased?: () => void,
+ *   onRestored?: () => void
  * }} io - `isUp` says whether that connection is ready; `handshakeSocket`
- *   names the socket whose handshake holds owner calls, null otherwise
+ *   names the socket whose handshake holds owner calls, null otherwise;
+ *   `onRestored` runs instead of emitting SUBSCRIBER_RESTORED on `target`
  */
-function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handshakeSocket, keepShard, onSubscribed, onReleased }) {
+function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handshakeSocket, keepShard, onSubscribed, onReleased, onRestored }) {
 	/** @type {Map<string, Set<string>>} kind -> channels the owner holds */
 	const held = new Map();
 	for (const kind of kinds) held.set(kind.name, new Set());
@@ -994,7 +1006,8 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 		if (refused.length === 0) {
 			refusedReported = false;
 			retryMs = 0;
-			target.emit?.(SUBSCRIBER_RESTORED);
+			if (onRestored) onRestored();
+			else target.emit?.(SUBSCRIBER_RESTORED);
 			return;
 		}
 		if (owner === 'sharded-pubsub') target.emit?.(SUBSCRIBER_PARTIAL, refused);
@@ -1095,6 +1108,160 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 		/** Whether any channel from a restore round is still waiting to retry. */
 		hasRefused() {
 			return refused.length > 0;
+		}
+	};
+}
+
+/**
+ * Carry the shard channels of a Cluster opened with `shardedSubscribers`, each
+ * on the connection to the master that owns its slot. A channel stays until
+ * the Cluster closes; nothing here gives one up.
+ *
+ * ioredis opens and replaces those connections, but is never told of the
+ * channels. It would subscribe them again without reading the reply, so one
+ * that Redis refuses stays lost, and it never settles an SSUBSCRIBE answered
+ * with MOVED. Here every channel is asked for until Redis confirms it on the
+ * connection that owns its slot by then.
+ *
+ * @param {any} cluster
+ * @param {string} owner
+ * @param {{ lost: () => void, complete: () => void }} on - `lost` runs when a
+ *   check finds a confirmed channel missing, `complete` when none is missing
+ */
+function trackShards(cluster, owner, on) {
+	const prefix = cluster.options.keyPrefix ?? '';
+	/** @typedef {{ channels: string[], resolve: (count: number) => void, reject: (err: unknown) => void }} ShardCall */
+	/** @typedef {{ channels: Set<string>, held: boolean, asked: any, calls: ShardCall[] }} Shard - `asked` is the connection its channels were last asked on, `calls` the owner's calls not answered yet */
+	/** @type {Map<number, Shard>} by slot */
+	const shards = new Map();
+	let scheduled = false;
+	let ended = false;
+	let refusedReported = false;
+	let retryMs = 0;
+	/** @type {any} */
+	let retryTimer = null;
+
+	// The channels of one slot per call, as ioredis takes them.
+	cluster.ssubscribe = (...args) => new Promise((resolve, reject) => {
+		if (ended) {
+			reject(operationError('REDIS_CONNECTION_CLOSED', CLOSED));
+			return;
+		}
+		const channels = channelArgs(args).map((channel) => prefix + channel);
+		const slot = keySlot(channels[0]);
+		let shard = shards.get(slot);
+		if (!shard) shards.set(slot, shard = { channels: new Set(), held: false, asked: null, calls: [] });
+		for (const channel of channels) shard.channels.add(channel);
+		shard.held = false;
+		shard.asked = null;
+		shard.calls.push({ channels, resolve, reject });
+		if (scheduled) return;
+		scheduled = true;
+		microtask(() => {
+			scheduled = false;
+			check();
+		});
+	});
+
+	function connectionTo(slot) {
+		// Throws while the slot map names no owner for the slot.
+		try { return cluster.shardedSubscribers.getResponsibleSubscriber(slot)?.getInstance() ?? null; } catch { return null; }
+	}
+
+	/** Redis itself unsubscribes a channel whose slot moves away. */
+	function holds(conn, channels) {
+		const held = conn.condition?.subscriber?.set?.ssubscribe;
+		if (!held || !connectionReady(conn)) return false;
+		for (const channel of channels) if (!held[channel]) return false;
+		return true;
+	}
+
+	function check(again = false) {
+		if (ended) return;
+		let missing = false;
+		const asks = [];
+		for (const [slot, shard] of shards) {
+			const conn = connectionTo(slot);
+			if (conn !== null && holds(conn, shard.channels)) {
+				shard.held = true;
+				shard.asked = null;
+				for (const call of shard.calls.splice(0)) call.resolve(call.channels.length);
+				continue;
+			}
+			missing = true;
+			if (shard.held) on.lost();
+			shard.held = false;
+			if (conn === null || conn.status === 'end' || (conn === shard.asked && !(again && conn.status === 'ready'))) continue;
+			shard.asked = conn;
+			// Not conn.ssubscribe(), which would prefix the names once more.
+			asks.push(conn.sendCommand(new Redis.Command('ssubscribe', [...shard.channels]))
+				.then(() => null, (err) => (refusedShardSubscription(err) ? { slot, shard, err } : null)));
+		}
+		if (!missing) {
+			cancelRetry();
+			refusedReported = false;
+			retryMs = 0;
+			on.complete();
+			return;
+		}
+		if (asks.length > 0) {
+			Promise.all(asks).then(settle);
+			// A replaced connection says nothing of how long Redis kept refusing.
+			if (!again) {
+				cancelRetry();
+				retryMs = 0;
+			}
+		}
+		// Also for a command ioredis leaves unanswered.
+		if (retryTimer === null) {
+			retryMs = retryMs === 0 ? RETRY_FIRST_MS : Math.min(retryMs * 2, RETRY_MAX_MS);
+			retryTimer = setTimer(() => {
+				retryTimer = null;
+				check(true);
+			}, retryMs);
+			if (retryTimer && retryTimer.unref) retryTimer.unref();
+		}
+	}
+
+	function settle(replies) {
+		if (ended) return;
+		const refused = replies.filter((reply) => reply !== null && !rejectCalls(reply));
+		if (refused.length > 0 && !refusedReported) {
+			refusedReported = true;
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_RESUBSCRIBE, {
+				error: refused[0].err,
+				redact: [...refused[0].shard.channels],
+				attributes: { owner, kind: 'ssubscribe', refused: refused.reduce((sum, { shard }) => sum + shard.channels.size, 0) }
+			});
+		}
+		check();
+	}
+
+	/** Channels refused to a call of the owner are not kept, and the caller learns why. */
+	function rejectCalls({ slot, shard, err }) {
+		if (shard.calls.length === 0) return false;
+		for (const call of shard.calls.splice(0)) {
+			for (const channel of call.channels) shard.channels.delete(channel);
+			call.reject(err);
+		}
+		if (shard.channels.size === 0) shards.delete(slot);
+		return true;
+	}
+
+	function cancelRetry() {
+		if (retryTimer !== null) clearTimer(retryTimer);
+		retryTimer = null;
+	}
+
+	return {
+		check: () => check(),
+		connections: () => [...shards.keys()].map(connectionTo).filter((conn) => conn !== null),
+		end() {
+			ended = true;
+			cancelRetry();
+			for (const { calls } of shards.values()) {
+				for (const call of calls.splice(0)) call.reject(operationError('REDIS_CONNECTION_CLOSED', CLOSED));
+			}
 		}
 	};
 }
@@ -1221,8 +1388,27 @@ function guardCluster(cluster, owner, recovery = { failedAt: null, shared: false
 		isUp: () => current !== null && !faulted && current.status === 'ready',
 		onSubscribed: () => {
 			if (!subs.hasRefused() && !subs.hasPending()) reportRecovered();
+		},
+		onRestored() {
+			nodeDown = false;
+			gap = true;
+			if (shards) shards.check();
+			else restored();
 		}
 	});
+
+	// One loss can take the node connection and those to several masters. The
+	// owner hears once, when all of them carry their channels again.
+	let gap = false;
+	let nodeDown = false;
+	function restored() {
+		if (!gap || nodeDown) return;
+		gap = false;
+		cluster.emit(SUBSCRIBER_RESTORED);
+	}
+	const shards = cluster.options.shardedSubscribers
+		? trackShards(cluster, owner, { lost: () => { gap = true; }, complete: restored })
+		: null;
 
 	/** Send a command on `conn`; its success proves the connection. */
 	function run(conn, name, args) {
@@ -1348,7 +1534,10 @@ function guardCluster(cluster, owner, recovery = { failedAt: null, shared: false
 			if (conn !== current) return;
 			current = null;
 			// The Cluster can stay up while no node carries its channels.
-			if (subs.holdsAny()) cluster.emit(SUBSCRIBER_DISCONNECTED);
+			if (subs.holdsAny()) {
+				nodeDown = true;
+				cluster.emit(SUBSCRIBER_DISCONNECTED);
+			}
 			// The calls it did not answer go first, in the order they were made.
 			const cut = [];
 			for (const call of sent) {
@@ -1491,14 +1680,18 @@ function guardCluster(cluster, owner, recovery = { failedAt: null, shared: false
 	cluster.on('ready', onTopology);
 	cluster.on('+node', onTopology);
 	cluster.on('refresh', onRefresh);
+	if (shards) for (const event of SHARD_EVENTS) cluster.on(event, shards.check);
 
-	const liveness = watchLiveness(owner, () => (current !== null ? [current] : []), (conn, firstInStreak) => {
-		if (conn !== current) return;
+	const watched = () => new Set([...(current !== null ? [current] : []), ...(shards ? shards.connections() : [])]);
+	const liveness = watchLiveness(owner, watched, (conn, firstInStreak) => {
+		if (!watched().has(conn)) return;
 		if (firstInStreak) {
 			noteFailure();
 			cluster.emit(SUBSCRIBER_FAILED);
 		}
-		failed.add(addressOf(conn));
+		// Once a shard connection ends, ioredis reads the slot map and opens
+		// the next one.
+		if (conn === current) failed.add(addressOf(conn));
 		closeConnection(conn);
 	}, {
 		onRound() {
@@ -1513,6 +1706,7 @@ function guardCluster(cluster, owner, recovery = { failedAt: null, shared: false
 		if (!recovery.shared) recovery.failedAt = null;
 		forcing = false;
 		subs.end();
+		shards?.end();
 		liveness.stop();
 		if (reopenTimer !== null) {
 			clearTimer(reopenTimer);
@@ -1524,6 +1718,7 @@ function guardCluster(cluster, owner, recovery = { failedAt: null, shared: false
 		cluster.removeListener('ready', onTopology);
 		cluster.removeListener('+node', onTopology);
 		cluster.removeListener('refresh', onRefresh);
+		if (shards) for (const event of SHARD_EVENTS) cluster.removeListener(event, shards.check);
 		// Including calls sent on a connection whose closing rejection was set
 		// aside for an end that is no longer handled.
 		const calls = sent.concat(waiting);

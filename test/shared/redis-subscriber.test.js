@@ -1,11 +1,12 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { guardSubscriber, openSubscriber, watchLiveness } from '../../src/shared/redis-subscriber.js';
+import { guardSubscriber, openSubscriber, watchLiveness, SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import Redis from 'ioredis';
 import { TimeoutError } from '../../src/shared/errors.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
+import { keySlot } from '../../src/shared/cluster.js';
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -2194,5 +2195,231 @@ describe('chunked restore and binary-split refusal fallback', () => {
 		expect(raw.calls.length).toBeLessThan(25);
 		expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REDIS_RESUBSCRIBE]);
 		conn.emit('end');
+	});
+});
+
+describe('shard channels of a guarded Cluster', () => {
+	const A = 'room:{a}';
+	const B = 'room:{b}';
+
+	/**
+	 * A Cluster opened with shardedSubscribers: one shard connection per slot,
+	 * all on their own node. lose() ends connections, replace() stands in for the
+	 * reset that opens new ones, which is when ioredis says 'subscribersReady'.
+	 */
+	async function shardedCluster(...channels) {
+		const cluster = fakeCluster();
+		cluster.options = { shardedSubscribers: true, keyPrefix: 'app:' };
+		const bySlot = new Map();
+		const connection = () => {
+			const conn = { status: 'ready', stream: { destroy() {} }, condition: { subscriber: { set: { ssubscribe: {} } } }, asked: [], pings: 0 };
+			conn.answer = (names) => { for (const name of names) conn.condition.subscriber.set.ssubscribe[name] = true; };
+			conn.sendCommand = (command) => {
+				if (command.name === 'ping') { conn.pings++; return conn.silent ? new Promise(() => {}) : Promise.resolve('PONG'); }
+				conn.asked.push(command.args);
+				if (conn.reply) return conn.reply(command.args);
+				conn.answer(command.args);
+				return Promise.resolve(1);
+			};
+			conn.ping = () => conn.sendCommand({ name: 'ping' });
+			conn.disconnect = () => { conn.status = 'end'; };
+			return conn;
+		};
+		cluster.shardedSubscribers = { getResponsibleSubscriber: (slot) => {
+			if (!bySlot.has(slot)) bySlot.set(slot, connection());
+			return { getInstance: () => bySlot.get(slot) };
+		} };
+		const slotOf = (channel) => keySlot('app:' + channel);
+		cluster.shard = (channel) => bySlot.get(slotOf(channel));
+		cluster.lose = (...lost) => { for (const channel of lost) cluster.shard(channel).status = 'end'; };
+		cluster.replace = (channel, reply) => {
+			const conn = connection();
+			conn.reply = reply;
+			bySlot.set(slotOf(channel), conn);
+			cluster.emit('subscribersReady');
+			return conn;
+		};
+		guardSubscriber(cluster, 'smooth-cluster');
+		await cluster.subscribe('events');
+		for (const channel of channels) {
+			await cluster.ssubscribe(channel);
+			cluster.shard(channel).asked.length = 0;
+		}
+		let restored = 0;
+		cluster.on(SUBSCRIBER_RESTORED, () => { restored++; });
+		cluster.restored = () => restored;
+		return cluster;
+	}
+
+	it('are restored once, after Redis confirmed each of them and the node connection is back', async () => {
+		const cluster = await shardedCluster(A, B);
+		cluster.emit('refresh');
+		cluster.emit('subscribersReady');
+		await flush();
+		expect(cluster.restored()).toBe(0);
+
+		cluster.autoConnect = false;
+		cluster.lose(A, B);
+		cluster.opened[0].end();
+		await flush();
+		let confirm;
+		const a = cluster.replace(A);
+		const b = cluster.replace(B, (names) => new Promise((resolve) => { confirm = () => { b.answer(names); resolve(1); }; }));
+		await flush();
+		expect([a.asked, b.asked]).toEqual([[['app:' + A]], [['app:' + B]]]);
+		cluster.emit('subscribersReady');
+		cluster.opened[1].connect();
+		await flush();
+		expect(cluster.restored()).toBe(0);
+
+		confirm();
+		await flush();
+		expect(cluster.restored()).toBe(1);
+		cluster.emit('subscribersReady');
+		cluster.emit('refresh');
+		await flush();
+		expect(cluster.restored()).toBe(1);
+	});
+
+	it('wait for the node connection when they are back first', async () => {
+		const cluster = await shardedCluster(A);
+		cluster.autoConnect = false;
+		cluster.lose(A);
+		cluster.opened[0].end();
+		await flush();
+		cluster.replace(A);
+		await flush();
+		expect(cluster.restored()).toBe(0);
+		cluster.opened[1].connect();
+		await flush();
+		expect(cluster.restored()).toBe(1);
+	});
+
+	it('are asked for again after a refusal, which is reported once', async () => {
+		const clock = captureTimers();
+		const cluster = await shardedCluster(A);
+		sink = captureRegistered();
+		cluster.lose(A);
+		let refused = true;
+		const conn = cluster.replace(A, (names) => {
+			if (refused) return Promise.reject(noperm());
+			conn.answer(names);
+			return Promise.resolve(1);
+		});
+		await flush();
+		expect(clock.pending().map((t) => t.ms)).toEqual([1000]);
+		await clock.fire();
+		await clock.fire();
+		expect(clock.pending().map((t) => t.ms)).toEqual([4000]);
+		expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REDIS_RESUBSCRIBE]);
+		expect(sink.records[0].attributes).toMatchObject({ owner: 'smooth-cluster', kind: 'ssubscribe', refused: 1 });
+		expect(JSON.stringify(sink.records)).not.toContain('room:');
+		expect(cluster.restored()).toBe(0);
+
+		refused = false;
+		await clock.fire();
+		expect(cluster.restored()).toBe(1);
+		expect(clock.pending()).toEqual([]);
+	});
+
+	it('are subscribed for the owner once Redis confirmed them, without telling ioredis of them', async () => {
+		const clock = captureTimers();
+		const cluster = await shardedCluster();
+		const settled = [];
+		// The slot map names no owner yet, then one that has given the slot away.
+		const { shardedSubscribers } = cluster;
+		cluster.shardedSubscribers = { getResponsibleSubscriber() { throw new TypeError('no slot map'); } };
+		cluster.ssubscribe('room:{a}', 'inbox:{a}').then((count) => settled.push(count));
+		cluster.ssubscribe('second:{a}').then((count) => settled.push(count));
+		await flush();
+		cluster.shardedSubscribers = shardedSubscribers;
+		cluster.replace(A, () => new Promise(() => {}));
+		await flush();
+		expect(settled).toEqual([]);
+		cluster.replace(A);
+		await flush();
+		expect(settled).toEqual([2, 1]);
+		expect(cluster.shard(A).asked).toEqual([['app:room:{a}', 'app:inbox:{a}', 'app:second:{a}']]);
+		expect(cluster.ownCalls).toEqual([]);
+		expect(cluster.restored()).toBe(0);
+		expect(clock.pending()).toEqual([]);
+	});
+
+	it('are not kept when Redis refuses the first subscribe, and reject when the Cluster closes', async () => {
+		const clock = captureTimers();
+		const cluster = await shardedCluster(A);
+		sink = captureRegistered();
+		cluster.shard(A).reply = () => Promise.reject(noperm());
+		await expect(cluster.ssubscribe('second:{a}')).rejects.toThrow('NOPERM');
+		cluster.replace(B, () => new Promise(() => {}));
+		const waiting = expect(cluster.ssubscribe(B)).rejects.toThrow('Connection is closed.');
+		await clock.fire();
+		await cluster.quit();
+		await waiting;
+		await expect(cluster.ssubscribe(B)).rejects.toThrow('Connection is closed.');
+		expect(cluster.shard(A).asked).toEqual([['app:' + A, 'app:second:{a}']]);
+		expect(sink.ids()).toEqual([]);
+		expect(clock.pending()).toEqual([]);
+	});
+
+	it('are asked for again when ioredis leaves a redirected command unanswered', async () => {
+		const clock = captureTimers();
+		const cluster = await shardedCluster(A);
+		cluster.lose(A);
+		cluster.replace(A, () => new Promise(() => {}));
+		await flush();
+		cluster.shard(A).reply = null;
+		await clock.fire();
+		expect(cluster.restored()).toBe(1);
+	});
+
+	it.each(['refresh', 'nodeError'])('are asked for again on the same connection after Redis dropped them with the slot (%s)', async (event) => {
+		const cluster = await shardedCluster(A);
+		cluster.shard(A).condition.subscriber = false;
+		cluster.shard(A).reply = (names) => {
+			cluster.shard(A).condition.subscriber = { set: { ssubscribe: Object.fromEntries(names.map((name) => [name, true])) } };
+			return Promise.resolve(1);
+		};
+		cluster.emit(event);
+		await flush();
+		expect(cluster.shard(A).asked).toEqual([['app:' + A]]);
+		expect(cluster.restored()).toBe(1);
+	});
+
+	it('lose a replacement connection that never answers', async () => {
+		const clock = captureTimers();
+		const cluster = await shardedCluster(A);
+		sink = captureRegistered();
+		cluster.lose(A);
+		const silent = cluster.replace(A, () => new Promise(() => {}));
+		silent.silent = true;
+		await clock.tick();
+		await clock.fire();
+		await flush();
+		expect(silent.status).toBe('end');
+		cluster.replace(A);
+		await flush();
+		expect(cluster.restored()).toBe(1);
+	});
+
+	it('lose a connection that no longer answers a PING, and end every timer with the Cluster', async () => {
+		const clock = captureTimers();
+		const cluster = await shardedCluster(A, B);
+		sink = captureRegistered();
+		cluster.shard(B).silent = true;
+		await clock.tick();
+		expect([cluster.shard(A).pings, cluster.shard(B).pings, cluster.opened[0].pings]).toEqual([1, 1, 1]);
+		await clock.fire();
+		await flush();
+		expect([cluster.shard(A).status, cluster.shard(B).status]).toEqual(['ready', 'end']);
+		expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT]);
+		cluster.emit('refresh');
+		expect(clock.pending()).toHaveLength(1);
+		await cluster.quit();
+		expect(clock.pending()).toEqual([]);
+		cluster.replace(B);
+		await flush();
+		expect(cluster.shard(B).asked).toEqual([]);
+		expect(cluster.restored()).toBe(0);
 	});
 });
