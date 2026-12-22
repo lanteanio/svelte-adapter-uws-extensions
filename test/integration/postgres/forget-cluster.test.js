@@ -71,7 +71,8 @@ it('fences concurrent claimants and stale operations and isolates namespace rost
 	expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
 	const owner = await left.owner('alpha'), next = owner === a ? b : a;
 	expect(owner).toBe(results[0].status === 'fulfilled' ? a : b);
-	await expect(right.join('alpha', next, randomUUID())).rejects.toThrow(/owned/);
+	await expect(right.join('alpha', next, randomUUID())).rejects.toThrow(`worker slot alpha is still held by ${owner}`);
+	await expect(right.join('alpha', next, null)).rejects.toThrow("replace: await store.owner('alpha')");
 	expect(await right.join('alpha', next, owner)).toBe(true);
 	expect(await left.leave('alpha', owner)).toBe(false);
 	const request = intent();

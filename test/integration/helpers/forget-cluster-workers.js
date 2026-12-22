@@ -86,7 +86,7 @@ export async function exerciseWorkers(store, config, checkPending) {
 		// Death is neither a receipt nor permission for an implicit takeover.
 		const previous = await store.owner('crashed');
 		expect(previous).toBe(c.incarnation);
-		await expect(store.join('crashed', randomUUID())).rejects.toThrow(/worker already owned/);
+		await expect(store.join('crashed', randomUUID())).rejects.toThrow(/worker (already owned|slot crashed is still held)/);
 		const late = await launch(children, config, 'late');
 		const d = await late.request('start');
 		const resumed = await paused.request('start');

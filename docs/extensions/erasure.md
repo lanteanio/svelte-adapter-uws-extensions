@@ -113,35 +113,85 @@ For PostgreSQL, pass your existing `createPgClient` result as `pg`.
 
 ```js
 import { createForgetClusterStore } from 'svelte-adapter-uws-extensions/postgres/forget-jobs';
-import { startForgetCluster } from 'svelte-realtime/server';
+import { onShutdown, startForgetCluster } from 'svelte-realtime/server';
 
 const inbox = createForgetClusterStore(pg, {
   namespace: 'accounts_prod',
   workers: ['east_1', 'east_2']
 });
 await inbox.ready();
-const cluster = await startForgetCluster({ store: inbox, worker: process.env.WORKER_SLOT });
+const slot = process.env.WORKER_SLOT;
+const cluster = await startForgetCluster({ store: inbox, worker: slot });
+onShutdown(() => cluster.close());
 ```
+
+Register `cluster.close()` before anything that closes the database, and export the `shutdown` hook that `realtime()` returns. It gives the slot back on a normal stop. Without it the next start is refused, because the slot is still held.
+
+A crash leaves the slot held as well. Take it over with this start call, but only if your supervisor makes sure that the old process is gone and starts no second one for the same slot:
+
+<!-- doc-code: ambient names="inbox,slot,startForgetCluster" -->
+```js
+const cluster = await startForgetCluster({
+  store: inbox,
+  worker: slot,
+  replace: (await inbox.owner(slot)) ?? undefined
+});
+```
+
+Do not pass `replace` on every start. If two running processes share a slot, the later one takes it, and an erasure is then confirmed although the earlier one still holds the user's data.
+
+With `CLUSTER_WORKERS` all threads read the same `WORKER_SLOT`, and each needs a slot of its own. See [worker threads](#worker-threads).
 
 By default the `forget-cluster` migration creates `svti_forget_cluster` for ownership and `svti_forget_cluster_requests` for pending work and receipts. Set `table` to change the base name. For a runtime role without DDL privileges, run `migrate(pg, { store: 'forget-cluster' })` as the owner with the same table option and set `autoMigrate: false` on the store. Grant the runtime role SELECT, INSERT and UPDATE on both tables and USAGE on the request sequence. Keep both tables logged and the sequence ascending with NO CYCLE and CACHE 1 so pooled connections preserve admission order.
 
 For Redis or Valkey, pass the ioredis handle from `createRedisClient` (or a compatible Cluster handle) to Realtime. Enable persistence, disable eviction and allow scripting. The keys for one namespace share a hash slot.
 
 ```js
-import { createRedisForgetClusterStore, startForgetCluster } from 'svelte-realtime/server';
+import { createRedisForgetClusterStore, onShutdown, startForgetCluster } from 'svelte-realtime/server';
 
 const inbox = createRedisForgetClusterStore(client.redis, {
   namespace: 'accounts_prod',
   workers: ['east_1', 'east_2']
 });
-const cluster = await startForgetCluster({ store: inbox, worker: process.env.WORKER_SLOT });
+const slot = process.env.WORKER_SLOT;
+const cluster = await startForgetCluster({ store: inbox, worker: slot });
+onShutdown(() => cluster.close());
 ```
+
+The start after a crash is the same as above.
+
+### Worker threads
+
+Name one slot per thread and let each thread claim one from shared memory. The adapter's [`websocket.primaryInit`](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/clustering.md) runs once before the threads start. For four threads:
+
+```js
+// src/lib/server/cluster.js, set as websocket.primaryInit
+export default function primaryInit() {
+  const workers = ['east_1', 'east_2', 'east_3', 'east_4'];
+  return { workers, taken: new SharedArrayBuffer(4 * workers.length) };
+}
+```
+
+In `init({ workerData })` of each thread (`workerData` is null without `CLUSTER_WORKERS`, as in development, so start no erasure cluster there):
+
+<!-- doc-code: ambient names="workerData" -->
+```js
+const { workers } = workerData;
+const taken = new Int32Array(workerData.taken);
+const index = taken.findIndex((_, i) => Atomics.compareExchange(taken, i, 0, 1) === 0);
+if (index < 0) throw new Error('No free erasure slot');
+const slot = workers[index];
+```
+
+Create the store with these `workers` and start it with this `slot` as above. A thread that crashes keeps its position, so restart the whole process and use the start after a crash.
+
+### Roster and requests
 
 Use 2 to 128 distinct worker names. Each name and the namespace take 1 to 64 ASCII letters, digits, underscores or hyphens. To change the roster, stop new work, complete outstanding jobs, retire the old processes and start with a fresh namespace.
 
 1. Stop the user's access and writes before calling `await live.forget(userId, { tenantId })`. The origin persists the request, handles shared steps and waits for all workers. Make those steps idempotent in case a worker stops between purging and confirming.
 2. Save `result.job` and `result.workers` for audit. On `FORGET_INCOMPLETE`, keep writes blocked. If the error carries a job ID, check `await cluster.status(error.job)` before starting another request. A timeout leaves work pending. A null result can mean a missing or expired receipt and cannot establish success.
-3. Workers poll every 250 ms by default. Call `await cluster.drain()` after reconnect for an immediate pass. Stop traffic and writers before `await cluster.close()`. A crashed process keeps its slot. Only after confirming it has stopped, read `await inbox.owner(slot)` and pass that UUID as `replace` to the successor's `startForgetCluster`. A disconnected worker may still be running.
+3. Workers poll every 250 ms by default. Call `await cluster.drain()` after reconnect for an immediate pass. Stop traffic and writers before `await cluster.close()`. A disconnected worker may still be running, so losing its connection is no reason to take its slot.
 
 Protect storage and backups as sensitive data. Pending requests include the raw user, tenant and cascade until every slot confirms. Missing workers stay pending indefinitely. `maxPending` defaults to 1000 open requests. Final confirmation clears the payload. Receipt lookup expires after `receiptTtlSeconds` (default 86400). Each PostgreSQL poll clears up to 100 expired receipt details. Both backends permanently reserve each request UUID for deduplication, so budget for growth.
 

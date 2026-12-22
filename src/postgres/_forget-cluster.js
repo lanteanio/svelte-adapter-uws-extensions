@@ -118,13 +118,13 @@ export function createForgetClusterStore(client, options) {
 			slot(worker);
 			return call(true, (_, owners) => owners.get(worker) ?? null);
 		},
-		async join(worker, incarnation, replace) {
+		async join(worker, incarnation, replace = null) {
 			slot(worker);
 			check(uuid(incarnation), 'invalid incarnation');
-			check(replace === undefined || uuid(replace), 'invalid previous incarnation');
+			check(replace === null || uuid(replace), 'invalid previous incarnation');
 			return call(false, (tx, owners) => {
 				const holder = owners.get(worker);
-				check(!holder || holder === incarnation || holder === replace, 'worker already owned');
+				check(!holder || holder === incarnation || holder === replace, `worker slot ${worker} is still held by ${holder}. If that process has stopped for certain, start with replace: await store.owner('${worker}'). Every running process needs a slot of its own.`);
 				return saveOwners(tx, owners.set(worker, incarnation));
 			});
 		},

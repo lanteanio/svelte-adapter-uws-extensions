@@ -41,7 +41,7 @@ export interface ForgetClusterStore {
 	/** Current owner UUID, or null for a vacant worker slot. */
 	owner(worker: string): Promise<string | null>;
 	/** Claim a vacant slot or explicitly replace its known previous incarnation. */
-	join(worker: string, incarnation: string, replace?: string): Promise<boolean>;
+	join(worker: string, incarnation: string, replace?: string | null): Promise<boolean>;
 	/** Release only a matching incarnation. */
 	leave(worker: string, incarnation: string): Promise<boolean>;
 	/** Atomically persist a unique intent and enqueue it for every worker. */
