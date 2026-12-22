@@ -23,6 +23,17 @@ export function createLruMap(maxEntries) {
 	}
 	/** @type {Map<string, V>} */
 	const map = new Map();
+	// Finding the oldest key walks over the holes of deleted keys in front of
+	// it, so a large map drops a small share of its oldest keys in one pass.
+	const evictions = Math.max(1, Math.floor(maxEntries / 256));
+
+	function evictOldest() {
+		let left = evictions;
+		for (const key of map.keys()) {
+			map.delete(key);
+			if (--left === 0) return;
+		}
+	}
 
 	return {
 		/** @param {string} key */
@@ -46,7 +57,7 @@ export function createLruMap(maxEntries) {
 		 */
 		set(key, value) {
 			if (map.has(key)) map.delete(key);
-			else if (map.size >= maxEntries) map.delete(/** @type {string} */ (map.keys().next().value));
+			else if (map.size >= maxEntries) evictOldest();
 			map.set(key, value);
 		},
 

@@ -392,6 +392,15 @@ describe('epoch cache bound', () => {
 		expect(lru.get('a')).toBe(11);
 	});
 
+	it('a large map makes room by dropping a small share of its oldest keys', () => {
+		const lru = createLruMap(1024);
+		for (let i = 0; i < 1024; i++) lru.set('t' + i, i);
+		lru.get('t1');
+		lru.set('new', 0);
+		expect(lru.size).toBe(1021);
+		expect(['t0', 't1', 't2', 't3', 't4', 't5', 'new'].filter((key) => lru.has(key))).toEqual(['t1', 't5', 'new']);
+	});
+
 	it('never exceeds its bound', () => {
 		const lru = createLruMap(50);
 		for (let i = 0; i < 5000; i++) lru.set('forged-' + i, i);

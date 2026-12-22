@@ -4,6 +4,7 @@ import { createMetrics } from '../../src/prometheus/index.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { installFakeRuntimeClock, releaseRuntimeClock } from '../helpers/runtime-clock.js';
 import { installSteppedClock } from '../helpers/stepped-clock.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import {
 	createUpgradeBucket,
 	createLocalUpgradeBucket
@@ -368,6 +369,50 @@ describe('createLocalUpgradeBucket', () => {
 		Date.now.mockReturnValue(start + 61000);
 		expect(await bucket.admit('new')).toBe(true);
 		expect(await bucket.admit('blocked')).toBe(false);
+	});
+
+	it.each(['reset', 'clear'])('%s on a table full of spent and banned addresses lets a new one in', async (method) => {
+		const bucket = createLocalUpgradeBucket({ perMinute: 1, blockDuration: 120000, maxEntries: 40 });
+		for (let i = 0; i < 40; i++) await bucket.admit('10.0.0.' + i);
+		await bucket.admit('10.0.0.7');
+		// Two refusals move 32 of the 40 entries to the back.
+		expect(await bucket.admit('new')).toBe(false);
+		expect(await bucket.admit('new')).toBe(false);
+		await bucket[method]('10.0.0.7');
+		expect(await bucket.admit('new')).toBe(true);
+		expect(await bucket.admit('second')).toBe(method === 'clear');
+	});
+
+	it('refuses on a full table without iterating over it', async () => {
+		const bucket = createLocalUpgradeBucket({ perMinute: 1, maxEntries: 40 });
+		for (let i = 0; i < 40; i++) await bucket.admit('10.0.0.' + i);
+		const walks = ['entries', 'keys', 'values', Symbol.iterator].map((method) => vi.spyOn(Map.prototype, method));
+		let admitted, calls;
+		try {
+			admitted = await bucket.admit('new');
+			calls = walks.map((walk) => walk.mock.calls.length);
+		} finally {
+			for (const walk of walks) walk.mockRestore();
+		}
+		expect(admitted).toBe(false);
+		expect(calls).toEqual([0, 0, 0, 0]);
+	});
+
+	it('finds the one expired address among banned ones after a bounded number of refusals', async () => {
+		let clock = 1000;
+		setRuntimeEnv({ clock: { monotonic: () => clock } });
+		try {
+			const bucket = createLocalUpgradeBucket({ perMinute: 1, blockDuration: 600000, maxEntries: 40 });
+			for (let i = 0; i < 40; i++) await bucket.admit('10.0.0.' + i);
+			for (let i = 0; i < 40; i++) if (i !== 35) await bucket.admit('10.0.0.' + i);
+			clock += 61000;
+			expect(await bucket.admit('new')).toBe(false); // looks at 0 to 15
+			expect(await bucket.admit('new')).toBe(false); // looks at 16 to 31
+			expect(await bucket.admit('new')).toBe(true); // finds 35
+			expect(await bucket.admit('10.0.0.36')).toBe(false);
+		} finally {
+			resetRuntimeEnv();
+		}
 	});
 
 	it('caps the map size and evicts the least-recently-used IP', async () => {

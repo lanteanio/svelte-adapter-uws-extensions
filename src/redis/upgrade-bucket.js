@@ -292,12 +292,15 @@ export function createLocalUpgradeBucket(options) {
 	const mCapacity = m?.counter('upgrade_bucket_capacity_rejected_total', 'Upgrades rejected because the local bucket had no eligible slot');
 	const mEvicted = m?.counter('upgrade_bucket_evicted_total', 'IP entries evicted from the local bucket by the size cap');
 
-	// Only buckets with spare tokens take part in ordinary LRU eviction.
 	const entries = new Map();
-	const protectedEntries = new Map();
-	// The sentinel's next link points to the least recently used entry.
-	const ring = {};
-	ring.next = ring.prev = ring;
+	// Every entry is in one of two linked lists. Only those with tokens left
+	// take part in ordinary LRU eviction; spent and banned ones are protected.
+	// Each sentinel's next link points to the entry that moved least recently.
+	// Not Maps: taking the first key of a Map walks over every deleted one.
+	const available = {};
+	const spent = {};
+	available.next = available.prev = available;
+	spent.next = spent.prev = spent;
 
 	function unlink(e) {
 		e.prev.next = e.next;
@@ -305,19 +308,19 @@ export function createLocalUpgradeBucket(options) {
 		e.prev = e.next = null;
 	}
 
-	function touchAvailable(e) {
-		if (ring.prev === e) return;
+	function moveToEnd(list, e) {
+		if (list.prev === e) return;
 		if (e.next) unlink(e);
-		e.prev = ring.prev;
-		e.next = ring;
-		ring.prev.next = e;
-		ring.prev = e;
+		e.prev = list.prev;
+		e.next = list;
+		list.prev.next = e;
+		list.prev = e;
 	}
 
 	function makeRoom() {
 		if (entries.size < maxEntries) return true;
-		const oldest = ring.next;
-		if (oldest !== ring) {
+		const oldest = available.next;
+		if (oldest !== available) {
 			unlink(oldest);
 			entries.delete(oldest.key);
 			mEvicted?.inc();
@@ -326,16 +329,16 @@ export function createLocalUpgradeBucket(options) {
 		// Expiries are lazy. Rotate each still-protected entry to the back
 		// so repeated admissions make progress with bounded work per call.
 		const mono = monotonicNow();
-		const probes = Math.min(16, protectedEntries.size);
+		const probes = Math.min(16, entries.size);
 		for (let i = 0; i < probes; i++) {
-			const [key, entry] = protectedEntries.entries().next().value;
-			protectedEntries.delete(key);
+			const entry = spent.next;
 			if (entry.resetAt <= mono && entry.bannedUntil <= mono) {
-				entries.delete(key);
+				unlink(entry);
+				entries.delete(entry.key);
 				mEvicted?.inc();
 				return true;
 			}
-			protectedEntries.set(key, entry);
+			moveToEnd(spent, entry);
 		}
 		return false;
 	}
@@ -367,7 +370,6 @@ export function createLocalUpgradeBucket(options) {
 
 			// Lazily initialize / refill on a fresh interval.
 			if (e.resetAt === 0 || e.resetAt <= nowTs) {
-				protectedEntries.delete(key);
 				e.tokens = budget.perMinute;
 				e.resetAt = nowTs + MINUTE_MS;
 			} else if (e.tokens > budget.perMinute) {
@@ -376,10 +378,7 @@ export function createLocalUpgradeBucket(options) {
 
 			if (e.tokens >= 1) {
 				e.tokens -= 1;
-				if (e.tokens === 0) {
-					if (e.next) unlink(e);
-					protectedEntries.set(key, e);
-				} else touchAvailable(e);
+				moveToEnd(e.tokens === 0 ? spent : available, e);
 				mAdmitted?.inc();
 				return true;
 			}
@@ -396,13 +395,12 @@ export function createLocalUpgradeBucket(options) {
 			const e = entries.get(key);
 			if (e?.next) unlink(e);
 			entries.delete(key);
-			protectedEntries.delete(key);
 		},
 
 		async clear() {
 			entries.clear();
-			ring.next = ring.prev = ring;
-			protectedEntries.clear();
+			available.next = available.prev = available;
+			spent.next = spent.prev = spent;
 		}
 	};
 }
