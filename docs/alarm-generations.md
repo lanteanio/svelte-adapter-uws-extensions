@@ -106,7 +106,7 @@ to this store's namespace.
 
 Grant runtime SELECT, INSERT, UPDATE and DELETE on schedules, authority,
 executions and counts. Grant SELECT, INSERT and UPDATE on the floors table,
-schema USAGE and ledger SELECT. Apply all six versions before deploying with
+schema USAGE and ledger SELECT. Apply all seven versions before deploying with
 `autoMigrate: false`.
 
 Administrative `clear()` uses a dedicated `READ COMMITTED` transaction, including

@@ -429,8 +429,13 @@ and idempotency results. It does not certify concurrent old/new worker binaries.
 Old idempotency writers do not honor the new owner token; old replay reset/resume
 code does not honor epochs, and old replay writers give a new topic epoch 1
 instead of a random one. Keep one compatible writer cohort for those stores.
-There is no destructive down migration: leave added columns and indexes in place,
-stop new producers, drain active work, then revert dependants in the order in the
+There is no automatic down migration. Most added columns, indexes and tables can
+stay, but the 0.5 job queue cannot claim jobs while `claim_token` exists, and an
+earlier 0.6 prerelease refuses a table whose ledger has versions it does not know.
+Stop producers, drain active work, stop every worker and run the statements for
+the way [back to 0.5](../MIGRATION.md#postgresql-back-to-05) or
+[back to 0.6.0-next.66](../MIGRATION.md#postgresql-back-to-060-next66). Then
+revert dependants in the order in the
 [migration guide](../MIGRATION.md#rollback-and-fleet-compatibility).
 
 Restore replay events together with their sequence/epoch table. Restoring only

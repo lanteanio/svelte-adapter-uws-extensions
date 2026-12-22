@@ -48,7 +48,8 @@ stored is lost.
    `createDistributedSession` keeps `ttl` in milliseconds). Passing `ttl`
    (including `ttl: undefined`) now throws at construction, or on the first
    request for lazily built stores. If you roll back to `0.6.0-next.66`,
-   restore `ttl` too because `0.6.0-next.66` ignores `ttlSeconds`. See
+   restore `ttl` too because `0.6.0-next.66` ignores `ttlSeconds`, and run the
+   [PostgreSQL statements for the way back](#postgresql-back-to-060-next66). See
    [Expiry options in seconds](#expiry-options-in-seconds).
 3. **Update `replay.publish()` callers and error handling.** `publish()` now
    resolves a structured outcome instead of a boolean and no longer throws on
@@ -141,6 +142,16 @@ stored is lost.
     Redis refusals such as `NOPERM` during admission still reject. Reload
     current state on `__realtime.gap` after automatic repair. This change
     adds no option or wire format. See [sharded subscriptions](docs/extensions/sharded-pubsub.md).
+14. **PostgreSQL tasks and alarms.** Tasks migration 9 adds `fence_seq`,
+    migration 10 adds the function `<table>_admit` and three list indexes, and
+    alarm-store migration 7 indexes `(fire_at, topic)`. The other stores of
+    `0.6.0-next.66` have no new migration. With `autoMigrate: false` these two
+    refuse to start (`incomplete ledger`) until the deployment role has run
+    `await migrate(client, { store: 'tasks' })` and
+    `await migrate(client, { store: 'alarm-store' })`, once for each of your
+    tables (`table`). Stop the older workers first, they refuse the newer
+    ledger. `due(nowMs)` of the PostgreSQL alarm store now takes a finite number
+    of epoch milliseconds only. Use `due(date.getTime())` for a `Date`.
 
 ### PostgreSQL JSON values
 
@@ -1264,7 +1275,8 @@ still matches.
   error 23514 whenever the batch includes an unclaimed or released row; a
   claim of an expired row succeeds but keeps the token of the previous
   claim, so that claim's holder can still acknowledge it. Producers can keep
-  enqueuing meanwhile. With `autoMigrate: false`, run
+  enqueuing meanwhile. If 0.5 workers report 23514 after a rollback, run the
+  [statements for the way back](#postgresql-back-to-05). With `autoMigrate: false`, run
   `migrate(client, { store: 'jobs' })` with the deployment role first.
 - Rows claimed when version 3 applies keep their deadline and get a token no
   worker holds, so they are claimed again once the deadline passes.
@@ -2579,6 +2591,7 @@ From this checkout with dependencies installed and Docker running:
 ```sh
 npm exec -- vitest run test/migration-imports.test.js
 npm exec -- vitest run --config vitest.config.integration.postgres.js test/integration/postgres/migration-rehearsal.test.js
+npm exec -- vitest run --config vitest.config.integration.postgres.js test/integration/postgres/migration-rollback.test.js
 ```
 
 The PostgreSQL test packs the current checkout, imports only that extracted
@@ -2587,8 +2600,11 @@ PostgreSQL service through the integration harness. It seeds the jobs/tasks
 schema from stable 0.5.10, tests automatic migration and deployment migrations,
 then verifies old rows survive, new trace context round-trips, and a legacy
 column-only query still reads the same data. Removing a trace-column migration
-must fail the corresponding rehearsal. It does not run an entire old binary or
-prove all old/new wire combinations interoperable.
+must fail the corresponding rehearsal. The second PostgreSQL test runs the
+[rollback statements](#postgresql-back-to-05) of this guide, then the SQL of
+0.5.11 and the schema checks of `0.6.0-next.66`, and upgrades again. Neither
+test runs an entire old binary or
+proves all old/new wire combinations interoperable.
 
 For concurrent local suites, set `INTEGRATION_COMPOSE_PROJECT` and
 `INTEGRATION_POSTGRES_HOST_PORT` to unused values. The harness removes only its
@@ -2603,8 +2619,11 @@ extensions, then adapter. Stop producers and drain handlers first; restoring an
 old process while a new handler still owns work can duplicate side effects.
 
 The added nullable trace columns can remain when rolling back. Do not drop them
-while any 0.6 instance is running. This additive change does not make every
-storage format interchangeable: Redis idempotency results keep their keys, but
+while any 0.6 instance is running. PostgreSQL tables need a few statements
+before an earlier version can use them again, see
+[back to 0.5](#postgresql-back-to-05) and
+[back to 0.6.0-next.66](#postgresql-back-to-060-next66). Redis idempotency
+results keep their keys, but
 committed envelopes and ownership indexes written by 0.6 need the reconciliation
 plan in [ownership, failure and upgrade rules](./docs/idempotency-erasure.md)
 before 0.5 writers return. A snapshot restore can discard
@@ -2627,6 +2646,93 @@ events do not cross between them. Confirm relayed compression,
 sequence authority, authorization denials and reconnect/replay behavior on the
 exact deployment tuple. Preserve prefixes, table names and tenant topic mapping
 unless you separately migrate their data.
+
+### PostgreSQL: back to 0.5
+
+The job queue of 0.5 writes no claim token, and the 0.6 table refuses a claimed
+row without one. `enqueue()` keeps working, but every `claim()` that meets a new
+or released job fails with error 23514, so jobs pile up. Stop every worker and
+producer, run these statements as the owner of the tables, then start 0.5.
+
+```sql
+BEGIN;
+-- Jobs. Dropping the column also drops the check on it.
+ALTER TABLE svti_jobs DROP COLUMN claim_token;
+CREATE TABLE svti_jobs_exhausted AS SELECT * FROM svti_jobs WHERE attempts >= max_attempts;
+DELETE FROM svti_jobs WHERE attempts >= max_attempts;
+UPDATE svti_jobs SET max_attempts = DEFAULT;
+-- Replay. These topics hold a reserved epoch and no events.
+DELETE FROM svti_replay_seq WHERE vacant_until IS NOT NULL;
+-- 0.5 does not read the ledger. The next upgrade repeats these migrations.
+DELETE FROM svti_schema_migrations WHERE store IN ('jobs', 'replay');
+COMMIT;
+```
+
+The names are the defaults. Repeat the statements for each of your tables and
+leave out the stores you do not use. All other added columns, indexes and tables
+can stay. 0.5 has no PostgreSQL alarms, dead letters or erasure jobs, so theirs
+wait for the next upgrade.
+
+- **Jobs that 0.6 has given up.** 0.6 keeps a job in the table when its claims
+  are used up (`maxAttempts`, 10 by default) and skips it. 0.5 does not know the
+  limit and would claim these jobs again, before all younger ones. The statements
+  move them to `svti_jobs_exhausted`. If that table is left from an earlier
+  rollback, choose another name. To run a job again under 0.5, copy it back:
+
+  ```sql
+  INSERT INTO svti_jobs SELECT * FROM svti_jobs_exhausted WHERE svti_jobs_id = 42;
+  UPDATE svti_jobs SET max_attempts = DEFAULT WHERE svti_jobs_id = 42;
+  ```
+
+- **The limit of waiting jobs.** 0.5 counts claims but knows no limit. A job that
+  it claims more often than its old limit would never be claimed again after the
+  next upgrade. The `UPDATE` therefore removes the limit of every waiting job,
+  also one you chose yourself, as if 0.5 had written the job. To limit these jobs
+  again, stop 0.5 and run this before you start 0.6. It allows ten more claims:
+
+  ```sql
+  UPDATE svti_jobs SET max_attempts = attempts + 10;
+  ```
+
+- **The next upgrade.** It works like the first one from 0.5, with all jobs and
+  events in place. If you leave out the replay statements, it takes the topics
+  that 0.5 published to for unused. It can then delete them with their events, or
+  delete only the counter and refuse every new event of the topic.
+
+### PostgreSQL: back to 0.6.0-next.66
+
+The task runner and the alarm store of `0.6.0-next.66` refuse tables with schema
+versions they do not know (`incompatible ledger`). Stop every worker, run these
+statements as the owner of the tables, change `ttlSeconds`
+[back to `ttl`](#expiry-options-in-seconds) in your code, then start
+`0.6.0-next.66`.
+
+```sql
+BEGIN;
+ALTER TABLE svti_tasks DROP COLUMN fence_seq;
+DELETE FROM svti_schema_migrations
+ WHERE store = 'tasks' OR (store = 'alarm-store' AND version > 6);
+COMMIT;
+```
+
+Repeat the first statement for each of your task tables. Leave it out if you do
+not use the task runner: without the table it fails with error 42P01, and nothing
+is changed. The other stores need nothing. `0.6.0-next.66` then runs its own task
+migrations again, which keeps the rows and puts back its functions and indexes.
+The function `<table>_admit` and the three list indexes of the newer version can
+stay. `0.6.0-next.66` does not use them, and the next upgrade takes them over.
+If you use `autoMigrate: false`, run its `migrate(client, { store: 'tasks' })`
+first.
+
+The next upgrade adds `fence_seq` again and counts from 0. `createRedisFence`
+refuses a lower number than the one it holds for a task, and it holds a number
+for `fenceTtl` (60 seconds by default). Wait at least that long after the last
+worker of the newer version has stopped before you upgrade again. If your own
+`fence` provider remembers the highest number for longer, reset it.
+
+In both directions, an older version returns
+[JSON values with unsupported characters](#postgresql-json-values) in their
+stored wrapper.
 
 ## After upgrading to 0.6
 

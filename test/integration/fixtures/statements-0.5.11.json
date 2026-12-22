@@ -1,0 +1,40 @@
+{
+	"version": "0.5.11",
+	"gitHead": "e5a28e8f2074014dd82043c1721853635acc59e6",
+	"start": [
+		"CREATE TABLE IF NOT EXISTS svti_jobs ( svti_jobs_id BIGSERIAL PRIMARY KEY, queue TEXT NOT NULL, payload JSONB, request_id TEXT, claimed_at TIMESTAMPTZ, claimed_until TIMESTAMPTZ, attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now() )",
+		"ALTER TABLE svti_jobs ADD COLUMN IF NOT EXISTS request_id TEXT",
+		"CREATE INDEX IF NOT EXISTS idx_svti_jobs_queue_pending ON svti_jobs (queue, svti_jobs_id) WHERE claimed_at IS NULL",
+		"CREATE INDEX IF NOT EXISTS idx_svti_jobs_visibility ON svti_jobs (claimed_until) WHERE claimed_at IS NOT NULL",
+		"CREATE TABLE IF NOT EXISTS svti_replay ( svti_replay_id BIGSERIAL PRIMARY KEY, topic TEXT NOT NULL, seq BIGINT NOT NULL, event TEXT NOT NULL, data JSONB, created_at TIMESTAMPTZ DEFAULT now() )",
+		"CREATE INDEX IF NOT EXISTS idx_svti_replay_topic_seq ON svti_replay (topic, seq)",
+		"CREATE TABLE IF NOT EXISTS svti_replay_seq ( topic TEXT PRIMARY KEY, seq BIGINT NOT NULL DEFAULT 0 )",
+		"CREATE TABLE IF NOT EXISTS svti_idempotency ( svti_idempotency_key TEXT PRIMARY KEY, status TEXT NOT NULL, result JSONB, expires_at TIMESTAMPTZ NOT NULL )",
+		"CREATE INDEX IF NOT EXISTS idx_svti_idempotency_expires_at ON svti_idempotency (expires_at)",
+		"CREATE TABLE IF NOT EXISTS svti_tasks ( svti_tasks_id UUID PRIMARY KEY, name TEXT NOT NULL, input JSONB, svti_idempotency_key TEXT, request_id TEXT, status TEXT NOT NULL, result JSONB, error JSONB, fence UUID NOT NULL, fence_expires_at TIMESTAMPTZ NOT NULL, attempts INT NOT NULL DEFAULT 1, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now() )",
+		"ALTER TABLE svti_tasks ADD COLUMN IF NOT EXISTS request_id TEXT",
+		"CREATE INDEX IF NOT EXISTS idx_svti_tasks_running_fence ON svti_tasks (fence_expires_at) WHERE status = 'running'",
+		"CREATE INDEX IF NOT EXISTS idx_svti_tasks_terminal_updated ON svti_tasks (updated_at) WHERE status IN ('committed', 'failed')"
+	],
+	"jobs": {
+		"enqueue": "INSERT INTO svti_jobs (queue, payload, request_id) VALUES ($1, $2, $3) RETURNING svti_jobs_id AS id",
+		"claim": "WITH claimed AS ( SELECT svti_jobs_id FROM svti_jobs WHERE queue = $1 AND (claimed_at IS NULL OR claimed_until < now()) ORDER BY svti_jobs_id FOR UPDATE SKIP LOCKED LIMIT $2 ) UPDATE svti_jobs t SET claimed_at = now(), claimed_until = now() + ($3 || ' milliseconds')::interval, attempts = t.attempts + 1 FROM claimed WHERE t.svti_jobs_id = claimed.svti_jobs_id RETURNING t.svti_jobs_id AS id, t.queue, t.payload, t.request_id, t.attempts, t.created_at",
+		"extend": "UPDATE svti_jobs SET claimed_until = claimed_until + ($2 || ' milliseconds')::interval WHERE svti_jobs_id = ANY($1::bigint[]) AND claimed_at IS NOT NULL",
+		"fail": "UPDATE svti_jobs SET claimed_at = NULL, claimed_until = NULL WHERE svti_jobs_id = ANY($1::bigint[]) RETURNING queue",
+		"complete": "DELETE FROM svti_jobs WHERE svti_jobs_id = ANY($1::bigint[]) RETURNING queue"
+	},
+	"replay": {
+		"publish": "WITH new_seq AS ( INSERT INTO svti_replay_seq (topic, seq) VALUES ($1, 1) ON CONFLICT (topic) DO UPDATE SET seq = svti_replay_seq.seq + 1 RETURNING seq ) INSERT INTO svti_replay (topic, seq, event, data) SELECT $1, new_seq.seq, $2, $3 FROM new_seq RETURNING seq",
+		"trim": "DELETE FROM svti_replay WHERE topic = $1 AND seq <= $2"
+	},
+	"tasks": {
+		"insert": "INSERT INTO svti_tasks (svti_tasks_id, name, input, svti_idempotency_key, request_id, status, fence, fence_expires_at) VALUES ($1, $2, $3::jsonb, $4, $5, 'running', $6, now() + ($7 || ' seconds')::interval)",
+		"enqueue": "INSERT INTO svti_tasks (svti_tasks_id, name, input, svti_idempotency_key, request_id, status, fence, fence_expires_at, attempts) VALUES ($1, $2, $3::jsonb, $4, $5, 'pending', gen_random_uuid(), now(), 0)",
+		"claim": "WITH claimed AS ( SELECT svti_tasks_id FROM svti_tasks WHERE status = 'pending' ORDER BY created_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED ) UPDATE svti_tasks t SET status = 'running', fence = gen_random_uuid(), fence_expires_at = now() + ($2 || ' seconds')::interval, attempts = t.attempts + 1, updated_at = now() FROM claimed WHERE t.svti_tasks_id = claimed.svti_tasks_id RETURNING t.svti_tasks_id AS id, t.name, t.input, t.svti_idempotency_key AS idempotency_key, t.request_id, t.fence, t.attempts",
+		"commit": "UPDATE svti_tasks SET status = 'committed', result = $3::jsonb, updated_at = now() WHERE svti_tasks_id = $1 AND fence = $2 AND status = 'running'"
+	},
+	"idempotency": {
+		"acquire": "INSERT INTO svti_idempotency (svti_idempotency_key, status, result, expires_at) VALUES ($1, 'pending', NULL, now() + ($2 || ' seconds')::interval) ON CONFLICT (svti_idempotency_key) DO UPDATE SET status = 'pending', result = NULL, expires_at = now() + ($2 || ' seconds')::interval WHERE svti_idempotency.expires_at < now() RETURNING status",
+		"commit": "UPDATE svti_idempotency SET status = 'committed', result = $2::jsonb, expires_at = now() + ($3 || ' seconds')::interval WHERE svti_idempotency_key = $1"
+	}
+}
