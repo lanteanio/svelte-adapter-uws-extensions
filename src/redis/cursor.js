@@ -568,7 +568,7 @@ export function createCursor(client, options = {}) {
 			tapNames.delete(topic);
 		}
 		if (!hasLocalInterest(topic)) {
-			roster.drop(topic);
+			roster.release(topic);
 			const pending = topicFlush.get(topic);
 			if (!pending || pending.dirty.size === 0) dropFlush(topic);
 		}
@@ -717,6 +717,8 @@ export function createCursor(client, options = {}) {
 
 	const roster = createRoster({
 		topics, instanceId, cursorTtl, snapshotIntervalMs, inputDropped,
+		inUse: (topic) => hasLocalInterest(topic, redisIo.platform()),
+		relayed: () => redisIo.readEpoch() !== null,
 		revalidate: (topicList) => redisIo.validateRoster(topicList),
 		removeMissing: (topic, key, platform) => {
 			pendingReads.delete(topic);
@@ -780,9 +782,10 @@ export function createCursor(client, options = {}) {
 				return;
 			}
 		}
-		if (!hasLocalInterest(parsed.topic, platform)) return;
+		const watched = hasLocalInterest(parsed.topic, platform);
+		if (!watched && !roster.follows(parsed.topic)) return;
 		const payload = roster.record(parsed.topic, parsed.event, parsed.payload, parsed.activation);
-		if (parsed.event === EVENTS.ROSTER && !payload.length) return;
+		if (!watched || (parsed.event === EVENTS.ROSTER && !payload.length)) return;
 		// Receiver-side coalescing for high-frequency cursor-position
 		// events. UPDATE / BULK enqueue into the local topic's
 		// inboundDirty map so the NEXT local flush emits one combined
@@ -841,6 +844,7 @@ export function createCursor(client, options = {}) {
 		mergeRoster: roster.merge,
 		invalidateRead: topic => pendingReads.delete(topic),
 		invalidateConfirmations: roster.invalidateConfirmations,
+		relayLost: roster.stopFollowing,
 		restoreLocal(platform, snapshots) {
 			for (const [topic, entries] of topics) for (const [key, entry] of entries) {
 				if (entry.removing || !snapshots.has(topic)) continue;
@@ -865,7 +869,7 @@ export function createCursor(client, options = {}) {
 		watchedTopics: () => topicMembers.keys(),
 		recoverTopic(topic, cursors, platform) {
 			// A close or a collected watcher may have released the room during the Redis read.
-			if (!hasLocalInterest(topic, platform)) { roster.drop(topic); return; }
+			if (!hasLocalInterest(topic, platform)) { roster.release(topic); return; }
 			const catalog = cursors.map(catalogEntry);
 			const positions = cursors.filter(c => c.data !== undefined).map(({ key, data }) => ({ key, data }));
 			const members = topicMembers.get(topic);
@@ -927,6 +931,7 @@ export function createCursor(client, options = {}) {
 		redisIo.forgetGeneration(topic);
 		topics.delete(topic);
 		if (!topics.size) renewals.stop();
+		if (!hasLocalInterest(topic)) roster.release(topic);
 	}
 
 	const scheduler = createScheduler({

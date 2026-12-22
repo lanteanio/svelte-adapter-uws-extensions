@@ -214,6 +214,37 @@ describeIntegration('redis cursor (integration)', () => {
 		expect([departures(platform, key), departures(peer, key)]).toEqual([1, 1]);
 	});
 
+	it.each(['leave', 'close', 'watch'])('shows a returning visitor who is there, moving or not, after the last local user left (%s)', async action => {
+		// Rows expire long before a member who sits still renews.
+		const options = { ...immediate, ttlSeconds: 1 };
+		const here = track(createCursor(client, options)), there = track(createCursor(client, options));
+		const peer = mockPlatform(), local = mockWs({ id: 'local' });
+		const gone = mockWs({ id: 'gone' }), stays = mockWs({ id: 'stays' }), late = mockWs({ id: 'late' });
+		const enter = async (socket) => {
+			await there.attach(socket, 'room', peer);
+			there.update(socket, 'room', { x: 2 }, peer);
+		};
+		await here.attach(local, 'room', platform);
+		if (action !== 'watch') here.update(local, 'room', { x: 1 }, platform);
+		for (const socket of [gone, stays]) await enter(socket);
+		await waitFor(() => platform.published.filter(f => f.event === 'join' && f.data.user.id !== 'local').length === 2);
+		if (action === 'leave') {
+			here.detach(local, 'room', platform);
+			await here.remove(local, platform, 'room');
+		} else await here.hooks.close(local, { platform });
+		await there.remove(gone, peer, 'room');
+		await enter(late);
+		// The join in the other room follows both changes on the same channel.
+		await here.attach(mockWs({ id: 'watcher' }), 'other', platform);
+		there.update(stays, 'other', { x: 3 }, peer);
+		await waitFor(() => platform.published.some(f => f.topic === '__cursor:other' && f.event === 'join'));
+		await waitFor(async () => (await there.list('room')).length === 0, 5000);
+		platform.reset();
+		await here.attach(mockWs({ id: 'back' }), 'room', platform);
+		await waitFor(() => platform.sent.some(f => f.event === 'bulk'));
+		expect(platform.sent.filter(f => f.event === 'catalog').flatMap(f => f.data).map(member => member.user.id).sort()).toEqual(['late', 'stays']);
+	});
+
 	it('keeps a fresh cursor after a delayed single-topic removal on the same connection', async () => {
 		const options = { throttle: 0, topicThrottle: 40, snapshotIntervalMs: 20, binary: false };
 		const mover = track(createCursor(client, options)), observer = track(createCursor(client, options));

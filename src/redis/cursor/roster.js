@@ -1,11 +1,16 @@
 import { ROSTER_LIFETIME } from './renewals.js';
 import { ERASE_FIELD, parseSnapshot } from './erase.js';
 import { monotonicNow, setTimer, clearTimer } from '../../shared/runtime.js';
+import { MAX_CURSOR_UNUSED_ROOMS } from '../../shared/caps.js';
 import { EVENTS } from './events.js';
 
 /** Merge persisted cursors with live relay changes and this worker's movers. */
-export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs, revalidate, removeMissing, inputDropped = () => {} }) {
+export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs, inUse = () => false, relayed = () => true, revalidate, removeMissing, inputDropped = () => {} }) {
 	const live = new Map();
+	// Rooms nobody on this worker uses any more, by the time they were left.
+	// Following them for one roster lifetime lets a user who reloads the page
+	// find the members who sit still: Redis keeps their rows only for the TTL.
+	const unused = new Map();
 	const provisional = new Map();
 	const confirmationMs = Math.max(1, snapshotIntervalMs * 2 || 100);
 	let confirmationTimer = null;
@@ -47,10 +52,31 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 			for (const [key, entry] of entries) if (!fresh(entry, current)) entries.delete(key);
 			if (entries.size === 0) live.delete(topic);
 		}
-		if (live.size) arm();
+		for (const [topic, since] of unused) {
+			if (since > current - ROSTER_LIFETIME) break;
+			forget(topic);
+		}
+		if (live.size || unused.size) arm();
+	}
+	/** End the grace of an unused room. Its roster stays if somebody came back. */
+	function forget(topic) {
+		unused.delete(topic);
+		if (!inUse(topic)) drop(topic);
+	}
+	function drop(topic) {
+		live.delete(topic);
+		provisional.delete(topic);
+	}
+	function release(topic) {
+		unused.delete(topic);
+		// Without the relay a departure would go unnoticed.
+		if (!relayed()) { drop(topic); return; }
+		unused.set(topic, monotonicNow());
+		if (unused.size > MAX_CURSOR_UNUSED_ROOMS) forget(unused.keys().next().value);
+		arm();
 	}
 	function arm() {
-		if (timer !== null) return;
+		if (disposed || timer !== null) return;
 		timer = setTimer(prune, Math.min(ttlMs, ROSTER_LIFETIME));
 		timer?.unref?.();
 	}
@@ -183,6 +209,7 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 	}
 	function clear() {
 		live.clear();
+		unused.clear();
 		provisional.clear();
 		if (confirmationTimer !== null) clearTimer(confirmationTimer);
 		confirmationTimer = null;
@@ -195,5 +222,5 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 			if (!entry.removed && fresh(entry, current) && 'user' in entry) visit(topic, key, entry.user, entry.activation);
 		}
 	}
-	return { record, merge, visitKnown, invalidateConfirmations() { connectionEpoch++; }, activationOf: (topic, field) => live.get(topic)?.get(field)?.activation, drop(topic) { live.delete(topic); provisional.delete(topic); }, clear, dispose() { disposed = true; clear(); } };
+	return { record, merge, visitKnown, invalidateConfirmations() { connectionEpoch++; }, stopFollowing() { for (const topic of [...unused.keys()]) forget(topic); }, activationOf: (topic, field) => live.get(topic)?.get(field)?.activation, release, follows: topic => unused.has(topic), clear, dispose() { disposed = true; clear(); } };
 }

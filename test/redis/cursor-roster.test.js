@@ -6,6 +6,7 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { createRoster } from '../../src/redis/cursor/roster.js';
+import { MAX_CURSOR_UNUSED_ROOMS } from '../../src/shared/caps.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 import { installSteppedClock } from '../helpers/stepped-clock.js';
 
@@ -183,6 +184,19 @@ describe('cursor roster at ttl 1 across a cached-clock step', () => {
 		const hash = await snapshotRows(client.redis, client.key('cursor:{board}'));
 		expect(Object.values(hash).map((value) => parseSnapshot(value).user)).toEqual([{ id: 'late' }]);
 	});
+	it('limits the unused rooms it follows and keeps those in use', () => {
+		const used = new Set(['room-0']);
+		const roster = createRoster({ topics: new Map(), instanceId: 'here', cursorTtl: 30, snapshotIntervalMs: 0, inUse: topic => used.has(topic) });
+		for (let i = 0; i <= MAX_CURSOR_UNUSED_ROOMS + 1; i++) {
+			roster.record('room-' + i, 'join', { key: 'peer:1', user: { id: 'peer' }, renew: true }, 1);
+			roster.release('room-' + i);
+		}
+		const members = topic => roster.merge(topic, {}, null, Date.now()).length;
+		expect([0, 1, 2].map(i => members('room-' + i))).toEqual([1, 0, 1]);
+		expect([0, 1, 2].map(i => roster.follows('room-' + i))).toEqual([false, false, true]);
+		roster.dispose();
+	});
+
 	it('releases relay entries one TTL after they arrived and stops pruning', () => {
 		const timers = [];
 		setRuntimeEnv({

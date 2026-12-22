@@ -51,6 +51,86 @@ describe('cursor relay recovery', () => {
 	const peerRow = () => JSON.stringify({ user: { id: 'peer' }, data: { x: 7 }, ts: Date.now() });
 	const removedPeer = platform => platform.published.some(frame => frame.event === 'remove' && frame.data.key === 'peer:1');
 
+	it.each(['leave', 'close', 'evict'])('hears a departure after the last local mover went by %s', async action => {
+		const { cursor, client, platform } = setup({ snapshotIntervalMs: 0, maxConnections: action === 'evict' ? 1 : 10 });
+		const ws = mockWs({ id: 'local' });
+		await cursor.attach(ws, 'board', platform);
+		cursor.update(ws, 'board', { x: 1 }, platform);
+		await peer(client, 'join', { key: 'peer:1', user: { id: 'peer' }, renew: true }, 1);
+		if (action === 'leave') {
+			cursor.detach(ws, 'board', platform);
+			await cursor.remove(ws, platform, 'board');
+		} else if (action === 'close') await cursor.hooks.close(ws, { platform });
+		else {
+			cursor.detach(ws, 'board', platform);
+			await cursor.attach(mockWs({ id: 'other' }), 'elsewhere', platform);
+		}
+		await flush();
+		await peer(client, 'remove', { key: 'peer:1' }, 1);
+		platform.reset();
+		await cursor.attach(mockWs({ id: 'next' }), 'board', platform);
+		expect(platform.sent.filter(frame => frame.event === 'you')).toHaveLength(1);
+		expect(platform.sent.filter(frame => frame.event === 'catalog').flatMap(frame => frame.data)).toEqual([]);
+	});
+
+	it('follows an unused room for one roster lifetime and then forgets it', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup({ snapshotIntervalMs: 0 });
+		const names = async () => {
+			const ws = mockWs({ id: 'visitor' });
+			platform.reset();
+			await cursor.attach(ws, 'board', platform);
+			const found = platform.sent.filter(frame => frame.event === 'catalog').flatMap(frame => frame.data.map(member => member.key));
+			await cursor.hooks.close(ws, { platform });
+			return found;
+		};
+		const renew = () => peer(client, 'roster', [{ key: 'peer:1', user: { id: 'peer' } }], [1]);
+		expect(await names()).toEqual([]);
+		// Joins while nobody here is in the room, and then sits still.
+		await peer(client, 'join', { key: 'peer:1', user: { id: 'peer' }, renew: true }, 1);
+		for (let i = 0; i < 2; i++) { await vi.advanceTimersByTimeAsync(30_000); await renew(); }
+		expect(platform.published).toEqual([]);
+		expect(await names()).toEqual(['peer:1']);
+		// Every visit starts a new lifetime. Without one, renewals do not keep the room.
+		for (let i = 0; i < 4; i++) { await vi.advanceTimersByTimeAsync(30_000); await renew(); }
+		expect(await names()).toEqual([]);
+	});
+
+	it.each(['during', 'after'])('forgets an unused room when the relay drops, for a visitor who returns %s the gap', async moment => {
+		const { cursor, client, platform, pause, reconnect } = setup({ snapshotIntervalMs: 0 });
+		const visit = async () => {
+			const ws = mockWs({ id: 'visitor' });
+			platform.reset();
+			await cursor.attach(ws, 'board', platform);
+			const found = platform.sent.filter(frame => frame.event === 'catalog').flatMap(frame => frame.data.map(member => member.key));
+			await cursor.hooks.close(ws, { platform });
+			return found;
+		};
+		await cursor.attach(mockWs({ id: 'elsewhere' }), 'other', platform);
+		await visit();
+		await peer(client, 'join', { key: 'peer:1', user: { id: 'peer' }, renew: true }, 1);
+		expect(await visit()).toEqual(['peer:1']);
+		pause();
+		connections.at(-1).emit('close');
+		// Nobody here can hear this departure.
+		await peer(client, 'remove', { key: 'peer:1' }, 1);
+		if (moment === 'after') { reconnect(); await flush(); }
+		expect(await visit()).toEqual([]);
+	});
+
+	it('does not start to follow a room that is left while the relay is down', async () => {
+		const { cursor, client, platform, pause } = setup({ snapshotIntervalMs: 0 });
+		const ws = mockWs({ id: 'visitor' });
+		await cursor.attach(ws, 'board', platform);
+		await peer(client, 'join', { key: 'peer:1', user: { id: 'peer' }, renew: true }, 1);
+		pause();
+		connections.at(-1).emit('close');
+		await cursor.hooks.close(ws, { platform });
+		platform.reset();
+		await cursor.attach(mockWs({ id: 'next' }), 'board', platform);
+		expect(platform.sent.filter(frame => frame.event === 'catalog')).toEqual([]);
+	});
+
 	it.each(['viewer', 'mover'])('still announces waiting members after the last local %s has left', async kind => {
 		virtualClock();
 		const { cursor, client, platform } = setup({ topicThrottle: 16, snapshotIntervalMs: 0 });

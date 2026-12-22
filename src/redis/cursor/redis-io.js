@@ -47,7 +47,7 @@ const SWEEP_ROWS = "if redis.call('HGET', KEYS[1], '\\0cursor.active') then retu
  *   client: import('../index.js').RedisClient, redis: import('ioredis').Redis,
  *   channel: string, instanceId: string, b: any, validator: any,
  *   cursorTtl: number, snapshotIntervalMs: number, activeTopics: Set<string>, mergeRoster: Function, restoreLocal: Function, watchedTopics: Function, recoverTopic: Function,
- *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, rememberErasure: Function, localEntry?: Function, invalidateConfirmations?: Function, activationOf?: Function, erasureApplies: Function,
+ *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, rememberErasure: Function, localEntry?: Function, invalidateConfirmations?: Function, relayLost?: Function, activationOf?: Function, erasureApplies: Function,
  *   inUse: () => boolean, invalidateRead?: (topic: string) => void, inputDropped?: (reason: string, stage: string) => void
  * }} deps
  */
@@ -65,6 +65,7 @@ export function createRedisIo({
 	mergeRoster,
 	invalidateRead,
 	invalidateConfirmations,
+	relayLost,
 	activationOf,
 	localEntry,
 	restoreLocal,
@@ -265,9 +266,15 @@ export function createRedisIo({
 		}
 		const sub = openSubscriber(client, 'cursor');
 		subscriber = sub;
+		const lost = () => {
+			if (subscriber !== sub || disposed) return;
+			relayOnline = false;
+			relayLost?.();
+		};
+		sub.on('close', lost);
 		sub.on(SUBSCRIBER_RESTORING, () => {
 			invalidateConfirmations?.();
-			relayOnline = false;
+			lost();
 			recoveryNeeded = true;
 			recoveryGeneration++;
 			// Keep the TTL-bounded live roster: the hash can lag the relay or
@@ -1078,6 +1085,7 @@ export function createRedisIo({
 		relay,
 		broadcastRemove,
 		getTopicPending,
+		platform: () => activePlatform,
 		readEpoch: () => relayOnline && !disposed ? recoveryGeneration : null,
 		pendingAdmission(topic) { return admissions.get(topic); },
 		dropTopicPending,
