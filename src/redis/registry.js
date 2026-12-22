@@ -61,8 +61,8 @@ import { openSubscriber, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.
 import { initialTargets, escapeScanLiteral } from '../shared/redis-scan.js';
 import { registrationHistory } from './registry-history.js';
 import { raceDeadline } from './_relay-queue.js';
-import { defineOptions, option, interval, timerCeiling, wholeExpiry } from '../shared/options.js';
-import { readIdentity, purgeIdentity, identityKey, identityFromKey, legacyResidueError } from '../shared/forget-identity.js';
+import { defineOptions, describeKind, option, interval, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { readIdentity, purgeIdentity, identityKey, identityFromKey, legacyResidueError, userIdText } from '../shared/forget-identity.js';
 
 /**
  * Lua-atomic compare-and-delete: only removes the registry entry if the
@@ -230,9 +230,9 @@ return 1
 
 /**
  * @typedef {Object} RegistryOptions
- * @property {(ws: any) => string | null | undefined} [identify] - Extract the user identity from a WebSocket. Return `null` / `undefined` for anonymous connections; the registry will skip them. Required unless `identifyIdentity` is given.
+ * @property {(ws: any) => string | number | bigint | null | undefined} [identify] - Extract the user identity from a WebSocket. A finite number or bigint is registered as its text. Return `null` / `undefined` for anonymous connections; the registry will skip them. Required unless `identifyIdentity` is given.
  * @property {(ws: any) => import('../shared/forget-identity.js').ForgetIdentity | null | undefined} [identifyIdentity] - Tenant-qualified alternative to `identify`, mutually exclusive with it. User-targeted methods then take the same identity object; bare strings are rejected.
- * @property {(ws: any) => string | null | undefined} [sessionIdentify] - Opt-in: extract an app session id from a WebSocket so `requestSession(sessionId, ...)` can route cluster-wide. Independent of `identify` - a connection may carry a userId, a session, both, or neither. Return `null` / `undefined` to skip. Omit entirely to disable session tracking (no `regsess:` keys, userId path unchanged).
+ * @property {(ws: any) => string | number | bigint | null | undefined} [sessionIdentify] - Opt-in: extract an app session id from a WebSocket so `requestSession(sessionId, ...)` can route cluster-wide. Numbers count as in `identify`. Independent of `identify` - a connection may carry a userId, a session, both, or neither. Return `null` / `undefined` to skip. Omit entirely to disable session tracking (no `regsess:` keys, userId path unchanged).
  * @property {(ws: any) => Record<string, string | number | boolean> | null | undefined} [attributes] - Extract per-user attributes captured at registration time. Used by `sendTo(criteria, ...)` for tenant- / role- / cohort-scoped broadcasts. Shallow values only (string / number / boolean); compound queries are deliberately out of scope.
  * @property {string} [keyPrefix=''] - Prefix prepended to all registry keys and channels. Stacks with the underlying client's `keyPrefix`.
  * @property {number} [ttlSeconds=90] - Expiry in seconds. Allow at least `3 * heartbeat / 1000`. The default covers three intervals with no margin for a delayed third refresh.
@@ -405,9 +405,33 @@ export function createConnectionRegistry(client, options) {
 	function userKey(userId) {
 		return client.key(keyPrefix + usersNs + userId);
 	}
+	const reportedOptions = new Set();
+	/**
+	 * The text of an id the app returned, or null for none. Keys, events and
+	 * local maps all hold the text, so 42, 42n and '42' are one id.
+	 * @param {unknown} id
+	 * @param {string} source the option that returned it
+	 * @returns {string | null}
+	 */
+	function idText(id, source) {
+		const text = userIdText(id);
+		// `user && user.id` can yield false for a visitor.
+		const none = id == null || id === '' || id === false;
+		if (text === null && !none && !reportedOptions.has(source)) {
+			reportedOptions.add(source);
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REGISTRY_ID_INVALID, {
+				attributes: { option: source, returned: typeof id === 'number' ? 'a non-finite number' : describeKind(id) }
+			});
+		}
+		return text;
+	}
+	/** The app session id of a socket, or null when it has none. */
+	function socketSession(ws) {
+		try { return idText(sessionIdentify(ws), 'sessionIdentify'); } catch { return null; }
+	}
 	/** The internal user string for a socket, or null when it names nobody. */
 	function socketUser(ws) {
-		if (!qualified) return identify(ws);
+		if (!qualified) return idText(identify(ws), 'identify');
 		const identity = readIdentity(identifyIdentity(ws), 'registry: identifyIdentity');
 		return identity === null ? null : identityKey(identity);
 	}
@@ -2453,9 +2477,8 @@ export function createConnectionRegistry(client, options) {
 				// transaction. A slow session reply must not promote an older tab.
 				let sessionWrite;
 				if (sessionIdentify) {
-					let sessionId;
-					try { sessionId = sessionIdentify(ws); } catch { sessionId = null; }
-					if (sessionId != null && sessionId !== '') sessionWrite = registerAppSession(sessionId, ws);
+					const sessionId = socketSession(ws);
+					if (sessionId !== null) sessionWrite = registerAppSession(sessionId, ws);
 				}
 				const userWrite = registerUser(ws);
 				try {

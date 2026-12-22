@@ -99,6 +99,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-PUBLISH-RATE-REMOTE-CAP](#extensions-err-publish-rate-remote-cap) | `redis.publish-rate.remote-instances-capped` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.publish-rate event=redis.publish-rate.remote-instances-capped severity=warn] The publish-rate aggregator reached its sibling-instance bound; stale entries are evicted and envelopes past the bound are dropped.` |
 | [EXTENSIONS-ERR-REGISTRY-INDEX-BUCKET](#extensions-err-registry-index-bucket) | `redis.registry.index-bucket.large` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.registry event=redis.registry.index-bucket.large severity=warn] A registry secondary-index bucket is very large and keeps growing.` |
 | [EXTENSIONS-ERR-REGISTRY-USER-INDEX](#extensions-err-registry-user-index) | `redis.registry.user-index.large` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.registry event=redis.registry.user-index.large severity=warn] The cluster-wide registry user index is very large and keeps growing.` |
+| [EXTENSIONS-ERR-REGISTRY-ID-INVALID](#extensions-err-registry-id-invalid) | `redis.registry.id.invalid` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.registry event=redis.registry.id.invalid severity=warn] A connection registry option returned a value that cannot be an id, so nothing was registered for it. Return a string.` |
 | [EXTENSIONS-ERR-RELAY-EXPIRED](#extensions-err-relay-expired) | `redis.relay.expired` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.relay event=redis.relay.expired severity=warn] Queued Redis relays expired before submission.` |
 | [EXTENSIONS-ERR-PUBSUB-RELAY-BURST](#extensions-err-pubsub-relay-burst) | `redis.pubsub.relay-batch.burst` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.relay-batch.burst severity=warn] The Redis relay queue refused a new envelope at its retained entry or byte bound.` |
 | [EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED](#extensions-err-pubsub-system-channel-refused) | `redis.pubsub.system-channel.refused` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.system-channel.refused severity=warn] A connection was not subscribed to the bus's systemChannel, so it gets no degraded or recovered events.` |
@@ -1078,6 +1079,18 @@ The adapter ships its own reference for its runtime at
 - **Next action:** Stop registering identities that are unique per connection (anonymous or random ids), or split the cluster.
 - **Operator shortlink:** `https://svti.me/registry-index`
 - **Runtime help:** `docs/errors.md#extensions-err-registry-user-index`
+- **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
+
+<a id="extensions-err-registry-id-invalid"></a>
+## `EXTENSIONS-ERR-REGISTRY-ID-INVALID`
+
+- **Code/event:** `redis.registry.id.invalid`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.registry event=redis.registry.id.invalid severity=warn] A connection registry option returned a value that cannot be an id, so nothing was registered for it. Return a string.`
+- **Cause:** identify or sessionIdentify (the option attribute) returned an object, an array, a function, a symbol, true, NaN or an infinite number. The returned attribute names the kind of value, never the value.
+- **Consequence:** That user or app session is offline for lookup, request, requestSession, send, sendCoalesced and sendTo. Reported once per option and registry.
+- **Automatic recovery:** None; a connection that returns a usable id is registered.
+- **Next action:** Return the text of the id, for example String(user._id) for a MongoDB ObjectId. A finite number or bigint is registered as its text; null, undefined, an empty string and false mean that the connection has no id.
+- **Runtime help:** `docs/errors.md#extensions-err-registry-id-invalid`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-relay-expired"></a>

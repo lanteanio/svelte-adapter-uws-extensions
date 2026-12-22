@@ -28,7 +28,11 @@ export const open = registry.hooks.open;
 export const close = registry.hooks.close;
 ```
 
-The `identify` function returns the user identity for a WebSocket (return `null` / `undefined` for anonymous connections; the registry skips them). The registry reads the per-connection `WS_SESSION_ID` slot the adapter stamps on userData, so no other configuration is required.
+The `identify` function returns the user identity for a WebSocket (return `null` / `undefined` for anonymous connections; the registry skips them).
+
+Ids are registered as text. A finite number or bigint, such as a serial primary key, becomes its decimal text, so 42, `42n` and `'42'` are one user and 0 is the user `'0'`. Return a string or bigint for ids above 2^53, because a JavaScript number is rounded there. Targets are always strings: reach that user with `registry.send('42', ...)`. `''` and `false` mean anonymous as well. Any other value, for example a MongoDB `ObjectId` or `NaN`, registers nothing and is reported once as [`EXTENSIONS-ERR-REGISTRY-ID-INVALID`](../errors.md#extensions-err-registry-id-invalid). Return its text instead, `String(user._id)`. The same rules apply to [`sessionIdentify`](#registry-request-session).
+
+The registry reads the per-connection `WS_SESSION_ID` slot the adapter stamps on userData, so no other configuration is required.
 
 ### Cluster-routed request/reply
 
@@ -84,7 +88,7 @@ After resubscribing, a registry with `attributes` keeps routing through the curr
 
 | Option | Default | Description |
 |---|---|---|
-| `identify` | (required unless `identifyIdentity`) | `(ws) => userId | null`. Anonymous connections are skipped. `identifyIdentity: (ws) => ({ tenantId, userId }) | null` replaces it (configuring both throws): users are keyed by the exact tenant-qualified identity and `lookup`, `send`, `sendCoalesced` and `request` take that object ([tenant-qualified erasure identity](../tenant-erasure-identity.md)). |
+| `identify` | (required unless `identifyIdentity`) | `(ws) => userId | null`, where the id is a string, finite number or bigint. Anonymous connections are skipped. `identifyIdentity: (ws) => ({ tenantId, userId }) | null` replaces it (configuring both throws): users are keyed by the exact tenant-qualified identity and `lookup`, `send`, `sendCoalesced` and `request` take that object ([tenant-qualified erasure identity](../tenant-erasure-identity.md)). |
 | `attributes` | - | `(ws) => Record<string, string | number | boolean>`. Required for `sendTo(...)`. Captures per-user attributes at registration time for tenant- / role- / cohort-scoped broadcasts. Numbers and booleans are coerced to strings for index-key consistency; nested objects, arrays, and `null` values are dropped (shallow values only). |
 | `keyPrefix` | `''` | Prefix prepended to all registry keys and channels. Stacks with the underlying client's `keyPrefix`. |
 | `ttlSeconds` | `90` | Expiry in seconds. Allow at least `3 * heartbeat / 1000`. The default covers three 30-second intervals. After two missed beats the next refresh is due at expiry, so add headroom for delays. |

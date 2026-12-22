@@ -10,9 +10,12 @@ export interface RegistryOptions {
 	/**
 	 * Extract the user identity from a WebSocket. Return `null` /
 	 * `undefined` for anonymous connections; the registry skips them.
+	 * A finite number or bigint is registered as its text, so the target of
+	 * user 42 is `'42'`. Any other value registers nothing and is reported
+	 * once as `EXTENSIONS-ERR-REGISTRY-ID-INVALID`.
 	 * User ids are global: `tenantId` does not partition this registry.
 	 */
-	identify(ws: WebSocket<any>): string | null | undefined;
+	identify(ws: WebSocket<any>): string | number | bigint | null | undefined;
 
 	/** Mutually exclusive with `identify`; see `QualifiedRegistryOptions`. */
 	identifyIdentity?: never;
@@ -22,13 +25,14 @@ export interface RegistryOptions {
 	 * `requestSession(sessionId, ...)` can route to whichever instance
 	 * currently owns that session, cluster-wide. Independent of `identify`
 	 * - a connection may carry a userId, a session, both, or neither.
-	 * Return `null` / `undefined` to skip a given connection.
+	 * Return `null` / `undefined` to skip a given connection. Numbers and
+	 * other values count as in `identify`.
 	 *
 	 * Omit the option entirely to disable session tracking: no `regsess:`
 	 * keys are written, the heartbeat does no extra work, and the userId
 	 * path is byte-identical to a registry that never knew about sessions.
 	 */
-	sessionIdentify?(ws: WebSocket<any>): string | null | undefined;
+	sessionIdentify?(ws: WebSocket<any>): string | number | bigint | null | undefined;
 
 	/**
 	 * Extract per-user attributes captured at registration time. Used by

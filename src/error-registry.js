@@ -105,6 +105,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	PUBLISH_RATE_REMOTE_CAP: 'EXTENSIONS-ERR-PUBLISH-RATE-REMOTE-CAP',
 	REGISTRY_INDEX_BUCKET: 'EXTENSIONS-ERR-REGISTRY-INDEX-BUCKET',
 	REGISTRY_USER_INDEX: 'EXTENSIONS-ERR-REGISTRY-USER-INDEX',
+	REGISTRY_ID_INVALID: 'EXTENSIONS-ERR-REGISTRY-ID-INVALID',
 	RELAY_EXPIRED: 'EXTENSIONS-ERR-RELAY-EXPIRED',
 	PUBSUB_RELAY_BURST: 'EXTENSIONS-ERR-PUBSUB-RELAY-BURST',
 	PUBSUB_SYSTEM_CHANNEL_REFUSED: 'EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED',
@@ -949,6 +950,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'None; the index shrinks as users disconnect.',
 		nextAction: 'Stop registering identities that are unique per connection (anonymous or random ids), or split the cluster.',
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-user-index', link: 'https://svti.me/registry-index'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_ID_INVALID,
+		event: 'redis.registry.id.invalid', component: 'runtime.redis.registry', severity: 'warn',
+		problemPrefix: 'A connection registry option returned a value that cannot be an id, so nothing was registered for it. Return a string.',
+		cause: 'identify or sessionIdentify (the option attribute) returned an object, an array, a function, a symbol, true, NaN or an infinite number. The returned attribute names the kind of value, never the value.',
+		consequence: 'That user or app session is offline for lookup, request, requestSession, send, sendCoalesced and sendTo. Reported once per option and registry.',
+		automaticRecovery: 'None; a connection that returns a usable id is registered.',
+		nextAction: 'Return the text of the id, for example String(user._id) for a MongoDB ObjectId. A finite number or bigint is registered as its text; null, undefined, an empty string and false mean that the connection has no id.',
+		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-id-invalid'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.RELAY_EXPIRED,
