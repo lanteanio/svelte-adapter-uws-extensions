@@ -45,16 +45,17 @@ it.skipIf(!shardedPubsub).each([false, true])('follows new rooms while their slo
 			expect(rows.find(([a, b]) => a <= slot && slot <= b)?.[3]).toBeDefined();
 			return rows;
 		}, 15000);
-		const [, , from, to] = slots.find(([a, b]) => a <= slot && slot <= b);
-		// A slot move splits ranges, so one master can own several of them.
-		const [start, end, other] = slots.find(([, , node]) => node[2] !== from[2]);
+		const rangeOf = slot => slots.find(([a, b]) => a <= slot && slot <= b);
+		const [, , from, to] = rangeOf(slot);
+		// Moved slots split the ranges, down to a single slot. Any room on
+		// another master will do, and its name has to stay short.
+		let unaffected = 'healthy', other;
+		while ((other = rangeOf(keySlot(prefix + unaffected))[2])[2] === from[2]) unaffected += 'x';
 		const natMap = JSON.parse(process.env.INTEGRATION_REDIS_CLUSTER_NAT_MAP);
 		const address = node => node[0] + ':' + node[1];
 		for (const node of [from, to, other]) direct.push(new Redis(natMap[address(node)]));
 		[master, replica] = direct;
 		const healthy = direct[2];
-		let unaffected = 'healthy';
-		while (keySlot(prefix + unaffected) < start || keySlot(prefix + unaffected) > end) unaffected += 'x';
 		proxy = await outageProxy(natMap[address(from)], Number(process.env.INTEGRATION_OUTAGE_PROXY_PORT) || 0);
 		natMap[address(from)] = { host: proxy.host, port: proxy.port };
 		redis = clusterClient({ natMap });
