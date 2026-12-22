@@ -38,6 +38,8 @@ function occupy() {
 		while (busy) await client.query('SELECT pg_sleep(0.05)').catch(() => wait(1));
 	})();
 }
+/** What a recovery sweep on another worker does to the row. */
+const takeOver = () => observer.query("UPDATE svti_tasks SET fence = gen_random_uuid(), fence_expires_at = now() + interval '1 minute'");
 const row = async () => (await observer.query('SELECT status, attempts FROM svti_tasks')).rows;
 
 it.each([
@@ -63,6 +65,43 @@ it.each([
 	expect(await row()).toEqual([{ status: fails ? 'failed' : 'committed', attempts: 1 }]);
 	if (idempotencyKey) expect(await runner.run('charge', { idempotencyKey })).toBe('charged');
 	expect(runs).toBe(1);
+});
+
+it.each([
+	['the result', 0, 'other'],
+	['the result after a heartbeat noticed the loss', 900, 'other'],
+	['the failure', 0, new Error('declined')]
+])('run() returns %s of the worker that took the task over while other queries hold every slot', async (_label, stays, outcome) => {
+	start();
+	runner.register('charge', async () => {
+		await takeOver();
+		occupy();
+		await wait(stays);
+		return 'mine';
+	});
+	let settled = false;
+	const run = runner.run('charge').finally(() => { settled = true; });
+	run.catch(() => {});
+	while (!busy) await wait(5);
+	await wait(stays + 400); // several polls while the other worker is still busy
+	await expect(client.query('SELECT 1')).rejects.toMatchObject({ code: 'PG_CAPACITY_EXCEEDED' });
+	expect(settled).toBe(false);
+	if (outcome instanceof Error) {
+		await observer.query(`UPDATE svti_tasks SET status = 'failed', error = $1`, [{ name: 'Error', message: outcome.message }]);
+		await expect(run).rejects.toThrow('declined');
+	} else {
+		await observer.query(`UPDATE svti_tasks SET status = 'committed', result = '"other"'`);
+		expect(await run).toBe('other');
+	}
+});
+
+it('run() ends with TASK_FENCE_LOST when the other worker is not done within awaitTimeout', async () => {
+	start({ awaitTimeout: 500 });
+	runner.register('charge', async () => {
+		await takeOver();
+		occupy();
+	});
+	await expect(runner.run('charge')).rejects.toMatchObject({ code: 'TASK_FENCE_LOST' });
 });
 
 it('renews the lease and starts a retry while other queries hold every slot', async () => {

@@ -672,8 +672,9 @@ export function createTaskRunner(client, options = {}) {
 		const start = monotonicNow();
 		while (true) {
 			try {
-				// A zero-row outcome write already read the current fence.
-				if (row === undefined) row = await sql.readRow(taskId);
+				// A zero-row outcome write already read the current fence. This
+				// call was admitted when the task started and reads one row at a time.
+				if (row === undefined) row = await sql.readRow(taskId, pastLimit);
 			} catch (error) {
 				// Without an authoritative read after abandonment, the caller
 				// reports the attempt's own error, not the read failure.
