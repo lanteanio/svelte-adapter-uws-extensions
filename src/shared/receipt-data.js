@@ -1,4 +1,6 @@
 const receiptInputs = new WeakMap();
+// Most apps never ask for a receipt. Their publishes skip the lookup.
+let receiptsUsed = false;
 
 export function originalReceiptData(data) {
 	return receiptInputs.get(data)?.original ?? data;
@@ -19,6 +21,7 @@ export function receiptData(data) {
 		}
 	};
 	receiptInputs.set(body, entry);
+	receiptsUsed = true;
 	return body;
 }
 
@@ -31,6 +34,7 @@ function capture(entry) {
 }
 
 export function receiptJson(data) {
+	if (!receiptsUsed) return undefined;
 	const entry = receiptInputs.get(data);
 	return entry ? capture(entry) : undefined;
 }

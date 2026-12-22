@@ -17,7 +17,7 @@ import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createReplay } from '../../src/postgres/replay.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { numberedReplayOptions } from '../../src/shared/replay-sequence.js';
-import { MULTI_WORKER_RUNTIME, carriedSeq, markStoredBatch, receivedSeq, relayEntry } from '../../src/shared/sequence-authority.js';
+import { MULTI_WORKER_RUNTIME, carriedSeq, receivedSeq, relayEntry } from '../../src/shared/sequence-authority.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -69,17 +69,12 @@ describe('carriedSeq and receivedSeq', () => {
 	});
 });
 
-it('marks a batch of stored events once, and the single entries if another epoch is among them', () => {
-	const wire = (...options) => {
-		const envelope = { batch: options.map(o => relayEntry({ topic: 't', event: 'e', data: 1, options: o })) };
-		markStoredBatch(envelope);
-		return JSON.parse(JSON.stringify(envelope));
-	};
+it('relays a stored event without a marker and marks an epoch the application set', () => {
+	const wire = options => JSON.parse(JSON.stringify(relayEntry({ topic: 't', event: 'e', data: 1, options })));
 	const plain = { topic: 't', event: 'e', data: 1 };
-	const stored = numberedReplayOptions(5, 7);
-	expect(wire(undefined, { seq: 5, epoch: 7 })).toEqual({ batch: [plain, { ...plain, s: 5, epoch: 7 }] });
-	expect(wire(stored, stored, undefined)).toEqual({ batch: [{ ...plain, s: 5, epoch: 7 }, { ...plain, s: 5, epoch: 7 }, plain], r: 1 });
-	expect(wire(stored, { seq: 6, epoch: 7 })).toEqual({ batch: [{ ...plain, s: 5, epoch: 7, r: 1 }, { ...plain, s: 6, epoch: 7 }] });
+	expect(wire(undefined)).toEqual(plain);
+	expect(wire(numberedReplayOptions(5, 7))).toEqual({ ...plain, s: 5, epoch: 7 });
+	expect(wire({ seq: 5, epoch: 7 })).toEqual({ ...plain, s: 5, epoch: 7, r: 0 });
 });
 
 const BUSES = [
@@ -174,18 +169,33 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		} finally { await close(); }
 	});
 
-	it('ignores a replay marker without a valid sequence and epoch', async () => {
+	it('recognizes a replay topic again after the bus moved to another platform', async () => {
+		const { b, busB, wrapped, close } = await pair('moved-epochs:');
+		const next = mockPlatform();
+		next.trace.enabled = traced;
+		next.bumpTopicEpoch('chat');
+		try {
+			wrapped.publish('chat', 'change', 1, numberedReplayOptions(1, 9));
+			await until(() => b.published.length === 1);
+			await busB.activate(next);
+			wrapped.publish('chat', 'change', 2, numberedReplayOptions(2, 9));
+			await until(() => next.published.length === 1);
+			expect(next.topicEpoch('chat')).toBeUndefined();
+		} finally { await close(); }
+	});
+
+	it('ignores a peer epoch without a valid sequence and one the application set', async () => {
 		const { b, client, wrapped, close } = await pair('invalid-epochs:');
 		const native = b.bumpTopicEpoch('chat');
-		const message = { topic: 'chat', event: 'change', data: 1, r: 1, s: 1, epoch: 0 };
+		const message = { topic: 'chat', event: 'change', data: 1, s: 1, epoch: 0 };
 		try {
 			// Application publish options cannot declare a stored write.
-			wrapped.publish('chat', 'change', 1, { seq: 1, epoch: 0, r: 1 });
+			wrapped.publish('chat', 'change', 1, { seq: 1, epoch: 0 });
 			await inject(client, { instanceId: 'peer', ...message, epoch: -1 });
 			await inject(client, { instanceId: 'peer', ...message, s: false });
-			await inject(client, { instanceId: 'peer', ...message, r: '1' });
+			await inject(client, { instanceId: 'peer', ...message, r: 0 });
 			await inject(client, { instanceId: 'peer', batch: [{ ...message, s: 0 }, { ...message, epoch: 0x100000000 }] });
-			await inject(client, { instanceId: 'peer', r: 1, batch: [{ ...message, r: undefined, s: 0 }, { ...message, r: undefined, epoch: undefined }] });
+			await inject(client, { instanceId: 'peer', batch: [{ ...message, r: 0 }, { ...message, epoch: undefined }] });
 			await until(() => b.published.length === 8);
 			expect(b.topicEpoch('chat')).toBe(native);
 			await inject(client, { instanceId: 'peer', ...message });

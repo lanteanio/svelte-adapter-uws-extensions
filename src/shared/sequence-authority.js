@@ -48,9 +48,8 @@ export const UNSEQUENCED_PUBLISH = Object.freeze({ seq: false });
 
 // A caller can supply both seq and epoch without a replay store, so the
 // store's own options are recognized by their prototype, across bundle copies.
-// The options a platform sees keep their two fields; only the Redis envelope
-// carries the replay marker (`r: 1`). On a batch one marker stands for every
-// entry with an epoch. Parsing one per entry would cost the receiver time.
+// The options a platform sees keep their two fields. On the wire the rare case
+// carries a marker: `r: 0` says that no replay store wrote this epoch.
 const STORED = Symbol.for('svelte-adapter-uws-extensions.stored-publish.v1');
 
 /** Publish options for an event a replay store has written. */
@@ -66,7 +65,7 @@ export class StoredPublishOptions {
 /** @param {any} envelope @param {any} options */
 export function carryEpoch(envelope, options) {
 	envelope.epoch = options.epoch;
-	if (options[STORED] === true) envelope.r = 1;
+	if (options[STORED] !== true) envelope.r = 0;
 }
 
 /**
@@ -193,42 +192,14 @@ export function relayedBatchLocally(messages, viaRedis) {
  * @param {{ topic: string, event: string, data?: unknown, options?: any }} m
  */
 export function relayEntry(m) {
-	const o = m.options;
 	/** @type {Record<string, any>} */
-	const entry = o && o[STORED] === true ? new StoredEntry(m.topic, m.event, m.data) : { topic: m.topic, event: m.event, data: m.data };
+	const entry = { topic: m.topic, event: m.event, data: m.data };
+	const o = m.options;
 	if (o) {
 		if (typeof o.jitterMs === 'number' && o.jitterMs > 0) entry.j = o.jitterMs;
 		const s = carriedSeq(o.seq);
 		if (s !== undefined) entry.s = s;
-		if (s !== false && o.epoch != null) entry.epoch = o.epoch;
+		if (s !== false && o.epoch != null) carryEpoch(entry, o);
 	}
 	return entry;
-}
-
-/** A batch entry for an event a replay store has written. Serializes like the plain one. */
-class StoredEntry {
-	constructor(topic, event, data) {
-		this.topic = topic;
-		this.event = event;
-		this.data = data;
-	}
-	get [STORED]() { return true; }
-}
-
-/**
- * Put the replay marker on a batch envelope, or on the single entries if the
- * batch also holds an epoch that no replay store wrote.
- * @param {any} envelope
- */
-export function markStoredBatch(envelope) {
-	const batch = envelope.batch;
-	let stored = false, other = false;
-	for (let i = 0; i < batch.length; i++) {
-		if (batch[i].epoch === undefined) continue;
-		if (batch[i][STORED] === true) stored = true;
-		else other = true;
-	}
-	if (!stored) return;
-	if (!other) envelope.r = 1;
-	else for (let i = 0; i < batch.length; i++) if (batch[i][STORED] === true) batch[i].r = 1;
 }
