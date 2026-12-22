@@ -26,6 +26,21 @@ function readEnv() {
 	return { nodes, natMap };
 }
 
+// ioredis 5 looks a MOVED address up in its pool as the server announced it, but
+// pools the connection under the address from the natMap. The lookup misses, and
+// each retry goes to a random master until maxRedirections is used up.
+function withMappedLookup(cluster) {
+	const pool = cluster.connectionPool;
+	const lookup = pool.getInstanceByKey;
+	pool.getInstanceByKey = (address) => {
+		const mapped = cluster.options.natMap?.[address];
+		return lookup.call(pool, mapped ? mapped.host + ':' + mapped.port : address);
+	};
+	const duplicate = cluster.duplicate;
+	cluster.duplicate = (...args) => withMappedLookup(duplicate.apply(cluster, args));
+	return cluster;
+}
+
 /**
  * Create a connected ioredis Cluster client. Caller owns lifecycle and must
  * `await client.quit()` (or `client.disconnect()`) at teardown.
@@ -34,7 +49,7 @@ function readEnv() {
  */
 export function clusterClient(overrides = {}) {
 	const { nodes, natMap } = readEnv();
-	return new Redis.Cluster(nodes, {
+	return withMappedLookup(new Redis.Cluster(nodes, {
 		natMap,
 		// Test-friendly retry/redirect behavior: surface failures fast instead
 		// of hanging the test runner.
@@ -44,7 +59,7 @@ export function clusterClient(overrides = {}) {
 		slotsRefreshTimeout: 5000,
 		clusterRetryStrategy: (times) => (times >= 3 ? null : 100),
 		...overrides
-	});
+	}));
 }
 
 // MIGRATE connects from the source server, using its cluster transport. A
