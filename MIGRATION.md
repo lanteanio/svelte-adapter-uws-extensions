@@ -207,7 +207,7 @@ stored is lost.
       longer count against a shared circuit breaker.
     - `purgeUser(null, '*')` erases the user whose id is `*`. It used to throw.
 
-15. **Erasure in shared streams with tenants.** This concerns replay stores with
+18. **Erasure in shared streams with tenants.** This concerns replay stores with
     `forgetUserId` that hold shared streams (`scope: 'shared'`). An erasure for
     a tenant's user now rejects with `ERASURE_INCOMPLETE`, and `live.forget`
     with `FORGET_STORE_FAILED`, while a shared topic holds an event of that user

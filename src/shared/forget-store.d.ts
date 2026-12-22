@@ -35,8 +35,9 @@ export interface ForgetableStore {
 
 /**
  * One room's ownership change produced by the cluster-wide owner eviction.
- * `topic` is the WIRE data topic (tenant prefix included); `owner` is the
- * successor, or `null` with reason `'vacated'` when the room emptied.
+ * `topic` is the WIRE data topic (tenant or shared prefix included); `owner` is
+ * the successor as the room stores it (`@t/<tenantId>/<userId>` in a shared
+ * room), or `null` with reason `'vacated'` when the room emptied.
  */
 export interface ForgetOwnerSuccession {
 	topic: string;
@@ -48,7 +49,7 @@ export interface ForgetOwnerSuccession {
  * The envelope resolved when the store was built with `options.redis`:
  * the per-store removal counts (the built-in legs report under `roomOwners`
  * and `presenceRoster`), the ownership changes the eviction produced, and the
- * wire topics (tenant prefix included, sorted, deduplicated) whose cluster
+ * wire topics (tenant or shared prefix included, sorted, deduplicated) whose cluster
  * presence roster or cursor-publisher roster entry the sweep actually erased.
  */
 export interface ForgetEnvelope {
@@ -65,7 +66,8 @@ export interface ForgetStoreOptions {
 	 * into the cluster-wide room-owner force-evict (atomic per-room script
 	 * mirroring the realtime leave transition's successor rule, ownership
 	 * checked in-script) and the presence-roster field erasure, both scoped to
-	 * the purged tenant. Switches the resolved shape to {@link ForgetEnvelope}.
+	 * the purged tenant, whose erasure covers the rooms all tenants share as
+	 * well. Switches the resolved shape to {@link ForgetEnvelope}.
 	 *
 	 * When the caller passes `roomStore`, the sweep uses that client and key
 	 * builder and nothing else, unless that client cannot SCAN; then it sweeps

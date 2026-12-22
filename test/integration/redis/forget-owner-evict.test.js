@@ -11,7 +11,7 @@
  * only approximate. Runs against standalone and, via the mirror config, a real
  * Redis Cluster (the eviction script is single-key, so no hash tag is needed).
  */
-import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createForgetStore } from '../../../src/shared/forget-store.js';
 
@@ -162,6 +162,37 @@ describe('createForgetStore cluster owner eviction (integration)', () => {
 		const scoped = await store.purgeUser('acme', 'u1');
 		expect(scoped.ownerSuccessions).toEqual([{ topic: '@t/acme/roomA', owner: 'u2', reason: 'succeeded' }]);
 		expect((await redis.hgetall('__live-room-owner:roomB')).o).toBe('u1');
+	});
+
+	it('erases a tenant user from shared rooms, one command for each room and roster', async () => {
+		const member = '@t/acme/u1';
+		for (const topic of ['@s/hall', '@s/lobby', '@t/acme/hall', '@t/other/hall', 'hall']) {
+			const own = topic.startsWith('@s/') ? member : 'u1';
+			await seedOwnerRoom(topic, { o: own, q: 2, ['j:' + own]: 1, 'j:@t/other/u1': 2, ['n:' + own]: 1, 'n:@t/other/u1': 1 });
+			await redis.hset('__live-presence:' + topic, 'c:' + own, '1', 'd:' + own, '{"name":"x"}', 'c:@t/other/u1', '1', 'd:@t/other/u1', '{}');
+		}
+		await redis.hset('__live-presence:\0cursors:@s/hall', 'c:' + member, '1', 'd:' + member, 'null');
+
+		await store.purgeUser('acme', 'nobody'); // so the server knows the script
+		const send = vi.spyOn(redis, 'sendCommand');
+		const result = await store.purgeUser('acme', 'u1');
+		const sent = send.mock.calls.map(([command]) => command.name).filter(name => name !== 'scan');
+		send.mockRestore();
+		expect(sent.sort()).toEqual([...Array(3).fill('evalsha'), ...Array(4).fill('hdel')]);
+		const topics = ['@s/hall', '@s/lobby', '@t/acme/hall'];
+		expect(result.rowsAffected).toEqual({ roomOwners: 3, presenceRoster: 8 });
+		expect(result.ownerSuccessions.toSorted((a, b) => a.topic < b.topic ? -1 : 1))
+			.toEqual(topics.map(topic => ({ topic, owner: '@t/other/u1', reason: 'succeeded' })));
+		expect([result.presenceTopics, result.cursorTopics]).toEqual([topics, ['@s/hall']]);
+		for (const topic of topics) {
+			expect(await redis.hgetall('__live-room-owner:' + topic)).toEqual({ o: '@t/other/u1', q: '2', 'j:@t/other/u1': '2', 'n:@t/other/u1': '1' });
+			expect(await redis.hgetall('__live-presence:' + topic)).toEqual({ 'c:@t/other/u1': '1', 'd:@t/other/u1': '{}' });
+		}
+		expect(await redis.exists('__live-presence:\0cursors:@s/hall')).toBe(0);
+		for (const topic of ['@t/other/hall', 'hall']) {
+			expect(await redis.hget('__live-room-owner:' + topic, 'o')).toBe('u1');
+			expect(await redis.hget('__live-presence:' + topic, 'd:u1')).toBe('{"name":"x"}');
+		}
 	});
 
 	it('erases the presence roster fields, leaving other members intact', async () => {

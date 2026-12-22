@@ -52,6 +52,41 @@ describe('forget-store tenant scoping', () => {
 		expect((await redis.hgetall('__live-room-owner:@t/a/room1')).o).toBeUndefined();
 	});
 
+	it('erases a tenant user from the rooms all tenants share', async () => {
+		const redis = mockRedisClient('').redis;
+		const rooms = ['__live-room-owner:@s/hall', '__live-presence:@s/hall', '__live-presence:\0cursors:@s/hall'];
+		const forget = createForgetStore([], { redis });
+		// A visitor and an id that looks like one or like another tenant's user are different members.
+		for (const [id, member] of [
+			['ann', '@t/a/ann'], ['anon', '@t/a/__auth_anon'], ['__guest_1', '@t/a/__auth___guest_1'],
+			['__auth_ann', '@t/a/__auth___auth_ann'], ['@t/b/ann', '@t/a/@t/b/ann']
+		]) {
+			const others = ['ann', 'anon', '@t/b/ann', '@t/a/x', '@t/a/anon', '@t/a/__guest_1', '@t/ab/ann'];
+			await redis.hset(rooms[0], 'o', member, 'q', '9', 'j:' + member, '1', 'n:' + member, '1');
+			for (const [i, other] of others.entries()) await redis.hset(rooms[0], 'j:' + other, String(i + 2), 'n:' + other, '1');
+			for (const room of rooms.slice(1)) {
+				await redis.hset(room, 'c:' + member, '1', 'd:' + member, '{}');
+				for (const other of others) await redis.hset(room, 'c:' + other, '1', 'd:' + other, '{}');
+			}
+			const before = await Promise.all(rooms.map(room => redis.hgetall(room)));
+
+			expect(await forget.purgeUser('a', id), id).toEqual({
+				rowsAffected: { roomOwners: 1, presenceRoster: 4 },
+				ownerSuccessions: [{ topic: '@s/hall', owner: 'ann', reason: 'succeeded' }],
+				presenceTopics: ['@s/hall'], cursorTopics: ['@s/hall']
+			});
+			before[0].o = 'ann';
+			for (const hash of before) for (const kind of ['j:', 'n:', 'c:', 'd:']) delete hash[kind + member];
+			expect(await Promise.all(rooms.map(room => redis.hgetall(room))), id).toEqual(before);
+
+			// A retry has nothing left to report.
+			expect(await forget.purgeUser('a', id), id).toEqual({
+				rowsAffected: { roomOwners: 0, presenceRoster: 0 }, ownerSuccessions: [], presenceTopics: [], cursorTopics: []
+			});
+			for (const room of rooms) await redis.del(room);
+		}
+	});
+
 	it('accepts the explicit untenanted scope', async () => {
 		const client = mockRedisClient('');
 		const redis = client.redis;

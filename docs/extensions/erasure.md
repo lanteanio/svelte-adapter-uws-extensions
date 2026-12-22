@@ -316,12 +316,18 @@ function. Composed stores get the same `context`. The store scans each Redis
 master for both key families. It restricts
 both operations to the purged tenant.
 
+For a tenant that includes the rooms all tenants share (`@s/<name>`), whichever
+server the user joined through. Members are stored there as
+`@t/<tenantId>/<userId>`, so the same user ID in another tenant keeps its place.
+The scan stays the same; each shared room and each shared roster costs one more
+Redis command per tenant erasure, as a room of the tenant does.
+
 - **Room ownership.** An atomic script for each room removes membership fields. If the erased user still owns the room, the script selects the member with the lowest join sequence or clears ownership for an empty room. Checking the owner inside the script avoids conflicting with a concurrent handoff.
 - **Presence.** The store removes the user's fields from every roster, so remote-instance refs stop appearing in snapshots. A roster a still-connected remote instance later decrements self-heals to empty. Cursor-only publishers live in the same key family under the reserved control topic `__live-presence:\0cursors:<topic>` and are erased by the same sweep; the tenant scope applies to the wire topic behind the control prefix.
 
-With `{ redis }` the resolved shape becomes the envelope `{ rowsAffected, ownerSuccessions, presenceTopics, cursorTopics }`: the counts carry two extra labels (`roomOwners`, `presenceRoster`) and each `ownerSuccessions` entry is `{ topic, owner, reason }` (`owner` null with reason `'vacated'` when the room emptied).
+With `{ redis }` the resolved shape becomes the envelope `{ rowsAffected, ownerSuccessions, presenceTopics, cursorTopics }`: the counts carry two extra labels (`roomOwners`, `presenceRoster`) and each `ownerSuccessions` entry is `{ topic, owner, reason }` (`owner` null with reason `'vacated'` when the room emptied). In a shared room `owner` is the stored key, such as `@t/acme/bob`.
 
-`presenceTopics` and `cursorTopics` are sorted, deduplicated wire topic names (tenant prefix included, control prefix stripped) whose roster or cursor-publisher entry the sweep actually erased - a topic whose HDEL failed or removed nothing is not listed. They tell a caller which topics still need a presence leave or a cursor removal sent to peers.
+`presenceTopics` and `cursorTopics` are sorted, deduplicated wire topic names (tenant or shared prefix included, control prefix stripped) whose roster or cursor-publisher entry the sweep actually erased - a topic whose HDEL failed or removed nothing is not listed. They tell a caller which topics still need a presence leave or a cursor removal sent to peers.
 
 Realtime consumes the owner changes and publishes each owner entry on the room's `:owner` stream through the replay buffer, so live subscribers on every replica and resumers see the successor. GDPR forgets are rare, so the O(rooms) scan needs no reverse index; without `{ redis }` nothing changes - the plain breakdown stays byte-identical.
 

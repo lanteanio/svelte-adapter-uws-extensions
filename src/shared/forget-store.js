@@ -33,6 +33,10 @@ import { operationError } from './errors.js';
  *   key space under the reserved control topic `\0cursors:<topic>`; the same
  *   sweep erases their fields.
  *
+ * A tenant's erasure covers the rooms all tenants share as well. Their members
+ * are stored under a key that names the tenant, so the same id in another
+ * tenant keeps its entries.
+ *
  * The realtime layer publishes each returned succession on the room's `:owner`
  * stream (through the replay buffer), so live subscribers on every replica and
  * resumers see the successor rather than the erased owner. `presenceTopics`
@@ -66,7 +70,8 @@ import { operationError } from './errors.js';
 import { escapeScanLiteral, scanKeys } from './redis-scan.js';
 import { evalCached } from './eval-cached.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
-import { topicInTenant, TENANT_TOPIC_NS } from './tenant-topic.js';
+import { topicInTenant, SHARED_TOPIC_NS } from './tenant-topic.js';
+import { roomOwnerKey } from './room-owner-event.js';
 import { isTenantId, MAX_TENANT_ID_LEN } from './forget-identity.js';
 import { defineOptions, describeArgument, option } from './options.js';
 
@@ -99,7 +104,7 @@ const OWNER_TTL_SEC = 3600;
  * @returns {string}
  */
 function roomMember(tenantId, topic, userId) {
-	return tenantId === null && userId.startsWith('@') && topic.startsWith('@s/') ? '__auth_' + userId : userId;
+	return tenantId === null && userId.startsWith('@') && topic.startsWith(SHARED_TOPIC_NS) ? '__auth_' + userId : userId;
 }
 
 // Force-evict one user from one room-owner hash, atomically. Removes the
@@ -216,17 +221,21 @@ async function mapBounded(items, limit, fn) {
 
 /**
  * Enumerate the realtime cluster keys under `keyPrefix` (cluster-aware: one
- * SCAN per master) and return `{ key, topic, cursor }` entries for the topics
- * inside the tenant scope, with `key` ready for prefixed command use. With
+ * SCAN per master) and return `{ key, topic, cursor, member }` entries for the
+ * topics that can hold the user: those inside the tenant scope and, for a
+ * tenant, the shared ones. `key` is ready for prefixed command use and
+ * `member` is the name the topic stores the user under. With
  * `controlPrefix`, a topic carrying it is reported without it and flagged
  * `cursor`, and the tenant scope applies to that unprefixed wire topic.
  * @param {any} redis
  * @param {string} keyPrefix The room key family including any wrapper prefix
  * @param {string | null} tenantId
+ * @param {string} userId
  * @param {string} [controlPrefix]
- * @returns {Promise<Array<{ key: string, topic: string, cursor: boolean }>>}
+ * @returns {Promise<Array<{ key: string, topic: string, cursor: boolean, member: string }>>}
  */
-async function scanTenantTopics(redis, keyPrefix, tenantId, controlPrefix) {
+async function scanTenantTopics(redis, keyPrefix, tenantId, userId, controlPrefix) {
+	const sharedMember = tenantId === null ? null : roomOwnerKey(true, tenantId, userId);
 	const found = await scanKeys(redis, escapeScanLiteral(keyPrefix) + '*');
 	const out = [];
 	for (const key of found) {
@@ -236,7 +245,8 @@ async function scanTenantTopics(redis, keyPrefix, tenantId, controlPrefix) {
 		let topic = key.slice(keyPrefix.length);
 		const cursor = controlPrefix !== undefined && topic.startsWith(controlPrefix);
 		if (cursor) topic = topic.slice(controlPrefix.length);
-		if (topicInTenant(tenantId, topic)) out.push({ key, topic, cursor });
+		if (topicInTenant(tenantId, topic)) out.push({ key, topic, cursor, member: roomMember(tenantId, topic, userId) });
+		else if (sharedMember !== null && topic.startsWith(SHARED_TOPIC_NS)) out.push({ key, topic, cursor, member: sharedMember });
 	}
 	return out;
 }
@@ -262,7 +272,7 @@ async function scanTenantTopics(redis, keyPrefix, tenantId, controlPrefix) {
 async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 	let rooms;
 	try {
-		rooms = await scanTenantTopics(redis, keyPrefix, tenantId);
+		rooms = await scanTenantTopics(redis, keyPrefix, tenantId, userId);
 	} catch (err) {
 		// The enumeration itself failed: nothing was committed, the whole leg
 		// failed. Report it so the erasure is retried.
@@ -272,8 +282,8 @@ async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 	const failures = [];
 	const touchedTopics = new Set();
 	let touched = 0;
-	const settled = await mapBounded(rooms, PURGE_CONCURRENCY, async ({ key, topic }) => {
-		const res = await evalCached(redis, OWNER_FORGET_EVICT_SCRIPT, 1, key, roomMember(tenantId, topic, userId), String(OWNER_TTL_SEC));
+	const settled = await mapBounded(rooms, PURGE_CONCURRENCY, async ({ key, topic, member }) => {
+		const res = await evalCached(redis, OWNER_FORGET_EVICT_SCRIPT, 1, key, member, String(OWNER_TTL_SEC));
 		return { res, topic };
 	});
 	for (const s of settled) {
@@ -315,7 +325,7 @@ async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 async function purgePresenceRoster(redis, keyPrefix, tenantId, userId) {
 	let rosters;
 	try {
-		rosters = await scanTenantTopics(redis, keyPrefix, tenantId, CURSOR_CONTROL_PREFIX);
+		rosters = await scanTenantTopics(redis, keyPrefix, tenantId, userId, CURSOR_CONTROL_PREFIX);
 	} catch (err) {
 		return { removed: 0, presenceTopics: [], cursorTopics: [], failures: [err] };
 	}
@@ -323,10 +333,9 @@ async function purgePresenceRoster(redis, keyPrefix, tenantId, userId) {
 	const presenceTopics = [];
 	const cursorTopics = [];
 	let removed = 0;
-	const settled = await mapBounded(rosters, PURGE_CONCURRENCY, ({ key, topic }) => {
-		const member = roomMember(tenantId, topic, userId);
-		return redis.hdel(key, 'c:' + member, 'd:' + member);
-	});
+	const settled = await mapBounded(rosters, PURGE_CONCURRENCY, ({ key, member }) =>
+		redis.hdel(key, 'c:' + member, 'd:' + member)
+	);
 	for (let i = 0; i < settled.length; i++) {
 		const s = settled[i];
 		if (s.status === 'rejected') { failures.push(s.reason); continue; }
@@ -344,8 +353,8 @@ async function purgePresenceRoster(redis, keyPrefix, tenantId, userId) {
 
 /**
  * @typedef {Object} ForgetOwnerSuccession
- * @property {string} topic the WIRE data topic (tenant prefix included)
- * @property {string | null} owner the successor, or null when the room emptied
+ * @property {string} topic the WIRE data topic (tenant or shared prefix included)
+ * @property {string | null} owner the successor as the room stores it, or null when the room emptied
  * @property {string} reason 'succeeded' | 'vacated'
  */
 
