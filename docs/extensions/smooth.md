@@ -86,7 +86,12 @@ owner frame to drop duplicates, older frames and output from replaced owners.
 | `leaseMs` | `10000` | Per-topic lease duration in milliseconds. A full grant reserves about 2% for clock rate differences. |
 | `maxEnvelopeBytes` | `1048576` | Maximum relay message size. |
 | `snapshotTtlMs` | `3 * leaseMs` | Warm handoff snapshot lifetime in milliseconds. |
-| `breaker` and `onError` | Optional | Circuit breaker and error callback. |
+| `breaker` and `onError` | Optional | Circuit breaker and error callback for subscription and relay handler failures. |
+
+Each relay handler that throws or rejects triggers `onError` once. The
+listener keeps delivering frames even if `onError` itself throws or rejects.
+The redacted [`redis.smooth.handler.failed`](../errors.md#extensions-err-smooth-handler)
+diagnostic appears on the first failure and again after a quiet minute.
 
 Realtime detects `platform.smooth` automatically. The coordinator refuses
 calls without epochs and reports [`EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING`](../errors.md#extensions-err-smooth-epoch-missing)

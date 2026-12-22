@@ -30,7 +30,7 @@ export interface SmoothClusterOptions {
 	snapshotTtlMs?: number;
 	/** Optional circuit breaker; when open, outbound relays are skipped. */
 	breaker?: CircuitBreaker;
-	/** Observe a relay-subscriber failure (the subscriber tears down so a later relay re-subscribes). */
+	/** Observe a failed relay handler or subscription. A later relay retries a failed subscription. */
 	onError?: (err: unknown) => void;
 }
 

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createCrdtCluster } from '../../src/redis/crdt.js';
 import { createSmoothCluster } from '../../src/redis/smooth-cluster.js';
@@ -22,7 +22,7 @@ afterEach(async () => {
 });
 
 function runChild(script) {
-	return execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+	return execFileSync(process.execPath, ['--unhandled-rejections=strict', '--input-type=module', '-e', script], {
 		cwd: root,
 		encoding: 'utf8',
 		timeout: 15_000
@@ -91,6 +91,61 @@ describe('CRDT relay listener handler isolation', () => {
 		expect(records[1].attributes.failures).toBe(5);
 	});
 
+	it('answers each sync request once even if a handler resolves twice and then rejects', async () => {
+		const client = mockRedisClient('sync-once:');
+		const channel = client.key('crdt:events');
+		const observer = client.redis.duplicate();
+		const errors = [];
+		const receiver = createCrdtCluster(client, { onError: err => errors.push(err) });
+		cleanups.push(() => observer.quit(), () => receiver.destroy());
+		const replies = [];
+		observer.on('message', (_, message) => {
+			const frame = JSON.parse(message);
+			if (frame.k === 'srep') replies.push(frame.c);
+		});
+		await observer.subscribe(channel);
+		receiver.onMessage({
+			onSyncRequest: () => ({ then(resolve, reject) { resolve(); resolve(); reject(new Error('late')); } })
+		});
+		await receiver.relayUpdate('decl', 'boot', new Uint8Array([1]));
+		for (const h of [undefined, 'digest']) {
+			await client.redis.publish(channel, JSON.stringify({
+				v: 2, i: 'peer', k: 'sreq', d: 'decl', t: 'doc', sv: '', c: h ?? 'normal', a: 1, h
+			}));
+		}
+		await new Promise(resolve => setImmediate(resolve));
+		expect(replies).toEqual(['normal', 'digest']);
+		expect(errors).toEqual([]);
+	});
+
+	it('sends the state an asynchronous handler gave, not what its buffer holds later', async () => {
+		const client = mockRedisClient('reused-buffer:');
+		const channel = client.key('crdt:events');
+		const observer = client.redis.duplicate();
+		const receiver = createCrdtCluster(client);
+		cleanups.push(() => observer.quit(), () => receiver.destroy());
+		const replies = [];
+		observer.on('message', (_, message) => {
+			const frame = JSON.parse(message);
+			if (frame.k === 'srep') replies.push(frame.b);
+		});
+		await observer.subscribe(channel);
+		const buffer = Buffer.from([42]);
+		receiver.onMessage({
+			async onSyncRequest(declKey, topic, _sv, from) {
+				receiver.sendSyncReply(declKey, topic, buffer, from);
+				await null;
+				buffer[0] = 0;
+			}
+		});
+		await receiver.relayUpdate('decl', 'boot', new Uint8Array([1]));
+		await client.redis.publish(channel, JSON.stringify({
+			v: 2, i: 'peer', k: 'sreq', d: 'decl', t: 'doc', sv: '', c: '1', a: 1, h: 'digest'
+		}));
+		await new Promise(resolve => setImmediate(resolve));
+		expect(replies).toEqual([Buffer.from([42]).toString('base64')]);
+	});
+
 	it('survives a throwing relayed CRDT update in a real child process without crashing', () => {
 		const out = runChild(`
 			import { mockRedisClient } from ${JSON.stringify(mockRedisUrl)};
@@ -101,9 +156,13 @@ describe('CRDT relay listener handler isolation', () => {
 			setOperationalEventSink((r) => diagnostics.push(r));
 			const client = mockRedisClient('child-crdt:');
 			const sender = createCrdtCluster(client);
-			const receiver = createCrdtCluster(client);
+			let errors = 0;
+			const receiver = createCrdtCluster(client, {
+				async onError() { errors++; throw new Error('observer failed'); }
+			});
 			const seen = [];
 			receiver.onMessage({
+				onSyncRequest() { return { get then() { throw new Error('broken thenable'); } }; },
 				onUpdate: (_decl, topic, bytes) => {
 					if (bytes[0] === 255) throw new TypeError('simulated handler throw on ' + topic);
 					seen.push(bytes[0]);
@@ -112,16 +171,21 @@ describe('CRDT relay listener handler isolation', () => {
 			await receiver.relayUpdate('decl', 'boot', new Uint8Array([1]));
 			await sender.relayUpdate('decl', 'doc-a', new Uint8Array([255]));
 			await sender.relayUpdate('decl', 'doc-a', new Uint8Array([255]));
+			for (const h of [undefined, 'digest']) {
+				await client.redis.publish(client.key('crdt:events'), JSON.stringify({
+					v: 2, i: sender.instanceId, k: 'sreq', d: 'decl', t: 'doc-a', sv: '', c: '1', a: 1, h
+				}));
+			}
 			await sender.relayUpdate('decl', 'doc-a', new Uint8Array([7]));
 			await sender.destroy();
 			await receiver.destroy();
-			console.log(JSON.stringify({ seen, events: diagnostics.map(d => d.event), count: diagnostics.length }));
+			console.log(JSON.stringify({ seen, events: diagnostics.map(d => d.event), errors }));
 		`);
 		const result = JSON.parse(out.trim().split(/\r?\n/).at(-1));
 		expect(result).toEqual({
 			seen: [7],
 			events: ['redis.crdt.handler.failed'],
-			count: 1
+			errors: 4
 		});
 	});
 });
@@ -246,10 +310,14 @@ describe('Smooth cluster relay listener handler isolation', () => {
 			setOperationalEventSink((r) => diagnostics.push(r));
 			const client = mockRedisClient('child-smooth:');
 			const owner = createSmoothCluster(client);
-			const peer = createSmoothCluster(client);
+			let errors = 0;
+			const peer = createSmoothCluster(client, {
+				async onError() { errors++; throw new Error('observer failed'); }
+			});
 			const delivered = [];
 			peer.onMessage({
 				onBroadcast: (_topic, event, data) => {
+					if (event === 'broken-result') return { get then() { throw new Error('broken thenable'); } };
 					if (event === 'cell-batch') {
 						for (const entry of data.entries) {
 							if (entry.remove) continue;
@@ -264,18 +332,48 @@ describe('Smooth cluster relay listener handler isolation', () => {
 			await peer.relayLeave('__smooth:world', 'warmup', peer.instanceId);
 			owner.relayBroadcast('__smoothcell:world#0,0', 'cell-batch', { entries: [null] }, undefined, 1, lease.epoch);
 			owner.relayBroadcast('__smoothcell:world#0,0', 'cell-batch', { entries: [null] }, undefined, 2, lease.epoch);
-			owner.relayBroadcast('__smooth:world', 'update', { key: 'ok', data: { x: 2 } }, undefined, 3, lease.epoch);
+			owner.relayBroadcast('__smooth:world', 'broken-result', {}, undefined, 3, lease.epoch);
+			owner.relayBroadcast('__smooth:world', 'update', { key: 'ok', data: { x: 2 } }, undefined, 4, lease.epoch);
 			await new Promise((r) => setTimeout(r, 30));
 			await owner.destroy();
 			await peer.destroy();
-			console.log(JSON.stringify({ delivered, events: diagnostics.map(d => d.event), count: diagnostics.length }));
+			console.log(JSON.stringify({ delivered, events: diagnostics.map(d => d.event), errors }));
 		`);
 		const result = JSON.parse(out.trim().split(/\r?\n/).at(-1));
 		expect(result).toEqual({
 			delivered: ['update'],
 			events: ['redis.smooth.handler.failed'],
-			count: 1
+			errors: 3
 		});
+	});
+
+	it('survives an onError that rejects when the relay cannot subscribe', () => {
+		const out = runChild(`
+			import { mockRedisClient } from ${JSON.stringify(mockRedisUrl)};
+			import { createCrdtCluster } from ${JSON.stringify(crdtModuleUrl)};
+			import { createSmoothCluster } from ${JSON.stringify(smoothModuleUrl)};
+
+			const client = mockRedisClient('child-refused:');
+			const duplicate = client.duplicate.bind(client);
+			client.duplicate = (options) => {
+				const connection = duplicate(options);
+				connection.subscribe = () => Promise.reject(new Error('NOPERM'));
+				return connection;
+			};
+			const errors = [];
+			const onError = (name) => async (err) => { errors.push(name + ' ' + err.message); throw new Error('observer failed'); };
+			const documents = createCrdtCluster(client, { onError: onError('document') });
+			const rooms = createSmoothCluster(client, { onError: onError('room') });
+			documents.onMessage({});
+			rooms.onMessage({});
+			await documents.relayUpdate('decl', 'doc', new Uint8Array([1]));
+			await rooms.relayLeave('__smooth:room', 'id', 'peer');
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			await documents.destroy();
+			await rooms.destroy();
+			console.log(JSON.stringify([...new Set(errors)].sort()));
+		`);
+		expect(JSON.parse(out.trim().split(/\r?\n/).at(-1))).toEqual(['document NOPERM', 'room NOPERM']);
 	});
 
 	it('catches async rejecting handlers in CRDT and Smooth without unhandled rejections', async () => {
@@ -362,6 +460,7 @@ describe('Smooth cluster relay listener handler isolation', () => {
 	});
 
 	it('does not publish an empty sync reply or settle a counted resync round when async CRDT sync handlers reject', async () => {
+		vi.useFakeTimers();
 		const unhandled = [];
 		const onUnhandled = (reason) => unhandled.push(reason);
 		process.on('unhandledRejection', onUnhandled);
@@ -404,7 +503,7 @@ describe('Smooth cluster relay listener handler isolation', () => {
 			await origPublish(client.key('crdt:events'), JSON.stringify({
 				v: 2, i: requester.instanceId, k: 'sreq', d: 'doc', t: 'doc:async', sv: Buffer.from([0]).toString('base64'), c: '7', a: 1
 			}));
-			await new Promise((r) => setTimeout(r, 30));
+			await vi.advanceTimersByTimeAsync(30);
 			expect(publishedEnvelopes.filter((e) => e.k === 'srep' && e.i === responder.instanceId)).toEqual([]);
 
 			// Force an active counted round on requester by triggering SUBSCRIBER_RESTORED
@@ -413,7 +512,7 @@ describe('Smooth cluster relay listener handler isolation', () => {
 			const reqSub = client._pubsubHandlers.find((h) => h.channels.has(client.key('crdt:events')));
 			expect(reqSub).toBeDefined();
 			reqSub.listeners.get(Symbol.for('uws.extensions.subscriber.restored'))?.();
-			await new Promise((r) => setTimeout(r, 15));
+			await vi.advanceTimersByTimeAsync(15);
 			const sreq = publishedEnvelopes.find((e) => e.k === 'sreq' && e.i === requester.instanceId && e.c);
 			expect(sreq).toBeDefined();
 			let settledEarly = false;
@@ -422,13 +521,15 @@ describe('Smooth cluster relay listener handler isolation', () => {
 				v: 2, i: responder.instanceId, k: 'srep', d: 'doc', t: 'doc:async',
 				b: Buffer.from([9, 8]).toString('base64'), to: requester.instanceId, c: sreq.c
 			}));
-			await new Promise((r) => setTimeout(r, 25));
+			await vi.advanceTimersByTimeAsync(25);
 			expect(settledEarly).toBe(false);
+			await vi.advanceTimersByTimeAsync(100);
 			await acquire;
 			expect(unhandled).toEqual([]);
 			expect(records.some((r) => r.event === 'redis.crdt.handler.failed' && r.attributes.handler === 'onSyncRequest')).toBe(true);
 			expect(records.some((r) => r.event === 'redis.crdt.handler.failed' && r.attributes.handler === 'onSyncReply')).toBe(true);
 		} finally {
+			vi.useRealTimers();
 			process.removeListener('unhandledRejection', onUnhandled);
 		}
 	});

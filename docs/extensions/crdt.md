@@ -38,7 +38,8 @@ Retries back off from 1 to 30 seconds.
    it also broadcasts its own state.
 2. The request includes a SHA-256 digest of the worker's full state. A peer
    with the same digest sends an empty reply. A peer with a different digest
-   sends its full state.
+   sends its full state. The round ends when every peer has answered it, or
+   when its time is up.
 3. When digests differ, the worker broadcasts the merged state at the end of
    the round. A late reply can trigger another broadcast if the merged state
    differs from the reply. After a confirmed full-state broadcast, a late
@@ -123,7 +124,19 @@ count. It includes no document names or content.
 | `persistLeaseMs` | `6000` | Lease duration in milliseconds. Keep it above the document's `debounceWait`. |
 | `maxEnvelopeBytes` | `1048576` | Maximum size of each relay message. Use the same value on all workers. |
 | `breaker` | Optional | While open, blocks publishing. Refused topics resync on recovery. |
-| `onError` | Optional | Reports subscriber failures and `RELAY_ENVELOPE_TOO_LARGE` once per affected document while held. |
+| `onError` | Optional | Reports subscription failures and each failed relay handler. Reports `RELAY_ENVELOPE_TOO_LARGE` once per affected document while held. |
+
+### Relay handlers
+
+A handler that throws or rejects triggers `onError` once. The listener keeps
+delivering frames even if `onError` itself throws or rejects. The redacted
+[`redis.crdt.handler.failed`](../errors.md#extensions-err-crdt-handler)
+diagnostic appears on the first failure and again after a quiet minute.
+
+Call `sendSyncReply` synchronously inside `onSyncRequest`, because the
+coordinator also uses that handler to read the local replica. If the handler
+returns a promise, the reply to a resync request goes out once it fulfills. A
+handler that fails sends no reply.
 
 ### Multipart delivery
 

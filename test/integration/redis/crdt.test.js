@@ -13,7 +13,9 @@
  * exhaustive behavior surface; this file focuses on what only a real server
  * can prove.
  */
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { namedDuplicates, namedPubsubClients, pubsubServers } from '../helpers/named-pubsub.js';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
@@ -33,6 +35,12 @@ async function waitFor(fn, timeoutMs = 2000) {
 		await wait(Math.min(10, remaining));
 	}
 }
+
+const LISTENER_FIXTURE = fileURLToPath(new URL('../fixtures/redis-listener-errors.mjs', import.meta.url));
+
+it('keeps the document and room listeners alive when a handler and onError both fail', () => {
+	execFileSync(process.execPath, ['--unhandled-rejections=strict', LISTENER_FIXTURE], { windowsHide: true, timeout: 20_000 });
+}, 30_000);
 
 describe('redis crdt cluster coordinator (integration)', () => {
 	let client;

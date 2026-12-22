@@ -71,7 +71,7 @@ import { createBusValidator, isValidBusTopic } from '../shared/bus-validate.js';
 import { needsClusterTag, clusterTag, isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
+import { keepClientCommandDataOutOfErrors, reportCommandError } from '../shared/command-errors.js';
 import { guardSubscriber, openSubscriber, createSubscriberRecovery } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { defineOptions, option } from '../shared/options.js';
@@ -301,8 +301,8 @@ function positive(v, fallback) {
  * @property {import('../shared/breaker.js').CircuitBreaker} [breaker] - Optional
  *   circuit breaker; when open, outbound relays are skipped (the local
  *   authority is unaffected - cross-instance traffic resumes when it closes).
- * @property {(err: unknown) => void} [onError] - Observe a relay-subscriber
- *   failure (the subscriber tears down so a later relay re-subscribes).
+ * @property {(err: unknown) => void} [onError] - Observe a failed subscription
+ *   or message handler. A failed subscription is retried on a later relay.
  */
 
 const validateOptions = defineOptions({
@@ -796,9 +796,7 @@ export function createSmoothCluster(client, options = {}) {
 	let handlerFailedAt = -Infinity;
 	let handlerFailures = 0;
 	function reportHandlerFailure(kind, topic, err, id) {
-		if (typeof options.onError === 'function') {
-			try { options.onError(withoutCommandData(err)); } catch { /* host handler */ }
-		}
+		reportCommandError(options, err);
 		handlerFailures++;
 		const now = monotonicNow();
 		const reported = now - handlerFailedAt < HANDLER_STREAK_MS;
@@ -810,6 +808,14 @@ export function createSmoothCluster(client, options = {}) {
 			redact,
 			attributes: { handler: HANDLER_BY_KIND[kind] ?? kind, failures: handlerFailures }
 		});
+	}
+
+	async function observeHandler(result, kind, topic, id) {
+		try {
+			await result;
+		} catch (err) {
+			reportHandlerFailure(kind, topic, err, id);
+		}
 	}
 
 	const subscriberRecovery = createSubscriberRecovery();
@@ -885,12 +891,9 @@ export function createSmoothCluster(client, options = {}) {
 						result = handlers.onShoot(topic, parsed.id, parsed.o, parsed.p);
 					}
 				}
+				if (typeof result?.then === 'function') observeHandler(result, kind, topic, parsed.id);
 			} catch (err) {
 				reportHandlerFailure(kind, topic, err, parsed.id);
-				return;
-			}
-			if (result && typeof result.then === 'function') {
-				result.then(undefined, (err) => reportHandlerFailure(kind, topic, err, parsed.id));
 			}
 		};
 		sub.on('message', receive);
@@ -916,7 +919,7 @@ export function createSmoothCluster(client, options = {}) {
 			// Failed subscribe: tear down so the next relay re-subscribes fresh.
 			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
 			if (subscriber === sub) { subscriber = null; subscriberReady = null; }
-			if (typeof options.onError === 'function') { try { options.onError(withoutCommandData(err)); } catch { /* host handler */ } }
+			reportCommandError(options, err);
 			if (!subscribeFailing) {
 				subscribeFailing = true;
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SUBSCRIBE, { error: err });

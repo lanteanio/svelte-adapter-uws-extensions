@@ -2579,6 +2579,51 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 		}
 	}));
 
+	it('does not take a cold-join reply for the answer to a running round', () => withLeaseClock(async () => {
+		const client = mockRedisClient('crdtjoinround:');
+		const a = createCrdtCluster(client, { persistLeaseMs: 900 });
+		const merged = [];
+		a.onMessage({
+			onSyncRequest: (declKey, topic, _sv, from) => {
+				if (from.startsWith('local:')) a.sendSyncReply(declKey, topic, new Uint8Array([1]), from);
+			},
+			onSyncReply: (_declKey, _topic, bytes) => { merged.push(bytes[0]); }
+		});
+		const peer = client.duplicate();
+		const requests = [];
+		peer.on('message', (_channel, message) => {
+			const frame = JSON.parse(message);
+			if (frame.k === 'sreq') requests.push(frame);
+		});
+		const answer = (bytes, c) => client.redis.publish(client.key('crdt:events'), JSON.stringify({
+			v: 2, i: 'peer', k: 'srep', d: 'dk1', t: 'board:join', b: Buffer.from(bytes).toString('base64'), to: a.instanceId, c
+		}));
+		try {
+			await peer.subscribe(client.key('crdt:events'));
+			a.relayUpdate('dk1', 'board:join', new Uint8Array([1]));
+			await vi.advanceTimersByTimeAsync(0);
+			let acquired = false;
+			const pending = a.acquirePersist('board:join').then((held) => { acquired = held; });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(requests).toHaveLength(1);
+
+			// The peer still has to answer the round: its join reply may predate edits.
+			await answer([2]);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(merged).toEqual([2]);
+			expect(acquired).toBe(false);
+
+			await answer([3], requests[0].c);
+			await vi.advanceTimersByTimeAsync(0);
+			await pending;
+			expect(merged).toEqual([2, 3]);
+			expect(acquired).toBe(true);
+		} finally {
+			a.destroy();
+			peer.disconnect?.();
+		}
+	}));
+
 	it('aborts active persist lease signals and stops timers on destroy()', () => withLeaseClock(async () => {
 		const client = mockRedisClient('crdtdestroy:');
 		const a = createCrdtCluster(client, { persistLeaseMs: 6000 });

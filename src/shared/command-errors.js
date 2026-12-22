@@ -560,3 +560,15 @@ export function withoutCommandData(error, unreadable) {
 export function rethrowWithoutCommandData(error) {
 	throw withoutCommandData(error);
 }
+
+/**
+ * Hand an error to the application's `onError`. A callback that throws or
+ * rejects must not reach the caller or end the process.
+ * @param {{ onError?: (error: unknown) => unknown }} options
+ * @param {unknown} error
+ */
+export async function reportCommandError(options, error) {
+	try {
+		await options.onError?.(withoutCommandData(error));
+	} catch { /* the application's own failure */ }
+}

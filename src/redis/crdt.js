@@ -88,8 +88,9 @@
  * sha256 digest of the requester's full state (`h`) and asks every peer to
  * answer (`a: 1`); a peer holding nothing or the same state answers with an empty
  * reply, so on a standalone server, where PUBLISH reports how many subscribers
- * received the request, a round ends as soon as every peer answered. Peers
- * that predate these fields ignore them and answer as for a cold join.
+ * received the request, a round ends as soon as every peer answered with that
+ * round's id. Peers that predate these fields answer as for a cold join: their
+ * edits are merged and the round runs to the end of its window.
  *
  * The relay channel carries opaque CRDT bytes between TRUSTED instances: a
  * peer has already authorized its client's write before relaying (the realtime
@@ -112,7 +113,7 @@ import { createBusValidator } from '../shared/bus-validate.js';
 import { LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../shared/lease-scripts.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
+import { keepClientCommandDataOutOfErrors, reportCommandError, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber, createSubscriberRecovery, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
 import { operationError } from '../shared/errors.js';
@@ -228,6 +229,14 @@ function isBytesLike(value) {
 	return value instanceof Uint8Array || Array.isArray(value);
 }
 
+function isThenable(value) {
+	return typeof value?.then === 'function';
+}
+
+async function ignoreRejection(promise) {
+	try { await promise; } catch { /* nothing waits for it */ }
+}
+
 /** Encode a Uint8Array (zero-copy view) or byte array to standard base64. */
 function encodeBase64(bytes) {
 	if (Buffer.isBuffer(bytes)) return bytes.toString('base64');
@@ -320,8 +329,8 @@ function positive(v, fallback) {
  *   circuit breaker; while it is open no relay is published, and every topic
  *   whose traffic it refused is resynced with the peers once it lets traffic
  *   through again.
- * @property {(err: unknown) => void} [onError] - Observe a relay-subscriber
- *   failure (the subscriber tears down, is opened again, and resyncs), and a
+ * @property {(err: unknown) => void} [onError] - Observe a failed message handler,
+ *   a failed subscription (the subscriber reopens and resyncs), or a
  *   relay envelope too large to send even in parts (code
  *   `RELAY_ENVELOPE_TOO_LARGE`, once per held document; see the module
  *   comment for when such a document is persisted).
@@ -518,7 +527,8 @@ export function createCrdtCluster(client, options = {}) {
 		capture = slot;
 		try {
 			const res = h(declKey, topic, EMPTY_BYTES, localReplyTo);
-			if (res && typeof res.then === 'function') res.then(undefined, () => {});
+			// Only what the handler sent synchronously counts.
+			if (isThenable(res)) ignoreRejection(res);
 		} catch {
 			/* a handler that throws holds nothing readable */
 		} finally {
@@ -624,7 +634,7 @@ export function createCrdtCluster(client, options = {}) {
 
 	/** Hand a failure to the host's onError, which must not break the relay. */
 	function report(err) {
-		if (typeof options.onError === 'function') { try { options.onError(withoutCommandData(err)); } catch { /* host handler */ } }
+		reportCommandError(options, err);
 	}
 
 	/** Execute a pipelined multi-part PUBLISH batch and return the first part's receiver count. */
@@ -1008,6 +1018,16 @@ export function createCrdtCluster(client, options = {}) {
 		});
 	}
 
+	/** Wait for an asynchronous handler, then finish or report its failure. */
+	async function settleHandler(result, handler, topic, declKey, finish) {
+		try {
+			await result;
+			finish?.();
+		} catch (err) {
+			reportHandlerFailure(handler, topic, declKey, err);
+		}
+	}
+
 	// One report covers a streak of incompatible frames, which ends after a
 	// quiet minute. Frames of healthy peers in between do not end it: a fleet
 	// with one forgotten worker mixes both on every edit.
@@ -1079,7 +1099,7 @@ export function createCrdtCluster(client, options = {}) {
 				if (bytes !== null) {
 					try {
 						const res = handlers.onUpdate(declKey, topic, bytes);
-						if (res && typeof res.then === 'function') res.then(undefined, (err) => reportHandlerFailure('onUpdate', topic, declKey, err));
+						if (isThenable(res)) settleHandler(res, 'onUpdate', topic, declKey);
 					} catch (err) {
 						reportHandlerFailure('onUpdate', topic, declKey, err);
 					}
@@ -1132,8 +1152,8 @@ export function createCrdtCluster(client, options = {}) {
 			if (bytes.length > 0 && handlers.onSyncReply) {
 				try {
 					const res = handlers.onSyncReply(declKey, topic, bytes);
-					if (res && typeof res.then === 'function') {
-						res.then(finishSyncReply, (err) => reportHandlerFailure('onSyncReply', topic, declKey, err));
+					if (isThenable(res)) {
+						settleHandler(res, 'onSyncReply', topic, declKey, finishSyncReply);
 						return;
 					}
 				} catch (err) {
@@ -1216,9 +1236,10 @@ export function createCrdtCluster(client, options = {}) {
 				const prev = capture;
 				const slot = { declKey, topic, bytes: null };
 				capture = slot;
-				let res;
+				let res, waits;
 				try {
 					res = handlers.onSyncRequest(declKey, topic, EMPTY_BYTES, localReplyTo);
+					waits = isThenable(res);
 				} catch (err) {
 					reportHandlerFailure('onSyncRequest', topic, declKey, err);
 					return;
@@ -1234,8 +1255,10 @@ export function createCrdtCluster(client, options = {}) {
 					}
 					maybeEmptyReply();
 				};
-				if (res && typeof res.then === 'function') {
-					res.then(finishDigestReply, (err) => reportHandlerFailure('onSyncRequest', topic, declKey, err));
+				if (waits) {
+					// The handler may reuse its buffer before it settles.
+					if (isBytesLike(slot.bytes)) slot.bytes = new Uint8Array(slot.bytes);
+					settleHandler(res, 'onSyncRequest', topic, declKey, finishDigestReply);
 					return;
 				}
 				finishDigestReply();
@@ -1246,8 +1269,8 @@ export function createCrdtCluster(client, options = {}) {
 			answering = ctx;
 			try {
 				const res = handlers.onSyncRequest(declKey, topic, v, from);
-				if (res && typeof res.then === 'function') {
-					res.then(maybeEmptyReply, (err) => reportHandlerFailure('onSyncRequest', topic, declKey, err));
+				if (isThenable(res)) {
+					settleHandler(res, 'onSyncRequest', topic, declKey, maybeEmptyReply);
 					return;
 				}
 			} catch (err) {
@@ -1269,11 +1292,13 @@ export function createCrdtCluster(client, options = {}) {
 		publish(env);
 	}
 
-	/** Count a peer's answer toward the topic's resync round. */
+	/**
+	 * Count a peer's answer toward the topic's resync round. A reply without
+	 * the round's id answers a cold join, not the round.
+	 */
 	function noteReply(topic, from, c) {
 		const round = rounds.get(topic);
-		if (!round || typeof from !== 'string') return;
-		if (c !== undefined && c !== round.id) return;
+		if (!round || typeof from !== 'string' || c !== round.id) return;
 		round.replied.add(from);
 		settleIfAnswered(round);
 	}

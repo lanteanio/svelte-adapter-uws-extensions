@@ -25,8 +25,8 @@ export interface CrdtClusterOptions {
 	 */
 	breaker?: CircuitBreaker;
 	/**
-	 * Observe a relay-subscriber failure (the subscriber tears down, is opened
-	 * again, and resyncs), and a relay envelope too large to send even in
+	 * Observe a failed relay handler, a failed subscription (the subscriber
+	 * reopens and resyncs), or a relay envelope too large to send even in
 	 * parts (code `RELAY_ENVELOPE_TOO_LARGE`, once per held document;
 	 * `acquirePersist` then allows a write only while no other instance can
 	 * hold edits it would erase, see there).
@@ -49,6 +49,8 @@ export interface CrdtClusterHandlers {
 	 * reply with the updates it lacks. The coordinator also calls it to read
 	 * the local replica's full state (an empty state vector, a local
 	 * `fromInstance`), so the reply must be sent synchronously.
+	 * A digest reply waits for a returned promise to fulfill. A rejection
+	 * suppresses that reply and calls `onError`.
 	 */
 	onSyncRequest?: (declKey: string, topic: string, stateVector: Uint8Array, fromInstance: string) => void;
 	/** A peer answered this instance's sync request: apply the catch-up diff and fan it out. */
