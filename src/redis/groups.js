@@ -28,7 +28,8 @@ import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_GROUPS_LOCAL_MEMBERS } from '../shared/caps.js';
 import { addWsSubscription, removeWsSubscription, markSideEffectHooks, registerPluginOwnedPrefix } from '../shared/ws-subscriptions.js';
 import { createBusValidator } from '../shared/bus-validate.js';
-import { needsClusterTag, clusterTag, firstCommandError } from '../shared/cluster.js';
+import { needsClusterTag, clusterTag, firstCommandError, isCluster, keySlot } from '../shared/cluster.js';
+import { TopicPublish } from '../shared/topic-publish.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
@@ -423,6 +424,9 @@ export function createGroup(client, name, options = {}) {
 	const closedKey = client.key('group:{' + name + '}:closed');
 	const eventChannel = client.key('group:{' + name + '}:events');
 	const internalTopic = '__group:' + name;
+	// On a Cluster every event takes the master that holds the roster, so a
+	// leave cannot reach a peer before the join it ends.
+	const publishSlot = isCluster(redis) ? keySlot((redis.options?.keyPrefix ?? '') + membersKey) : null;
 
 	// Local member tracking (ws objects on this instance). The heartbeat
 	// writes every entry here back into the roster, so leave() removes the
@@ -846,7 +850,9 @@ export function createGroup(client, name, options = {}) {
 
 	/** Publish an envelope already encoded (and therefore already bounded). */
 	async function publishRaw(raw) {
-		await redis.publish(eventChannel, raw);
+		await (publishSlot === null
+			? redis.publish(eventChannel, raw)
+			: redis.sendCommand(new TopicPublish(eventChannel, raw, publishSlot)));
 	}
 
 	async function publishEvent(event, data) {

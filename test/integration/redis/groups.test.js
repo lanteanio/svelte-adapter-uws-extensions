@@ -314,6 +314,26 @@ describeIntegration('redis groups (integration)', () => {
 		});
 	});
 
+	it('delivers joins, messages and leaves to every peer in the order they were sent', async () => {
+		const peers = Array.from({ length: 4 }, () => mockPlatform());
+		for (const peer of peers) await makeGroup('event-order').join(mockWs(), peer, 'viewer');
+		const g = makeGroup('event-order');
+		const ws = mockWs();
+		const expected = [];
+		for (let i = 0; i < 60; i++) {
+			await g.join(ws, platform);
+			void g.publish(platform, 'news', i);
+			await g.leave(ws, platform);
+			expected.push(['join', 5], ['news', i], ['leave', 4]);
+		}
+		await g.publish(platform, 'end', null);
+		for (const peer of peers) {
+			await expect.poll(() => peer.published.some((f) => f.event === 'end')).toBe(true);
+			const seen = peer.published.filter((f) => f.event === 'news' || f.data?.role === 'member');
+			expect(seen.map((f) => [f.event, f.data.count ?? f.data])).toEqual(expected);
+		}
+	});
+
 	describe('leave + close persistence', () => {
 		it('leave removes the member field from the Redis hash', async () => {
 			const group = makeGroup('leave-test', { maxMembers: 5 });

@@ -105,7 +105,6 @@
  */
 
 import { createHash } from 'node:crypto';
-import Redis from 'ioredis';
 import { randomBytes, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, setImmediateTimer, monotonicNow } from '../shared/runtime.js';
 import { guardBreaker, noCancellation } from '../shared/breaker-admission.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -116,6 +115,7 @@ import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, reportCommandError, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber, createSubscriberRecovery, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
+import { TopicPublish } from '../shared/topic-publish.js';
 import { operationError } from '../shared/errors.js';
 import { allOf, defineOptions, option, timerCeiling } from '../shared/options.js';
 
@@ -177,18 +177,6 @@ if cur == ARGV[1] then
 end
 return {0, 0}
 `;
-
-// Route a resync request and its state push through the same Cluster master.
-// The command remains an ordinary global-channel PUBLISH.
-class TopicPublish extends Redis.Command {
-	constructor(channel, message, slot, slotKey) {
-		super('publish', [channel, message]);
-		this.slot = slot;
-		this.slotKey = slotKey;
-	}
-	getSlot() { return this.slot; }
-	getKeys() { return this.slotKey === undefined ? [] : [this.slotKey]; }
-}
 
 // Bounds on the envelopes being reassembled from parts: base64 characters
 // held across all of them, how many at once, and how long one may take.
@@ -652,7 +640,11 @@ export function createCrdtCluster(client, options = {}) {
 		});
 	}
 
-	/** Send one message directly or pipeline a multi-part batch in one round trip. */
+	/**
+	 * Send one message directly or pipeline a multi-part batch in one round
+	 * trip. With a slot, a resync request and its state push take the same
+	 * Cluster master.
+	 */
 	function sendMessages(msgs, slot, slotKey) {
 		if (msgs.length === 1) {
 			const pending = slot === undefined

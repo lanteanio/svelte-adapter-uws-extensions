@@ -15,12 +15,12 @@
  */
 
 import { ROSTER_FRAME_BYTES } from './renewals.js';
-import Redis from 'ioredis';
 import { MAX_CURSOR_RELAY_SLOT_CACHE_TOPICS, MAX_REDIS_QUEUED_COMMANDS } from '../../shared/caps.js';
 import { monotonicNow, randomBytes, randomUuid, microtask, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
 import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT, READ_REDIS_NOW } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
+import { TopicPublish } from '../../shared/topic-publish.js';
 import { admittedBreaker, guardBreaker } from '../../shared/breaker-admission.js';
 import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, REFRESH_RETIREMENT, PREPARE_SNAPSHOT, SNAPSHOT_SCRIPT, erasureStateKey, generationKey, readSnapshot, encodeSnapshot, parseSnapshot } from './erase.js';
 import { EVENTS } from './events.js';
@@ -28,24 +28,6 @@ import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
 import { createInputDropReporter } from '../../shared/input-drops.js';
 import { openSubscriber, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../shared/redis-subscriber.js';
-
-// The actual command is an ordinary global-channel PUBLISH. Giving it the
-// topic's slot keeps Cluster's usual routing and reconnection handling while
-// sending consecutive moves through the same master. No Lua runs per frame.
-class TopicPublish extends Redis.Command {
-	constructor(channel, message, routeSlot, routeKey = undefined) {
-		super('publish', [channel, message]);
-		this.routeSlot = routeSlot;
-		this.routeKey = routeKey;
-	}
-	// ioredis uses getKeys for a pipeline and getSlot for a single command.
-	getKeys() {
-		return this.routeKey === undefined ? super.getKeys() : [this.routeKey];
-	}
-	getSlot() {
-		return this.routeSlot;
-	}
-}
 
 // Backoff for reopening a relay subscription that could not open.
 const SUBSCRIBE_RETRY_MIN_MS = 1000;
