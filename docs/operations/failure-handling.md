@@ -35,6 +35,37 @@ without reporting or retrying it when its cluster subscriber changes nodes.
 | Sharded pub/sub | Per-master connections have no retry strategy. When one ends, the bus replaces it and subscribes on the current master of each slot. |
 | Presence cleanup | Opens a fresh keyspace subscriber after disconnect. A refused subscription retries with backoff from 1 to 30 seconds. Each failure kind is reported once per streak. The subscriber is retired when a refreshed slot map drops its master. |
 
+#### Order of messages after a failover
+
+On Redis Cluster the connection registry, topic broadcasts, groups and document
+syncs send related messages through the master that owns one hash slot, so they
+arrive in order. When the client loses a node, the package has it read the slot
+map again until a replica has taken over, at most once a second and also while
+the application sends nothing. ioredis adds reads of its own while it retries
+commands. With `clusterNodeRetryStrategy` ioredis keeps a lost node and tries to
+reach it again, so the package does not read the map: the messages of the
+registry and topic broadcasts stay on one other master until a command that fails
+or is redirected finds the new owner.
+
+Until the new master is known, the order can break:
+
+- The registry and topic broadcasts send through one other master that is ready
+  as soon as the connection is lost. Messages that the old one still held arrive
+  late, after newer ones, or are lost.
+- Groups and document syncs send through any live master once ioredis has given
+  up the connection. With `clusterNodeRetryStrategy` their messages wait for
+  the old one like every other command.
+- Cursors find the new master with their next snapshot write.
+
+A master that hangs without closing its connections keeps the messages sent to
+it, because newer ones would overtake them. They arrive in order when it answers
+again, and later ones wait as well. `commandTimeout` ends the wait of the caller
+but not of the message.
+
+Redis can lose the link between two nodes at any time during a failover, and a
+new master needs a moment to reach every other node. While a link is down Redis
+drops a `PUBLISH` for the clients of a node it is not linked to, whoever sends it.
+
 #### When a subscriber stops reconnecting
 
 If a connection closes or `retryStrategy` or `clusterRetryStrategy` gives

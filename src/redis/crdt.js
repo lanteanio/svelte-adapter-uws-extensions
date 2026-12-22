@@ -114,7 +114,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, reportCommandError, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber, createSubscriberRecovery, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
-import { isCluster, keySlot } from '../shared/cluster.js';
+import { followSlotOwners, isCluster, keySlot } from '../shared/cluster.js';
 import { TopicPublish } from '../shared/topic-publish.js';
 import { operationError } from '../shared/errors.js';
 import { allOf, defineOptions, option, timerCeiling } from '../shared/options.js';
@@ -378,7 +378,7 @@ export function createCrdtCluster(client, options = {}) {
 	// PUBLISH counts every receiver only on a standalone server; a Cluster
 	// reports the receiving node's subscribers alone.
 	const countsReceivers = !isCluster(redis);
-	const routeRounds = !countsReceivers && typeof redis.sendCommand === 'function';
+	const routeRounds = followSlotOwners(redis);
 	// There the instances that answered a whole sync window stand in for the
 	// count, together with those heard since. They are only valid for the
 	// subscription they were heard on.
