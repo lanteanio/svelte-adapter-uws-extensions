@@ -1,5 +1,4 @@
-import { adapterModule } from './adapter.js';
-const connection = await adapterModule('connection', () => import('svelte-adapter-uws/connection'));
+import connection from '#adapter-module/connection';
 
 // Let the adapter decide whether a close can hold presence. Without its
 // close predicate, hold only ordinary disconnects that did not request leave.

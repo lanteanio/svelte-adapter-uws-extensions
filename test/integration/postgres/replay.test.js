@@ -1,6 +1,8 @@
 import { mockWs, subscribedWs } from '../../helpers/mock-ws.js';
 import { replayGenerationCases } from '../../helpers/replay-generations.js';
 import { replayReconnectIntegrationCases } from '../helpers/replay-reconnect.js';
+import { nativeTestServer } from '../helpers/capabilities.js';
+import { checkBundledReplay } from '../helpers/replay-bundle.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 /**
  * Integration tests for postgres/replay against a real Postgres 16 server.
@@ -125,6 +127,10 @@ describe('postgres replay (integration)', () => {
 			expect(await store.read('source', 17)).toMatchObject({ complete: false });
 			expect(await store.read('source', 18)).toMatchObject({ complete: true, events: [{ seq: 25 }] });
 		} finally { store.destroy(); resetRuntimeEnv(); }
+	});
+
+	it.runIf(nativeTestServer)('checks admission and delivers stored events from a CommonJS bundle', async () => {
+		await checkBundledReplay('postgres', client, { table: TABLE, size: 5, cleanupInterval: 0 });
 	});
 
 	it('correlates real stored history and an empty truncated end', async () => {

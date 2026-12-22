@@ -1,11 +1,11 @@
-import { adapterModule } from './adapter.js';
+import contracts from '#adapter-module/platform-contract';
 const {
 	assertPlatformContract,
 	definePlatformContract,
 	INVALID_PLATFORM_CONTRACT,
 	PLATFORM_CONTRACT,
 	PLATFORM_ACTIVATION_FAILED
-} = await adapterModule('platform-contract', () => import('svelte-adapter-uws/platform-contract'));
+} = contracts;
 
 export { PLATFORM_ACTIVATION_FAILED };
 

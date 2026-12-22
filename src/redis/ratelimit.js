@@ -11,8 +11,8 @@
  * @module svelte-adapter-uws-extensions/redis/ratelimit
  */
 
-import { adapterModule } from '../shared/adapter.js';
-const { attribution } = await adapterModule('connection', () => import('svelte-adapter-uws/connection'));
+import connection from '#adapter-module/connection';
+const { attribution } = connection;
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';

@@ -67,15 +67,16 @@ stored is lost.
    Upgrade the adapter replay client together with this package. Cold
    subscribe acknowledgements omit `epoch` without reading the replay store.
    See [Replay epochs are opaque random integers](#replay-epochs-are-opaque-random-integers).
-5. **Multiple adapters and ESM imports.** When more than one adapter is
+5. **Multiple adapters and CommonJS.** When more than one adapter is
    installed, set `SVELTE_REALTIME_ADAPTER` in the environment before static
-   imports and builds. Entries that load the adapter directly or transitively
-   (`redis/pubsub`, `redis/sharded-pubsub`, `redis/presence`, `redis/cursor`,
-   `redis/replay`, `redis/ratelimit`, `redis/registry`, `redis/groups`,
-   `redis/publish-rate`, `redis/revocation`, `redis/aggregate-generations`,
-   `postgres/replay`, `postgres/notify`, `admission`, `safe-url`, `testing`,
-   `sim`) use top-level `await` and require ESM `import` (Node `require()`
-   fails with `ERR_REQUIRE_ASYNC_MODULE`).
+   imports and builds. `require()` of an entry keeps working. If CommonJS code
+   requires an ES module of your own that imports `redis/pubsub`,
+   `redis/sharded-pubsub`, `redis/presence`, `redis/cursor`,
+   `redis/ratelimit`, `redis/registry`, `redis/groups`, `redis/publish-rate`,
+   `redis/revocation`, `postgres/notify`, `admission` or `safe-url`, load that
+   module with `await import()` instead. Rollup needs two options to bundle
+   these entries as CommonJS. See
+   [CommonJS and server bundles](docs/setup.md#commonjs-and-server-bundles).
 6. **Replace degradation `bannerCopy` with `messageKey`.** Static `bannerCopy`
    throws at construction. A dynamic callback that returns `bannerCopy` drops
    only that field, keeps `streams`, `rpcs`, `retryAfterMs`, `clearCache`, and

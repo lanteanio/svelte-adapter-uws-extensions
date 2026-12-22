@@ -1,4 +1,4 @@
-import { adapter, adapterInstalled, adapterModule } from './adapter.js';
+import { adapter, adapterInstalled, adapterModule, optionalPeer } from './adapter.js';
 import { noteResumeGeneration } from './topic-generation.js';
 
 // Realtime re-exports the active adapter's admission helper. Its server
@@ -7,12 +7,7 @@ import { noteResumeGeneration } from './topic-generation.js';
 // Standalone stores also work without installing Realtime.
 async function replayAdmission() {
 	if (adapter === 'svelte-adapter-uws' && adapterInstalled) {
-		let server;
-		try {
-			server = import.meta.resolve('svelte-realtime/server');
-		} catch (error) {
-			if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
-		}
+		const server = optionalPeer('svelte-realtime/server');
 		if (server) {
 			const realtime = await import(/* @vite-ignore */ server);
 			if (typeof realtime.authorizeReplay === 'function') return realtime.authorizeReplay;
@@ -25,7 +20,7 @@ async function replayAdmission() {
 	return provider.authorizeReplay;
 }
 
-const authorizeReplay = await replayAdmission();
+let authorizeReplay;
 
 /**
  * Trust token for the resume path.
@@ -96,6 +91,7 @@ export async function serveReplay(ws, topic, platform, reqId, preAuthorized, rea
 	}
 	/** @type {T | undefined} */
 	let result;
+	authorizeReplay ??= await replayAdmission();
 	await authorizeReplay(ws, topic, platform, reqId, async (safeReqId, send) => {
 		result = await read(safeReqId, send);
 	});

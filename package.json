@@ -17,6 +17,14 @@
 	},
 	"type": "module",
 	"imports": {
+		"#adapter-module/*": {
+			"node-addons": { "module-sync": "./src/shared/adapter-native.js?*" },
+			"module-sync": "./src/shared/adapter-sync/*.js",
+			"production": "./src/shared/adapter-modules/*.js",
+			"development": "./src/shared/adapter-modules/*.js",
+			"module": "./src/shared/adapter-sync/*.js",
+			"default": "./src/shared/adapter-modules/*.js"
+		},
 		"#adapter": {
 			"svelte-adapter-bunserve": "svelte-adapter-bunserve",
 			"svelte-adapter-uws": "svelte-adapter-uws",
@@ -51,6 +59,7 @@
 	"exports": {
 		"./sim": {
 			"types": "./src/sim.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/sim.js" } },
 			"default": "./src/sim.js"
 		},
 		"./redis": {
@@ -59,6 +68,7 @@
 		},
 		"./redis/pubsub": {
 			"types": "./src/redis/pubsub.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/pubsub.js" } },
 			"default": "./src/redis/pubsub.js"
 		},
 		"./redis/crdt": {
@@ -83,6 +93,7 @@
 		},
 		"./redis/sharded-pubsub": {
 			"types": "./src/redis/sharded-pubsub.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/sharded-pubsub.js" } },
 			"default": "./src/redis/sharded-pubsub.js"
 		},
 		"./redis/functions": {
@@ -107,6 +118,7 @@
 		},
 		"./redis/presence": {
 			"types": "./src/redis/presence.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/presence.js" } },
 			"default": "./src/redis/presence.js"
 		},
 		"./postgres": {
@@ -135,10 +147,12 @@
 		},
 		"./postgres/notify": {
 			"types": "./src/postgres/notify.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/notify.js" } },
 			"default": "./src/postgres/notify.js"
 		},
 		"./redis/ratelimit": {
 			"types": "./src/redis/ratelimit.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/ratelimit.js" } },
 			"default": "./src/redis/ratelimit.js"
 		},
 		"./redis/upgrade-bucket": {
@@ -147,14 +161,17 @@
 		},
 		"./redis/revocation": {
 			"types": "./src/redis/revocation.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/revocation.js" } },
 			"default": "./src/redis/revocation.js"
 		},
 		"./redis/groups": {
 			"types": "./src/redis/groups.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/groups.js" } },
 			"default": "./src/redis/groups.js"
 		},
 		"./redis/cursor": {
 			"types": "./src/redis/cursor.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/cursor.js" } },
 			"default": "./src/redis/cursor.js"
 		},
 		"./redis/clock-skew": {
@@ -195,10 +212,12 @@
 		},
 		"./redis/registry": {
 			"types": "./src/redis/registry.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/registry.js" } },
 			"default": "./src/redis/registry.js"
 		},
 		"./redis/publish-rate": {
 			"types": "./src/redis/publish-rate.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/publish-rate.js" } },
 			"default": "./src/redis/publish-rate.js"
 		},
 		"./postgres/idempotency": {
@@ -235,6 +254,7 @@
 		},
 		"./admission": {
 			"types": "./src/shared/admission.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/admission.js" } },
 			"default": "./src/shared/admission.js"
 		},
 		"./capability-cookie": {
@@ -251,10 +271,12 @@
 		},
 		"./safe-url": {
 			"types": "./src/shared/safe-url.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/safe-url.js" } },
 			"default": "./src/shared/safe-url.js"
 		},
 		"./testing": {
 			"types": "./src/testing/index.d.ts",
+			"node-addons": { "import": { "module-sync": "./src/shared/adapter-entries/testing.js" } },
 			"default": "./src/testing/index.js"
 		}
 	},

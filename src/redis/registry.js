@@ -29,8 +29,8 @@ import { operationError } from '../shared/errors.js';
  */
 
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
-import { adapterModule } from '../shared/adapter.js';
-const { connectionSessionId } = await adapterModule('connection', () => import('svelte-adapter-uws/connection'));
+import connection from '#adapter-module/connection';
+const { connectionSessionId } = connection;
 import { EXTENSIONS_ERROR_IDS, extensionsError } from '../error-registry.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import {

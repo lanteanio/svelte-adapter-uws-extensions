@@ -33,6 +33,7 @@ links to individual options and examples.
 - [Sharded Redis follows](docs/extensions/sharded-pubsub.md) now resolve during outages and open circuits on an active bus. Local delivery continues and missing channels recover automatically. A confirmed Redis refusal still rejects the call. Both Redis buses spread gap reloads over the larger of the worker connection count and the topic subscriber count, up to 2 seconds.
 
 - Stop all workers before moving from next.66. Upgrade CRDT envelopes, cursor positions and health frames together. With multiple adapters installed, set `SVELTE_REALTIME_ADAPTER` before building or importing adapter-dependent entries. See [upgrade order](MIGRATION.md#prerequisites-and-upgrade-order).
+- Load your own ES modules that import adapter-dependent entries with `await import()` from CommonJS code. Requiring an entry itself still works. Bundling to CommonJS with Rollup needs [two options](docs/setup.md#commonjs-and-server-bundles).
 - Use strings for named webhook control keys. Numeric keys throw.
 - Enable `fence` on a Redis clock-skew sampler before calling `attachClockFence`.
 

@@ -1,12 +1,13 @@
 // Production modules stay off the adapter's testing entry. That entry is the
 // adapter's test server: resolving it loads the whole server module graph in
 // every process that loads the importing module. Only src/testing (the mocks
-// and their pass-throughs) and src/sim.js (the simulator, which runs that
-// server) may load it.
+// and their pass-throughs), src/sim.js (the simulator, which runs that
+// server) and the modules behind the ./testing and ./sim exports may load it.
 //
 // What it checks, on the parsed source: no other module under src imports the
-// entry, statically or through a literal dynamic import, and none reaches a
-// module that does through relative imports. And, on a real adapter
+// entry, statically, through require() or through a literal dynamic import, and
+// none reaches a module that does through relative imports. No other export
+// points at one of these modules. And, on a real adapter
 // connection, that the connection registry still reads the session id the
 // adapter stamped now that it reads it through the adapter's accessor.
 
@@ -21,7 +22,10 @@ import { createConnectionRegistry } from '../../src/redis/registry.js';
 
 const srcDir = fileURLToPath(new URL('../../src', import.meta.url));
 const TESTING_ENTRY = /^(?:svelte-adapter-(?:uws|ws|bunserve)|#adapter)\/testing(?:\/|$)/;
-const MAY_LOAD_IT = [path.join(srcDir, 'testing'), path.join(srcDir, 'sim.js')];
+const entryDir = path.join(srcDir, 'shared', 'adapter-entries');
+const MAY_LOAD_IT = [path.join(srcDir, 'testing'), path.join(srcDir, 'sim.js'), path.join(entryDir, 'testing.js'), path.join(entryDir, 'sim.js')];
+/** The loaders that take the name of an adapter entry. */
+const LOADERS = ['adapterModule', 'preload', 'nativeModule', 'bundledModule'];
 const mayLoadIt = (file) => MAY_LOAD_IT.some((allowed) => file === allowed || file.startsWith(allowed + path.sep));
 const shown = (file) => path.relative(srcDir, file).split(path.sep).join('/');
 
@@ -47,18 +51,19 @@ function walk(node, visit) {
 
 /** Every module specifier a source text loads: imports, re-exports and literal dynamic imports. */
 function specifiers(text) {
-	if (!/import|from|adapterModule|\\u/.test(text)) return [];
+	if (!/import|from|require|adapterModule|preload|nativeModule|bundledModule|\\u/.test(text)) return [];
 	const found = [];
 	walk(acorn.parse(text, { ecmaVersion: 'latest', sourceType: 'module' }), (node) => {
 		if ((node.type === 'ImportDeclaration' || node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') && node.source) {
 			found.push(node.source.value);
 		} else if (node.type === 'ImportExpression' && node.source.type === 'Literal') {
 			found.push(node.source.value);
-		} else if (node.type === 'CallExpression' && node.callee.name === 'adapterModule' && node.arguments[0]?.type === 'Literal') {
-			found.push('#adapter/' + node.arguments[0].value);
+		} else if (node.type === 'CallExpression' && (node.callee.name === 'require' || LOADERS.includes(node.callee.name))) {
+			const prefix = node.callee.name === 'require' ? '' : '#adapter/';
+			for (const argument of node.arguments) if (argument.type === 'Literal') found.push(prefix + argument.value);
 		}
 	});
-	return found;
+	return found.map((specifier) => specifier.replace(/^#adapter-module\//, '#adapter/'));
 }
 
 /** file -> { direct: loads the entry itself, local: the src files it imports }. */
@@ -68,6 +73,7 @@ function importGraph() {
 		const loads = specifiers(readFileSync(file, 'utf8'));
 		graph.set(file, {
 			direct: loads.some((specifier) => TESTING_ENTRY.test(specifier)),
+			adapter: loads.filter((specifier) => specifier.startsWith('#adapter/')),
 			local: loads.filter((specifier) => specifier.startsWith('.')).map((specifier) => path.resolve(path.dirname(file), specifier))
 		});
 	}
@@ -99,9 +105,12 @@ describe('the adapter testing entry and production modules', () => {
 			"export * from 'four';",
 			"const c = await import('five');",
 			"await adapterModule('testing');",
+			"await preload('subscriptions', 'testing');",
+			"import e from '#adapter-module/testing';",
+			"const f = require('svelte-adapter-uws/testing');",
 			'const d = await import(name);',
 			"// import e from 'six';"
-		].join('\n'))).toEqual(['one', 'two', 'three', 'four', 'five', '#adapter/testing']);
+		].join('\n'))).toEqual(['one', 'two', 'three', 'four', 'five', '#adapter/testing', '#adapter/subscriptions', '#adapter/testing', '#adapter/testing', 'svelte-adapter-uws/testing']);
 	});
 
 	it('is loaded by the mocks and simulator and unreachable from production imports', () => {
@@ -115,6 +124,28 @@ describe('the adapter testing entry and production modules', () => {
 			if (chain) offenders.push(chain.map(shown).join(' -> '));
 		}
 		expect(offenders).toEqual([]);
+		const { exports: entries } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+		const targets = (value) => typeof value === 'string' ? [value] : Object.values(value).flatMap(targets);
+		const pointing = Object.keys(entries).filter((entry) => targets(entries[entry]).some((target) => mayLoadIt(path.resolve(srcDir, '..', target)) && !target.endsWith('.d.ts')));
+		expect(pointing.sort()).toEqual(['./sim', './testing']);
+	}, 30_000);
+
+	it('finishes every adapter import before a public entry loads its implementation', () => {
+		const graph = importGraph();
+		/** The adapter entries the modules reached from `file` read while they load. */
+		const read = (file, seen = new Set(), names = new Set()) => {
+			if (seen.has(file)) return names;
+			seen.add(file);
+			for (const next of graph.get(file)?.local ?? []) read(next, seen, names);
+			for (const specifier of specifiers(readFileSync(file, 'utf8').replace(/adapterModule\(/g, 'other('))) if (specifier.startsWith('#adapter/')) names.add(specifier);
+			return names;
+		};
+		for (const file of graph.keys()) {
+			if (path.dirname(file) !== entryDir) continue;
+			const { adapter, local } = graph.get(file);
+			const needed = new Set(local.flatMap((next) => [...read(next)]));
+			expect(adapter.toSorted(), shown(file)).toEqual([...needed].sort());
+		}
 	}, 30_000);
 });
 

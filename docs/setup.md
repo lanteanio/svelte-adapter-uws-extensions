@@ -62,6 +62,20 @@ Import its default export as `verifyAdapter` and add `verifyAdapter()` to
 `plugins`. It rejects missing, duplicate or mismatched providers before the
 build. The bus checks the server platform when it starts.
 
+### CommonJS and server bundles
+
+On Node versions with synchronous ES module support, `require()` loads every
+entry except `/testing` and `/sim`, whose adapter helpers load asynchronously.
+Use `await import()` in CommonJS code on older versions or Bun, and for your own ES
+modules that import an entry in turn.
+
+Vite SSR builds, Rolldown's Node target and esbuild's Node platform can bundle
+the entries as ES modules or CommonJS with their default conditions. For
+CommonJS output from Rollup, pass `exportConditions: ['node', 'module-sync']`
+to `nodeResolve()` and `transformMixedEsModules: true` to `commonjs()`. A
+bundle carries the `svelte-adapter-uws` helpers it needs. With another
+adapter, keep that package installed beside the output.
+
 ### SvelteKit versions
 
 The examples use the SvelteKit 3 starter's `"#lib/*": "./src/lib/*"` mapping

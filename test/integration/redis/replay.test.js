@@ -1,6 +1,8 @@
 import { mockWs, subscribedWs } from '../../helpers/mock-ws.js';
 import { replayGenerationCases } from '../../helpers/replay-generations.js';
 import { replayReconnectIntegrationCases } from '../helpers/replay-reconnect.js';
+import { nativeTestServer } from '../helpers/capabilities.js';
+import { checkBundledReplay } from '../helpers/replay-bundle.js';
 /**
  * Integration tests for redis/replay against a real Redis 7 server.
  *
@@ -201,6 +203,16 @@ describeIntegration('redis replay (integration)', () => {
 		platform.reset();
 		await replay.replay(subscribedWs('holes'), 'holes', 0, platform);
 		expect(platform.sent.map((frame) => frame.event === 'msg' ? frame.data.seq : frame.event)).toEqual(['truncated', 1, 3, 4, 'end']);
+	});
+
+	it.runIf(nativeTestServer)('checks admission and delivers stored events from a CommonJS bundle', async () => {
+		// The bundled application owns its client and its Lua command names.
+		const bundled = createBackendClient({ keyPrefix: client.key('bundle:') });
+		try {
+			await checkBundledReplay('redis', bundled, { size: 5 });
+		} finally {
+			await bundled.quit();
+		}
 	});
 
 	it('correlates real stored history and an empty truncated end', async () => {
