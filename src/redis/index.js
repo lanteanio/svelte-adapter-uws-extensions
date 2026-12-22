@@ -35,7 +35,7 @@ import { quitConnections, stopSlotRefresh, trackOwedWork } from '../shared/redis
  * @property {string} keyPrefix - The key prefix
  * @property {(key: string) => string} key - Prefix a key: `keyPrefix + key`
  * @property {(overrides?: import('ioredis').RedisOptions) => import('ioredis').Redis} duplicate - Create a new connection with the same config (for subscribers)
- * @property {() => Promise<void>} quit - Release the leases of this client's leaders, gracefully disconnect and remove the `sveltekit:shutdown` listener
+ * @property {() => Promise<void>} quit - Release the leases of this client's leaders, finish the session writes of closed connections, gracefully disconnect and remove the `sveltekit:shutdown` listener
  */
 
 const READONLY_ERROR = /^READONLY\b/;

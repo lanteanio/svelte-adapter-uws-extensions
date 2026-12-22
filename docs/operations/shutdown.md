@@ -33,7 +33,15 @@ Use the calls for the components you created. Each `await` below marks a Promise
 
 A Redis bus first [sends the relays it still holds](../relay-metrics.md). Its `deactivate()` can take up to 2.5 seconds when Redis does not answer.
 
-When a leader is running, `redis.quit()` first releases its lease. Then it waits for the commands already sent and closes the connections. All of it takes five seconds at most. What is not finished by then is cut off, for example because Redis stopped answering or because a blocking command of your own is still running. When Redis cannot be reached it does not wait, and the lease expires. A blocking command on the connection of the leader also holds up the release, so run it on a `redis.duplicate()`. The adapter allows 30 seconds for the whole shutdown by default (`SHUTDOWN_TIMEOUT`).
+`redis.quit()` finishes three things before it closes the connections:
+
+- It releases the lease of a running leader.
+- It saves what open connections changed in their [session](../extensions/session.md#lifecycle-wiring-create--withhooks--of), for stores with `withHooks`. The adapter closes the sockets at shutdown and does not wait for their close hooks, so `quit()` does. A session that was deleted or erased meanwhile stays deleted.
+- It waits for the commands already sent.
+
+All of it takes five seconds at most. What is not finished by then is cut off, for example because Redis stopped answering or because a blocking command of your own is still running. When Redis cannot be reached it does not wait: the lease expires and the session changes are lost. A blocking command also holds up the other two on its connection, so run it on a `redis.duplicate()`.
+
+Other writes of your own close hooks are not waited for. Neither is anything on a connection you opened without `createRedisClient` or `createRedisClusterClient`: stop the leader and await the close hooks before you close it. The adapter allows 30 seconds for the whole shutdown by default (`SHUTDOWN_TIMEOUT`).
 
 A task runner's `destroy()` returns at once. `await pg.end()` then waits up to five seconds while the runner [returns claims that never started](../task-workers.md), so the next process can take them. It does not wait for a handler that is still running on the main thread. `pg.end()` also destroys the remaining task runners of a client that owns its pool.
 

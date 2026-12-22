@@ -31,7 +31,7 @@ export const redis = createRedisClient({
 | `redis.redis` | The underlying ioredis instance |
 | `redis.key(k)` | Returns `keyPrefix + k` |
 | `redis.duplicate(overrides?)` | New subscriber connection with bounded offline buffering and finite deadlines. Pass ioredis options to override defaults. |
-| `redis.quit()` | [Release the leases of this client's leaders](leader.md#shutdown-and-takeover), gracefully disconnect all connections and remove the `sveltekit:shutdown` listener. Takes [five seconds at most](../operations/shutdown.md) |
+| `redis.quit()` | [Release the leases of this client's leaders](leader.md#shutdown-and-takeover), finish the [session writes](session.md#lifecycle-wiring-create--withhooks--of) of closed connections, gracefully disconnect all connections and remove the `sveltekit:shutdown` listener. Takes [five seconds at most](../operations/shutdown.md) |
 
 ### Redis Cluster and Valkey Cluster
 
@@ -66,8 +66,7 @@ from the first connection on. Use ioredis 5 as this package does
 `redis.duplicate(overrides?)` opens another Cluster with the same nodes and
 options. It takes `ClusterOptions` and merges `redisOptions` into the inherited
 ones. `redis.quit()` does the same as on the standalone client. Waiting and
-later commands reject.
-Deactivate the buses and call `presence.destroy()` first.
+later commands reject. Deactivate the buses and call `presence.destroy()` first.
 
 #### Nodes, redirects and retries
 

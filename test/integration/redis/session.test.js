@@ -334,6 +334,69 @@ describe('redis distributed session (integration)', () => {
 		expect(reader.of({ getUserData: () => userData })).toEqual({ early: true, k0: 0, k1: 1, k2: 2 });
 	});
 
+	describe.each([
+		['a plain store', {}],
+		['forgetUserId', { forgetUserId: data => data.userId }],
+		['forgetIdentity', { forgetIdentity: data => ({ tenantId: 't', userId: data.userId }) }]
+	])('shutdown with open connections (%s)', (_, extractor) => {
+		const indexed = Object.keys(extractor).length > 0;
+		const tenant = extractor.forgetIdentity ? 't' : null;
+		const options = { keyPrefix: 'leaving' + Object.keys(extractor) + ':', identify: ctx => ctx.token, ...extractor };
+		async function shutdown(count, connections, between = async () => {}, enableAutoPipelining = false) {
+			const leaving = createBackendClient({ keyPrefix: 'inttest-session:', options: { enableAutoPipelining } });
+			const store = createDistributedSession(leaving, options);
+			const { upgrade, close } = store.withHooks();
+			const sessions = await Promise.all(Array.from({ length: count }, async (_, n) => {
+				const token = await store.create({ userId: 'u' + n });
+				const tabs = await Promise.all(Array.from({ length: connections }, async (_, i) => {
+					const userData = await upgrade({ token });
+					const ws = { getUserData: () => userData };
+					store.of(ws)['k' + i] = i;
+					return ws;
+				}));
+				return { token, tabs };
+			}));
+			await between(sessions, store);
+			// As the adapter does: start every close hook, wait for none.
+			for (const { tabs } of sessions) for (const ws of tabs) close(ws, {});
+			await leaving.quit();
+			return sessions;
+		}
+
+		it.each([[1, false], [3, false], [10, false], [3, true]])('saves every change of %i connection(s) per session (automatic pipelines: %s)', async (connections, pipelines) => {
+			const reader = createDistributedSession(client, options);
+			for (const { token } of await shutdown(30, connections, undefined, pipelines)) {
+				const userData = await reader.withHooks().upgrade({ token });
+				const data = reader.of({ getUserData: () => userData });
+				expect(Object.keys(data)).toHaveLength(connections + 1);
+			}
+		});
+
+		it('does not bring back a deleted or an erased session', async () => {
+			const reader = createDistributedSession(client, options);
+			const sessions = await shutdown(4, 3, async sessions => {
+				await reader.delete(sessions[0].token);
+				if (indexed) expect(await reader.purgeUser(tenant, 'u1')).toBe(1);
+			});
+			expect(await reader.get(sessions[0].token)).toBeNull();
+			if (indexed) expect(await reader.get(sessions[1].token)).toBeNull();
+			expect((await reader.get(sessions[2].token)).d).toMatchObject({ k0: 0, k1: 1, k2: 2 });
+		});
+
+		it.runIf(indexed)('leaves nothing of a user erased while the writes run', async () => {
+			const reader = createDistributedSession(client, options);
+			// The first purge scans for sessions without a tenant. Have that done.
+			await reader.purgeUser(tenant, 'nobody');
+			let purging;
+			const sessions = await shutdown(20, 3, async () => {
+				purging = Promise.all(Array.from({ length: 20 }, (_, n) =>
+					reader.purgeUser(tenant, 'u' + n)));
+			});
+			await purging;
+			for (const { token } of sessions) expect(await reader.get(token)).toBeNull();
+		});
+	});
+
 	it.each([
 		['a plain store', {}],
 		['forgetUserId', { forgetUserId: data => data.userId }]

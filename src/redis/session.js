@@ -38,6 +38,7 @@ import { MAX_REDIS_PIPELINE_COMMANDS } from '../shared/caps.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { renewCoverageWithoutGT } from '../shared/redis-coverage.js';
 import { defineOptions, option, wholeExpiry } from '../shared/options.js';
+import { beforeQuit } from '../shared/redis-lifecycle.js';
 import { randomBytes, wallEpoch, monotonicNow } from '../shared/runtime.js';
 import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -1273,8 +1274,8 @@ export function createDistributedSession(client, options = {}) {
 	async function writeChanges(token, changes, first) {
 		const key = fullKey(token);
 		// The record as the last of these connections loaded it is worth the first
-		// attempt: a graceful shutdown ends every socket and quits the client at
-		// once, so only what is sent without waiting for a reply is saved. Not
+		// attempt: it saves a round trip, and it reaches Redis even when a client
+		// the application opened itself quits right after the sockets end. Not
 		// with an owner index, which would be written again for an erased session.
 		let raw = qualified || forgetUserId || !first ? await redis.get(key) : changes.at(-1).raw;
 		for (let attempt = 0; raw != null && attempt < MAX_CLOSE_ATTEMPTS; attempt++) {
@@ -1338,9 +1339,14 @@ export function createDistributedSession(client, options = {}) {
 		catch { return; } // socket closed mid-await: getUserData throws
 		const session = ud && ud[SESSION_SLOT];
 		if (!session || typeof session.token !== 'string') return;
+		// A graceful shutdown ends every socket and quits the client without
+		// waiting for the close hooks, and most writes need a reply in between.
+		const saved = persist(session);
+		const forget = beforeQuit(redis, () => saved);
 		// Best-effort: a close hook must never throw.
-		try { await persist(session); }
+		try { await saved; }
 		catch { /* The socket is gone. A Redis failure cannot be retried here. */ }
+		finally { forget(); }
 	}
 
 	/**
