@@ -55,6 +55,10 @@ const idleLabels = Object.freeze({ state: 'idle' });
 const activeLabels = Object.freeze({ state: 'active' });
 const durationBuckets = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60];
 
+// The fields pg reads from a query config. They can be getters of a statement
+// class, which a copy of the own properties would lose.
+const queryFields = ['text', 'values', 'rows', 'types', 'queryMode', 'binary', 'portal', 'callback', 'rowMode', 'query_timeout'];
+
 /**
  * Shallow-clone a pg query config object without its prepared-statement `name`.
  * Strings, nullish inputs, submittables (pg-cursor, pg-query-stream), and
@@ -68,12 +72,17 @@ export function stripPreparedName(queryConfig) {
 	if (!queryConfig || typeof queryConfig !== 'object' || typeof queryConfig.submit === 'function' || !('name' in queryConfig)) {
 		return queryConfig;
 	}
-	const copy = Object.create(Object.getPrototypeOf(queryConfig));
+	// Read every field from the original, as pg does. A getter may need the
+	// private fields of its instance, and pg assigns separate values to the
+	// object it receives, which a frozen template cannot take.
+	/** @type {Record<string, unknown>} */
+	const copy = {};
 	for (const key of Object.keys(queryConfig)) {
-		if (key === 'name') continue;
-		Object.defineProperty(copy, key, /** @type {PropertyDescriptor} */ (Object.getOwnPropertyDescriptor(queryConfig, key)));
+		if (key !== 'name') copy[key] = queryConfig[key];
 	}
-	if ('name' in copy) Object.defineProperty(copy, 'name', { value: undefined, writable: true, enumerable: false, configurable: true });
+	for (const key of queryFields) {
+		if (!(key in copy) && key in queryConfig) copy[key] = queryConfig[key];
+	}
 	return /** @type {T} */ (copy);
 }
 
@@ -211,7 +220,10 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 	const operations = {
 		replay: reserve,
 		query(text, values, options) {
-			const input = preparedStatements ? text : stripPreparedName(text);
+			let input = text;
+			if (!preparedStatements) {
+				try { input = stripPreparedName(text); } catch (error) { return Promise.reject(redactError(error)); }
+			}
 			if (!metrics && options?.signal === undefined && !options?.slot) {
 				// pg-pool throws synchronously when it cannot build a client,
 				// for one when the parser refuses the connection string.
