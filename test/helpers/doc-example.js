@@ -28,6 +28,10 @@ export async function loadDocExample(page, marker, { modules = {}, globals = {} 
 			if (!modules[from]) throw new Error(`${page}: no module given for ${from}`);
 			return `const {${names.replaceAll(' as ', ': ')}} = modules[${JSON.stringify(from)}];`;
 		})
+		.replace(/^export const \{([^}]+)\}/gm, (_line, names) => {
+			exported.push(...names.split(',').map(name => name.split(':').at(-1).trim()));
+			return `const {${names}}`;
+		})
 		.replace(/^export ((?:async )?function|const|let) (\w+)/gm, (_line, kind, name) => {
 			exported.push(name);
 			return `${kind} ${name}`;
@@ -36,5 +40,5 @@ export async function loadDocExample(page, marker, { modules = {}, globals = {} 
 			exported.push(...names.split(',').map(name => name.trim()));
 			return `const {${names}}`;
 		});
-	return new AsyncFunction('modules', ...Object.keys(globals), `${body}\nreturn { ${exported.join(', ')} };`)(modules, ...Object.values(globals));
+	return new AsyncFunction('modules', ...Object.keys(globals), `'use strict';\n${body}\nreturn { ${exported.join(', ')} };`)(modules, ...Object.values(globals));
 }

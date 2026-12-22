@@ -63,8 +63,9 @@ that connect real WebSocket clients:
   `system-envelope`, `topic-generation`, `upgrade-admission-examples` and
   `watching-pages`;
 - single cases of Redis `breaker-compatibility`, `cursor-purge-native`,
-  `notify`, `presence`, `presence-recovery`, `ratelimit-doc-outage`,
-  `relay-queue`, `replay`, `replay-stream`, `session` and `sharded-pubsub`.
+  `doc-examples`, `notify`, `presence`, `presence-recovery`,
+  `ratelimit-doc-outage`, `relay-queue`, `replay`, `replay-stream`, `session`
+  and `sharded-pubsub`.
 
 ## Server lines
 

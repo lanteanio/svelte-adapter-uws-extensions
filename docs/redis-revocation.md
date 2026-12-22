@@ -24,7 +24,7 @@ export const hooks = {
 	}
 };
 
-async function revokeAccess(identity, caller) {
+export async function revokeAccess(identity, caller) {
 	await deleteSession(identity);
 	const closedHere = await revocations.revoke(identity, { reason: 'session_revoked', keep: caller });
 	return closedHere;

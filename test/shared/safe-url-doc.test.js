@@ -1,48 +1,28 @@
 import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import { describe, it, expect } from 'vitest';
-import {
-	isSafeUrl,
-	checkUrl,
-	checkUrlResolved,
-	createPinnedLookup
-} from '../../src/shared/safe-url.js';
+import * as safeUrl from '../../src/shared/safe-url.js';
+import { inventoryMarkdown } from '../../scripts/check-doc-code.js';
+import { loadDocExample } from '../helpers/doc-example.js';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const DOC_PATH = resolve(ROOT, 'docs/extensions/safe-url.md');
+const PAGE = 'docs/extensions/safe-url.md';
 
-function extractJsBlocks(markdown) {
-	const blocks = [];
-	const re = /```(?:js|javascript|ts|typescript)\r?\n([\s\S]*?)```/g;
-	let match;
-	while ((match = re.exec(markdown)) !== null) {
-		blocks.push(match[1]);
-	}
-	return blocks;
-}
-
-function runFirstExample(block, { userWebhookUrl, lookup, get, fetch }) {
-	const body = block.replace(/^\s*import\s+[\s\S]*?;\s*$/gm, '');
-	const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-	const fn = new AsyncFunction(
-		'isSafeUrl',
-		'checkUrl',
-		'checkUrlResolved',
-		'createPinnedLookup',
-		'lookup',
-		'get',
-		'fetch',
-		'userWebhookUrl',
-		body
-	);
-	return fn(isSafeUrl, checkUrl, checkUrlResolved, createPinnedLookup, lookup, get, fetch, userWebhookUrl);
+function runFirstExample({ userWebhookUrl, lookup, get, fetch }) {
+	return loadDocExample(PAGE, 'isSafeUrl(userWebhookUrl)', {
+		modules: {
+			'svelte-adapter-uws-extensions/safe-url': safeUrl,
+			'node:dns/promises': { lookup },
+			'node:https': { get }
+		},
+		globals: { userWebhookUrl, fetch }
+	});
 }
 
 describe('docs/extensions/safe-url.md examples', () => {
-	const markdown = readFileSync(DOC_PATH, 'utf8');
-	const blocks = extractJsBlocks(markdown);
+	const markdown = readFileSync(new URL('../../' + PAGE, import.meta.url), 'utf8');
+	const blocks = inventoryMarkdown(markdown, PAGE)
+		.filter((block) => block.language === 'js' || block.language === 'ts')
+		.map((block) => block.content);
 
 	it('no example fetches a URL checked only with isSafeUrl or checkUrl', () => {
 		expect(blocks.length).toBeGreaterThanOrEqual(2);
@@ -67,7 +47,7 @@ describe('docs/extensions/safe-url.md examples', () => {
 		['mixed public + ::1 DNS answer', 'https://dual6.example/hook', [{ address: '93.184.216.34', family: 4 }, { address: '::1', family: 6 }]]
 	])('first example refuses before making any request for %s', async (_label, url, records) => {
 		// Confirm the literal-only check WOULD have allowed this hostname.
-		expect(isSafeUrl(url)).toBe(true);
+		expect(safeUrl.isSafeUrl(url)).toBe(true);
 
 		let requestsAttempted = 0;
 		const lookup = async () => records;
@@ -81,7 +61,7 @@ describe('docs/extensions/safe-url.md examples', () => {
 		};
 
 		await expect(
-			runFirstExample(blocks[0], { userWebhookUrl: url, lookup, get, fetch })
+			runFirstExample({ userWebhookUrl: url, lookup, get, fetch })
 		).rejects.toThrow(/not allowed|blocked/i);
 		expect(requestsAttempted).toBe(0);
 	});
@@ -99,7 +79,7 @@ describe('docs/extensions/safe-url.md examples', () => {
 		};
 
 		await expect(
-			runFirstExample(blocks[0], {
+			runFirstExample({
 				userWebhookUrl: 'http://hooks.example.com/webhook',
 				lookup,
 				get,
@@ -134,7 +114,7 @@ describe('docs/extensions/safe-url.md examples', () => {
 			throw new Error('fetch should not be called');
 		};
 
-		await runFirstExample(blocks[0], {
+		await runFirstExample({
 			userWebhookUrl: 'https://hooks.example.com/webhook',
 			lookup,
 			get,
