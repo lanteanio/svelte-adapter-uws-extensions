@@ -81,7 +81,9 @@ export default async function setup({ largeRelayBuffers = false } = {}) {
 	console.log(`[integration-valkey-cluster] starting docker compose stack (project=${PROJECT_NAME})...`);
 	try {
 		const extraFiles = largeRelayBuffers ? ['-f', path.join(__dirname, 'docker-compose.valkey-cluster-relay.yml')] : [];
-		compose([...extraFiles, 'up', '-d', '--wait']);
+		// Without --wait, which fails when cluster-init has already ended. It starts
+		// once every node is healthy.
+		compose([...extraFiles, 'up', '-d']);
 		console.log('[integration-valkey-cluster] containers healthy; waiting for cluster bootstrap...');
 		await clusterReady();
 	} catch (error) {

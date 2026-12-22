@@ -109,7 +109,9 @@ export default async function setup({ largeRelayBuffers = false } = {}) {
 		// peer. Its TLS write loop can still be draining when the 5 s fault-test
 		// setting reconnects the link and discards buffered publications.
 		const legacyRelay = largeRelayBuffers && process.env.INTEGRATION_SERVER_LINE === '6.2';
-		compose([...extraFiles, 'up', '-d', '--wait'], { nodeTimeoutMs: legacyRelay ? 30000 : 5000 });
+		// Without --wait, which fails when cluster-init has already ended. It starts
+		// once every node is healthy.
+		compose([...extraFiles, 'up', '-d'], { nodeTimeoutMs: legacyRelay ? 30000 : 5000 });
 		console.log('[integration-cluster] containers healthy; waiting for cluster bootstrap...');
 		await clusterReady();
 	} catch (error) {
