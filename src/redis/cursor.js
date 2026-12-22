@@ -1240,10 +1240,10 @@ export function createCursor(client, options = {}) {
 	 * closes meanwhile leaves none behind.
 	 *
 	 * `holds`, when given, is the authority the read was started on: the live
-	 * tap. It is asked again
-	 * after every await and before every send, so a detach, an unsubscribe or
-	 * a close that lands while the roster is read sends nothing more. Detach
-	 * and close also mark the read stale directly.
+	 * tap, or the room for a socket without one. It is asked again after every
+	 * await and before every send, so a detach, an unsubscribe or a close that
+	 * lands while the roster is read sends nothing more. Detach and close also
+	 * mark the read stale directly.
 	 * @param {any} ws
 	 * @param {string} topic
 	 * @param {any} platform
@@ -1716,7 +1716,11 @@ export function createCursor(client, options = {}) {
 			const subscribed = hasNativeTap(ws, topic);
 			if (held && !subscribed) { isMember(ws, topic); return; }
 			if (subscribed) watchTopic(ws, topic);
-			await emitSnapshot(ws, topic, platform, subscribed ? ensureSubscriber(platform) : undefined, subscribed ? () => isMember(ws, topic) : undefined);
+			// Without the tap, a member of the room is judged on the room.
+			let holds;
+			if (subscribed) holds = () => isMember(ws, topic);
+			else if (holdsRoom(ws, topic)) holds = () => holdsRoom(ws, topic) === true;
+			await emitSnapshot(ws, topic, platform, subscribed ? ensureSubscriber(platform) : undefined, holds);
 		},
 		/**
 		 * Record this subscriber's viewport rect for a topic, from the inbound

@@ -229,6 +229,22 @@ describe('roster reads stop with the room', () => {
 		expect(positions(platform)).toEqual([]);
 	});
 
+	it('sends no roster to a socket without the tap when its room is revoked during the read', async () => {
+		const { cursor, client, platform, ws } = setup();
+		await seed(client);
+		addWsSubscription(ws, 'board');
+		const read = pauseRead(client);
+		const pending = cursor.snapshot(ws, 'board', platform);
+		await read.entered;
+		platform.unsubscribe(ws, 'board');
+		read.release();
+		await pending;
+		expect(roster(platform)).toEqual([]);
+		addWsSubscription(ws, 'board');
+		await cursor.snapshot(ws, 'board', platform);
+		expect(roster(platform).map(frame => frame.event)).toEqual(['catalog', 'bulk']);
+	});
+
 	it('does not allocate an identity for a socket the time frame closed', async () => {
 		let projections = 0;
 		const { cursor, platform, ws } = setup({ select() { projections++; return { id: 'viewer' }; } });

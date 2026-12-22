@@ -184,7 +184,8 @@ so a reconnect to 100 rooms loads them all right away. The same topic is
 served at most every 250 ms: if a store remounts sooner, its requests share
 one pending refresh with the latest state. A socket can have twice the burst
 in distinct topics waiting, at least 512 and at most 4096; further ones are
-dropped. Leaving the room gives up its waiting request.
+dropped. Leaving the room gives up its waiting request and a read that is
+under way.
 
 Set `snapshotRateLimit: { cooldownMs, burst, refillPerSec }` to change any
 of the three. A zero cooldown leaves the socket budget in place. Direct
