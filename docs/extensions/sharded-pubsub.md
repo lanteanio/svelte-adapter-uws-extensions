@@ -271,9 +271,11 @@ the same frame. A shared `publishWire` sends only `{capability, event, data}`
 as JSON over the bus. Each receiver looks up its codec by capability and
 encodes locally with its own process wire ID.
 
-At activation, call `bus.wrap(platform).registerWireCodec(codec)` on every
-worker. A worker that registered the codec only on the bare platform or
-skipped registration delivers JSON instead.
+At activation, register the codec through the wrapped platform on every
+worker: `bus.wrap(platform).registerWireCodec('ticks:', codec)`, or
+`registerWireCodec(codec)` for a codec that names its own `sharedPrefix`. A
+worker that registered the codec only on the bare platform or skipped
+registration delivers JSON instead.
 
 **Encoding failures on a receiving worker.** When a worker re-encodes a
 Redis frame, its local subscribers receive JSON if `encode` throws or returns

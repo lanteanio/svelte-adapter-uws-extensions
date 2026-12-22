@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createRelayCodecs } from '../../src/redis/_relay-codec.js';
@@ -97,11 +97,15 @@ async function connect(url, caps) {
  * One receiving instance (the test server with `codec` registered through its
  * bus) and one publishing peer on the same Redis.
  */
-async function cluster(kind, codec) {
+async function cluster(kind, codec, prefix) {
 	const redis = mockRedisClient(kind + '-codec:');
 	const server = await createTestServer({ handler: {} });
 	const receiver = buses[kind].create(redis);
-	receiver.wrap(server.platform).registerWireCodec(codec);
+	const register = vi.spyOn(server.platform, 'registerWireCodec');
+	const args = prefix === undefined ? [codec] : [prefix, codec];
+	receiver.wrap(server.platform).registerWireCodec(...args);
+	expect(register.mock.calls).toEqual([args]);
+	register.mockRestore();
 	const generations = [];
 	const receiving = Object.create(server.platform, {
 		deliverReceived: { value(topic, event, data, options) {
@@ -134,8 +138,8 @@ async function cluster(kind, codec) {
 
 for (const kind of Object.keys(buses)) {
 	describeUWS(`${kind} bus: a relayed shared codec that fails to encode`, () => {
-		it('a codec that encodes sends the binary frame to the capable client and JSON to the other', async () => {
-			const c = await cluster(kind, sharedCodec(() => new Uint8Array([7, 7, 7])));
+		it.each([['codec', undefined], ['prefix, codec', 'wor']])('a codec registered with (%s) sends the binary frame to the capable client and JSON to the other', async (_form, prefix) => {
+			const c = await cluster(kind, sharedCodec(() => new Uint8Array([7, 7, 7])), prefix);
 			c.send({ tick: 1 });
 			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
 			await expect.poll(() => c.capable.binary.length, { timeout: 3000 }).toBe(1);

@@ -1462,9 +1462,11 @@ export function createPubSubBus(client, options = {}) {
 				// activate on every instance for a pure-subscriber instance to re-encode
 				// binary (an unregistered instance degrades a shared relay to JSON,
 				// which is still a correct delivery). Version-gated like publishWire.
-				registerWireCodec: typeof platform.registerWireCodec === 'function' ? (wire) => {
+				registerWireCodec: typeof platform.registerWireCodec === 'function' ? (...args) => {
+					// (codec) or (prefix, codec); the platform gets them as given.
+					const wire = typeof args[0] === 'string' ? args[1] : args[0];
 					if (wire && typeof wire.capability === 'string') wireCodecs.register(wire);
-					platform.registerWireCodec(wire);
+					platform.registerWireCodec(...args);
 				} : undefined,
 				get connections() { return platform.connections; },
 				get ready() { return platform.ready; },

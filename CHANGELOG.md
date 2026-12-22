@@ -78,6 +78,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- `registerWireCodec(prefix, codec)` on a platform wrapped by either Redis bus registers the codec. It used to drop it without an error, so events from other instances [arrived as JSON](docs/extensions/sharded-pubsub.md#binary-wire-across-the-cluster).
 - Passwords in Redis and PostgreSQL addresses are now masked in more of the forms the drivers accept, such as `sentinelPassword` in the query and `user@host?password=` without a scheme.
 - `createRedisClient` reads the [`url`](docs/extensions/redis.md) alike with every supported ioredis. `valkey://`, `valkeys://` and `tcp://` addresses and host names such as `münchen.example` now work, and `REDISS://` turns TLS on. Other schemes, which ioredis took for a host name, are refused. With ioredis 5.10 an address that is not a valid URL is refused, as 5.11 does; Node printed it with its password in a deprecation warning.
 - A counter of your own metrics registry may change the label object it receives again. In 0.6.0-next.66 replay topics, job queues, task names and `NOTIFY` channels came in shared frozen objects. A counter that rewrote one threw after the work was stored: Redis sorted-set and PostgreSQL replay did not deliver the event, `enqueue()` rejected although the job was queued, and a notification ended the process. Labels of other metrics can still be frozen, so [copy them before you change them](docs/reference/metrics.md#websocket-observability-helpers).
