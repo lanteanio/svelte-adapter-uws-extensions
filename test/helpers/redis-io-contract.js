@@ -1,3 +1,4 @@
+import Redis from 'ioredis';
 import { describe, it, expect } from 'vitest';
 import { countRedisIO, assertConstantIO } from './redis-io-counter.js';
 import { mockPlatform } from './mock-platform.js';
@@ -5,6 +6,7 @@ import { mockWs } from './mock-ws.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createPresence } from '../../src/redis/presence.js';
 import { createReplay } from '../../src/redis/replay.js';
+import { keepClientCommandDataOutOfErrors } from '../../src/shared/command-errors.js';
 import { openSubscriber } from '../../src/shared/redis-subscriber.js';
 
 // A real server delivers within milliseconds, but a loaded host can stall the
@@ -26,6 +28,14 @@ export function redisIOContract(makeClient, { presence = true } = {}) {
 				for (let i = 0; i < 6; i++) await meter.client.redis.get('io-self-check');
 				expect(() => assertConstantIO(small, meter.read(), 1)).toThrow('Redis I/O budget');
 			} finally { await raw.quit(); }
+		});
+
+		it('does not count a status change after a store has prepared the connection', () => {
+			const redis = new Redis({ lazyConnect: true });
+			const meter = countRedisIO({ redis });
+			keepClientCommandDataOutOfErrors(meter.client);
+			redis.setStatus('wait');
+			expect(meter.commands()).toEqual([]);
 		});
 
 		it('counts a command chained on the connection an event registration returns', async () => {

@@ -94,10 +94,10 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 	// Pin isolation and deadlines in the URL so every pooled session inherits them.
 	const scopedUrl = new URL(connectionString);
 	scopedUrl.searchParams.set('options', '-c search_path=' + schema);
-	scopedUrl.searchParams.set('statement_timeout', '5000');
-	scopedUrl.searchParams.set('query_timeout', '6000');
+	scopedUrl.searchParams.set('statement_timeout', '15000');
+	scopedUrl.searchParams.set('query_timeout', '16000');
 	scopedUrl.searchParams.set('connect_timeout', '5');
-	const client = createPgClient({ connectionString: scopedUrl.href, autoShutdown: false, options: { max: 2, connectionTimeoutMillis: 5000, query_timeout: 6000, statement_timeout: 5000 } });
+	const client = createPgClient({ connectionString: scopedUrl.href, autoShutdown: false, options: { max: 2, connectionTimeoutMillis: 5000, query_timeout: 16000, statement_timeout: 15000 } });
 	let created = false, label = null, runtimeOverridden = false;
 	const stores = [], queries = new Map();
 	const started = performance.now();

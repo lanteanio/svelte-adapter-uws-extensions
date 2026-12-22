@@ -14,8 +14,10 @@ export function countRedisIO(client) {
 	/** @type {string[]} */
 	let log = [];
 	const wrappers = new WeakMap();
-	// Event plumbing and lifecycle calls are not command submissions.
-	const local = new Set([...Object.getOwnPropertyNames(EventEmitter.prototype), 'defineCommand', 'quit', 'disconnect', 'connect', 'flushQueue']);
+	// Event plumbing and lifecycle calls are not command submissions. The error cleaning
+	// wraps the last four, so the driver calls them through this meter on a Cluster node.
+	const local = new Set([...Object.getOwnPropertyNames(EventEmitter.prototype), 'defineCommand', 'quit', 'disconnect', 'connect', 'flushQueue',
+		'setStatus', 'silentEmit', 'handleReconnection', 'recoverFromFatalError']);
 	function count(name) { trips++; log.push(name); }
 	function wrap(redis) {
 		if (redis === null || typeof redis !== 'object') return redis;
