@@ -99,7 +99,14 @@ export function createRelayCodecs(report) {
 
 	function contain(wire) {
 		const capability = String(wire.capability);
+		// The stand-in cannot read private fields of a codec class, so the
+		// adapter never reaches a getter or method of the class through it.
 		return Object.create(wire, {
+			capability: { value: capability },
+			schemaVersion: { value: wire.schemaVersion },
+			shared: { value: wire.shared },
+			state: { value: undefined },
+			canEncode: { value: typeof wire.canEncode === 'function' ? (event, data) => wire.canEncode(event, data) : undefined },
 			encode: {
 				value: function encode(event, data, state) {
 					let payload;

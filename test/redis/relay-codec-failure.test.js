@@ -149,6 +149,22 @@ for (const kind of Object.keys(buses)) {
 			expect(c.reports()).toEqual([]);
 		});
 
+		it('a codec class with private fields encodes relayed frames', async () => {
+			class Codec {
+				#version = 1;
+				get capability() { return 'test.shared:' + this.#version; }
+				get schemaVersion() { return this.#version; }
+				get shared() { return this.#version === 1; }
+				canEncode() { return this.#version === 1; }
+				encode() { return new Uint8Array([7, this.#version]); }
+			}
+			const c = await cluster(kind, new Codec());
+			c.send({ tick: 1 });
+			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
+			await expect.poll(() => c.capable.binary.length, { timeout: 3000 }).toBe(1);
+			expect(Array.from(c.capable.binary[0].slice(-2))).toEqual([7, 1]);
+		});
+
 		it('a throwing codec still delivers the JSON envelope to every subscriber, with the carried seq', async () => {
 			const c = await cluster(kind, sharedCodec((event, data) => {
 				throw new Error('cannot encode tick ' + data.tick + ' for user-a');

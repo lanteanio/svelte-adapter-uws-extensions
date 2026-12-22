@@ -78,6 +78,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Both Redis buses deliver relayed events whose shared codec is a class with private fields behind `capability`, `schemaVersion`, `shared` or `canEncode`. No subscriber received them before.
 - `registerWireCodec(prefix, codec)` on a platform wrapped by either Redis bus registers the codec. It used to drop it without an error, so events from other instances [arrived as JSON](docs/extensions/sharded-pubsub.md#binary-wire-across-the-cluster).
 - Passwords in Redis and PostgreSQL addresses are now masked in more of the forms the drivers accept, such as `sentinelPassword` in the query and `user@host?password=` without a scheme.
 - `createRedisClient` reads the [`url`](docs/extensions/redis.md) alike with every supported ioredis. `valkey://`, `valkeys://` and `tcp://` addresses and host names such as `münchen.example` now work, and `REDISS://` turns TLS on. Other schemes, which ioredis took for a host name, are refused. With ioredis 5.10 an address that is not a valid URL is refused, as 5.11 does; Node printed it with its password in a deprecation warning.
