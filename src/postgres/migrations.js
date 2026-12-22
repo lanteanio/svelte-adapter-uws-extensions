@@ -433,9 +433,13 @@ async function readIndexes(client, table) {
 
 function compatibleIndex(actual, expected) {
 	if (!actual?.valid || actual.method !== 'btree' || actual.unique !== expected.unique) return false;
-	// Older declarations accepted either null ordering. Listing indexes rely
-	// on distinct orderings even though the timestamp itself is required.
-	const columns = expected.checkNullOrder ? actual.columns : actual.columns.map(column => column.replace(/ NULLS (FIRST|LAST)$/, ''));
+	// Older declarations accepted either null ordering, and an index created by hand
+	// can have another direction. Listing indexes rely on distinct orderings even
+	// though the timestamp itself is required.
+	const columns = expected.checkNullOrder ? actual.columns : actual.columns.map((column, i) => {
+		const ordered = column.replace(/ NULLS (FIRST|LAST)$/, '');
+		return expected.columns[i]?.endsWith(' DESC') ? ordered : ordered.replace(/ DESC$/, '');
+	});
 	const predicate = schemaExpression(actual.predicate);
 	return JSON.stringify(columns) === JSON.stringify(expected.columns) && predicate !== null && predicate === schemaExpression(expected.predicate);
 }
