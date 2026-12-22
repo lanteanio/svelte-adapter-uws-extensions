@@ -504,11 +504,11 @@ export class UnknownTaskError extends Error {
 }
 
 /**
- * Thrown by `run()` when this worker's fence was superseded by another worker
- * before it could record its outcome, and the canonical terminal result did
- * not become durable within `awaitTimeout`. The task is not lost - the winning
- * worker owns it - but this caller cannot report a canonical value, so it
- * throws rather than returning its stale local attempt. Retry (or
+ * Thrown by `run()` when this worker lost its fence before it could record an
+ * outcome. Either another worker superseded it and the canonical result did
+ * not become durable within `awaitTimeout`, or no renewal was confirmed in
+ * time; `cause` then holds what the local attempt ended with. That is no
+ * failed task: another worker owns it, or recovery runs it again. Retry (or
  * `await(taskId)`) to read the canonical outcome once it lands. Catch on
  * `err.code === 'TASK_FENCE_LOST'`.
  */
@@ -517,6 +517,7 @@ export class TaskFenceLostError extends Error {
 	code: 'TASK_FENCE_LOST';
 	taskId: string;
 	taskName: string;
+	cause?: unknown;
 }
 
 export type TaskEnqueueCapacityLimit = 'maxPending' | 'maxPendingPerTenant' | 'maxPendingPerUser' | 'maxPendingBytes';

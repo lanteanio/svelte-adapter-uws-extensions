@@ -55,19 +55,23 @@ export class UnknownTaskError extends Error {
 }
 
 /**
- * Thrown by `run()` when this worker's fence was superseded by another worker
- * before it could record its outcome, and the canonical terminal result did
- * not become durable within `awaitTimeout`. The task is NOT lost - the winning
- * worker owns it - but this caller cannot report a canonical value, so it
- * throws rather than returning its own stale local attempt (which could differ
- * from the durable row and, via the idempotency store, be cached). Retry, or
- * `await(taskId)`, to read the canonical outcome once it lands.
+ * Thrown by `run()` when this worker lost its fence before it could record an
+ * outcome. Either another worker superseded it and the canonical result did
+ * not become durable within `awaitTimeout`, or no renewal was confirmed in
+ * time; `cause` then holds what the local attempt ended with. That is no failed
+ * task: another worker owns it, or recovery runs it again. This caller cannot
+ * report a canonical value, so it throws rather than returning its own stale
+ * local attempt (which could differ from the durable row and, via the
+ * idempotency store, be cached). Retry, or `await(taskId)`, to read the
+ * canonical outcome once it lands.
  *
  * Stable contract: `err.code === 'TASK_FENCE_LOST'`.
  */
 export class TaskFenceLostError extends Error {
-	constructor(taskId, taskName, lastStatus) {
-		super(`task "${taskId}" (${taskName}) was fenced out by another worker and its canonical outcome did not become terminal within awaitTimeout (last status="${lastStatus}")`);
+	constructor(taskId, taskName, lastStatus, options) {
+		super(options
+			? `task "${taskId}" (${taskName}) could not renew its fence, and its outcome is not known yet`
+			: `task "${taskId}" (${taskName}) was fenced out by another worker and its canonical outcome did not become terminal within awaitTimeout (last status="${lastStatus}")`, options);
 		this.name = 'TaskFenceLostError';
 		this.code = 'TASK_FENCE_LOST';
 		this.taskId = taskId;

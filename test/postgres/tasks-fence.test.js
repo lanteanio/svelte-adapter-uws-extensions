@@ -108,7 +108,7 @@ describe('postgres tasks (Redis fence provider)', () => {
 			// instance forcibly releasing the lock.
 			redis._store.delete(fenceKeys[0]);
 
-			await expect(promise).rejects.toThrow('aborted');
+			await expect(promise).rejects.toMatchObject({ code: 'TASK_FENCE_LOST', cause: { message: 'aborted' } });
 			expect(observedAbort).toBe(true);
 
 			r.destroy();
@@ -139,7 +139,7 @@ describe('postgres tasks (Redis fence provider)', () => {
 			const fenceKeys = [...redis._store.keys()].filter((k) => k.includes('fence:'));
 			redis._store.set(fenceKeys[0], 'someone-else');
 
-			await expect(promise).rejects.toThrow('aborted');
+			await expect(promise).rejects.toMatchObject({ code: 'TASK_FENCE_LOST', cause: { message: 'aborted' } });
 
 			r.destroy();
 		}, 5000);

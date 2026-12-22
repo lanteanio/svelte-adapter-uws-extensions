@@ -676,8 +676,8 @@ export function createTaskRunner(client, options = {}) {
 				// A zero-row outcome write already read the current fence.
 				if (row === undefined) row = await sql.readRow(taskId);
 			} catch (error) {
-				// Without an authoritative read after abandonment, retain the
-				// attempt's original error instead of replacing it with read failure.
+				// Without an authoritative read after abandonment, the caller
+				// reports the attempt's own error, not the read failure.
 				if (abandonedFence !== undefined) return null;
 				throw error;
 			}
@@ -883,7 +883,8 @@ export function createTaskRunner(client, options = {}) {
 							// and a pool that has ended would only delay the rejection.
 							const canonical = clientClosing || (claim && destroyed) ? null : await readCanonicalTerminal(taskId, name, awaitCanonical, { abandonedFence: fence });
 							if (canonical) return canonical.result;
-							throw err.error;
+							if (!awaitCanonical || err.error instanceof WorkerShutdownError) throw err.error;
+							throw new TaskFenceLostError(taskId, name, 'running', { cause: err.error });
 						}
 						handlerError = err;
 					}
@@ -1014,7 +1015,7 @@ export function createTaskRunner(client, options = {}) {
 						lease.stop();
 						const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, { abandonedFence: fence });
 						if (canonical) return canonical.result;
-						throw handlerError;
+						throw awaitCanonical ? new TaskFenceLostError(taskId, name, 'running', { cause: handlerError }) : handlerError;
 					}
 					attempt += 1;
 				} finally {

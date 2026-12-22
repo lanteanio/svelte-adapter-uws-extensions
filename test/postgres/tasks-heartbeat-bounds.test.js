@@ -1,11 +1,19 @@
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
-import { createTaskRunner } from '../../src/postgres/tasks.js';
+import { createTaskRunner, TaskFenceLostError } from '../../src/postgres/tasks.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
 describe('task heartbeat bounds', () => {
 	let client, runner;
+	// The caller learns which task it was, and that it has not failed.
+	function expectAbandoned(error, cause) {
+		const [[taskId, row]] = client._getTaskRows();
+		expect(error).toBeInstanceOf(TaskFenceLostError);
+		expect(error).toMatchObject({ code: 'TASK_FENCE_LOST', taskId, taskName: 'work', cause: { message: cause } });
+		expect(error.message).toContain('could not renew its fence');
+		expect(row).toMatchObject({ status: 'running', attempts: 1 });
+	}
 	beforeEach(() => {
 		vi.useFakeTimers();
 		setRuntimeEnv({ clock: { monotonic: () => Date.now(), now: () => Date.now() } });
@@ -71,8 +79,7 @@ describe('task heartbeat bounds', () => {
 		await vi.advanceTimersByTimeAsync(900);
 		expect(signal.aborted).toBe(true);
 		expect(fence.heartbeat).toHaveBeenCalledTimes(1);
-		expect((await outcome).message).toBe('handler cancelled');
-		expect([...client._getTaskRows().values()][0].status).toBe('running');
+		expectAbandoned(await outcome, 'handler cancelled');
 		blocked.resolve(true);
 		await vi.advanceTimersByTimeAsync(2000);
 		expect(query.mock.calls.filter(([config]) => config?.name?.startsWith('tasks_heartbeat_'))).toHaveLength(0);
@@ -88,8 +95,7 @@ describe('task heartbeat bounds', () => {
 		await vi.advanceTimersByTimeAsync(900);
 		expect(signal.aborted).toBe(true);
 		done.resolve('stale success');
-		expect((await outcome).message).toBe('fence lost');
-		expect([...client._getTaskRows().values()][0].status).toBe('running');
+		expectAbandoned(await outcome, 'fence lost');
 	});
 	it('does not consume handler retries after a renewal confidence lapse', async () => {
 		const entered = deferred(), done = deferred();
@@ -101,9 +107,18 @@ describe('task heartbeat bounds', () => {
 		await entered.promise;
 		await vi.advanceTimersByTimeAsync(900);
 		done.resolve('unsafe');
-		expect((await outcome).message).toBe('fence lost');
+		expectAbandoned(await outcome, 'fence lost');
 		expect(handler).toHaveBeenCalledTimes(1);
-		expect([...client._getTaskRows().values()][0]).toMatchObject({ status: 'running', attempts: 1 });
+	});
+	it('reports a lapse during the retry backoff with the error of the handler', async () => {
+		const query = client.query.bind(client);
+		client.query = (config, values) => config?.name?.startsWith('tasks_heartbeat_') ? new Promise(() => {}) : query(config, values);
+		const handler = vi.fn(async () => { throw new Error('try again'); });
+		make().register('work', handler, { retry: { maxAttempts: 3, backoff: () => 5000 } });
+		const outcome = runner.run('work', { input: null }).catch(error => error);
+		await vi.advanceTimersByTimeAsync(5000);
+		expectAbandoned(await outcome, 'try again');
+		expect(handler).toHaveBeenCalledTimes(1);
 	});
 	it.each(['read failure', 'successor failure'])('preserves outcome precedence after abandonment and %s', async mode => {
 		const entered = deferred(), original = new Error('original handler failure');
@@ -126,8 +141,8 @@ describe('task heartbeat bounds', () => {
 		await entered.promise;
 		await vi.advanceTimersByTimeAsync(900);
 		if (mode === 'read failure') {
-			expect(await outcome).toBe(original);
-			expect([...client._getTaskRows().values()][0].status).toBe('running');
+			expectAbandoned(await outcome, original.message);
+			expect((await outcome).cause).toBe(original);
 		} else expect((await outcome).message).toBe('canonical failure');
 	});
 	it.each([0, 800])('keeps a healthy lease with interval %s', async interval => {
@@ -153,8 +168,7 @@ describe('task heartbeat bounds', () => {
 		expect(settled).toBe(false);
 		if (mode === 'lost') blocked.resolve(false);
 		else await vi.advanceTimersByTimeAsync(800);
-		expect((await outcome).message).toBe('fence lost');
-		expect([...client._getTaskRows().values()][0].status).toBe('running');
+		expectAbandoned(await outcome, 'fence lost');
 		blocked.resolve(true);
 	});
 	it('does not execute a handler after acquiring the external fence consumed the confidence budget', async () => {
@@ -166,7 +180,7 @@ describe('task heartbeat bounds', () => {
 		await acquiring.promise;
 		await vi.advanceTimersByTimeAsync(950);
 		blocked.resolve(true);
-		expect((await outcome).message).toBe('fence lost');
+		expectAbandoned(await outcome, 'fence lost');
 		expect(handler).not.toHaveBeenCalled();
 	});
 	it('checks elapsed confidence when a returning handler starves the timer callback', async () => {
@@ -174,8 +188,7 @@ describe('task heartbeat bounds', () => {
 			vi.setSystemTime(Date.now() + 1000);
 			return 'stale success';
 		});
-		await expect(runner.run('work', { input: null })).rejects.toThrow('fence lost');
-		expect([...client._getTaskRows().values()][0].status).toBe('running');
+		expectAbandoned(await runner.run('work', { input: null }).catch(error => error), 'fence lost');
 	});
 	it.each([-1, NaN, Infinity, 1000, 1.5])('rejects unsafe heartbeat interval %s', interval => {
 		expect(() => make({ heartbeatInterval: interval })).toThrow('heartbeatInterval');

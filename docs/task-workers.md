@@ -73,8 +73,9 @@ failed or consuming the handler retry ladder. The row remains running until its
 PostgreSQL lease expires, then a recovery worker may claim a new fence. A confirmed
 successor's terminal result still wins over the old attempt's local outcome.
 Active worker capacity remains reserved until the handler actually settles.
-Handler exceptions retain their original errors. When an external fence renewal
-is already pending at handler completion, success waits for its result or the
+`run()` then rejects with `TaskFenceLostError` (`TASK_FENCE_LOST`), which carries
+the task ID and the handler's error or the abort reason as `cause`. When an external
+fence renewal is already pending at handler completion, success waits for its result or the
 watchdog deadline; late ownership loss is not silently discarded. Shutdown stops
 future ticks and late external replies cannot start another database renewal.
 

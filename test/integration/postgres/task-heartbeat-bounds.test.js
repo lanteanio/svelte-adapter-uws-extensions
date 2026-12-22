@@ -33,9 +33,10 @@ describe('task heartbeat blocked database renewal', () => {
 			await lock.query('ROLLBACK');
 			lock.release(); lock = null;
 			finish.resolve();
-			expect((await outcome).message).toBe('fence lost');
+			const error = await outcome;
+			expect(error).toMatchObject({ code: 'TASK_FENCE_LOST', taskName: 'blocked', cause: { message: 'fence lost' } });
 			const row = (await client.query(`SELECT svti_tasks_id AS id, status, result, fence, attempts FROM ${table}`)).rows[0];
-			expect(row).toMatchObject({ status: 'running', result: null, attempts: 1 });
+			expect(row).toMatchObject({ id: error.taskId, status: 'running', result: null, attempts: 1 });
 			recovery = createTaskRunner(client, { table, autoMigrate: false, fenceTtl: 1, heartbeatInterval: 100, dispatchInterval: 0, recoveryInterval: 20, cleanupInterval: 0 });
 			recovery.register('blocked', async () => 'recovered');
 			await expect(recovery.await(row.id, { timeout: 5000, pollInterval: 20 })).resolves.toBe('recovered');
