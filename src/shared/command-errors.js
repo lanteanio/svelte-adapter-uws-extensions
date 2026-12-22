@@ -322,6 +322,24 @@ function cleanDuplicates(redis) {
 }
 
 /**
+ * When a command is answered with ASK, the Cluster calls `asking()` on the
+ * node it is sent to next and drops the promise. A connection that closes
+ * before that reply would end the process with an unhandled rejection. The
+ * repeated command still reports the failure to its caller.
+ *
+ * @param {any} node
+ */
+function settleAsking(node) {
+	const asking = node?.asking;
+	if (typeof asking !== 'function') return;
+	node.asking = function () {
+		const reply = asking.apply(this, arguments);
+		reply?.catch?.(() => {});
+		return reply;
+	};
+}
+
+/**
  * Clean the connections a Cluster holds and every one it opens later. The
  * subscriber connections are not among its nodes; they are cleaned as soon
  * as they are selected or registered, as well as when picked for a command.
@@ -332,10 +350,12 @@ function cleanCluster(cluster) {
 	cleanEmittedErrors(cluster, CLUSTER_ERROR_EVENTS);
 	let nodes = [];
 	try { nodes = cluster.nodes('all'); } catch { /* no nodes yet */ }
-	for (const node of nodes) keepCommandDataOutOfErrors(node);
-	if (typeof cluster.on === 'function') {
-		cluster.on('+node', (node) => { keepCommandDataOutOfErrors(node); });
-	}
+	const adopt = (node) => {
+		keepCommandDataOutOfErrors(node);
+		settleAsking(node);
+	};
+	for (const node of nodes) adopt(node);
+	if (typeof cluster.on === 'function') cluster.on('+node', adopt);
 	const subscriber = cluster.subscriber;
 	if (typeof subscriber?.getInstance === 'function') {
 		keepCommandDataOutOfErrors(subscriber.getInstance());

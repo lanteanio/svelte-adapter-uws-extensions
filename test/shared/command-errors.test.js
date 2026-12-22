@@ -385,6 +385,23 @@ describe('keepCommandDataOutOfErrors', () => {
 		}
 	});
 
+	it('settles the ASKING a Cluster sends itself, on present and later nodes, and still rejects for a caller that holds it', async () => {
+		const lost = new Error('Connection is closed.');
+		const nodes = [0, 1].map(() => Object.assign(new EventEmitter(), { asking: () => Promise.reject(lost) }));
+		const cluster = Object.assign(new EventEmitter(), { nodes: () => [nodes[0]] });
+		const unhandled = [];
+		const record = (error) => { unhandled.push(error); };
+		process.on('unhandledRejection', record);
+		try {
+			keepCommandDataOutOfErrors(cluster);
+			cluster.emit('+node', nodes[1]);
+			for (const node of nodes) void node.asking();
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(unhandled).toEqual([]);
+			await expect(nodes[1].asking()).rejects.toBe(lost);
+		} finally { process.off('unhandledRejection', record); }
+	});
+
 	it('hooks Cluster shardedSubscribers on registration, subscriber reselection, and Cluster error events', () => {
 		const cluster = new EventEmitter();
 		cluster.nodes = () => [];
