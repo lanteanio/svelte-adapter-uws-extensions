@@ -110,14 +110,34 @@ function validateLabels(labels, labelNames, metricName) {
 	}
 }
 
+// Counters on message paths get a new label object for every message. A metric
+// with one label keeps the keys of its values, so a repeated value is
+// serialized once. The key follows the value, never the object. Finding a value
+// costs a hash of its text, so a metric with more values than fit drops them.
+const MAX_VALUE_KEYS = 32;
+const MAX_VALUE_KEY_LENGTH = 128;
+
 // Frozen own primitive data properties have stable text. Accessors, inherited
 // labels, proxies and shallow-frozen objects can change their values between
-// samples. They always take the regular validation and serialization path.
+// samples. They are validated and read again for every sample.
 function seriesKey(metric, labels) {
 	const cached = metric.frozenKeys?.get(labels);
 	if (cached !== undefined) return cached;
-	validateLabels(labels, metric.labelNames, metric.name);
-	const key = labelKey(labels, metric.labelNames);
+	const names = metric.labelNames;
+	validateLabels(labels, names, metric.name);
+	const kept = metric.valueKeys;
+	let key;
+	if (kept === null) key = labelKey(labels, names);
+	else {
+		const value = labels[names[0]];
+		const short = typeof value === 'string' && value.length <= MAX_VALUE_KEY_LENGTH;
+		if (short && (key = kept.get(value)) !== undefined) return key;
+		key = names[0] + '="' + escapeLabelValue(value) + '"';
+		if (short) {
+			if (kept.size < MAX_VALUE_KEYS) kept.set(value, key);
+			else metric.valueKeys = null;
+		}
+	}
 	if (labels && typeof labels === 'object' && !types.isProxy(labels) && Object.isFrozen(labels) &&
 		metric.labelNames.every(name => {
 			const d = Object.getOwnPropertyDescriptor(labels, name);
@@ -176,6 +196,7 @@ class Counter {
 		this.maxSeries = maxSeries;
 		this.samples = new Map();
 		this.frozenKeys = null;
+		this.valueKeys = this.labelNames.length === 1 ? new Map() : null;
 		/**
 		 * Callback invoked when a new label-key would exceed `maxSeries`.
 		 * Set by `createMetrics()` so the registry-level dropped-series
@@ -241,6 +262,7 @@ class Gauge {
 		this.maxSeries = maxSeries;
 		this.samples = new Map();
 		this.frozenKeys = null;
+		this.valueKeys = this.labelNames.length === 1 ? new Map() : null;
 		this.collectFn = null;
 		this._collectorFailed = false;
 		this._onDrop = null;
@@ -407,6 +429,7 @@ class Histogram {
 		// per label-key: { counts: number[], sum: number, count: number }
 		this.samples = new Map();
 		this.frozenKeys = null;
+		this.valueKeys = this.labelNames.length === 1 ? new Map() : null;
 		this._onDrop = null;
 		this._warned = false;
 	}

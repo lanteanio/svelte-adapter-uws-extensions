@@ -41,6 +41,47 @@ describe('metric registration descriptors', () => {
 		expect(text.match(/hist_first_count\{kind="new"\}/g)).toHaveLength(1);
 	});
 
+	it('counts and validates repeated values of a single label like the first one', () => {
+		const metrics = createMetrics();
+		const counter = metrics.counter('repeated', 'Repeated', ['kind']);
+		const pair = metrics.counter('pair', 'Pair', ['kind', 'result']);
+		const values = ['a"b\\c\nd', '', '__proto__', 'null', ...Array.from({ length: 28 }, (_, i) => 'class' + i)];
+		const long = 'x'.repeat(129);
+		const list = ['listed'];
+		const count = () => {
+			for (const kind of [...values, long, list]) counter.inc({ kind });
+			for (const result of ['ok', 'error']) pair.inc({ kind: 'class0', result });
+		};
+		const line = (kind, n) => `repeated{kind="${kind.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n')}"} ${n}\n`;
+
+		count();
+		list[0] = 'changed';
+		count();
+		counter.inc({ kind: null });
+		// Only short strings are kept: the rest changes or is slow to look up.
+		expect([...counter.valueKeys.keys()]).toEqual(values);
+		const text = metrics.serialize();
+		for (const kind of [...values, long]) expect(text).toContain(line(kind, kind === 'null' ? 3 : 2));
+		for (const kind of ['listed', 'changed']) expect(text).toContain(line(kind, 1));
+		for (const result of ['ok', 'error']) expect(text).toContain(`pair{kind="class0",result="${result}"} 2\n`);
+
+		const labels = { kind: 'class0' };
+		counter.inc(labels);
+		labels.kind = 'class1';
+		counter.inc(labels);
+		const inherited = Object.create({ kind: 'class0' });
+		for (const bad of [undefined, null, {}, { kind: 'class0', extra: 1 }, { extra: 'class0' }, inherited]) {
+			expect(() => counter.inc(bad)).toThrow(/label/);
+		}
+
+		// A metric with more values than that would look most of them up in vain.
+		counter.inc({ kind: 'one more' });
+		expect(counter.valueKeys).toBeNull();
+		count();
+		expect(metrics.serialize()).toContain(line('one more', 1));
+		for (const kind of ['class0', 'class1']) expect(metrics.serialize()).toContain(line(kind, 4));
+	});
+
 	it.each(['counter', 'gauge', 'histogram'])('%s refuses help and cap drift without changing existing samples', (kind) => {
 		const metrics = createMetrics();
 		const metric = metrics[kind]('shared', 'Original', { maxSeries: 2 });
