@@ -1308,6 +1308,17 @@ result acquired with tenant `''` in the untenanted scope, as Redis does, and
 work). Callers going through `createForgetStore` or `live.forget` already
 validated `tenantId` and need no change.
 
+### Shared dead-letter records
+
+**Symptom.** A direct `add()` on a Redis or PostgreSQL dead-letter store throws
+`Shared dead letters require forgetUserId and forgetTenantId` for an `@s/`
+topic. Until `0.6.0-next.66` the record was stored as if it had no tenant.
+
+**Action.** Configure [both extractors](docs/extensions/dead-letter.md#shared-outbound-webhooks).
+For events that belong to no user, return `null` from `forgetUserId`. Webhooks
+registered through Realtime are not affected, it refuses shared ones without
+the extractors.
+
 ### Database error codes
 
 Redis and PostgreSQL operations report terminal connection failures as `CONNECTION_FAILED` and deadlines as `OPERATION_TIMEOUT`. If you matched a driver's error name, message or SQLSTATE for these failures, branch on the wrapper's `code` and inspect `error.cause` for the redacted driver failure. A PostgreSQL statement timeout moves SQLSTATE `57014` to the cause. An explicit cancellation keeps `57014` on the original error. Caller-provided abort signals still reject with the caller's reason.

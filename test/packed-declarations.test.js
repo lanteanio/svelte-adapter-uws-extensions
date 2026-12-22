@@ -88,6 +88,8 @@ import { createClusterClock } from 'svelte-adapter-uws-extensions/redis/clock';
 import { createClockSkewSampler } from 'svelte-adapter-uws-extensions/redis/clock-skew';
 import { createPublishRateAggregator } from 'svelte-adapter-uws-extensions/redis/publish-rate';
 import { createReplay as redisReplay, type ReplayPublishOutcome } from 'svelte-adapter-uws-extensions/redis/replay';
+import { createDeadLetter as redisLetters, type DeadLetterRecord, type RedisDeadLetterOptions } from 'svelte-adapter-uws-extensions/redis/dead-letter';
+import { createDeadLetter as pgLetters, type PgDeadLetterOptions } from 'svelte-adapter-uws-extensions/postgres/dead-letter';
 import { createReplay as pgReplay } from 'svelte-adapter-uws-extensions/postgres/replay';
 import type { RedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createGroup } from 'svelte-adapter-uws-extensions/redis/groups';
@@ -158,6 +160,14 @@ createPresence(redis).join(socket, 'room:lobby', platform);
 createPubSubBus(redis).activate(platform);
 const erasureJobs: RedisForgetJobStore = createForgetJobStore(redis);
 declare const jobPgClient: PgClient;
+const letterOptions: RedisDeadLetterOptions & PgDeadLetterOptions = {
+  forgetTenantId: ({ topic }) => topic,
+  forgetUserId: (record: DeadLetterRecord) => record.key ?? record.webhookId
+};
+const acceptsShared: boolean = redisLetters(redis, letterOptions).sharedParticipantKeys;
+pgLetters(jobPgClient, letterOptions);
+// @ts-expect-error Shared events carry only topic, event and data.
+pgLetters(jobPgClient, { forgetTenantId: record => record.webhookId });
 const cappedRunner = createTaskRunner(jobPgClient, { maxPending: 8, maxPendingPerTenant: 4, maxPendingPerUser: 2, maxPendingBytes: 1048576 });
 const pressure: Promise<{ pending: number; inputBytes: number; oldestAgeSeconds: number }> = cappedRunner.pendingStats();
 const capacityLimit: TaskEnqueueCapacityLimit = new TaskEnqueueCapacityError('maxPending').limit;

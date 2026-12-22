@@ -38,6 +38,43 @@ Both backends implement Realtime's asynchronous `DeadLetterStore` interface.
   first such record. Repair it and retry the purge even when `removed` is
   positive.
 
+## Shared outbound webhooks
+
+Both stores support Realtime's `scope: 'shared'` webhooks. Install both
+extractors on every worker before registering a shared webhook.
+
+```js
+import { createDeadLetter } from 'svelte-adapter-uws-extensions/redis/dead-letter';
+import { configureWebhooks } from 'svelte-realtime/server';
+
+const deadLetter = createDeadLetter(redisClient, {
+	forgetUserId: ({ data }) => data.authorId,
+	forgetTenantId: ({ data }) => data.tenantId
+});
+configureWebhooks({ deadLetter });
+```
+
+The store reports `sharedParticipantKeys: true` when both extractors are
+configured. For an `@s/` topic they receive only `{ topic, event, data }`. Use
+server-verified values from the published event. A worker handling a remote
+event may have no connection to the author.
+
+Return a nonempty user ID, or explicit `null` for an event with no owner.
+Only an identified user needs a tenant. Return 1 to 64 ASCII letters, digits,
+underscores or hyphens, or explicit `null` for an untenanted user. Invalid
+results, including `undefined`, and extractor errors throw synchronously.
+PostgreSQL requires well-formed Unicode user IDs without NUL.
+Ordinary topics retain their best-effort user extraction.
+
+Keep both extractors configured when reopening the queue, including on
+workers that run erasure. Without `forgetUserId`, erasure is disabled.
+The participant key is saved at capture. After a restart, `purgeUser(tenantId,
+userId)` removes both ordinary and shared records for that identity and
+fences late deliveries in both scopes. A literal untenanted ID such as
+`@t/acme/1` stays distinct from tenant `acme`'s user `1`. Shared topics have
+their own retention and receipt scope, so a webhook must use distinct
+capture keys for distinct shared deliveries across all participants.
+
 ## Redis options
 
 | Option | Default | Description |
@@ -45,6 +82,7 @@ Both backends implement Realtime's asynchronous `DeadLetterStore` interface.
 | `max` | `1000` | Max retained records. Above it the oldest record of the tenant holding the most records is evicted, so no tenant's failures can evict another tenant's share (see below). |
 | `ttlMs` | `0` | Drop records older than this many ms (0 = no TTL). Enforced on each write against the **server clock**, with a key-TTL backstop so an idle queue still self-cleans within `ttlMs` of its last write. Reads exclude expired records immediately. |
 | `forgetUserId` | Optional | Supply `(record) => userId` to enable erasure. |
+| `forgetTenantId` | Optional | Supply the tenant of a shared event alongside `forgetUserId`. |
 | `forgetTombstoneMs` | `600000` | Keep the erasure window longer than the longest delivery retry budget. |
 | `breaker` | - | Circuit breaker for fault isolation (`createCircuitBreaker`). |
 | `metrics` | - | Counts additions (`dead_letter_added_total{topic}`), evictions (`dead_letter_evicted_total`) and reads of malformed Redis records (`dead_letter_corrupt_reads_total`). Each skipped read counts, including repeats. The counter has no record or payload labels. |
@@ -63,6 +101,7 @@ erasure tombstones.
 | Topic | Scope |
 | --- | --- |
 | `@t/<tenant>/...` | `<tenant>` |
+| `@s/...` | `@s` |
 | Untenanted | `~` |
 | Malformed tenant topic | `''` |
 
@@ -91,8 +130,8 @@ import { createDeadLetter } from 'svelte-adapter-uws-extensions/postgres/dead-le
 configureWebhooks({ deadLetter: createDeadLetter(pgClient, { max: 1000 }) });
 ```
 
-The PostgreSQL store shares `max`, `ttlMs`, `breaker`, `metrics` and
-`forgetUserId` with Redis. It also accepts these options.
+The PostgreSQL store shares `max`, `ttlMs`, `breaker`, `metrics`,
+`forgetUserId` and `forgetTenantId` with Redis. It also accepts these options.
 
 | Option | Default | Behavior |
 | --- | --- | --- |

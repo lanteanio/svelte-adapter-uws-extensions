@@ -76,6 +76,7 @@
 
 import { createHash } from 'node:crypto';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
+import { participantKey, sharedCapture } from '../shared/dead-letter-identity.js';
 import { boundedDeadLetterWrite } from '../shared/dead-letter-writes.js';
 import { pageRequest, decodeBoundary, encodeBoundary, selectPage } from '../shared/dead-letter-page.js';
 import { withBreaker, pgFailure } from './_breaker.js';
@@ -123,10 +124,18 @@ import { defineOptions, describeValue, option } from '../shared/options.js';
  * @property {boolean} [autoMigrate=true] - Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready().
  * @property {number} [cleanupInterval=60000] - Maximum jitter delay between bounded
  *   cleanup passes (ms). 0 disables the timer; write-time cleanup remains.
+ * @property {Function} [forgetUserId] - Extract the user from the event.
+ * @property {Function} [forgetTenantId] - Extract the tenant for a shared event.
  * @property {object} [breaker] - Circuit breaker for fault isolation.
  * @property {object} [metrics] - Prometheus registry for the `dead_letter_added_total`
  *   and `dead_letter_evicted_total` counters.
  */
+
+// PostgreSQL text cannot hold NUL and the driver encodes lone surrogates
+// as U+FFFD. Never erase or fence a different participant via conversion.
+function checkUserId(id) {
+	if (id.includes('\0') || !id.isWellFormed()) throw new TypeError('postgres dead-letter: user id must be valid Unicode without NUL');
+}
 
 const validateOptions = defineOptions({
 	factory: 'createDeadLetter',
@@ -139,6 +148,7 @@ const validateOptions = defineOptions({
 	autoMigrate: option.boolean,
 	cleanupInterval: option.known,
 	forgetUserId: option.known,
+	forgetTenantId: option.known,
 	breaker: option.collaborator,
 	metrics: option.collaborator
 });
@@ -157,6 +167,9 @@ export function createDeadLetter(client, options = {}) {
 	if (options.ttlMs !== undefined && (!Number.isInteger(options.ttlMs) || options.ttlMs < 0)) {
 		throw new Error(`postgres dead-letter: ttlMs must be a non-negative integer, got ${describeValue(options.ttlMs)}`);
 	}
+	if (options.forgetTenantId !== undefined && typeof options.forgetTenantId !== 'function') {
+		throw new TypeError('postgres dead-letter: forgetTenantId must be a function');
+	}
 	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
 		throw new Error('postgres dead-letter: forgetUserId must be a function (record) => userId');
 	}
@@ -164,7 +177,7 @@ export function createDeadLetter(client, options = {}) {
 	// find a user's records on its own. When set, this extracts the owning userId
 	// from the record at write time into a user_id column so `live.forget` can drop
 	// the user's undelivered payloads. Unset => not user-purgeable.
-	const forgetUserId = options.forgetUserId;
+	const { forgetUserId, forgetTenantId } = options;
 	const rawTable = options.table || 'svti_dead_letter';
 	assertSafeTableName(rawTable, 'postgres dead-letter');
 	const table = rawTable.toLowerCase();
@@ -395,6 +408,7 @@ export function createDeadLetter(client, options = {}) {
 	// string intact where a text column could not (NUL, lone surrogates). The
 	// unique index holds its SHA-256, so its size is bounded.
 	function receiptIdentity(snap) {
+		if (snap.shared) return JSON.stringify([snap.webhookId, '@s', snap.key]);
 		const scope = topicTenantScope(snap.topic);
 		const tenant = scope === null ? false : snap.topic.startsWith(TENANT_TOPIC_NS) ? scope : null;
 		return JSON.stringify([snap.webhookId, tenant, snap.key]);
@@ -428,26 +442,32 @@ export function createDeadLetter(client, options = {}) {
 			typeof snap.failedAt === 'number' && Number.isFinite(snap.failedAt) && snap.failedAt > 0
 				? Math.floor(snap.failedAt)
 				: 0;
-		let userId = null;
-		if (forgetUserId) {
+		const shared = snap.shared;
+		let userId = shared?.userId ?? null;
+		if (!shared && forgetUserId) {
 			try { const u = forgetUserId(snap); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
 		}
+		if (!shared && userId !== null) checkUserId(userId);
 		// A record with no user, or whose topic is a malformed tenant topic no
-		// purge scope contains, cannot be fenced. The row's scope column is the
-		// same tenant scope ('' for a malformed topic) and drives fair-share
-		// eviction.
-		const tenantScope = topicTenantScope(snap.topic);
-		const scope = userId === null ? null : tenantScope;
+		// purge scope contains, cannot be fenced. The row's scope column drives
+		// fair-share eviction: the topic's tenant ('' for a malformed topic), or
+		// one scope for all shared topics. A shared record takes the lock and the
+		// fence of the participant's ordinary deliveries.
+		const tenantScope = shared ? '@s' : topicTenantScope(snap.topic);
+		const scope = userId === null ? null : shared ? shared.tenantId ?? '~' : tenantScope;
 		// Page budgets count the original JSON, before any jsonb escaping.
 		let data, serializationError;
-		try { data = JSON.stringify(snap.data) ?? 'null'; } catch (error) { serializationError = { error }; }
+		if (shared) ({ json: data, serializationError } = shared);
+		else {
+			try { data = JSON.stringify(snap.data) ?? 'null'; } catch (error) { serializationError = { error }; }
+		}
 		// No fence can apply and no receipt can answer: an unserializable
 		// unkeyed capture fails here, as it does in the Redis store.
 		if (serializationError && snap.key === null && scope === null) throw serializationError.error;
 		const traceparent = snap.traceContext?.traceparent ?? null;
 		const tracestate = snap.traceContext?.tracestate ?? null;
 		const error = typeof snap.error === 'string' ? displayText(snap.error) : snap.error;
-		const values = [snap.webhookId, snap.topic, snap.event, encodeJsonb(data), snap.attempts | 0, error, failedAt, userId, tenantScope ?? '', traceparent, tracestate];
+		const values = [snap.webhookId, snap.topic, snap.event, encodeJsonb(data), snap.attempts | 0, error, failedAt, shared ? shared.key : userId, tenantScope ?? '', traceparent, tracestate];
 		const dataBytes = serializationError ? 0 : Buffer.byteLength(data);
 		const res = await withBreaker(b, transactionScope => withTransaction(client, async (tx) => {
 			// Pool checkout and BEGIN can both wait past the caller's deadline.
@@ -476,18 +496,17 @@ export function createDeadLetter(client, options = {}) {
 			// (and the purge deletes it) or sees the purge's committed fence.
 			const dbNow = await lockErasure(tx, scope, userId);
 			assertOpen();
-			// $9 is the record's scope, which is also the fence scope here.
 			return { row: (await tx.query(
 				`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes)
 				 SELECT $1::text, $2::text, $3::text, $4::jsonb, $5::integer, $6::text,
 				        LEAST(NULLIF($7::bigint, 0), $13::bigint), $8::text, $9::text, $10::text, $11::text, $14::bigint
 				  WHERE NOT EXISTS (
 				        SELECT 1 FROM ${purgeTable} p
-				         WHERE p.scope = $9 AND p.user_id = $8
+				         WHERE p.scope = $15 AND p.user_id = $16
 				           AND p.purged_at >= $12::bigint
 				           AND p.purged_at >= $13::bigint - ${FORGET_TOMBSTONE_MS}
 				  ) ${ttlMs > 0 ? `AND LEAST(NULLIF($7::bigint, 0), $13::bigint) > $13::bigint - ${ttlMs}` : ''} RETURNING ${pkCol}`,
-				[...values, deliveryStart(snap, dbNow), dbNow, dataBytes]
+				[...values, deliveryStart(snap, dbNow), dbNow, dataBytes, scope, userId]
 			)).rows[0], added: true };
 		}, READ_COMMITTED_TX, transactionScope));
 		if (Object.hasOwn(res, 'error')) throw res.error;
@@ -580,6 +599,7 @@ export function createDeadLetter(client, options = {}) {
 		recheck: schema.recheck,
 		/** Captures carry a `key`; a repeat of a retained key returns its receipt. */
 		keyedAdd: true,
+		sharedParticipantKeys: !!forgetUserId && !!forgetTenantId,
 
 		/**
 		 * Retain an undeliverable event. Resolves the new record id, the id of
@@ -606,6 +626,8 @@ export function createDeadLetter(client, options = {}) {
 				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt,
 				traceContext: normalizeTraceContext(rec.traceContext), key
 			};
+			snap.shared = sharedCapture(snap, forgetUserId, forgetTenantId);
+			if (snap.shared?.userId) checkUserId(snap.shared.userId);
 			return boundedDeadLetterWrite('postgres dead-letter', (assertOpen, commit) => capture(snap, assertOpen, commit));
 		},
 
@@ -722,6 +744,7 @@ export function createDeadLetter(client, options = {}) {
 				throw new TypeError('postgres dead-letter: purgeUser tenant id must be null or 1-64 characters of [a-zA-Z0-9_.:-]');
 			}
 			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
+			checkUserId(userId);
 			const scope = tenantTopicSql(tenantId, 2);
 			await ensureTable();
 			return withBreaker(b, transactionScope => withTransaction(client, async (tx) => {
@@ -738,8 +761,9 @@ export function createDeadLetter(client, options = {}) {
 					[fenceScope, userId, purgedAt]
 				);
 				const res = await tx.query(
-					`DELETE FROM ${table} WHERE user_id = $1 AND ${scope.sql}`,
-					[userId, scope.value]
+					`DELETE FROM ${table} WHERE user_id = $1 AND ${scope.sql} AND scope <> '@s'
+					 OR (scope = '@s' AND left(topic, 3) = '@s/' AND user_id = $3)`,
+					[userId, scope.value, participantKey(tenantId, userId)]
 				);
 				return res.rowCount || 0;
 			}, READ_COMMITTED_TX, transactionScope));

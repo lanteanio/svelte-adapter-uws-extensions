@@ -35,6 +35,9 @@ export interface PgDeadLetterOptions {
 	 * records are not user-purgeable.
 	 */
 	forgetUserId?: (record: DeadLetterRecord) => string | null | undefined;
+	/** Shared webhooks require both extractors and give them only topic, event and
+	 * data. Return the participant's trusted tenant id, or null for an untenanted user. */
+	forgetTenantId?: (record: Pick<DeadLetterRecord, 'topic' | 'event' | 'data'>) => string | null;
 }
 
 /** A retained, undeliverable outbound-webhook event. */
@@ -62,6 +65,8 @@ export interface PgDeadLetterStore extends PostgresStoreReadiness {
 	recheck(): Promise<PostgresStoreStatus>;
 	/** `add` honors `key`: a repeat of a retained key returns its receipt. */
 	readonly keyedAdd: true;
+	/** True when both participant extractors are configured. */
+	readonly sharedParticipantKeys: boolean;
 	/**
 	 * Returns the committed row ID even if retention cleanup fails or outlasts
 	 * the five-second deadline, the

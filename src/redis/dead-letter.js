@@ -90,6 +90,7 @@ import { isTenantId } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
+import { participantKey, sharedCapture } from '../shared/dead-letter-identity.js';
 import { boundedDeadLetterWrite } from '../shared/dead-letter-writes.js';
 import { carriedTraceContext, normalizeTraceContext } from '../shared/trace-context.js';
 
@@ -176,6 +177,7 @@ local function scope_of(json)
 	local topic = nil
 	if ok and type(rec) == 'table' then topic = rec.topic end
 	if type(topic) ~= 'string' then return '' end
+	if rec.sharedParticipant ~= nil then return '@s' end
 	if string.sub(topic, 1, 3) ~= '@t/' then return '~' end
 	local stop = string.find(topic, '/', 4, true)
 	if stop and stop > 4 then return string.sub(topic, 4, stop - 1) end
@@ -400,6 +402,8 @@ return removed
  * @property {number} [ttlMs=0] - Drop records older than this many ms (0 = no TTL).
  *   Enforced on each write against the server clock, with a key-TTL backstop so
  *   an idle queue still self-cleans within `ttlMs` of its last write.
+ * @property {Function} [forgetUserId] - Extract the user from the event.
+ * @property {Function} [forgetTenantId] - Extract the tenant for a shared event.
  * @property {object} [breaker] - Circuit breaker for fault isolation (shared `createCircuitBreaker`).
  * @property {object} [metrics] - Prometheus registry for the `dead_letter_added_total`
  *   and `dead_letter_evicted_total` counters.
@@ -417,6 +421,7 @@ const validateOptions = defineOptions({
 	max: option.known,
 	ttlMs: option.known,
 	forgetUserId: option.known,
+	forgetTenantId: option.known,
 	forgetTombstoneMs: option.known,
 	breaker: option.collaborator,
 	metrics: option.collaborator
@@ -437,6 +442,9 @@ export function createDeadLetter(client, options = {}) {
 	if (options.ttlMs !== undefined && (!Number.isInteger(options.ttlMs) || options.ttlMs < 0)) {
 		throw new Error(`redis dead-letter: ttlMs must be a non-negative integer, got ${describeValue(options.ttlMs)}`);
 	}
+	if (options.forgetTenantId !== undefined && typeof options.forgetTenantId !== 'function') {
+		throw new TypeError('redis dead-letter: forgetTenantId must be a function');
+	}
 	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
 		throw new Error('redis dead-letter: forgetUserId must be a function (record) => userId');
 	}
@@ -448,7 +456,7 @@ export function createDeadLetter(client, options = {}) {
 	// so `live.forget` can drop the user's undelivered payloads. The DLQ is one
 	// bounded collection on a single slot, so the extractor runs at purge time
 	// over a full scan (no write-path index needed). Unset => not user-purgeable.
-	const forgetUserId = options.forgetUserId;
+	const { forgetUserId, forgetTenantId } = options;
 	const max = Number.isInteger(options.max) && options.max > 0 ? options.max : 1000;
 	const ttlMs = Number.isInteger(options.ttlMs) && options.ttlMs >= 0 ? options.ttlMs : 0;
 	if (ttlMs === 0 && !forgetUserId && firstReportInProcess(EXTENSIONS_ERROR_IDS.REDIS_DEAD_LETTER_RETENTION_UNBOUNDED)) {
@@ -586,7 +594,7 @@ export function createDeadLetter(client, options = {}) {
 	}
 
 	/** Merge the hash field key (the id) back into the parsed record. */
-	function parseRecord(id, json) {
+	function parseRecord(id, json, includeOwner = false) {
 		if (json == null) return null;
 		let rec;
 		try { rec = JSON.parse(json); } catch { rec = null; }
@@ -594,6 +602,7 @@ export function createDeadLetter(client, options = {}) {
 			mCorrupt?.inc();
 			return null;
 		}
+		if (!includeOwner && Object.hasOwn(rec, 'sharedParticipant')) delete rec.sharedParticipant;
 		return { id: String(id), ...rec, traceContext: carriedTraceContext(rec.traceContext), key: rec.key ?? null };
 	}
 
@@ -607,6 +616,7 @@ export function createDeadLetter(client, options = {}) {
 	// topic, so it cannot meet an untenanted one) and the key, as JSON so any
 	// strings stay distinct.
 	function receiptIdentity(snap) {
+		if (snap.shared) return JSON.stringify([snap.webhookId, '@s', snap.key]);
 		const tenant = tombstoneTenant(snap.topic);
 		return JSON.stringify([snap.webhookId, tenant === undefined ? false : tenant, snap.key]);
 	}
@@ -619,10 +629,11 @@ export function createDeadLetter(client, options = {}) {
 		const parts = [];
 		let dataBytes = 0;
 		const fields = [['webhookId', snap.webhookId], ['topic', snap.topic], ['event', snap.event], ['data', snap.data], ['attempts', snap.attempts | 0], ['error', snap.error]];
+		if (snap.shared) fields.push(['sharedParticipant', snap.shared.key]);
 		if (snap.traceContext !== null) fields.push(['traceContext', snap.traceContext]);
 		if (snap.key !== null) fields.push(['key', snap.key]);
 		for (const [name, value] of fields) {
-			const text = JSON.stringify({ [name]: value });
+			const text = name === 'data' && snap.shared ? '{"data":' + snap.shared.json + '}' : JSON.stringify({ [name]: value });
 			if (text.length <= 2) continue;
 			parts.push(text.slice(1, -1));
 			// `{"data":` and `}` are 9 bytes; the rest is data's JSON text.
@@ -668,9 +679,11 @@ export function createDeadLetter(client, options = {}) {
 		let serverStart = '';
 		let observedGeneration = '';
 		if (forgetUserId) {
-			let uid;
-			try { uid = forgetUserId(snap); } catch { uid = undefined; }
-			const tenant = tombstoneTenant(snap.topic);
+			let uid = snap.shared?.userId;
+			if (!snap.shared) {
+				try { uid = forgetUserId(snap); } catch { uid = undefined; }
+			}
+			const tenant = snap.shared ? snap.shared.tenantId : tombstoneTenant(snap.topic);
 			if (typeof uid === 'string' && uid.length > 0 && tenant !== undefined) {
 				tombstone = tombstoneKey(tenant, uid);
 				const [serverNow, prior, generation] = await withBreaker(b, () => evalCached(redis, FENCE_CLOCK, 2, tombstone, tombstone + ':generation'));
@@ -686,7 +699,10 @@ export function createDeadLetter(client, options = {}) {
 			}
 		}
 		let record, serializationError;
-		try { record = recordPrefix(snap); } catch (error) { serializationError = error; }
+		if (snap.shared?.serializationError) serializationError = snap.shared.serializationError.error;
+		else {
+			try { record = recordPrefix(snap); } catch (error) { serializationError = error; }
+		}
 		// Nothing to look up or drop: an unserializable unkeyed capture fails here.
 		if (record === undefined && snap.key === null && tombstone === null) throw serializationError;
 		// Floor to integer ms, matching the Postgres backend's
@@ -701,7 +717,7 @@ export function createDeadLetter(client, options = {}) {
 			assertOpen();
 			const [id, evicted, outcome] = await withBreaker(b, () => evalCached(
 				redis, ADD_SCRIPT, scriptKeys.length, ...scriptKeys,
-				record?.prefix ?? '', failedAt, topicTenantScope(snap.topic) ?? '', max, ttlMs,
+				record?.prefix ?? '', failedAt, snap.shared ? '@s' : topicTenantScope(snap.topic) ?? '', max, ttlMs,
 				snap.key === null ? '' : receiptIdentity(snap), serverStart,
 				record === undefined ? '1' : '0', record?.dataBytes ?? 0, observedGeneration, indexedTopic, randomUuid()
 			));
@@ -734,6 +750,7 @@ export function createDeadLetter(client, options = {}) {
 
 		/** Captures carry a `key`; a repeat of a retained key returns its receipt. */
 		keyedAdd: true,
+		sharedParticipantKeys: !!forgetUserId && !!forgetTenantId,
 
 		/**
 		 * Retain an undeliverable event. Resolves the new record id, the id of the
@@ -759,6 +776,7 @@ export function createDeadLetter(client, options = {}) {
 				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt,
 				traceContext: normalizeTraceContext(rec.traceContext), key
 			};
+			snap.shared = sharedCapture(snap, forgetUserId, forgetTenantId);
 			return boundedDeadLetterWrite('redis dead-letter', (assertOpen) => capture(snap, assertOpen));
 		},
 
@@ -878,13 +896,20 @@ export function createDeadLetter(client, options = {}) {
 			let incomplete = false;
 			let firstFailure;
 			let unreadable;
+			const participant = participantKey(tenantId, userId);
 			for (const id of Object.keys(all)) {
-				const rec = parseRecord(id, all[id]);
-				if (typeof rec?.topic !== 'string') {
+				const rec = parseRecord(id, all[id], true);
+				if (typeof rec?.topic !== 'string' || (Object.hasOwn(rec, 'sharedParticipant')
+					&& (!rec.topic.startsWith('@s/') || (rec.sharedParticipant !== null
+						&& (typeof rec.sharedParticipant !== 'string' || !rec.sharedParticipant))))) {
 					// Its owner or tenant is unknown. Name only a generated queue
 					// id so the caller can repair the record and retry safely.
 					unreadable ||= /^[1-9]\d{0,18}$/.test(id) ? id : '';
 					incomplete = true;
+					continue;
+				}
+				if (Object.hasOwn(rec, 'sharedParticipant')) {
+					if (rec.sharedParticipant === participant) ids.push(id);
 					continue;
 				}
 				// Same tenant rule as the sibling legs of this purge: a record

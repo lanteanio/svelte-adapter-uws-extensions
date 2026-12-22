@@ -24,6 +24,9 @@ export interface RedisDeadLetterOptions {
 	 * collection). Without it, records are not user-purgeable.
 	 */
 	forgetUserId?: (record: DeadLetterRecord) => string | null | undefined;
+	/** Shared webhooks require both extractors and give them only topic, event and
+	 * data. Return the participant's trusted tenant id, or null for an untenanted user. */
+	forgetTenantId?: (record: Pick<DeadLetterRecord, 'topic' | 'event' | 'data'>) => string | null;
 	/**
 	 * How long a forget tombstone for one user in one tenant scope lives (its PX). A delivery whose total
 	 * retry duration outlives this resurrects the erased payload once the tombstone
@@ -56,6 +59,8 @@ export interface DeadLetterRecord {
 export interface RedisDeadLetterStore {
 	/** `add` honors `key`: a repeat of a retained key returns its receipt. */
 	readonly keyedAdd: true;
+	/** True when both participant extractors are configured. */
+	readonly sharedParticipantKeys: boolean;
 	/**
 	 * Retain an undeliverable event; resolves the new record id, the id of the
 	 * retained record already holding `key` for this webhook and tenant (the
