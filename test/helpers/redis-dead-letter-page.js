@@ -118,6 +118,29 @@ export function redisPageCases(connections) {
 		expect(ids(await a.page())).toEqual(['3']);
 	});
 
+	it('pages a queue that 0.6.0-next.66 indexed before and after ready() rebuilds it', async () => {
+		const [client, other] = connections();
+		const store = createDeadLetter(client, { max: 4 });
+		const stored = [];
+		for (let i = 1; i <= 3; i++) stored.unshift(await store.add(capture(i === 2 ? 'other' : 'topic', i, i)));
+		// That release kept the last indexed ID without the generation.
+		await client.redis.set(key(client, 'page-seq'), stored[0]);
+		const upgraded = createDeadLetter(other, { max: 4 });
+		expect(await walk(upgraded)).toEqual(stored);
+		expect(await upgraded.count({ topic: 'topic' })).toBe(2);
+		for (let i = 4; i <= 5; i++) stored.unshift(await upgraded.add(capture('topic', i, i)));
+		stored.pop();
+		await upgraded.remove(stored.splice(1, 1)[0]);
+		expect(await walk(upgraded)).toEqual(stored);
+		expect(await walk(upgraded, 'topic')).toEqual([stored[0], stored[1]]);
+		await upgraded.ready();
+		expect(await client.redis.get(key(client, 'page-seq'))).toBe(await client.redis.get(key(client, 'page-generation')) + ':' + stored[0]);
+		expect(await walk(upgraded)).toEqual(stored);
+		// A record that release did not index itself still needs ready().
+		await client.redis.set(key(client, 'page-seq'), stored[1]);
+		await expect(upgraded.page()).rejects.toThrow('call ready()');
+	});
+
 	it('keeps pages bounded at capacity while another connection captures', async () => {
 		const [client, other] = connections();
 		const store = createDeadLetter(client, { max: 3 }), writer = createDeadLetter(other, { max: 3 });

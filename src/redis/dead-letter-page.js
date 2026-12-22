@@ -37,14 +37,18 @@ end
 `;
 
 // Bind the indexed-through sequence to this collection's cursor generation.
-// A bare sequence or matching counts alone cannot distinguish reused ids.
+// A bare sequence or matching counts alone cannot distinguish reused ids, so
+// ready() rebuilds a queue that 0.6.0-next.66 marked that way. Until then its
+// pages are read as that release read them.
 const PAGE_TRUST = `
-local function page_trusted()
+local function page_trusted(exact)
 	local total = redis.call('ZCARD', KEYS[3])
 	if total ~= redis.call('ZCARD', KEYS[11]) or total ~= redis.call('HLEN', KEYS[13]) then return false end
 	if total == 0 then return redis.call('ZCARD', KEYS[12]) == 0 end
 	local generation, seq = redis.call('GET', KEYS[14]), redis.call('GET', KEYS[1])
-	return generation and seq and redis.call('GET', KEYS[16]) == generation .. ':' .. seq
+	if not generation or not seq then return false end
+	local marker = redis.call('GET', KEYS[16])
+	return marker == generation .. ':' .. seq or (not exact and marker == seq)
 end
 `;
 
@@ -53,7 +57,7 @@ end
 export const PAGE_STATE = `-- DLQ_PAGE_STATE
 ${PAGE_TRUST}
 local generation = redis.call('GET', KEYS[14]) or ''
-if page_trusted() then return { generation, 1 } end
+if page_trusted(ARGV[1]) then return { generation, 1 } end
 if ARGV[1] and redis.call('GET', KEYS[16]) ~= 'building:' .. generation then
 	generation = ARGV[1]
 	redis.call('UNLINK', KEYS[11], KEYS[12], KEYS[13])

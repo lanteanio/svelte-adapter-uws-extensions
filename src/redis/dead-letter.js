@@ -372,8 +372,12 @@ local previous = redis.call('GET', KEYS[1])
 redis.call('INCR', KEYS[1])
 local id = redis.call('GET', KEYS[1])
 local generation = redis.call('GET', KEYS[14])
-if empty or (previous and redis.call('GET', KEYS[16]) == generation .. ':' .. previous) then
+local marker = redis.call('GET', KEYS[16])
+if empty or (previous and marker == generation .. ':' .. previous) then
 	redis.call('SET', KEYS[16], generation .. ':' .. id)
+elseif previous and marker == previous then
+	-- 0.6.0-next.66 stored the sequence alone. ready() replaces it.
+	redis.call('SET', KEYS[16], id)
 end
 redis.call('HSET', KEYS[2], id, json)
 redis.call('HSET', KEYS[10], id, ARGV[9])
