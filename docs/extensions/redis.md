@@ -41,3 +41,13 @@ The raw handle `redis.redis` bypasses the wrapper's prefix, and
 [`createFunctionLibrary().call()`](functions.md) passes `keys` straight through
 to `FCALL`. For direct commands and function calls, build keys with
 `redis.key(k)` first.
+
+### Share one client between bundles
+
+Two server bundles that each contain this package can use the same ioredis
+Redis or Cluster client. The extensions register their Lua scripts as client
+commands named `ecmd_` plus the hash of the script, so both bundles use one
+definition per script and leave your own `defineCommand` names alone. Update
+every bundle that shares the client: versions up to `0.6.0-next.66` number
+their commands `ecmd0`, `ecmd1` and so on, and two of those can still run each
+other's scripts.

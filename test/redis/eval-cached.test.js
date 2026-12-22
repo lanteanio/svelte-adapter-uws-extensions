@@ -7,7 +7,9 @@
 
 import { describe, it, expect } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
-import { evalCached, evalCachedName } from '../../src/shared/eval-cached.js';
+import { evalCached, evalCachedName, isCachedCommand } from '../../src/shared/eval-cached.js';
+import * as other from '../../src/shared/eval-cached.js?copy=2';
+import { evalWrite, ScriptWrite } from '../../src/shared/script-write.js?copy=2';
 import { CONSUME_SCRIPT } from '../../src/redis/token-bucket-script.js';
 
 /** A fake ioredis instance that records defineCommand + command invocations. */
@@ -53,9 +55,31 @@ describe('evalCached (cached-script eval helper)', () => {
 		expect(b.defined).toHaveLength(1);
 	});
 
+	it('shares one definition per script with a second copy of the module', async () => {
+		expect(other.evalCachedName).not.toBe(evalCachedName);
+		const { inst, defined } = fakeRedis();
+		const a = evalCachedName(inst, 'SCRIPT_A');
+		const b = other.evalCachedName(inst, 'SCRIPT_B');
+		expect(b).not.toBe(a);
+		expect(other.evalCachedName(inst, 'SCRIPT_A')).toBe(a);
+		expect(evalCachedName(inst, 'SCRIPT_B')).toBe(b);
+		expect(defined.map((d) => d.lua)).toEqual(['SCRIPT_A', 'SCRIPT_B']);
+		// Each copy routes the commands it queues by their key.
+		expect(isCachedCommand(inst, b) && other.isCachedCommand(inst, a)).toBe(true);
+	});
+
+	it('keeps the write tracker of a second copy out of the arguments on the Redis double', async () => {
+		const { redis } = mockRedisClient();
+		const script = 'return {redis.call("INCR", KEYS[1]), #ARGV}';
+		expect(await evalCached(redis, script, 1, 'counter')).toEqual([1, 0]);
+		const write = new ScriptWrite();
+		expect(await evalWrite(redis, write, script, 1, 'counter')).toEqual([2, 0]);
+		expect(write.failedUnapplied(new Error('lost reply'))).toBe(false);
+	});
+
 	it('returns the command reply unchanged', async () => {
 		const { inst } = fakeRedis();
-		expect(await evalCached(inst, 'S', 0)).toEqual(['ok', 'ecmd0']);
+		expect(await evalCached(inst, 'S', 0)).toEqual(['ok', evalCachedName(inst, 'S')]);
 	});
 
 	it('works through the Redis double and matches eval for the token-bucket script', async () => {

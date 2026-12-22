@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createMockLua } from './_mock-lua.js';
 import { wallEpoch, randomU32, setTimer } from '../shared/runtime.js';
 import { keySlot } from '../shared/cluster.js';
-import { FOLLOWS_WRITES, ScriptWrite } from '../shared/script-write.js';
+import { FOLLOWS_WRITES } from '../shared/script-write.js';
 import { createRedisFaultController, isRedisDisconnectError } from './_store-faults.js';
 
 /**
@@ -1385,7 +1385,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			defineCommand(name, { lua }) {
 				const cmdName = String(name).toLowerCase();
 				r[name] = async (numKeys, ...args) => {
-					const write = args[args.length - 1] instanceof ScriptWrite ? args.pop() : null;
+					// A ScriptWrite, possibly of another copy of this package.
+					const write = typeof args[args.length - 1]?.sent === 'function' ? args.pop() : null;
 					checkCommandFault(cmdName, [numKeys, ...args]);
 					// A connection double can refuse the send before delegating
 					// to eval. Once any script ran, assume a lost reply is possible.

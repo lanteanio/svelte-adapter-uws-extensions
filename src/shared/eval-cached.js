@@ -8,16 +8,16 @@
  * instead of the full body. A drop-in for `redis.eval(script, numKeys,
  * ...keysAndArgs)`: same argument order and reply shape.
  *
- * State is per-instance (a WeakMap keyed by the redis instance): the script text
- * -> defined-command-name map plus a sequence counter, so two clients never
- * collide and the cache is collected with the instance. Each unique script text
- * is registered exactly once per instance, so `defineCommand` is never called
- * twice for the same script.
+ * A command is named after its script, so every copy of this package on a client
+ * (two server bundles, say) uses one definition per script and cannot run
+ * another script under the name. The lookup state is per copy and instance.
  *
  * @module svelte-adapter-uws-extensions/shared/eval-cached
  */
 
-/** @type {WeakMap<any, { commands: Map<string, string>, names: Set<string>, seq: number }>} */
+import { createHash } from 'node:crypto';
+
+/** @type {WeakMap<any, { commands: Map<string, string>, names: Set<string> }>} */
 const registries = new WeakMap();
 
 /** Whether a method was defined by this cache, with a dynamic key count first. */
@@ -28,7 +28,7 @@ export function isCachedCommand(redis, name) {
 function registryFor(redis) {
 	let reg = registries.get(redis);
 	if (!reg) {
-		reg = { commands: new Map(), names: new Set(), seq: 0 };
+		reg = { commands: new Map(), names: new Set() };
 		registries.set(redis, reg);
 	}
 	return reg;
@@ -49,8 +49,8 @@ export function evalCachedName(redis, script) {
 	const reg = registryFor(redis);
 	let name = reg.commands.get(script);
 	if (name === undefined) {
-		name = 'ecmd' + (reg.seq++);
-		redis.defineCommand(name, { lua: script });
+		name = 'ecmd_' + createHash('sha1').update(script).digest('hex');
+		if (!(name in redis)) redis.defineCommand(name, { lua: script });
 		reg.commands.set(script, name);
 		reg.names.add(name);
 	}
