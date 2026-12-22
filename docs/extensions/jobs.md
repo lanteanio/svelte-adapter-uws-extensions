@@ -90,7 +90,7 @@ SELECT svti_jobs_id, payload, attempts FROM svti_jobs
    AND (claimed_until IS NULL OR claimed_until < now());
 ```
 
-The reason of each failure is only in the log. Attempts count claims, so a listed email may have been delivered if the worker crashed after the send.
+The reason of each failure is only in the log. Attempts count claims, so a listed email may have been delivered if the worker crashed or `complete` failed after the send.
 
 Every claim writes a new opaque `claimToken` on the row, and `complete`, `fail` and `extend` take the claimed job (or `{ id, claimToken }`, or an array of them) and act only on rows whose current token matches. A worker whose visibility timeout ran out and whose job another worker claimed since therefore changes nothing: each method resolves the number of rows it changed, and `0` means the job was completed, released or claimed again.
 
