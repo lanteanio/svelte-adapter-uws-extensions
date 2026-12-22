@@ -1,12 +1,14 @@
 import { createServer } from 'node:net';
 import { getEventListeners } from 'node:events';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPgClient } from '../../src/postgres/index.js';
 import { pastLimit, poolAtCapacity } from '../../src/postgres/_pool-operations.js';
 import { ConnectionError, TimeoutError } from '../../src/shared/errors.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { createCircuitBreaker, withBreaker } from '../../src/shared/breaker.js';
+import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
+import { registeredRecord } from '../helpers/diagnostic-line.js';
 
 function deferred() {
 	let resolve, reject;
@@ -347,6 +349,68 @@ describe('PostgreSQL pool admission and deadlines', () => {
 		expect(output).toContain('postgres_operation_duration_seconds_bucket{operation="query",result="ok",le="30"} 1');
 		expect(output).toContain('postgres_operation_duration_seconds_bucket{operation="connect",result="ok",le="30"} 0');
 		expect(output).toContain('postgres_operation_duration_seconds_bucket{operation="connect",result="ok",le="60"} 1');
+	});
+
+	describe('with a registry whose metrics throw', () => {
+		const names = ['postgres_operations_in_flight', 'postgres_operation_duration_seconds', 'postgres_operation_timeouts_total', 'postgres_admission_rejected_total'];
+		function throwing(onlyOn = names) {
+			const metric = name => {
+				const act = labels => { if (onlyOn.includes(name)) labels.region = 'eu'; };
+				return { inc: act, dec: act, observe: act, set() {}, collect() {} };
+			};
+			return { counter: metric, gauge: metric, histogram: metric };
+		}
+		function clientWith(pool, options) {
+			return createPgClient({ pool, maxInFlight: 1, metrics: throwing(), ...options });
+		}
+		let log, reports;
+		beforeEach(() => {
+			log = vi.spyOn(console, 'error').mockImplementation(() => {});
+			reports = () => log.mock.calls.map(([line]) => registeredRecord(line, EXTENSIONS_ERROR_IDS.POSTGRES_POOL_METRICS).attributes);
+		});
+		afterEach(() => log.mockRestore());
+
+		it.each(names)('returns every result and reports %s once', async name => {
+			const rejecting = name === 'postgres_operation_timeouts_total';
+			const checkout = { query: vi.fn(), release: vi.fn() };
+			const pool = { query: vi.fn(async () => { if (rejecting) throw new Error('Query read timeout'); return { rows: [1] }; }), connect: vi.fn(async () => checkout) };
+			const client = clientWith(pool, { metrics: throwing([name]) });
+			for (let i = 0; i < 3; i++) {
+				if (rejecting) await expect(client.query('SELECT 1')).rejects.toBeInstanceOf(TimeoutError);
+				else expect(await client.query('SELECT 1')).toEqual({ rows: [1] });
+				if (name === 'postgres_admission_rejected_total') {
+					await expect(client.query('SELECT 1', [], { signal: AbortSignal.abort('stop') })).rejects.toBe('stop');
+				}
+				expect(await client.connect()).toBe(checkout);
+			}
+			expect(reports()).toEqual([{ metric: name, error: expect.objectContaining({ name: 'TypeError', message: expect.stringContaining('region') }) }]);
+		});
+
+		it.each(['query', 'connect'])('rejects %s with the error of the database and frees its slot', async operation => {
+			const duplicate = Object.assign(new Error('duplicate key'), { code: '23505' });
+			const pool = { query: vi.fn(), connect: vi.fn() };
+			const client = clientWith(pool);
+			for (const fail of [() => Promise.reject(duplicate), () => { throw duplicate; }]) {
+				pool[operation].mockImplementationOnce(fail);
+				await expect(client[operation]('INSERT')).rejects.toMatchObject({ code: '23505' });
+			}
+			pool[operation].mockRejectedValueOnce(new Error('timeout expired'));
+			await expect(client[operation]('SELECT 1')).rejects.toBeInstanceOf(TimeoutError);
+			pool.query.mockResolvedValueOnce({ rows: [] });
+			expect(await client.query('SELECT 1')).toEqual({ rows: [] });
+		});
+
+		it('still refuses a call over the limit and one whose caller gives up', async () => {
+			const pending = deferred();
+			const client = clientWith(poolWith(pending));
+			const abort = new AbortController();
+			const abandoned = client.query('SELECT 1', [], { signal: abort.signal });
+			await expect(client.query('SELECT 1')).rejects.toMatchObject({ code: 'PG_CAPACITY_EXCEEDED' });
+			abort.abort('gone');
+			await expect(abandoned).rejects.toBe('gone');
+			pending.resolve({ rows: [] });
+			await vi.waitFor(async () => expect(await client.query('SELECT 1')).toEqual({ rows: [] }));
+		});
 	});
 
 	it('lets a caller deadline trip a breaker for a never-settling external query without releasing admission', async () => {

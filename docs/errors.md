@@ -38,6 +38,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-CIRCUIT-OPEN](#extensions-err-circuit-open) | `CIRCUIT_BROKEN` | `circuit breaker is open - backend unavailable` |
 | [EXTENSIONS-ERR-CAPABILITY-COOKIE-METRICS](#extensions-err-capability-cookie-metrics) | `capability-cookie.metrics-instrument.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.capability-cookie event=capability-cookie.metrics-instrument.failed severity=error] The capability-cookie metrics instrument threw; further instrument failures are not reported.` |
 | [EXTENSIONS-ERR-POSTGRES-POOL-IDLE-CLIENT](#extensions-err-postgres-pool-idle-client) | `postgres.pool.idle-client.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres event=postgres.pool.idle-client.failed severity=error] An idle Postgres pool client reported an error.` |
+| [EXTENSIONS-ERR-POSTGRES-POOL-METRICS](#extensions-err-postgres-pool-metrics) | `postgres.pool.metrics.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres event=postgres.pool.metrics.failed severity=error] A metric of the Postgres client threw; further failures of this metric are not reported.` |
 | [EXTENSIONS-ERR-POSTGRES-TRANSACTION-CLIENT](#extensions-err-postgres-transaction-client) | `postgres.transaction.client.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres event=postgres.transaction.client.failed severity=error] A Postgres connection checked out for a transaction reported an error.` |
 | [EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER](#extensions-err-postgres-migrations-transaction-pooler) | `postgres.migrations.transaction-pooler` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.migrations event=postgres.migrations.transaction-pooler severity=warn] Postgres migrations are running over a connection that appears to use transaction pooling; session advisory locks and session timeouts are unsafe through a transaction pooler.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT](#extensions-err-postgres-notify-payload-near-limit) | `postgres.notify.payload-near-limit` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.payload-near-limit severity=warn] A Postgres NOTIFY payload is approaching the 8000-byte transport limit.` |
@@ -348,6 +349,18 @@ The adapter ships its own reference for its runtime at
 - **Next action:** Read the error attribute (connection strings are redacted) and check Postgres logs, network stability, and idle timeouts between the instance and the database.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-pool-idle-client`
 - **Runtime sources:** [src/postgres/index.js](../src/postgres/index.js)
+
+<a id="extensions-err-postgres-pool-metrics"></a>
+## `EXTENSIONS-ERR-POSTGRES-POOL-METRICS`
+
+- **Code/event:** `postgres.pool.metrics.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres event=postgres.pool.metrics.failed severity=error] A metric of the Postgres client threw; further failures of this metric are not reported.`
+- **Cause:** A counter, gauge or histogram of the registry passed as the metrics option threw while it recorded a database operation. A common reason is a change to the label object it receives, which is frozen.
+- **Consequence:** The database operation settles as usual, only the sample is missing. The metric is called again for every operation. Later failures of the same metric are silent on this client.
+- **Automatic recovery:** None needed for queries. Samples resume as soon as the metric stops throwing.
+- **Next action:** Fix the metric named in the metric attribute; the error attribute carries what it threw. Copy a label object before you change it.
+- **Runtime help:** `docs/errors.md#extensions-err-postgres-pool-metrics`
+- **Runtime sources:** [src/postgres/_pool-operations.js](../src/postgres/_pool-operations.js)
 
 <a id="extensions-err-postgres-transaction-client"></a>
 ## `EXTENSIONS-ERR-POSTGRES-TRANSACTION-CLIENT`

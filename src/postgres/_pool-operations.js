@@ -1,4 +1,6 @@
 import { ConnectionError, TimeoutError } from '../shared/errors.js';
+import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { monotonicNow } from '../shared/runtime.js';
 
 // Registry facades may return the same gauges. Each gauge owns its collector;
@@ -83,8 +85,20 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 	const rejected = metrics?.counter('postgres_admission_rejected_total', 'PostgreSQL operations rejected before admission or cancelled by the caller', ['operation', 'reason']);
 	if (metrics) registerPoolMetrics(metrics, pool);
 
+	// The registry can belong to the application. What it throws must neither
+	// keep a caller waiting nor hold a slot.
+	const failedMetrics = new Set();
+	function metricFailed(metric, error) {
+		if (failedMetrics.has(metric)) return;
+		failedMetrics.add(metric);
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_POOL_METRICS, { error, attributes: { metric } });
+	}
+	function countRejection(labels) {
+		try { rejected?.inc(labels); } catch (error) { metricFailed('postgres_admission_rejected_total', error); }
+	}
+
 	function capacityError(operation) {
-		rejected?.inc(operationLabels[operation].capacity);
+		countRejection(operationLabels[operation].capacity);
 		const error = new ConnectionError('postgres', 'maximum outstanding pool operations reached');
 		error.code = 'PG_CAPACITY_EXCEEDED';
 		Object.defineProperty(error, capacityRefusal, { value: true });
@@ -120,7 +134,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			return Promise.reject(new TypeError('signal must be an AbortSignal'));
 		}
 		if (signal?.aborted) {
-			rejected?.inc(operationLabels[operation].aborted);
+			countRejection(operationLabels[operation].aborted);
 			return Promise.reject(signal.reason === undefined ? new DOMException('PostgreSQL operation aborted', 'AbortError') : signal.reason);
 		}
 		const reserved = slot instanceof Reservation && !slot.active && !slot.released;
@@ -144,7 +158,8 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			}
 		}
 		const started = duration ? monotonicNow() : 0;
-		active?.inc(operationLabels[operation].active);
+		try { active?.inc(operationLabels[operation].active); }
+		catch (error) { metricFailed('postgres_operations_in_flight', error); }
 		let abandoned = false;
 		let finished = false;
 		let onAbort;
@@ -152,17 +167,23 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			finished = true;
 			if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch { /* foreign signal cleanup */ } }
 			free();
-			active?.dec(operationLabels[operation].active);
+			if (!metrics) return;
+			try { active?.dec(operationLabels[operation].active); }
+			catch (failure) { metricFailed('postgres_operations_in_flight', failure); }
 			const timeout = isPgTimeout(error);
-			if (timeout) timeouts?.inc(operationLabels[operation].active);
-			duration?.observe(operationLabels[operation][timeout ? 'timeout' : rejectedOperation ? 'error' : 'ok'], Math.max(0, monotonicNow() - started) / 1000);
+			if (timeout) {
+				try { timeouts?.inc(operationLabels[operation].active); }
+				catch (failure) { metricFailed('postgres_operation_timeouts_total', failure); }
+			}
+			try { duration?.observe(operationLabels[operation][timeout ? 'timeout' : rejectedOperation ? 'error' : 'ok'], Math.max(0, monotonicNow() - started) / 1000); }
+			catch (failure) { metricFailed('postgres_operation_duration_seconds', failure); }
 		}
 		return new Promise((resolve, reject) => {
 			onAbort = signal ? () => {
 				if (finished || abandoned) return;
 				abandoned = true;
 				try { signal.removeEventListener('abort', onAbort); } catch { /* foreign signal cleanup */ }
-				rejected?.inc(operationLabels[operation].aborted);
+				countRejection(operationLabels[operation].aborted);
 				reject(signal.reason === undefined ? new DOMException('PostgreSQL operation aborted', 'AbortError') : signal.reason);
 			} : undefined;
 			try { if (onAbort) signal.addEventListener('abort', onAbort, { once: true }); }

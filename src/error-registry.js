@@ -43,6 +43,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	CIRCUIT_OPEN: 'EXTENSIONS-ERR-CIRCUIT-OPEN',
 	CAPABILITY_COOKIE_METRICS: 'EXTENSIONS-ERR-CAPABILITY-COOKIE-METRICS',
 	POSTGRES_POOL_IDLE_CLIENT: 'EXTENSIONS-ERR-POSTGRES-POOL-IDLE-CLIENT',
+	POSTGRES_POOL_METRICS: 'EXTENSIONS-ERR-POSTGRES-POOL-METRICS',
 	POSTGRES_TRANSACTION_CLIENT: 'EXTENSIONS-ERR-POSTGRES-TRANSACTION-CLIENT',
 	POSTGRES_MIGRATIONS_TRANSACTION_POOLER: 'EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER',
 	POSTGRES_NOTIFY_PAYLOAD_NEAR_LIMIT: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT',
@@ -343,6 +344,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'pg.Pool reconnects on demand and logs one info diagnostic once a connection works again, stating how long it was away; nothing is retried by this package.',
 		nextAction: 'Read the error attribute (connection strings are redacted) and check Postgres logs, network stability, and idle timeouts between the instance and the database.',
 		sources: ['src/postgres/index.js'], anchor: 'extensions-err-postgres-pool-idle-client'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.POSTGRES_POOL_METRICS,
+		event: 'postgres.pool.metrics.failed', component: 'runtime.postgres', severity: 'error',
+		problemPrefix: 'A metric of the Postgres client threw; further failures of this metric are not reported.',
+		cause: 'A counter, gauge or histogram of the registry passed as the metrics option threw while it recorded a database operation. A common reason is a change to the label object it receives, which is frozen.',
+		consequence: 'The database operation settles as usual, only the sample is missing. The metric is called again for every operation. Later failures of the same metric are silent on this client.',
+		automaticRecovery: 'None needed for queries. Samples resume as soon as the metric stops throwing.',
+		nextAction: 'Fix the metric named in the metric attribute; the error attribute carries what it threw. Copy a label object before you change it.',
+		sources: ['src/postgres/_pool-operations.js'], anchor: 'extensions-err-postgres-pool-metrics'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.POSTGRES_TRANSACTION_CLIENT,
