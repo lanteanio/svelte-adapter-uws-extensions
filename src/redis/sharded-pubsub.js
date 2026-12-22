@@ -3043,7 +3043,8 @@ export function createShardedBus(client, options = {}) {
 	 * @returns {Array<{topic: string, count: number}>}
 	 */
 	function localSubjects(platform) {
-		if (platform !== activePlatform || !platform) receiving.assertWorker(platform);
+		// A publish-rate aggregator can ask before the application has its platform.
+		if (!platform || typeof platform.subscribers !== 'function') return [];
 		const out = [];
 		for (const topic of follows.keys()) {
 			const count = platform.subscribers(topic) | 0;
