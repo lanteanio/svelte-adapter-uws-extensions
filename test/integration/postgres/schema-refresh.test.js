@@ -149,6 +149,11 @@ it('reports replay guard replacement and revoked EXECUTE through recheck as sche
 		await owner.query(`GRANT EXECUTE ON FUNCTION ${fnSig} TO ${role}`);
 		expect(await replay.recheck()).toEqual({ state: 'ready', error: null });
 
+		await owner.query(`ALTER FUNCTION ${fnSig} RESET search_path`);
+		const unfixed = await replay.recheck();
+		expect(unfixed.state).toBe('failed');
+		expect(unfixed.error.message).toContain(`missing or incompatible function ${replayTable}_next_seq`);
+
 		await owner.query(`DROP FUNCTION ${fnSig}`);
 		await owner.query(`CREATE FUNCTION ${fnSig} RETURNS bigint LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$ BEGIN RETURN 1; END $$`);
 		const replaced = await replay.recheck();

@@ -106,6 +106,9 @@ export const admissionTypes = admissionParams.map(param => param.split(' ')[1]);
 // The lock and the counter read must be different commands at READ COMMITTED.
 // VOLATILE takes a fresh snapshot after each wait, including the first insert
 // for an identity with no count row yet.
+// The function has no search_path of its own. Its inserts run the triggers and
+// row policies of the application, which look up their tables on the path of
+// the caller.
 export function taskAdmission(table) {
 	const name = table + '_admit';
 	const row = `@S@."${table}"`, pending = `@S@."${table}_pending"`, receipts = `@S@."${table}_receipts"`;
@@ -121,7 +124,7 @@ BEGIN
     RETURN;
   END IF;
   payload := coalesce(p_stored, p_input)::jsonb;
-  SELECT typrelid INTO relation FROM pg_type WHERE oid = pg_typeof(NULL::${row});
+  SELECT typrelid INTO relation FROM pg_catalog.pg_type WHERE oid = pg_typeof(NULL::${row});
   IF p_version = 1 AND p_user IS NOT NULL THEN
     PERFORM pg_advisory_xact_lock_shared(hashtextextended(relation::text || ':' || p_identity, 0));
   END IF;
@@ -178,7 +181,7 @@ END`.replace(/\s+/g, ' ');
 		  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid='${table}'::regclass;
 		EXECUTE format('CREATE OR REPLACE FUNCTION %s.%I(${admissionParams.join(', ')})
 			RETURNS TABLE(id uuid, expires text, refused text, matched boolean)
-			LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS %L',
+			LANGUAGE plpgsql VOLATILE AS %L',
 			target, '${name}', replace($admit$${body}$admit$, '@S@', target));
 	END $migration$`.replace(/\s+/g, ' ');
 	return { name, body, arguments: admissionParams.map(param => param.split(' ')[0]), signature: name + '(' + admissionTypes.join(',') + ')', statement };

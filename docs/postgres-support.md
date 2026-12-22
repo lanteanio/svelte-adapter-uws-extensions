@@ -338,7 +338,10 @@ for dispatch. Version 6 adds `idx_<table>_pending_age` for the oldest pending ta
 Version 10 builds `idx_<table>_list_recent`, `idx_<table>_list_named` and
 `idx_<table>_list_failed` concurrently for [task listings](extensions/tasks.md#live-observation)
 and runs `ANALYZE` on the table, because the name index is on a hash without statistics.
-It also installs `<table>_admit`, which runs with the rights of its caller.
+It also installs `<table>_admit`, which runs with the rights and the `search_path`
+of its caller. Your own triggers and row policies on the task and receipt tables
+therefore find their tables as they do when you insert a row yourself. Readiness
+refuses the function if it has a `search_path` or another setting of its own.
 `enqueue()` and `enqueueOnce()` call it once to take the producer locks, check
 the limits and insert, so no producer holds the table lock while it waits for its
 client. If the server or role defaults to another isolation level than READ

@@ -493,7 +493,7 @@ async function validateCatalog(client, schema, known = schema) {
 				has_function_privilege(p.oid, 'EXECUTE') AS allowed,
 				p.prorettype = 'record'::regtype AND p.proretset AND l.lanname = 'plpgsql' AND p.provolatile = 'v'
 				  AND p.proargnames = $3::text[] AND p.proallargtypes[p.pronargs + 1:] = ARRAY['uuid','text','text','boolean']::regtype[]::oid[]
-				  AND NOT p.proisstrict AND NOT p.prosecdef AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AS compatible
+				  AND NOT p.proisstrict AND NOT p.prosecdef AND p.proconfig IS NULL AS compatible
 				FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang JOIN pg_namespace n ON n.oid = p.pronamespace
 				WHERE p.oid = to_regprocedure($1) AND p.pronamespace = (SELECT relnamespace FROM pg_class WHERE oid = to_regclass($2))`,
 			[fn.signature, relation.name, [...fn.arguments, 'id', 'expires', 'refused', 'matched']]);

@@ -252,9 +252,16 @@ it('rejects a missing admission function on ready even with a complete migration
 	await expect(runner(owner).ready()).rejects.toThrow('missing or incompatible function ' + admit);
 });
 
-it.each(['STABLE', 'RESET search_path'])('rejects an incompatible admission function on ready after ALTER FUNCTION %s', async change => {
+it.each(['STABLE', 'SET search_path = pg_catalog, pg_temp'])('rejects an incompatible admission function on ready after ALTER FUNCTION %s', async change => {
 	await owner.query(`ALTER FUNCTION ${admit} ${change}`);
 	await expect(runner(owner).ready()).rejects.toThrow('missing or incompatible function ' + admit);
+});
+
+it.each([
+	['_pending_sync', '_pending_insert'], ['_pending_release', '_pending_release']
+])('rejects %s without its fixed search_path on ready', async (fn, trigger) => {
+	await owner.query(`ALTER FUNCTION ${table + fn} RESET search_path`);
+	await expect(runner(owner).ready()).rejects.toThrow('missing or incompatible trigger ' + table + trigger);
 });
 
 it('rejects a changed admission body even when the signature and settings match', async () => {
@@ -263,25 +270,86 @@ it('rejects a changed admission body even when the signature and settings match'
 	await expect(runner(owner).ready()).rejects.toThrow('missing or incompatible function ' + admit);
 });
 
-it('requires EXECUTE on the admission function before a runtime role can become ready', async () => {
+it('leaves only the admission function on the search_path of its caller', async () => {
+	const { rows } = await owner.query(`SELECT proname AS name, proconfig AS config FROM pg_proc
+		WHERE pronamespace = $1::regnamespace ORDER BY proname`, [schema]);
+	const fixed = ['search_path=pg_catalog, pg_temp'];
+	expect(rows).toEqual([
+		{ name: admit, config: null },
+		{ name: table + '_pending_release', config: fixed },
+		{ name: table + '_pending_sync', config: fixed }
+	]);
+	await runner(owner).ready();
+});
+
+async function withRuntimeRole(run) {
 	const role = schema + '_runtime';
 	await owner.query(`CREATE ROLE ${role} NOLOGIN`);
 	try {
 		await owner.query(`GRANT USAGE ON SCHEMA ${schema} TO ${role}`);
 		await owner.query(`GRANT SELECT ON svti_schema_migrations TO ${role}`);
 		await owner.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table}, ${table}_receipts, ${table}_pending, ${table}_sampler TO ${role}`);
-		await owner.query(`REVOKE EXECUTE ON FUNCTION ${admit} FROM PUBLIC, ${role}`);
 		const runtime = connect('-c role=' + role);
 		expect((await runtime.query('SELECT current_user AS name')).rows[0].name).toBe(role);
-		const r = runner(runtime);
-		await expect(r.ready()).rejects.toThrow('missing EXECUTE privilege on ' + admit);
-		await owner.query(`GRANT EXECUTE ON FUNCTION ${admit} TO ${role}`);
-		await r.ready();
-		await r.enqueue('send');
-		await r.enqueueOnce('send', { tenantId: null, idempotencyKey: 'key' });
-		expect(await r.pendingStats()).toMatchObject({ pending: 2 });
+		await run(runtime, role);
 	} finally {
 		await owner.query(`DROP OWNED BY ${role}`);
 		await owner.query(`DROP ROLE ${role}`);
 	}
-});
+}
+
+it('stores the rows of application triggers that name a table without its schema', () => withRuntimeRole(async (runtime, role) => {
+	await owner.query(`CREATE TABLE task_log (source text NOT NULL, id uuid NOT NULL)`);
+	await owner.query(`GRANT INSERT ON task_log TO ${role}`);
+	await owner.query(`CREATE FUNCTION log_task() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN INSERT INTO task_log VALUES (TG_TABLE_NAME, NEW.svti_tasks_id); RETURN NULL; END $$`);
+	for (const target of [table, table + '_receipts']) {
+		await owner.query(`CREATE TRIGGER log_task AFTER INSERT ON ${target} FOR EACH ROW EXECUTE FUNCTION log_task()`);
+	}
+	const r = runner(runtime);
+	await r.ready();
+	const id = await r.enqueue('send');
+	const { taskId } = await r.enqueueOnce('send', { tenantId: null, idempotencyKey: 'key' });
+	expect(await r.counts()).toMatchObject({ pending: 2, total: 2 });
+	const { rows } = await owner.query('SELECT source, id FROM task_log');
+	expect(rows).toHaveLength(3);
+	expect(rows).toEqual(expect.arrayContaining([
+		{ source: table, id }, { source: table, id: taskId }, { source: table + '_receipts', id: taskId }
+	]));
+}));
+
+it('applies row policies whose function names a table without its schema', () => withRuntimeRole(async (runtime, role) => {
+	await owner.query('CREATE TABLE allowed (value text PRIMARY KEY)');
+	await owner.query("INSERT INTO allowed VALUES ('send'), ('east')");
+	await owner.query(`GRANT SELECT ON allowed TO ${role}`);
+	await owner.query(`CREATE FUNCTION is_allowed(candidate text) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+		BEGIN RETURN EXISTS (SELECT 1 FROM allowed WHERE value = candidate); END $$`);
+	for (const [target, column] of [[table, 'name'], [table + '_receipts', 'tenant_id']]) {
+		await owner.query(`ALTER TABLE ${target} ENABLE ROW LEVEL SECURITY`);
+		await owner.query(`CREATE POLICY only_allowed ON ${target} USING (true) WITH CHECK (is_allowed(${column}))`);
+	}
+	const r = runner(runtime, { forgetIdentity: input => ({ tenantId: input, userId: 'one' }) });
+	await r.ready();
+	const submission = { tenantId: 'east', idempotencyKey: 'key', input: 'east' };
+	const id = await r.enqueue('send', { input: 'east' });
+	const { taskId } = await r.enqueueOnce('send', submission);
+	await expect(r.enqueue('forbidden', { input: 'east' })).rejects.toMatchObject({ code: '42501' });
+	await expect(r.enqueueOnce('forbidden', submission)).rejects.toMatchObject({ code: '42501' });
+	await expect(r.enqueueOnce('send', { ...submission, tenantId: 'west', input: 'west' })).rejects.toMatchObject({ code: '42501' });
+	const tasks = await owner.query(`SELECT svti_tasks_id AS id FROM ${table} ORDER BY created_at`);
+	expect(tasks.rows).toEqual([{ id }, { id: taskId }]);
+	const receipts = await owner.query(`SELECT svti_tasks_id AS id FROM ${table}_receipts`);
+	expect(receipts.rows).toEqual([{ id: taskId }]);
+	expect(await r.pendingStats()).toMatchObject({ pending: 2 });
+}));
+
+it('requires EXECUTE on the admission function before a runtime role can become ready', () => withRuntimeRole(async (runtime, role) => {
+	await owner.query(`REVOKE EXECUTE ON FUNCTION ${admit} FROM PUBLIC, ${role}`);
+	const r = runner(runtime);
+	await expect(r.ready()).rejects.toThrow('missing EXECUTE privilege on ' + admit);
+	await owner.query(`GRANT EXECUTE ON FUNCTION ${admit} TO ${role}`);
+	await r.ready();
+	await r.enqueue('send');
+	await r.enqueueOnce('send', { tenantId: null, idempotencyKey: 'key' });
+	expect(await r.pendingStats()).toMatchObject({ pending: 2 });
+}));
