@@ -165,7 +165,9 @@ stored is lost.
     (`TASK_FENCE_LOST`) and keeps the earlier error in `cause`. Check
     `error.code` instead of the text `fence lost` and retry. If the row was
     deleted meanwhile, `run()` rejects with `TASK_NOT_FOUND`. Do not retry that
-    one. See [task errors](docs/extensions/tasks.md#errors).
+    one. A result the idempotency store refuses no longer rejects `run()`, which
+    returns the committed result and logs a warning. See
+    [task errors](docs/extensions/tasks.md#errors).
 16. **Replay positions the store does not know.** `gap()` and `replay()` without
     an epoch now report truncation when the client's position is above the
     stored counter, for example after Redis lost data. They used to report that

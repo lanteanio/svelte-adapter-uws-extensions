@@ -276,6 +276,7 @@ links to individual options and examples.
 - PostgreSQL replay delivers live messages before enforcing topic and history limits. PostgreSQL dead-letter capture skips the cleanup transaction when nothing needs eviction, expiry or repair. Each erasure job cancellation sweep processes at most 100 unlocked rows.
 - PostgreSQL readiness reports missing tables separately from missing columns. Both individual and aggregate errors identify the store and the migration to run.
 - The PostgreSQL client guide explains how to disable named statements with PgBouncer transaction pooling or RDS Proxy and how checkout release restores naming.
+- `run()` on a PostgreSQL task runner returns the committed result when the idempotency store cannot take it, for example because it is too large, and reports [`EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE`](docs/errors.md#extensions-err-postgres-tasks-result-cache). It rejected with the error of the store although the task had finished.
 - PostgreSQL task retries can recover a committed result after a failed cache write and an expired lease. A tenant-specific erasure also clears paired cache slots for a globally keyed task user. Invalid takeover ids no longer reach PostgreSQL.
 - Operator guides separate defaults, limits, failure behavior and recovery steps, including PostgreSQL session probes and Redis replication.
 - PostgreSQL connection budgets, backups, failover, autovacuum and the failed migration drill now have a dedicated operations guide.
