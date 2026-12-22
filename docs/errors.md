@@ -1560,7 +1560,7 @@ The adapter ships its own reference for its runtime at
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.topic-broadcast event=redis.topic-broadcast.subscribe.failed severity=error] The topic broadcast could not subscribe to its channel.`
 - **Cause:** SUBSCRIBE on the dedicated connection was rejected: the Redis user may not subscribe to the channel (NOPERM), or the connection failed while subscribing.
 - **Consequence:** Broadcasts and requests from other instances do not reach this instance until a subscribe succeeds. Reported once per failure streak; an onError option, when set, still sees every failure.
-- **Automatic recovery:** The connection is closed and the next broadcast subscribes on a fresh one; a subscribe that succeeds re-arms this report.
+- **Automatic recovery:** The connection is closed. While a request handler is registered, a fresh one subscribes after a pause that grows from one to five seconds; otherwise the next broadcast does it. A subscribe that succeeds re-arms this report.
 - **Next action:** Check Redis connectivity and that the Redis user may SUBSCRIBE to the channel.
 - **Runtime help:** `docs/errors.md#extensions-err-topic-broadcast-subscribe`
 - **Runtime sources:** [src/redis/topic-broadcast.js](../src/redis/topic-broadcast.js)

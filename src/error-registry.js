@@ -1348,7 +1348,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		problemPrefix: 'The topic broadcast could not subscribe to its channel.',
 		cause: 'SUBSCRIBE on the dedicated connection was rejected: the Redis user may not subscribe to the channel (NOPERM), or the connection failed while subscribing.',
 		consequence: 'Broadcasts and requests from other instances do not reach this instance until a subscribe succeeds. Reported once per failure streak; an onError option, when set, still sees every failure.',
-		automaticRecovery: 'The connection is closed and the next broadcast subscribes on a fresh one; a subscribe that succeeds re-arms this report.',
+		automaticRecovery: 'The connection is closed. While a request handler is registered, a fresh one subscribes after a pause that grows from one to five seconds; otherwise the next broadcast does it. A subscribe that succeeds re-arms this report.',
 		nextAction: 'Check Redis connectivity and that the Redis user may SUBSCRIBE to the channel.',
 		sources: ['src/redis/topic-broadcast.js'], anchor: 'extensions-err-topic-broadcast-subscribe'
 	}),

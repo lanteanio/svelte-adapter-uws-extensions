@@ -53,7 +53,7 @@ import { createBusValidator } from '../shared/bus-validate.js';
 import { MAX_REGISTRY_PENDING_REQUESTS } from '../shared/caps.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
+import { keepClientCommandDataOutOfErrors, reportCommandError, withoutCommandData } from '../shared/command-errors.js';
 import {
 	openSubscriber, closeConnection, createSubscriberRecovery, connectionReady, subscriberConnected, reconnectSubscriber,
 	SUBSCRIBER_FAILED, SUBSCRIBER_DISCONNECTED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED
@@ -119,6 +119,11 @@ function trackCommandConnection(redis) {
 		(!masters || (masters.length > 0 && masters.every(connectionReady)));
 }
 
+// Pause before a listening instance opens a failed subscriber again. It
+// doubles up to a few seconds, so requests arrive again soon after Redis does.
+const REOPEN_FIRST_MS = 1000;
+const REOPEN_MAX_MS = 5000;
+
 const DEFAULT_TIMEOUT_MS = 5000;
 const DEFAULT_HEARTBEAT_MS = 10000;
 /** An instance is considered live within `heartbeat * PRESENCE_TTL_MULT`. */
@@ -151,7 +156,7 @@ function positive(v, fallback) {
  * @property {number} [maxEnvelopeBytes=1048576] - Bound inbound envelopes before JSON.parse and outbound encoded bytes. Oversized requests reject with RangeError before serving local subscribers; oversized replies are withheld and reported, so the requester may wait until its timeout.
  * @property {import('../shared/breaker.js').CircuitBreaker} [breaker] - Optional circuit breaker; when open, outbound publishes and presence writes are skipped.
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics] - Optional Prometheus metrics registry.
- * @property {(err: unknown) => void} [onError] - Observe a relay-subscriber failure (the subscriber tears down so a later broadcast re-subscribes).
+ * @property {(err: unknown) => void} [onError] - Observe a relay-subscriber failure (the subscriber is torn down; while a request handler is registered it is opened again after a growing pause, otherwise by the next broadcast).
  */
 
 const validateOptions = defineOptions({
@@ -476,6 +481,42 @@ export function createTopicBroadcast(client, options = {}) {
 
 	const subscriberRecovery = createSubscriberRecovery();
 
+	/** @type {any} */
+	let reopenTimer = null;
+	let reopenMs = 0;
+
+	function cancelReopen() {
+		if (reopenTimer !== null) clearTimer(reopenTimer);
+		reopenTimer = null;
+	}
+
+	// An instance that only answers requests never broadcasts, so nothing else
+	// would open its subscriber again.
+	function scheduleReopen() {
+		if (!handler || destroyed || reopenTimer !== null) return;
+		reopenMs = reopenMs === 0 ? REOPEN_FIRST_MS : Math.min(reopenMs * 2, REOPEN_MAX_MS);
+		reopenTimer = setTimer(() => {
+			reopenTimer = null;
+			// A client that was shut down stays that way. duplicate() on a bare
+			// ioredis client would still open a connection nobody closes.
+			if (!handler || redis.status === 'end') return;
+			try { ensureSubscriber(); } catch (err) {
+				subscribeFailed(err);
+				scheduleReopen();
+			}
+		}, reopenMs);
+		reopenTimer.unref?.();
+	}
+
+	/** @param {unknown} err */
+	function subscribeFailed(err) {
+		void reportCommandError(options, err);
+		if (!subscribeFailing) {
+			subscribeFailing = true;
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.TOPIC_BROADCAST_SUBSCRIBE, { error: err });
+		}
+	}
+
 	function start() {
 		ensureSubscriber();
 		if (!heartbeatTimer && !destroyed) {
@@ -489,6 +530,7 @@ export function createTopicBroadcast(client, options = {}) {
 		if (subscriber || destroyed) return;
 		const sub = openSubscriber(client, 'topic-broadcast', subscriberRecovery);
 		subscriber = sub;
+		cancelReopen();
 		let generation = 0;
 		const offline = () => {
 			if (subscriber !== sub) return;
@@ -499,6 +541,7 @@ export function createTopicBroadcast(client, options = {}) {
 			if (destroyed || subscriber !== sub) return;
 			cancelSubscribe = null;
 			subscribeFailing = false;
+			reopenMs = 0;
 			presenceGeneration = (presenceGeneration + 1) % GENERATIONS;
 			listening = true;
 			for (const send of waitingPublishes) send();
@@ -512,8 +555,9 @@ export function createTopicBroadcast(client, options = {}) {
 			subscriber = null;
 			failReady(err);
 			for (const send of waitingPublishes) send();
+			scheduleReopen();
 			// The terminal event can precede the SUBSCRIBE rejection.
-			if (starting) reportFailure(err);
+			if (starting) subscribeFailed(err);
 		};
 		// Cluster subscriptions live on a separate node socket. A ready
 		// connection alone says nothing about Redis accepting the channel.
@@ -537,15 +581,6 @@ export function createTopicBroadcast(client, options = {}) {
 			ended(err);
 			closeConnection(sub);
 		};
-		function reportFailure(err) {
-			if (typeof options.onError === 'function') {
-				try { Promise.resolve(options.onError(withoutCommandData(err))).catch(() => {}); } catch { /* host handler */ }
-			}
-			if (!subscribeFailing) {
-				subscribeFailing = true;
-				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.TOPIC_BROADCAST_SUBSCRIBE, { error: err });
-			}
-		}
 		async function subscribe() {
 			const attempt = generation;
 			try { await sub.subscribe(channel); }
@@ -609,6 +644,11 @@ export function createTopicBroadcast(client, options = {}) {
 		onRequest(fn) {
 			if (destroyed) return;
 			handler = typeof fn === 'function' ? fn : null;
+			if (!handler) {
+				cancelReopen();
+				// Removing the handler of a running coordinator opens nothing.
+				if (heartbeatTimer) return;
+			}
 			start();
 		},
 
@@ -812,6 +852,7 @@ export function createTopicBroadcast(client, options = {}) {
 			if (destroyPromise) return destroyPromise;
 			destroyed = true;
 			subscriberRecovery.reset();
+			cancelReopen();
 			let finishDestroy;
 			destroyPromise = new Promise((resolve) => { finishDestroy = resolve; });
 			for (const send of waitingPublishes) send(); // Releases admission without sending.

@@ -26,6 +26,8 @@ try {
 
 Realtime registers the handler through `onRequest` when it captures or opens the platform. If you wire the coordinator yourself, also call `topics.onRequest((...args) => platform.requestTopic(...args))` before admitting traffic. This call stays synchronous and can come before or after `ready()`. Until the handler is installed the worker contributes an empty reply. A failed initial subscription reaches `onError` even when no caller is waiting.
 
+With a handler registered, the worker opens a lost subscription again by itself, also when it started while Redis was away and never sends a broadcast. After each failed attempt it waits longer, from one second up to five. `destroy()` or `onRequest(null)` ends the attempts. Without a handler the next broadcast or `ready()` call opens it.
+
 Each worker uses an extra Redis subscriber connection. On Redis Cluster the duplicate client manages a cluster connection pool and a dedicated subscriber socket on one node. The command client refreshes presence every `heartbeat` (10 seconds by default). Concurrent readiness calls share one check. A later call checks both presence and the subscriber again, so use it at startup or recovery. Ordinary heartbeats do not repeat `SUBSCRIBE`.
 
 The whole check shares one monotonic deadline of `requestTimeoutMs` (5000 ms by default). A late acknowledgement cannot make it succeed, even if the event loop delayed the timer. The check also rejects on subscription or presence failure, a breaker refusal, or loss of the command connection during confirmation. Keep traffic off the worker and retry `ready()` after recovery, or shut it down as above.

@@ -8,6 +8,8 @@ import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { installSteppedClock } from '../helpers/stepped-clock.js';
+import { captureRegistered } from '../helpers/diagnostic-line.js';
+import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 
 /** Flush pending microtasks + immediates so sync mock-redis pub/sub + async handlers settle. */
 const flush = () => new Promise((r) => setImmediate(r));
@@ -993,6 +995,155 @@ describe('redis topic-broadcast coordinator', () => {
 			for (let i = 0; i < 5; i++) await flush();
 			expect(settled).toBe(true);
 			expect(await out).toEqual([{ ok: true, reply: 'o' }, { ok: true, reply: 'p' }]);
+		});
+	});
+	describe('when its subscriber cannot subscribe', () => {
+		/** @type {Array<{ cb: () => void, ms: number, cleared: boolean, held: boolean }>} */
+		let pauses;
+		let opened, reachable, sink, subs;
+
+		beforeEach(() => {
+			pauses = [];
+			opened = 0;
+			subs = [];
+			reachable = false;
+			sink = captureRegistered();
+			setRuntimeEnv({ timers: {
+				set: (cb, ms) => {
+					const timer = { cb, ms, cleared: false, held: true, unref() { timer.held = false; } };
+					pauses.push(timer);
+					return timer;
+				},
+				clear: (timer) => { if (timer) timer.cleared = true; }
+			} });
+			const duplicate = client.duplicate;
+			client.duplicate = (...args) => {
+				const sub = duplicate(...args);
+				const subscribe = sub.subscribe.bind(sub);
+				opened++;
+				subs.push(sub);
+				sub.subscribe = async (...channels) => {
+					if (!reachable) throw new Error('Connection is closed.');
+					return subscribe(...channels);
+				};
+				return sub;
+			};
+		});
+		afterEach(() => { resetRuntimeEnv(); sink.stop(); });
+
+		const waiting = () => pauses.filter((timer) => !timer.cleared);
+		async function elapse() {
+			const [timer] = waiting();
+			timer.cleared = true;
+			timer.cb();
+			await flush();
+		}
+
+		it('a listening instance opens it again after growing pauses and answers without sending anything', async () => {
+			const errors = [];
+			const listener = make({ onError: (error) => errors.push(error.message) });
+			listener.onRequest(serve(['answer']));
+			await flush();
+			for (let attempt = 0; attempt < 5; attempt++) {
+				expect(opened).toBe(attempt + 1);
+				expect(waiting()).toHaveLength(1);
+				await elapse();
+			}
+			expect(pauses.map((timer) => timer.ms)).toEqual([1000, 2000, 4000, 5000, 5000, 5000]);
+			expect(pauses.every((timer) => !timer.held)).toBe(true);
+			expect(errors).toHaveLength(6);
+			expect(sink.ids().filter((id) => id === EXTENSIONS_ERROR_IDS.TOPIC_BROADCAST_SUBSCRIBE)).toHaveLength(1);
+
+			reachable = true;
+			await elapse();
+			expect(opened).toBe(7);
+			expect(waiting()).toEqual([]);
+			resetRuntimeEnv();
+			const origin = make();
+			expect(await origin.broadcast('room', 'ping')).toEqual(['answer']);
+		});
+
+		it('a broadcast that subscribes first ends the pause', async () => {
+			const listener = make();
+			listener.onRequest(serve(['answer']));
+			await flush();
+			reachable = true;
+			const [pause] = waiting();
+			const sent = listener.broadcast('room', 'ping', null, { timeoutMs: 60 });
+			await flush();
+			expect(pause.cleared).toBe(true);
+			expect(opened).toBe(2);
+			for (const timer of waiting()) timer.cb();
+			expect(await sent).toEqual(['answer']);
+		});
+
+		it.each([
+			['destroy()', (listener) => listener.destroy()],
+			['a removed handler', (listener) => listener.onRequest(null)]
+		])('%s ends the retries', async (_label, stop) => {
+			const listener = make();
+			listener.onRequest(serve([]));
+			await flush();
+			const [pause] = waiting();
+			await stop(listener);
+			await flush();
+			expect(pause.cleared).toBe(true);
+			pause.cb();
+			await flush();
+			expect(opened).toBe(1);
+			expect(waiting()).toEqual([]);
+		});
+
+		it('an instance without a handler does not retry', async () => {
+			const sender = make();
+			const sent = sender.broadcast('room', 'ping', null, { timeoutMs: 40 });
+			await flush();
+			expect(opened).toBe(1);
+			expect(pauses.map((timer) => timer.ms)).not.toContain(1000);
+			for (const timer of waiting()) timer.cb();
+			await sent;
+		});
+
+		it('a client that was shut down during the pause ends the retries', async () => {
+			const listener = make();
+			listener.onRequest(serve([]));
+			await flush();
+			client.redis.status = 'end';
+			await elapse();
+			// duplicate() of a bare ioredis client would open a new connection.
+			expect(opened).toBe(1);
+			expect(waiting()).toEqual([]);
+		});
+
+		it('a subscription that ends after it worked is opened again', async () => {
+			reachable = true;
+			const listener = make();
+			listener.onRequest(serve(['answer']));
+			await flush();
+			subs[0]._listeners.get('end')();
+			expect(waiting().map((timer) => timer.ms)).toEqual([1000]);
+			await elapse();
+			expect(opened).toBe(2);
+			expect(waiting()).toEqual([]);
+			resetRuntimeEnv();
+			expect(await make().broadcast('room', 'ping')).toEqual(['answer']);
+		});
+
+		it('a client that refuses one connection does not end the retries', async () => {
+			const errors = [];
+			const listener = make({ onError: (error) => errors.push(error.message) });
+			listener.onRequest(serve(['answer']));
+			await flush();
+			const { duplicate } = client;
+			client.duplicate = () => { client.duplicate = duplicate; throw new Error('pool is busy'); };
+			await elapse();
+			expect(errors).toEqual(['Connection is closed.', 'pool is busy']);
+			expect(waiting().map((timer) => timer.ms)).toEqual([2000]);
+			reachable = true;
+			await elapse();
+			expect(waiting()).toEqual([]);
+			resetRuntimeEnv();
+			expect(await make().broadcast('room', 'ping')).toEqual(['answer']);
 		});
 	});
 });

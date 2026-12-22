@@ -51,7 +51,11 @@ export interface TopicBroadcastOptions {
 	breaker?: CircuitBreaker;
 	metrics?: MetricsRegistry;
 
-	/** Observe a relay-subscriber failure (it tears down so a later broadcast re-subscribes). */
+	/**
+	 * Observe a relay-subscriber failure. The subscriber is torn down. While a
+	 * request handler is registered it is opened again after a growing pause,
+	 * otherwise by the next broadcast. Called for every failed attempt.
+	 */
 	onError?(err: unknown): void;
 }
 
