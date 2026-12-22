@@ -128,7 +128,7 @@ it.each([false, true])('bounds work across concurrent callers (cluster: %s)', as
 			return { get(key) { keys.push(key); return this; }, exec() { sizes.push(keys.length); return hold(keys.map(key => [null, key])); } };
 		}
 	};
-	const count = clustered ? 100_000 : MAX_REDIS_PIPELINE_COMMANDS * 20;
+	const count = MAX_REDIS_PIPELINE_COMMANDS * 20;
 	let complete = false;
 	const commands = Array.from({ length: count }, (_, i) => ['get', String(i)]);
 	const result = Promise.all([execMultiSlot(redis, commands), execMultiSlot(redis, commands)]).finally(() => { complete = true; });
