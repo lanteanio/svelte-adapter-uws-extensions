@@ -16,7 +16,8 @@ import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createReplay } from '../../src/postgres/replay.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
-import { MULTI_WORKER_RUNTIME, carriedSeq, receivedSeq } from '../../src/shared/sequence-authority.js';
+import { numberedReplayOptions } from '../../src/shared/replay-sequence.js';
+import { MULTI_WORKER_RUNTIME, carriedSeq, markStoredBatch, receivedSeq, relayEntry } from '../../src/shared/sequence-authority.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -66,6 +67,19 @@ describe('carriedSeq and receivedSeq', () => {
 			expect(receivedSeq(s), String(s)).toBeUndefined();
 		}
 	});
+});
+
+it('marks a batch of stored events once, and the single entries if another epoch is among them', () => {
+	const wire = (...options) => {
+		const envelope = { batch: options.map(o => relayEntry({ topic: 't', event: 'e', data: 1, options: o })) };
+		markStoredBatch(envelope);
+		return JSON.parse(JSON.stringify(envelope));
+	};
+	const plain = { topic: 't', event: 'e', data: 1 };
+	const stored = numberedReplayOptions(5, 7);
+	expect(wire(undefined, { seq: 5, epoch: 7 })).toEqual({ batch: [plain, { ...plain, s: 5, epoch: 7 }] });
+	expect(wire(stored, stored, undefined)).toEqual({ batch: [{ ...plain, s: 5, epoch: 7 }, { ...plain, s: 5, epoch: 7 }, plain], r: 1 });
+	expect(wire(stored, { seq: 6, epoch: 7 })).toEqual({ batch: [{ ...plain, s: 5, epoch: 7, r: 1 }, { ...plain, s: 6, epoch: 7 }] });
 });
 
 const BUSES = [
@@ -146,6 +160,20 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		}
 	});
 
+	it('keeps the generation of a topic whose epoch the application set in a batch with stored events', async () => {
+		const { b, busB, wrapped, close } = await pair('mixed-epochs:');
+		const native = [b.bumpTopicEpoch('own'), b.bumpTopicEpoch('plain')];
+		try {
+			for (const topic of ['own', 'plain', 'late']) await follow(busB, topic);
+			const message = (topic, options) => ({ topic, event: 'change', data: 1, options });
+			wrapped.publishBatched([message('chat', numberedReplayOptions(1, 9)), message('own', { seq: 1, epoch: 9 }), message('chat', numberedReplayOptions(2, 9))]);
+			wrapped.publishBatched([message('late', numberedReplayOptions(1, 9)), message('plain'), message('late', numberedReplayOptions(2, 9))]);
+			await until(() => b.published.length === 6);
+			expect(['chat', 'late'].map(topic => b.topicEpoch(topic))).toEqual([undefined, undefined]);
+			expect(['own', 'plain'].map(topic => b.topicEpoch(topic))).toEqual(native);
+		} finally { await close(); }
+	});
+
 	it('ignores a replay marker without a valid sequence and epoch', async () => {
 		const { b, client, wrapped, close } = await pair('invalid-epochs:');
 		const native = b.bumpTopicEpoch('chat');
@@ -157,10 +185,11 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 			await inject(client, { instanceId: 'peer', ...message, s: false });
 			await inject(client, { instanceId: 'peer', ...message, r: '1' });
 			await inject(client, { instanceId: 'peer', batch: [{ ...message, s: 0 }, { ...message, epoch: 0x100000000 }] });
-			await until(() => b.published.length === 6);
+			await inject(client, { instanceId: 'peer', r: 1, batch: [{ ...message, r: undefined, s: 0 }, { ...message, r: undefined, epoch: undefined }] });
+			await until(() => b.published.length === 8);
 			expect(b.topicEpoch('chat')).toBe(native);
 			await inject(client, { instanceId: 'peer', ...message });
-			await until(() => b.published.length === 7);
+			await until(() => b.published.length === 9);
 			expect(b.topicEpoch('chat')).toBeUndefined();
 		} finally { await close(); }
 	});

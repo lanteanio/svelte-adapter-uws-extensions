@@ -69,16 +69,19 @@ function epochOwner(platform) {
  * A receiver with just a resume hook may see a peer publish before its
  * first subscription. Remember only that topic. The store could reset
  * before the subscriber sees its first live frame.
+ * @param {any} platform @param {string} topic @param {any} options
+ * @returns {boolean} whether the options describe a stored event
  */
 export function notePeerReplay(platform, topic, options) {
-	if (options.epoch === undefined || typeof options.seq !== 'number') return;
+	if (options.epoch === undefined || typeof options.seq !== 'number') return false;
 	let topics = peerTopics.get(platform);
 	if (topics === undefined) topics = openPeerTopics(platform);
-	if (topics === null) return;
+	if (topics === null) return true;
 	topics.add(topic);
 	// At the cache bound use the same policy as a local replay publisher.
 	// Evicting a topic would let a cold ack lose its first reconnect gap.
 	if (topics.size > MAX_REPLAY_EPOCH_CACHE_TOPICS) coverAllTopics(platform);
+	return true;
 }
 
 /**

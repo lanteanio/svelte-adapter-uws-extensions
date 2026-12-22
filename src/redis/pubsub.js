@@ -49,7 +49,7 @@ import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAway
 import { openSubscriber, closeConnection, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { addWsSubscription, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
-import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, carryEpoch, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
+import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, carryEpoch, markStoredBatch, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
 import { passSlots } from '../shared/platform-slots.js';
 import { WRAPPED_PLATFORM, answerAcks, notePeerReplay, wrapTopicEpoch } from '../shared/topic-generation.js';
 import { defineOptions, option } from '../shared/options.js';
@@ -620,12 +620,15 @@ export function createPubSubBus(client, options = {}) {
 		}
 		if (Array.isArray(parsed.batch)) {
 			const local = [];
+			const stored = parsed.r === 1;
+			// A batch often holds one topic; note it once.
+			let noted;
 			for (let i = 0; i < parsed.batch.length; i++) {
 				const m = parsed.batch[i];
 				if (!acceptInboundEnvelope(m ?? {})) continue;
 				if (!admitInboundRefetch(m.topic, m.event, m.data)) continue;
 				const options = receivedOptions(m.s, m.j, parsed.compress === true ? true : undefined, m.epoch);
-				if (m.r === 1) notePeerReplay(platform, m.topic, options);
+				if ((stored || m.r === 1) && m.topic !== noted && notePeerReplay(platform, m.topic, options)) noted = m.topic;
 				local.push({ topic: m.topic, event: m.event, data: m.data, options });
 			}
 			if (local.length === 0) return;
@@ -689,6 +692,7 @@ export function createPubSubBus(client, options = {}) {
 	function batchEnvelope(batch, options) {
 		const env = { instanceId, batch };
 		if (options?.compress === true) /** @type {any} */ (env).compress = true;
+		markStoredBatch(env);
 		return env;
 	}
 
