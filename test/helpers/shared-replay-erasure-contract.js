@@ -53,6 +53,27 @@ export function sharedReplayErasureContract(name, { create, platform: getPlatfor
 			expect(await left(store)).toEqual(['b-bob', 'system']);
 		});
 
+		it('keeps an id that looks like a stored pair or a stored id apart', async () => {
+			const store = create(both), plain = create({ forgetUserId: user });
+			const ids = ['["a","ann"]', '[null,"ann"]', '["a","ann"', '"', '"a\\u0000b"', 'a\0b', '"a\\u0000b', '"\\"x"', '"x'];
+			await post(store, 'pair', 'ann', 'a');
+			await post(store, 'pair of none', 'ann', null);
+			for (const id of ids) {
+				await post(store, 'shared ' + id, id, null);
+				await post(store, 'own ' + id, id, undefined, 'notes');
+			}
+			for (let i = 0; i < ids.length; i++) {
+				// A store that has no tenant extractor knows shared rows of others by the pair only.
+				expect(await (i % 2 && name.includes('postgres') ? plain : store).purgeUser(null, ids[i])).toBe(2);
+				const rest = ids.slice(i + 1);
+				expect(await left(store)).toEqual(['pair', 'pair of none', ...rest.map(id => 'shared ' + id)]);
+				expect(await left(store, 'notes')).toEqual(rest.map(id => 'own ' + id));
+			}
+			expect(await store.purgeUser('a', 'ann')).toBe(1);
+			expect(await store.purgeUser(null, 'ann')).toBe(1);
+			expect(await left(store)).toEqual([]);
+		});
+
 		it('finds numeric ids and ids with special characters', async () => {
 			const store = create(both);
 			const odd = 'a"b\\c:d/e*f?[g]\'h%_\u0000';

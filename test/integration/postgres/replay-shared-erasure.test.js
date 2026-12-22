@@ -58,3 +58,20 @@ it('keeps an id PostgreSQL text cannot hold apart from the one it would turn int
 	expect(await store.purgeUser(null, 'x\0')).toBe(1);
 	expect((await store.since('notes', 0)).map(event => event.data.author)).toEqual(['x\ufffd']);
 });
+
+it('finds ids as earlier versions stored them and leaves the ones they could be mistaken for', async () => {
+	const store = create({ forgetUserId: both.forgetUserId });
+	const write = (topic, author, column) => client.query(`WITH s AS (INSERT INTO ${TABLE}_seq (topic, seq, epoch) VALUES ($1, 1, 1)
+		ON CONFLICT (topic) DO UPDATE SET seq = ${TABLE}_seq.seq + 1 RETURNING seq)
+		INSERT INTO ${TABLE} (topic, seq, event, data, user_id) SELECT $1, seq, 'created', $2, $3 FROM s`, [topic, JSON.stringify({ author }), column]);
+	await store.ready();
+	await write('notes', '["a","ann"]', '["a","ann"]');
+	await write('notes', '"quoted', '"quoted');
+	await write('notes', 'nul', '"a\\u0000b"');
+	await write('@s/gallery', 'ann of a', '["a","ann"]');
+	expect(await store.purgeUser(null, '["a","ann"]')).toBe(1);
+	expect(await store.purgeUser(null, '"quoted')).toBe(1);
+	expect(await store.purgeUser(null, '"a\\u0000b"')).toBe(0);
+	expect((await store.since('notes', 0)).map(event => event.data.author)).toEqual(['nul']);
+	expect((await store.since('@s/gallery', 0)).length).toBe(1);
+});

@@ -103,8 +103,11 @@ it keeps the event, erases everything else and rejects with `ERASURE_INCOMPLETE`
 
 - for events stored before `forgetTenantId` was set. On Redis the extractor reads
   the stored event, so this affects only events without a tenant in their data;
-  on PostgreSQL it affects all of them. The erasure succeeds once they have
-  expired or newer events have pushed them out, or after `clearTopic` on that topic;
+  on PostgreSQL it affects every event stored with a user ID. The erasure
+  succeeds once they have expired or newer events have pushed them out, or after
+  `clearTopic` on that topic. An event that an earlier version stored on
+  PostgreSQL for a numeric ID has no user: no erasure finds or reports it, and it
+  goes the same three ways;
 - for an erasure with a tenant on a store without `forgetTenantId`.
 
 Versions before `forgetTenantId` miss shared events that a newer instance stored

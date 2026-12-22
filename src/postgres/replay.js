@@ -165,9 +165,22 @@ const validateOptions = defineOptions({
 });
 
 // PostgreSQL text cannot hold NUL, and the driver sends a lone surrogate as
-// U+FFFD, which can be another user's id.
+// U+FFFD, which can be another user's id. Such an id is stored as a JSON string,
+// and so is one that would read as a JSON string or as a [tenantId, userId] pair.
+const holdsText = userId => !userId.includes('\0') && userId.isWellFormed();
 function userIdColumn(userId) {
-	return userId.includes('\0') || !userId.isWellFormed() ? JSON.stringify(userId) : userId;
+	return holdsText(userId) && userId[0] !== '[' && userId[0] !== '"' ? userId : JSON.stringify(userId);
+}
+
+// Earlier versions stored every id as it is. Null when the row would look the
+// same or could be another user's.
+function plainUserId(userId) {
+	if (!holdsText(userId) || userIdColumn(userId) === userId) return null;
+	try {
+		const other = JSON.parse(userId);
+		if (typeof other === 'string' && userIdColumn(other) === userId) return null;
+	} catch { /* not JSON */ }
+	return userId;
 }
 
 /**
@@ -1164,9 +1177,10 @@ export function createReplay(client, options = {}) {
 			// A shared row holds the pair when the store that wrote it had both
 			// extractors. Its plain id names a user without a tenant, but only
 			// where no store has a tenant extractor; elsewhere the row stays and
-			// fails the purge.
+			// fails the purge. An id as earlier versions stored it can look like a
+			// pair, so it counts only where no pairs are.
 			const shared = `left(topic, ${SHARED_TOPIC_NS.length}) = '${SHARED_TOPIC_NS}'`;
-			const owned = `((user_id = $3::text AND ${shared}) OR (user_id = $1 AND ${scope.sql}${sharedOwner ? ` AND NOT ${shared}` : ''}))`;
+			const owned = `((user_id = $3::text AND ${shared}) OR (user_id = $1 AND ${scope.sql}${sharedOwner ? ` AND NOT ${shared}` : ''}) OR (user_id = $4::text AND ${scope.sql} AND NOT ${shared}))`;
 			const unscoped = sharedOwner || tenantId !== null ? `EXISTS (SELECT 1 FROM ${table} WHERE user_id = $1 AND ${shared})` : 'FALSE';
 			// Deleting one user's events can take a while on a full store. Only
 			// the writes made before this call have to come first.
@@ -1191,7 +1205,7 @@ export function createReplay(client, options = {}) {
 						        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
 						 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
 					) SELECT count(*)::bigint AS removed, ${unscoped} AS unscoped FROM removed_replay`,
-					[userIdColumn(userId), scope.value, identityTuple({ tenantId, userId })], slot && { slot }
+					[userIdColumn(userId), scope.value, identityTuple({ tenantId, userId }), plainUserId(userId)], slot && { slot }
 				);
 				return res.rows[0];
 			}));

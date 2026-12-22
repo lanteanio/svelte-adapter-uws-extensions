@@ -1503,9 +1503,9 @@ export function mockPgClient(options = {}) {
 				return { rows: [], rowCount: eligible.length };
 			}
 			if (sql.includes('r.user_id = $1')) {
-				const [userId, , pair] = values;
+				const [userId, , pair, plain] = values;
 				const isShared = (r) => typeof r.topic === 'string' && r.topic.startsWith('@s/');
-				const pairsOnly = sql.includes("AND NOT left(r.topic, 3) = '@s/'");
+				const pairsOnly = /r\.user_id = \$1 AND left\(r\.topic, char_length\(\$2\)\) (?:=|<>) \$2 AND NOT /.test(sql);
 				const unscoped = sql.includes('EXISTS (SELECT 1') && !sql.includes('FALSE AS unscoped') && rows.some((r) => r.user_id === userId && isShared(r));
 				const scopedEq = sql.includes('left(r.topic, char_length($2)) = $2');
 				const scopedNe = sql.includes('left(r.topic, char_length($2)) <> $2');
@@ -1518,7 +1518,8 @@ export function mockPgClient(options = {}) {
 				};
 				let count = 0;
 				for (let i = rows.length - 1; i >= 0; i--) {
-					if (isShared(rows[i]) && rows[i].user_id === pair || rows[i].user_id === userId && inScope(rows[i]) && !(pairsOnly && isShared(rows[i]))) {
+					if (isShared(rows[i]) && rows[i].user_id === pair || rows[i].user_id === userId && inScope(rows[i]) && !(pairsOnly && isShared(rows[i]))
+						|| plain !== null && rows[i].user_id === plain && inScope(rows[i]) && !isShared(rows[i])) {
 						const removed = rows[i];
 						if (callerFloors.has(removed.topic)) callerFloors.set(removed.topic, Math.max(callerFloors.get(removed.topic), removed.seq));
 						rows.splice(i, 1);
