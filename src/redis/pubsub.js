@@ -1,5 +1,5 @@
 import { originalReceiptData } from '../shared/receipt-data.js';
-import { deliverAdmittedBatch, hasBatchReceipts, receiptData, receiptWire, relayBatchWithReceipts } from './_publish-receipts.js';
+import { containBatchCommits, containCommit, deliverAdmittedBatch, hasBatchReceipts, receiptData, receiptWire, relayBatchWithReceipts, reportCommit } from './_publish-receipts.js';
 import { createClusterPublisher, publisherStartupCancelled } from './_cluster-publisher.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
@@ -52,6 +52,7 @@ import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions
 import { WRAPPED_PLATFORM, answerAcks, markReplayPlatform, wrapTopicEpoch } from '../shared/topic-generation.js';
 import { defineOptions, option } from '../shared/options.js';
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
+import { notify } from '../shared/callbacks.js';
 
 // How an activation's SUBSCRIBE race ended.
 const SUBSCRIBED = Symbol('subscribed');
@@ -930,13 +931,9 @@ export function createPubSubBus(client, options = {}) {
 	function breakerChanged(from, to) {
 		if (!active && to !== 'broken') scheduleRetry(0);
 		if (from === 'healthy' && to !== 'healthy') {
-			if (onDegraded) {
-				try { onDegraded(); } catch { /* don't propagate user errors */ }
-			}
+			if (onDegraded) notify(onDegraded);
 		} else if (from !== 'healthy' && to === 'healthy') {
-			if (onRecovered) {
-				try { onRecovered(); } catch { /* don't propagate user errors */ }
-			}
+			if (onRecovered) notify(onRecovered);
 		}
 	}
 
@@ -1220,7 +1217,7 @@ export function createPubSubBus(client, options = {}) {
 					queued = serialized === undefined
 						? relayTraced(envelope, 1, traceContext)
 						: relaySerialized(serialized, 1, topic, traceContext);
-					report(receipt);
+					reportCommit(report, receipt);
 				};
 				const result = wire
 					? platform.publishWire(topic, event, capturedData, capturedData === data ? wire : receiptWire(wire), delivery)
@@ -1229,7 +1226,7 @@ export function createPubSubBus(client, options = {}) {
 			}
 			const publishTraced = (topic, event, data, options) => {
 				if (options?.epoch != null) markReplayPlatform(platform);
-				if (options && options.relay === false) return platform.publish(topic, event, data, options);
+				if (options && options.relay === false) return platform.publish(topic, event, data, options.onCommit === undefined ? options : containCommit(options));
 				return traced((traceContext) => {
 					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, null, options, traceContext);
@@ -1259,7 +1256,7 @@ export function createPubSubBus(client, options = {}) {
 			};
 			const batchTraced = (messages, options) => {
 				markBatchEpochs(messages);
-				return !relaysAny(messages) ? platform.batch(messages, options) : traced((traceContext) => {
+				return !relaysAny(messages) ? platform.batch(containBatchCommits(messages), containCommit(options)) : traced((traceContext) => {
 					if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 						return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
 							m => relayTraced(singleEnvelope(m.topic, m.event, m.data, m.options), 1, traceContext));
@@ -1279,7 +1276,7 @@ export function createPubSubBus(client, options = {}) {
 				if (messages.length === 0) return;
 				markBatchEpochs(messages);
 				messages = collapseByCoalesceKey(messages);
-				if (!relaysAny(messages)) { platform.publishBatched(messages, options); return; }
+				if (!relaysAny(messages)) { platform.publishBatched(containBatchCommits(messages), containCommit(options)); return; }
 				traced((traceContext) => {
 					const relayable = relayableBatch(messages);
 					if (relayable === null) return platform.publishBatched(messages, options);
@@ -1301,6 +1298,7 @@ export function createPubSubBus(client, options = {}) {
 			const publishWireTraced = (topic, event, data, wire, options) => {
 				if (options?.epoch != null) markReplayPlatform(platform);
 				if (!(wire && wire.shared === true && (!options || options.relay !== false))) {
+					if (options?.onCommit !== undefined) options = containCommit(options);
 					return platform.publishWire(topic, event, data, wire, options);
 				}
 				return traced((traceContext) => {
@@ -1348,7 +1346,7 @@ export function createPubSubBus(client, options = {}) {
 					if (!m) return platform.publishBatched(messages, options);
 					if (!m.options || m.options.relay !== false) relayable[count++] = relayedEntry(m);
 				}
-				if (count === 0) return platform.publishBatched(messages, options);
+				if (count === 0) return platform.publishBatched(containBatchCommits(messages), containCommit(options));
 				if (count !== messages.length) relayable.length = count;
 				const env = batchEnvelope(relayable, options);
 				const msg = encodeBatch(env);
@@ -1377,7 +1375,7 @@ export function createPubSubBus(client, options = {}) {
 					? (...args) => platform.deliverReceivedBatch(...args) : undefined,
 				publish(topic, event, data, options) {
 					if (options?.epoch != null) markReplayPlatform(platform);
-					if (options && options.relay === false) return platform.publish(topic, event, data, options);
+					if (options && options.relay === false) return platform.publish(topic, event, data, options.onCommit === undefined ? options : containCommit(options));
 					// The bus is this publish's fan-out to every other worker and
 					// instance, so a multi-worker adapter's in-process relay stays off.
 					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
@@ -1444,6 +1442,7 @@ export function createPubSubBus(client, options = {}) {
 				publishWire: typeof platform.publishWire === 'function' ? (topic, event, data, wire, options) => {
 					if (options?.epoch != null) markReplayPlatform(platform);
 					if (!(wire && wire.shared === true && (!options || options.relay !== false))) {
+						if (options?.onCommit !== undefined) options = containCommit(options);
 						return platform.publishWire(topic, event, data, wire, options);
 					}
 					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
@@ -1531,7 +1530,9 @@ export function createPubSubBus(client, options = {}) {
 				publishGame: typeof platform.publishGame === 'function' ? platform.publishGame.bind(platform) : undefined,
 				publishGrant: typeof platform.publishGrant === 'function' ? platform.publishGrant.bind(platform) : undefined,
 				revokePublish: typeof platform.revokePublish === 'function' ? platform.revokePublish.bind(platform) : undefined,
-				publishWireBatch: typeof platform.publishWireBatch === 'function' ? platform.publishWireBatch.bind(platform) : undefined,
+				publishWireBatch: typeof platform.publishWireBatch === 'function'
+					? (topic, event, entries, wire, options) => platform.publishWireBatch(topic, event, entries, wire,
+						options?.onCommit === undefined ? options : containCommit(options)) : undefined,
 				sendWireBatch: typeof platform.sendWireBatch === 'function' ? platform.sendWireBatch.bind(platform) : undefined,
 				get assertions() { return platform.assertions; },
 				get metrics() { return platform.metrics; },

@@ -1,3 +1,5 @@
+import { synchronousMapper } from './callbacks.js';
+
 /**
  * Guard an opt-in Prometheus label mapper so a throw or non-string/empty
  * return falls back to `fallback` instead of failing the caller's operation.
@@ -9,6 +11,7 @@
  */
 export function safeLabelMapper(mapper, fallback = 'other') {
 	if (!mapper) return (value) => value;
+	mapper = synchronousMapper(mapper);
 	return (value) => {
 		try {
 			const mapped = mapper(value);

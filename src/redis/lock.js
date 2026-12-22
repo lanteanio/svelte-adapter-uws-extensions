@@ -47,6 +47,7 @@ import {
 	LEASE_RELEASE_SCRIPT as RELEASE_SCRIPT
 } from '../shared/lease-scripts.js';
 import { defineOptions, MAX_TIMER_INTERVAL_MS, option, assertWholeExpiry, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { synchronous } from '../shared/callbacks.js';
 
 /**
  * @typedef {Object} DistributedLockOptions
@@ -156,7 +157,7 @@ export function createDistributedLock(client, options = {}) {
 		throw new Error('lock: mapKey must be a function');
 	}
 	if (options.fence !== undefined && typeof options.fence !== 'boolean') throw new TypeError('lock: fence must be a boolean');
-	const mapKey = options.mapKey || (() => 'all');
+	const mapKey = synchronous(options.mapKey) || (() => 'all');
 	const breaker = observeBreaker(options.breaker);
 	const redis = client.redis;
 	const counterPrefix = client.key('lock-fences:');

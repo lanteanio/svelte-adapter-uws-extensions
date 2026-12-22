@@ -56,6 +56,8 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	CLOCK_SAMPLE: 'EXTENSIONS-ERR-CLOCK-SAMPLE',
 	CLOCK_NTP_SAMPLE: 'EXTENSIONS-ERR-CLOCK-NTP-SAMPLE',
 	CLOCK_LEADER_OFFSET: 'EXTENSIONS-ERR-CLOCK-LEADER-OFFSET',
+	BREAKER_CALLBACK: 'EXTENSIONS-ERR-BREAKER-CALLBACK',
+	CLOCK_LEADER_PROMISE: 'EXTENSIONS-ERR-CLOCK-LEADER-PROMISE',
 	CURSOR_SUBSCRIBER: 'EXTENSIONS-ERR-CURSOR-SUBSCRIBER',
 	CURSOR_INPUT_DROPPED: 'EXTENSIONS-ERR-CURSOR-INPUT-DROPPED',
 	REDIS_AUTH_PASSWORDLESS_DEFAULT: 'EXTENSIONS-ERR-REDIS-AUTH-PASSWORDLESS-DEFAULT',
@@ -64,6 +66,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	CURSOR_CLEANUP: 'EXTENSIONS-ERR-CURSOR-CLEANUP',
 	CURSOR_FLUSH: 'EXTENSIONS-ERR-CURSOR-FLUSH',
 	GROUPS_JOIN_HOOK: 'EXTENSIONS-ERR-GROUPS-JOIN-HOOK',
+	GROUPS_EVENT_HOOK: 'EXTENSIONS-ERR-GROUPS-EVENT-HOOK',
 	GROUPS_META_INITIALIZE: 'EXTENSIONS-ERR-GROUPS-META-INITIALIZE',
 	GROUPS_HEARTBEAT: 'EXTENSIONS-ERR-GROUPS-HEARTBEAT',
 	GROUPS_SUBSCRIBER: 'EXTENSIONS-ERR-GROUPS-SUBSCRIBER',
@@ -76,6 +79,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	PRESENCE_KEYSPACE_EVENTS_OFF: 'EXTENSIONS-ERR-PRESENCE-KEYSPACE-EVENTS-OFF',
 	PRESENCE_SUBSCRIBER: 'EXTENSIONS-ERR-PRESENCE-SUBSCRIBER',
 	PRESENCE_HEARTBEAT_PUBLISH: 'EXTENSIONS-ERR-PRESENCE-HEARTBEAT-PUBLISH',
+	PUBLISH_ON_COMMIT: 'EXTENSIONS-ERR-PUBLISH-ON-COMMIT',
 	PUBLISH_RATE_SUBSCRIBER: 'EXTENSIONS-ERR-PUBLISH-RATE-SUBSCRIBER',
 	PUBLISH_RATE_LISTENER: 'EXTENSIONS-ERR-PUBLISH-RATE-LISTENER',
 	RATELIMIT_PROXY_COLLAPSE: 'EXTENSIONS-ERR-RATELIMIT-PROXY-COLLAPSE',
@@ -471,6 +475,26 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/clock.js'], anchor: 'extensions-err-clock-leader-offset'
 	}),
 	direct({
+		id: EXTENSIONS_ERROR_IDS.CLOCK_LEADER_PROMISE,
+		event: 'redis.clock.leader-promise.refused', component: 'runtime.redis.clock', severity: 'error',
+		problemPrefix: 'The isLeader() of the cluster-clock leader option returned a Promise, which counts as no.',
+		cause: 'isLeader() is asynchronous. The clock needs the answer at once, for every stamp().',
+		consequence: 'This instance never publishes the leader offset. While no instance does, stamp() uses consistent() everywhere. Reported once per clock.',
+		automaticRecovery: 'None.',
+		nextAction: 'Pass a leader whose isLeader() returns true or false at once, such as the one of createLeader().',
+		sources: ['src/redis/clock.js'], anchor: 'extensions-err-clock-leader-promise'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.BREAKER_CALLBACK,
+		event: 'breaker.callback.failed', component: 'runtime.breaker', severity: 'error',
+		problemPrefix: 'A method of a custom circuit breaker returned a Promise that rejected.',
+		cause: 'An async success(), failure() or guard() of the breaker passed to a store or to withBreaker() failed. Nobody waits for these methods.',
+		consequence: 'What the method did not finish stays undone. The operation itself keeps its result. Reported once until a promise of this breaker resolves again.',
+		automaticRecovery: 'None for this call; the next operation calls the breaker as usual.',
+		nextAction: 'Read the error and handle the failure inside the breaker method.',
+		sources: ['src/shared/breaker-containment.js'], anchor: 'extensions-err-breaker-callback'
+	}),
+	direct({
 		id: EXTENSIONS_ERROR_IDS.CURSOR_INPUT_DROPPED,
 		event: 'redis.cursor.input-dropped', component: 'runtime.redis.cursor', severity: 'warn',
 		problemPrefix: 'Cursor input or background work was dropped; inspect the reason and stage counters.',
@@ -539,6 +563,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'A later join calls the hook again; no membership from the refused call is retained.',
 		nextAction: 'Return false, a valid role or undefined synchronously. Perform asynchronous authorization before calling join().',
 		sources: ['src/redis/groups.js'], anchor: 'extensions-err-groups-join-hook'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.GROUPS_EVENT_HOOK,
+		event: 'redis.groups.event-hook.failed', component: 'runtime.redis.groups', severity: 'error',
+		problemPrefix: 'A Redis group onLeave, onFull or onClose hook returned a Promise that rejected.',
+		cause: 'An async hook failed. The hook attribute names it. The group calls these hooks without waiting for them.',
+		consequence: 'What the hook did not finish stays undone. Membership and events of the group are unaffected.',
+		automaticRecovery: 'None for this call; the next leave, refusal or close calls the hook again.',
+		nextAction: 'Read the error and handle the failure inside the hook.',
+		sources: ['src/redis/groups.js'], anchor: 'extensions-err-groups-event-hook'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.GROUPS_META_INITIALIZE,
@@ -663,6 +697,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/presence/subscriber.js'], anchor: 'extensions-err-presence-subscriber'
 	}),
 	direct({
+		id: EXTENSIONS_ERROR_IDS.PUBLISH_ON_COMMIT,
+		event: 'redis.publish.on-commit.failed', component: 'runtime.redis.publish', severity: 'error',
+		problemPrefix: 'An onCommit callback of a publish through a Redis bus returned a Promise that rejected.',
+		cause: 'An async onCommit failed. Nobody waits for it.',
+		consequence: 'What the callback did not finish stays undone. The publish itself was committed and relayed as usual.',
+		automaticRecovery: 'None for this call; the next publish calls its callback as usual.',
+		nextAction: 'Read the error and handle the failure inside onCommit.',
+		sources: ['src/redis/_publish-receipts.js'], anchor: 'extensions-err-publish-on-commit'
+	}),
+	direct({
 		id: EXTENSIONS_ERROR_IDS.PUBLISH_RATE_SUBSCRIBER,
 		event: 'redis.publish-rate.subscriber.failed', component: 'runtime.redis.publish-rate', severity: 'error',
 		problemPrefix: 'The cluster publish-rate subscriber connection reported an error.',
@@ -676,10 +720,10 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		id: EXTENSIONS_ERROR_IDS.PUBLISH_RATE_LISTENER,
 		event: 'redis.publish-rate.listener.failed', component: 'runtime.redis.publish-rate', severity: 'error',
 		problemPrefix: 'A publish-rate threshold listener threw; aggregation continues.',
-		cause: 'An onPublishRate callback threw while being told about crossings.',
+		cause: 'An onPublishRate callback threw, or returned a promise that rejected, while being told about crossings.',
 		consequence: 'That listener missed this set of crossings; other listeners and the aggregation loop are unaffected.',
 		automaticRecovery: 'None; the listener is invoked again on the next crossing.',
-		nextAction: 'Fix the listener so it does not throw.',
+		nextAction: 'Handle the failure inside the listener.',
 		sources: ['src/redis/publish-rate.js'], anchor: 'extensions-err-publish-rate-listener'
 	}),
 	direct({

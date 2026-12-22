@@ -23,6 +23,7 @@ const { createPresenceWireCodec } = await adapterModule('plugins/presence', () =
 import { makeKeys } from './keys.js';
 import { parseEntries, makePublicData, makeDefaultPresenceSelect } from './data.js';
 import { createFieldNameRule, createReservedFieldWarner } from './field-policy.js';
+import { synchronous } from '../../shared/callbacks.js';
 
 const EMIT_OPTIONS = Object.freeze({ compress: true, seq: false });
 
@@ -39,7 +40,7 @@ export function createPresenceState(client, options = {}) {
 	// from the reserved names the join drops (see withoutReservedNames). An
 	// omitted select takes the default; createPresence refuses one that is not
 	// a function, as the adapter's in-memory plugin does.
-	const select = options.select || makeDefaultPresenceSelect(keyField);
+	const select = synchronous(options.select) || makeDefaultPresenceSelect(keyField);
 	if (!options.select && (isSensitiveFieldName(keyField) || isStructurallyUnsafeFieldName(keyField))) {
 		console.warn(
 			`[extensions] redis presence: key field '${keyField}' is private or transport metadata, so the default ` +

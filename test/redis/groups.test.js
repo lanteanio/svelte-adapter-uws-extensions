@@ -9,6 +9,7 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { installSteppedClock } from '../helpers/stepped-clock.js';
 import { CLEANUP_SCRIPT } from '../../src/shared/scripts.js';
 import { evalCached } from '../../src/shared/eval-cached.js';
+import { captureRegistered } from '../helpers/diagnostic-line.js';
 
 function interceptNextGroupLeave(redis, handler) {
 	const originalDefine = redis.defineCommand.bind(redis);
@@ -727,6 +728,29 @@ describe('redis groups', () => {
 
 			expect(await group.count()).toBe(0);
 			expect(group.localMembers()).toEqual([]);
+		});
+
+		it('reports a rejection of an async event hook with the group and the hook', async () => {
+			const sink = captureRegistered();
+			const failing = (hook) => async () => { throw new Error(hook + ' failed'); };
+			const g = createGroup(client, 'async-hooks', {
+				maxMembers: 1, onLeave: failing('onLeave'), onFull: failing('onFull'), onClose: failing('onClose')
+			});
+			try {
+				const member = mockWs({});
+				expect(await g.join(member, platform)).toBe(true);
+				expect(await g.join(mockWs({}), platform)).toBe(false);
+				await g.leave(member, platform);
+				await g.close(platform);
+				await new Promise((resolve) => setImmediate(resolve));
+				const failed = sink.records.filter((record) => record.event === 'redis.groups.event-hook.failed');
+				expect(failed.map(({ attributes }) => [attributes.group, attributes.hook, attributes.error.message])).toEqual(
+					['onFull', 'onLeave', 'onClose'].map((hook) => ['async-hooks', hook, hook + ' failed'])
+				);
+			} finally {
+				g.destroy();
+				sink.stop();
+			}
 		});
 
 		it('calls onClose hook', async () => {

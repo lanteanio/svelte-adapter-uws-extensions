@@ -236,6 +236,10 @@ export interface SimRedisSwarmConfig {
 	faultProbability?: number;
 	checkRatio?: number;
 	gitCommit?: string;
+	/**
+	 * Called after each run. The swarm does not wait for a returned promise,
+	 * but one that rejects before the swarm ends fails it like a throw.
+	 */
 	onResult?: (run: SimSwarmRun, index: number) => void;
 }
 
@@ -250,6 +254,10 @@ export interface SimPgSwarmConfig {
 	faultProbability?: number;
 	checkRatio?: number;
 	gitCommit?: string;
+	/**
+	 * Called after each run. The swarm does not wait for a returned promise,
+	 * but one that rejects before the swarm ends fails it like a throw.
+	 */
 	onResult?: (run: SimSwarmRun, index: number) => void;
 }
 

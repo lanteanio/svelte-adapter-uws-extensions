@@ -52,6 +52,7 @@ import { admittedBreaker, guardBreaker } from './breaker-admission.js';
 import { omittedBannerCopy, refusedPolicyField, snapshotPolicyEnvelope } from './health-envelope.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
+import { handleRejection } from './callbacks.js';
 
 // Frames about this worker's own breakers go to this worker's subscribers
 // only, and they make no monotonic promise.
@@ -210,6 +211,7 @@ function createAnnouncer(platform, topic, forget) {
 		const key = degraded ? 'mitigation' : 'recovery';
 		try {
 			const out = degraded ? p.onDegraded(transition) : p.onRecovered(transition);
+			handleRejection(out);
 			const detail = snapshotPolicyEnvelope(out?.[key], key, true);
 			const result = detail ? { [key]: detail, jitterMs: out.jitterMs } : null;
 			if (omittedBannerCopy(detail)) {

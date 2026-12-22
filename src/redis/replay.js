@@ -51,6 +51,7 @@ import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnosti
 import { createInputDropReporter } from '../shared/input-drops.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
+import { synchronous } from '../shared/callbacks.js';
 export { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError };
 
 /** A mode or ordering refusal returns its name in place of a number. */
@@ -222,7 +223,7 @@ export function createReplay(client, options = {}) {
 	// Right-to-erasure: a buffered event payload is app-defined; when set this maps
 	// an event to its authoring userId so `live.forget` drops the user's buffered
 	// events at purge time (per-topic buffers are bounded, so a scan is cheap).
-	const forgetUserId = options.forgetUserId;
+	const forgetUserId = synchronous(options.forgetUserId);
 
 	const { maxSize, ttl, replicated, minReplicas, replicationTimeoutMs, maxDataBytes, localFanoutOnStorageFailure } =
 		parseReplayOptions('redis replay', options);

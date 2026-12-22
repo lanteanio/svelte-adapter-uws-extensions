@@ -25,8 +25,9 @@ const {
 } = await adapterModule('sim', () => import('svelte-adapter-uws/sim'));
 const { createTestServer } = await adapterModule('testing', () => import('svelte-adapter-uws/testing'));
 const { TEST_PLATFORM_CONTRACT } = await adapterModule('platform-contract', () => import('svelte-adapter-uws/platform-contract'));
-import { setRuntimeEnv as extSetRuntimeEnv, resetRuntimeEnv as extResetRuntimeEnv } from './shared/runtime.js';
+import { setRuntimeEnv as extSetRuntimeEnv, resetRuntimeEnv as extResetRuntimeEnv, setImmediateTimer } from './shared/runtime.js';
 import { WsClosedError } from './shared/errors.js';
+import { handleRejection } from './shared/callbacks.js';
 import { checkSubscriptionBookkeeping, checkRedisReplaySeqRegression, checkSharedStoreConvergence } from './shared/invariants.js';
 import { runSteadyState, faultClasses } from './shared/steadystate.js';
 import { mockRedisClient } from './testing/mock-redis.js';
@@ -1009,6 +1010,9 @@ async function swarm(config, runOne, replayOne) {
 	const determinismFailingSeeds = [];
 	let determinismChecks = 0;
 	let gitCommit = config.gitCommit ?? base.gitCommit ?? null;
+	/** @type {{ error: unknown } | null} */
+	let refused = null;
+	const onRejection = (error) => { refused ??= { error }; };
 
 	for (let i = 0; i < seeds.length; i++) {
 		const seed = seeds[i];
@@ -1018,6 +1022,8 @@ async function swarm(config, runOne, replayOne) {
 		const relayFaults = faulted ? { ...(base.relayFaults || {}), ...faultProfile } : (base.relayFaults || {});
 
 		const result = await runOne({ ...base, seed, relayFaults });
+		// A rejection fails the swarm like a throw. A pending promise does not hold it up.
+		if (refused) throw refused.error;
 		if (gitCommit === null && result.gitCommit) gitCommit = result.gitCommit;
 
 		const failed = (result.invariantViolations || []).length > 0;
@@ -1042,8 +1048,10 @@ async function swarm(config, runOne, replayOne) {
 		};
 		runs.push(run);
 		if (failed) failingSeeds.push(seed);
-		if (config.onResult) config.onResult(run, i);
+		if (config.onResult) handleRejection(config.onResult(run, i), onRejection);
 	}
+	if (config.onResult) await new Promise((resolve) => setImmediateTimer(resolve));
+	if (refused) throw refused.error;
 
 	const determinismFailures = determinismFailingSeeds.length;
 	return {
@@ -1070,7 +1078,7 @@ async function swarm(config, runOne, replayOne) {
  * the adapter's runSimSwarm: a seed range (`count`/`startSeed`) or explicit
  * `seeds`, a `faultMode` knob (off/on/random + `faultProfile` layered onto the
  * redis pub/sub relay), `checkRatio` for a determinism re-check, and an
- * `onResult` progress callback. Returns `{ summary, runs }`.
+ * `onResult` progress callback, which is not awaited. Returns `{ summary, runs }`.
  *
  * @param {{
  *   seeds?: Array<string | number>, count?: number, startSeed?: number,

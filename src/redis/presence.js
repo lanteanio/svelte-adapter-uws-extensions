@@ -95,6 +95,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { assertPositiveInteger, defineOptions, inMemoryOnlyOption, interval, option, timerCeiling, wholeExpiry } from '../shared/options.js';
 import { SNAPSHOT_RATE_LIMIT_KEYS } from '../shared/snapshot-rate-limit.js';
+import { notify } from '../shared/callbacks.js';
 
 // trackedSubscribe returns one boolean for every refusal. Mirror the adapter's
 // cap to preserve the rate_limited reason and refuse a full socket before I/O.
@@ -781,7 +782,7 @@ export function createPresence(client, options = {}) {
 					spActive = true;
 					spSince = wallEpoch();
 					mSelfPreserveActivations?.inc();
-					try { selfPreservation.onChange?.(true, { held: fresh.length, total }); } catch { /* app hook must not break the tick */ }
+					if (selfPreservation.onChange) notify(selfPreservation.onChange, true, { held: fresh.length, total });
 				}
 				if (spActive) {
 					for (const ws of fresh) spHeld.set(ws, heldNow);
@@ -795,7 +796,7 @@ export function createPresence(client, options = {}) {
 					}
 					if (spHeld.size === 0) {
 						spActive = false;
-						try { selfPreservation.onChange?.(false, { held: 0, total }); } catch { /* app hook must not break the tick */ }
+						if (selfPreservation.onChange) notify(selfPreservation.onChange, false, { held: 0, total });
 					}
 				} else {
 					for (const ws of fresh) {

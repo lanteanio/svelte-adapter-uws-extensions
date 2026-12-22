@@ -1,4 +1,5 @@
 import { admittedBreaker, admissionCurrent, guardBreaker, noCancellation } from './breaker-admission.js';
+import { settleVerdict } from './breaker-containment.js';
 import { breakerStates } from './breaker-observation.js';
 /**
  * Circuit breaker for svelte-adapter-uws-extensions.
@@ -21,6 +22,7 @@ import { MAX_BREAKER_LISTENERS, MAX_BREAKER_KEYS } from './caps.js';
 import { setTimer, clearTimer } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS, extensionsError } from '../error-registry.js';
 import { defineOptions, option, timerCeiling } from './options.js';
+import { notify } from './callbacks.js';
 
 export class CircuitBrokenError extends Error {
 	constructor() {
@@ -89,10 +91,12 @@ export async function withBreaker(b, fn, key) {
 	const release = guardBreaker(b, key);
 	try {
 		const result = await fn();
-		admittedBreaker(b, release, key)?.success(key);
+		const verdict = /** @type {unknown} */ (admittedBreaker(b, release, key)?.success(key));
+		if (verdict !== undefined) settleVerdict(b, verdict);
 		return result;
 	} catch (err) {
-		admittedBreaker(b, release, key)?.failure(err, key);
+		const verdict = /** @type {unknown} */ (admittedBreaker(b, release, key)?.failure(err, key));
+		if (verdict !== undefined) settleVerdict(b, verdict);
 		throw err;
 	}
 }
@@ -195,7 +199,7 @@ export function createCircuitBreaker(options = {}) {
 		s.state = to;
 		s.generation++;
 		for (const listener of listeners) {
-			try { listener(from, to, k); } catch { /* don't let one listener break the others */ }
+			notify(listener, from, to, k);
 		}
 	}
 

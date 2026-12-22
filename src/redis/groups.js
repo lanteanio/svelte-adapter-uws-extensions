@@ -36,6 +36,7 @@ import { openSubscriber } from '../shared/redis-subscriber.js';
 import { operationError } from '../shared/errors.js';
 import { assertEnvelopeName, isFramableTopic } from '../shared/frame-topic.js';
 import { defineOptions, describeKind, option, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { handleRejection } from '../shared/callbacks.js';
 
 const VALID_ROLES = new Set(['member', 'admin', 'viewer']);
 
@@ -388,10 +389,17 @@ export function createGroup(client, name, options = {}) {
 	// cadence (memberTtlMs/3 or 5s), so a live group is never reaped underneath
 	// itself. Closure retention is independent of member heartbeat timing.
 	const keyExpiryMs = 2 * memberTtlMs;
+	// Nobody waits for these hooks. A throw reaches the caller, a rejection the log.
+	const eventHook = (hook) => {
+		const callback = options[hook] ?? null;
+		return typeof callback !== 'function' ? callback : (...args) => handleRejection(callback(...args), (err) => {
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.GROUPS_EVENT_HOOK, { error: err, attributes: { group: name, hook } });
+		});
+	};
 	const onJoin = options.onJoin ?? null;
-	const onLeave = options.onLeave ?? null;
-	const onFull = options.onFull ?? null;
-	const onClose = options.onClose ?? null;
+	const onLeave = eventHook('onLeave');
+	const onFull = eventHook('onFull');
+	const onClose = eventHook('onClose');
 
 	if (typeof maxMembers !== 'number' || (!Number.isFinite(maxMembers) && maxMembers !== Infinity) || maxMembers < 1) {
 		throw new Error('redis group: maxMembers must be a positive number or Infinity');
@@ -412,6 +420,8 @@ export function createGroup(client, name, options = {}) {
 	const b = options.breaker;
 	const m = options.metrics;
 	const metricGroup = m ? (m.mapTopic ? m.mapTopic(name) : 'all') : null;
+	// Mapped once here, long before a metric reads it, if one ever does.
+	handleRejection(metricGroup);
 	const mJoins = m?.counter('group_joins_total', 'Group join events', ['group']);
 	const mRejected = m?.counter('group_joins_rejected_total', 'Group joins rejected (full)', ['group']);
 	const mGroupLeaves = m?.counter('group_leaves_total', 'Group leave events', ['group']);

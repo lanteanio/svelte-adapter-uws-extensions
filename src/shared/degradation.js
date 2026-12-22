@@ -16,6 +16,7 @@
 
 import { defineOptions, option } from './options.js';
 import { validatePolicyEnvelope as validateEnvelope } from './health-envelope.js';
+import { synchronous } from './callbacks.js';
 
 /** Default de-herd cap: spread retries across a quarter of the cooldown, capped here. */
 const DEFAULT_JITTER_CAP_MS = 5000;
@@ -88,9 +89,9 @@ export function createDegradationPolicy(spec = {}) {
 	assertWindow(spec.jitterMs, 'jitterMs');
 	assertWindow(spec.recoveryJitterMs, 'recoveryJitterMs');
 
-	const mitigationFn = typeof spec.mitigation === 'function' ? spec.mitigation : null;
+	const mitigationFn = typeof spec.mitigation === 'function' ? synchronous(spec.mitigation) : null;
 	const staticMitigation = mitigationFn ? null : validateEnvelope(spec.mitigation ?? null, 'mitigation');
-	const recoveryFn = typeof spec.recovery === 'function' ? spec.recovery : null;
+	const recoveryFn = typeof spec.recovery === 'function' ? synchronous(spec.recovery) : null;
 	const staticRecovery = recoveryFn ? null : validateEnvelope(spec.recovery ?? null, 'recovery');
 
 	return {

@@ -17,6 +17,7 @@ import { ROSTER_MEMBERS, ROSTER_FRAME_BYTES } from './renewals.js';
 import { INDEX_CROSSOVER, createViewportCuller } from './spatial.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
+import { handleRejection } from '../../shared/callbacks.js';
 
 /** Quiet time, in ms, after which a failed cursor flush is reported as a new streak. */
 const FLUSH_FAILURE_STREAK_GAP_MS = 10_000;
@@ -310,6 +311,7 @@ export function createScheduler({
 						try { pos = position(e.data); } catch { pos = null; }
 						if (pos && (typeof pos.x !== 'number' || typeof pos.y !== 'number'
 							|| !Number.isFinite(pos.x) || !Number.isFinite(pos.y))) {
+							handleRejection(pos);
 							pos = null;
 						}
 						flushPos.push(pos);

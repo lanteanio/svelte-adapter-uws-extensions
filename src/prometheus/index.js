@@ -15,6 +15,7 @@ import { types } from 'node:util';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
+import { handleRejection } from '../shared/callbacks.js';
 
 const METRIC_NAME_RE = /^[a-zA-Z_:][a-zA-Z0-9_:]*$/;
 const LABEL_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
@@ -60,8 +61,14 @@ const DEFAULT_MAX_SERIES = 10_000;
 // A native test keeps long values fast; most values need no escaping at all.
 const LABEL_VALUE_ESCAPES = /[\\"\n]/;
 
+// Every result of mapTopic arrives here, also the promise of one that is async.
+function labelText(raw) {
+	if (typeof raw === 'object') handleRejection(raw);
+	return String(raw);
+}
+
 function escapeLabelValue(raw) {
-	const str = String(raw);
+	const str = typeof raw === 'string' ? raw : labelText(raw);
 	return LABEL_VALUE_ESCAPES.test(str)
 		? str.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')
 		: str;

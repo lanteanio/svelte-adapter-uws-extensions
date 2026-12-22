@@ -49,9 +49,10 @@
 import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { monotonicNow, wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
+import { keepClientCommandDataOutOfErrors, reportCommandError } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, option, timerCeiling } from '../shared/options.js';
+import { handleRejection, notify } from '../shared/callbacks.js';
 
 const DEFAULT_INTERVAL_MS = 30_000;
 const DEFAULT_SAMPLES = 5;
@@ -213,6 +214,19 @@ export function createClusterClock(client, options = {}) {
 	if (leader !== undefined && (typeof leader !== 'object' || leader === null || typeof leader.isLeader !== 'function')) {
 		throw new Error('cluster clock: leader must expose isLeader() (see redis/leader createLeader)');
 	}
+	// A promise is truthy whatever it resolves to, which would make every
+	// instance the leader. Nobody can wait for it here, so it counts as no.
+	let promiseReported = false;
+	function isLeader() {
+		const answer = leader.isLeader();
+		if (typeof (/** @type {any} */ (answer))?.then !== 'function') return answer;
+		handleRejection(answer);
+		if (!promiseReported) {
+			promiseReported = true;
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CLOCK_LEADER_PROMISE);
+		}
+		return false;
+	}
 	const rawLeaderKey = options.leaderKey !== undefined ? options.leaderKey : DEFAULT_LEADER_KEY;
 	if (rawLeaderKey.length === 0) {
 		throw new Error('cluster clock: leaderKey must be a non-empty string');
@@ -253,7 +267,7 @@ export function createClusterClock(client, options = {}) {
 
 	const redis = client.redis;
 	const breaker = observeBreaker(options.breaker);
-	const { onSample, onWarn, onTrip, onDrift, onError } = options;
+	const { onSample, onWarn, onTrip, onDrift } = options;
 
 	const m = options.metrics;
 	const mSkew = m?.gauge(
@@ -313,7 +327,7 @@ export function createClusterClock(client, options = {}) {
 			redisSkew = median(estimates);
 		} catch (err) {
 			// Keep the last good state rather than fabricating a zero.
-			if (onError) { try { onError(withoutCommandData(err)); } catch { /* swallow */ } }
+			reportCommandError(options, err);
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CLOCK_SAMPLE, { error: err });
 			return null;
 		}
@@ -329,7 +343,7 @@ export function createClusterClock(client, options = {}) {
 				ntpSkew = t0 + (t1 - t0) / 2 - ntpMs;
 			} catch (err) {
 				ntpSkew = null;
-				if (onError) { try { onError(withoutCommandData(err)); } catch { /* swallow */ } }
+				reportCommandError(options, err);
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CLOCK_NTP_SAMPLE, { error: err });
 			}
 		}
@@ -344,15 +358,15 @@ export function createClusterClock(client, options = {}) {
 		lastDrift = drift;
 		mDrift?.set(drift);
 
-		if (onSample) { try { onSample(redisSkew); } catch { /* swallow */ } }
+		if (onSample) notify(onSample, redisSkew);
 		const abs = Math.abs(redisSkew);
 		if (abs >= tripMs) {
-			if (onTrip) { try { onTrip(redisSkew); } catch { /* swallow */ } }
+			if (onTrip) notify(onTrip, redisSkew);
 		} else if (abs >= warnMs) {
-			if (onWarn) { try { onWarn(redisSkew); } catch { /* swallow */ } }
+			if (onWarn) notify(onWarn, redisSkew);
 		}
 		if (drift >= driftThresholdMs && onDrift) {
-			try { onDrift({ driftMs: drift, sources: { redis: redisSkew, ntp: ntpSkew } }); } catch { /* swallow */ }
+			notify(onDrift, { driftMs: drift, sources: { redis: redisSkew, ntp: ntpSkew } });
 		}
 
 		// Leader half of the round (best-effort; a failure keeps the last
@@ -363,7 +377,7 @@ export function createClusterClock(client, options = {}) {
 		// the reference.
 		if (leader) {
 			try {
-				if (leader.isLeader()) {
+				if (isLeader()) {
 					const o = fusedRaw() - (wallEpoch() - redisSkew);
 					await sendRegardless(breaker, () => redis.set(leaderKey, JSON.stringify({ o }), 'PX', Math.ceil(leaderTtlMs)));
 					leaderOffset = null; // a (re)elected leader stamps from its own clock
@@ -381,7 +395,7 @@ export function createClusterClock(client, options = {}) {
 					}
 				}
 			} catch (err) {
-				if (onError) { try { onError(withoutCommandData(err)); } catch { /* swallow */ } }
+				reportCommandError(options, err);
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CLOCK_LEADER_OFFSET, { error: err });
 			}
 		}
@@ -424,7 +438,7 @@ export function createClusterClock(client, options = {}) {
 		consistent: () => clampConsistent(consistentRaw()),
 		stamp() {
 			if (leader) {
-				if (leader.isLeader()) return clampStamp(fusedRaw());
+				if (isLeader()) return clampStamp(fusedRaw());
 				if (leaderOffset !== null && monotonicNow() - leaderOffset.atMs <= leaderTtlMs) {
 					return clampStamp(consistentRaw() + leaderOffset.o);
 				}

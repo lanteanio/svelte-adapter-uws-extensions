@@ -63,6 +63,7 @@ import { registrationHistory } from './registry-history.js';
 import { raceDeadline } from './_relay-queue.js';
 import { defineOptions, describeKind, option, interval, timerCeiling, wholeExpiry } from '../shared/options.js';
 import { readIdentity, purgeIdentity, identityKey, identityFromKey, legacyResidueError, userIdText } from '../shared/forget-identity.js';
+import { synchronous } from '../shared/callbacks.js';
 
 /**
  * Lua-atomic compare-and-delete: only removes the registry entry if the
@@ -335,8 +336,8 @@ export function createConnectionRegistry(client, options) {
 		throw new Error('registry: options object is required');
 	}
 	options = validateOptions(options);
-	const identify = options.identify;
-	const identifyIdentity = options.identifyIdentity;
+	const identify = synchronous(options.identify);
+	const identifyIdentity = synchronous(options.identifyIdentity);
 	if (identify !== undefined && identifyIdentity !== undefined) {
 		throw new Error('registry: identify and identifyIdentity are mutually exclusive');
 	}
@@ -350,7 +351,7 @@ export function createConnectionRegistry(client, options) {
 	if (!qualified && typeof identify !== 'function') {
 		throw new Error('registry: identify must be a function');
 	}
-	const attributes = options.attributes;
+	const attributes = synchronous(options.attributes);
 	if (attributes !== undefined && typeof attributes !== 'function') {
 		throw new Error('registry: attributes must be a function returning a flat object of string|number|boolean');
 	}
@@ -360,7 +361,7 @@ export function createConnectionRegistry(client, options) {
 	// owns a given app session - the resume-aware counterpart of `request(userId)`.
 	// Absent (the default), nothing changes: no `regsess:` keys, no extra writes, and
 	// the userId path is byte-identical to a registry that never knew about sessions.
-	const sessionIdentify = options.sessionIdentify;
+	const sessionIdentify = synchronous(options.sessionIdentify);
 	if (sessionIdentify !== undefined && typeof sessionIdentify !== 'function') {
 		throw new Error('registry: sessionIdentify must be a function returning a string sessionId or null');
 	}

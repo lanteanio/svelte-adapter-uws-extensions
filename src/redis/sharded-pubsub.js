@@ -1,5 +1,5 @@
 import { originalReceiptData } from '../shared/receipt-data.js';
-import { deliverAdmittedBatch, hasBatchReceipts, receiptData, receiptWire, relayBatchWithReceipts } from './_publish-receipts.js';
+import { containBatchCommits, containCommit, deliverAdmittedBatch, hasBatchReceipts, receiptData, receiptWire, relayBatchWithReceipts, reportCommit } from './_publish-receipts.js';
 import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
@@ -65,6 +65,7 @@ import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions
 import { WRAPPED_PLATFORM, answerAcks, markReplayPlatform, wrapTopicEpoch } from '../shared/topic-generation.js';
 import { defineOptions, option } from '../shared/options.js';
 import { markSideEffectHooks } from '../shared/ws-subscriptions.js';
+import { synchronous, synchronousMapper } from '../shared/callbacks.js';
 
 // Bound every shard (un)subscribe, including on an unresponsive master.
 // ioredis signals a redirected SSUBSCRIBE separately via 'moved'.
@@ -156,13 +157,14 @@ export function createShardedBus(client, options = {}) {
 	const driverPrefix = client.redis.options?.keyPrefix || '';
 	const wirePrefix = driverPrefix + channelPrefix;
 	const channelSlot = channel => keySlot(driverPrefix + channel);
-	const shardKey = options.shardKey || ((topic) => topic);
+	const shardKey = synchronousMapper(options.shardKey) || ((topic) => topic);
 	const subscribersAggregator = options.subscribersAggregator;
 	if (subscribersAggregator !== undefined && (
 		!subscribersAggregator || typeof subscribersAggregator.subscribersOf !== 'function'
 	)) {
 		throw new Error('sharded bus: subscribersAggregator must expose subscribersOf(topic)');
 	}
+	const clusterSubscribersOf = synchronous((topic) => subscribersAggregator.subscribersOf(topic));
 	const instanceId = randomBytes(8).toString('hex');
 
 	const b = options.breaker;
@@ -3029,7 +3031,7 @@ export function createShardedBus(client, options = {}) {
 					queued = serialized === undefined
 						? relayTraced(channelFor(topic), envelope, [topic], traceContext)
 						: relaySerialized(channelFor(topic), serialized, [topic], traceContext);
-					report(receipt);
+					reportCommit(report, receipt);
 				};
 				const result = wire
 					? platform.publishWire(topic, event, capturedData, capturedData === data ? wire : receiptWire(wire), delivery)
@@ -3038,7 +3040,7 @@ export function createShardedBus(client, options = {}) {
 			}
 			const publishTraced = (topic, event, data, opts) => {
 				if (opts?.epoch != null) markReplayPlatform(platform);
-				if (opts && opts.relay === false) return platform.publish(topic, event, data, opts);
+				if (opts && opts.relay === false) return platform.publish(topic, event, data, opts.onCommit === undefined ? opts : containCommit(opts));
 				return traced((traceContext) => {
 					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, null, opts, traceContext);
@@ -3068,7 +3070,7 @@ export function createShardedBus(client, options = {}) {
 			};
 			const batchTraced = (messages, options) => {
 				markBatchEpochs(messages);
-				return !relaysAny(messages) ? platform.batch(messages, options) : traced((traceContext) => {
+				return !relaysAny(messages) ? platform.batch(containBatchCommits(messages), containCommit(options)) : traced((traceContext) => {
 					if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 						return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
 							m => relayTraced(channelFor(m.topic), singleEnvelope(m.topic, m.event, m.data, m.options), [m.topic], traceContext));
@@ -3088,7 +3090,7 @@ export function createShardedBus(client, options = {}) {
 				if (messages.length === 0) return;
 				markBatchEpochs(messages);
 				messages = collapseByCoalesceKey(messages);
-				if (!relaysAny(messages)) { platform.publishBatched(messages, options); return; }
+				if (!relaysAny(messages)) { platform.publishBatched(containBatchCommits(messages), containCommit(options)); return; }
 				traced((traceContext) => {
 					// Preserve the platform's malformed-entry error without touching shard routing.
 					for (let i = 0; i < messages.length; i++) {
@@ -3121,6 +3123,7 @@ export function createShardedBus(client, options = {}) {
 			const publishWireTraced = (topic, event, data, wire, opts) => {
 				if (opts?.epoch != null) markReplayPlatform(platform);
 				if (!(wire && wire.shared === true && (!opts || opts.relay !== false))) {
+					if (opts?.onCommit !== undefined) opts = containCommit(opts);
 					return platform.publishWire(topic, event, data, wire, opts);
 				}
 				return traced((traceContext) => {
@@ -3200,7 +3203,7 @@ export function createShardedBus(client, options = {}) {
 					? (...args) => platform.deliverReceivedBatch(...args) : undefined,
 				publish(topic, event, data, opts) {
 					if (opts?.epoch != null) markReplayPlatform(platform);
-					if (opts && opts.relay === false) return platform.publish(topic, event, data, opts);
+					if (opts && opts.relay === false) return platform.publish(topic, event, data, opts.onCommit === undefined ? opts : containCommit(opts));
 					// The bus is this publish's fan-out to every other worker and
 					// instance, so a multi-worker adapter's in-process relay stays off.
 					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
@@ -3244,6 +3247,7 @@ export function createShardedBus(client, options = {}) {
 				publishWire: typeof platform.publishWire === 'function' ? (topic, event, data, wire, opts) => {
 					if (opts?.epoch != null) markReplayPlatform(platform);
 					if (!(wire && wire.shared === true && (!opts || opts.relay !== false))) {
+						if (opts?.onCommit !== undefined) opts = containCommit(opts);
 						return platform.publishWire(topic, event, data, wire, opts);
 					}
 					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
@@ -3330,7 +3334,9 @@ export function createShardedBus(client, options = {}) {
 				publishGame: typeof platform.publishGame === 'function' ? platform.publishGame.bind(platform) : undefined,
 				publishGrant: typeof platform.publishGrant === 'function' ? platform.publishGrant.bind(platform) : undefined,
 				revokePublish: typeof platform.revokePublish === 'function' ? platform.revokePublish.bind(platform) : undefined,
-				publishWireBatch: typeof platform.publishWireBatch === 'function' ? platform.publishWireBatch.bind(platform) : undefined,
+				publishWireBatch: typeof platform.publishWireBatch === 'function'
+					? (topic, event, entries, wire, options) => platform.publishWireBatch(topic, event, entries, wire,
+						options?.onCommit === undefined ? options : containCommit(options)) : undefined,
 				sendWireBatch: typeof platform.sendWireBatch === 'function' ? platform.sendWireBatch.bind(platform) : undefined,
 				get assertions() { return platform.assertions; },
 				get metrics() { return platform.metrics; },
@@ -3413,7 +3419,7 @@ export function createShardedBus(client, options = {}) {
 			// Aggregator's subscribersOf already includes self (via its
 			// own `subjects()` callback wired to bus.localSubjects).
 			// Trust it as the cluster total.
-			return subscribersAggregator.subscribersOf(topic);
+			return clusterSubscribersOf(topic);
 		},
 		// subscribe and subscribeBatch follow a shard channel and never decide a
 		// topic: they resolve undefined or reject when Redis refuses the

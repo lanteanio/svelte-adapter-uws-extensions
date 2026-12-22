@@ -24,16 +24,17 @@ describe('canonical Platform inventory', () => {
 				const platform = mockPlatform();
 				platform.trace.enabled = traced;
 				const args = [{ opaque: true }, ['entry'], { options: true }];
+				const passed = (member) => member === 'publishWireBatch' ? ['room', 'ping', ...args] : args;
 				const result = Promise.resolve(Symbol('source result'));
 				for (const member of forwarded) {
 					platform[member] = function (...actual) {
 						expect(this).toBe(platform);
-						expect(actual).toEqual(args);
+						expect(actual).toEqual(passed(member));
 						return result;
 					};
 				}
 				const wrapped = create(mockRedisClient()).wrap(platform);
-				for (const member of forwarded) expect(wrapped[member](...args)).toBe(result);
+				for (const member of forwarded) expect(wrapped[member](...passed(member))).toBe(result);
 			});
 		}
 

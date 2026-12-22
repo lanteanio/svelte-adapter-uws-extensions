@@ -63,6 +63,8 @@ A client joins by listening to the `lobby` topic. See [who may subscribe](../ope
 | `onLeave` | - | Called after a member leaves |
 | `onFull`, `onClose` | - | `onFull` receives the requested role on capacity refusal. `onClose` runs when the group closes. |
 
+`onLeave`, `onFull` and `onClose` may be async. The group does not wait for them, and a rejection is logged as [`redis.groups.event-hook.failed`](../errors.md#extensions-err-groups-event-hook). A synchronous throw rejects the `join()`, `leave()` or `close()` call that ran the hook.
+
 ### API
 
 | Method | Description |

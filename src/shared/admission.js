@@ -19,6 +19,7 @@ import { adapterModule } from './adapter.js';
 const { PRESSURE_REASON_CODES } = await adapterModule('observability', () => import('svelte-adapter-uws/observability'));
 import { admissionRateReader } from './_publish-rate-admission.js';
 import { defineOptions, option } from './options.js';
+import { handleRejection } from './callbacks.js';
 
 /**
  * Every pressure reason the adapter can report, in the adapter's own order,
@@ -192,7 +193,9 @@ export function createAdmissionControl(options) {
 			let blocked;
 			let blockReason = snap.reason;
 			if (typeof rule === 'function') {
-				blocked = !!rule(snap);
+				const verdict = rule(snap);
+				if (typeof verdict === 'object') handleRejection(verdict);
+				blocked = !!verdict;
 			} else if (rule instanceof Set) {
 				blocked = rule.has(snap.reason);
 			} else if (rule && rule.kind === 'clusterTopPublisher') {
@@ -209,7 +212,9 @@ export function createAdmissionControl(options) {
 			} else if (rule && rule.kind === 'clockTripped') {
 				// A clock skewed past its trip threshold is about to mint stale
 				// leases and corrupted orderings; refuse new work until it clears.
-				blocked = clock.tripped() === true;
+				const tripped = clock.tripped();
+				if (typeof tripped === 'object') handleRejection(tripped);
+				blocked = tripped === true;
 				if (blocked) blockReason = 'CLOCK_TRIPPED';
 			}
 			if (blocked) {

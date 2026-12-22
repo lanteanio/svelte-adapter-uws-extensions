@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import { adapterModule } from '../shared/adapter.js';
 const { createRevocation: localRevocation, RevocationError } = await adapterModule('plugins/revocation', () => import('svelte-adapter-uws/plugins/revocation'));
 const { REVOCATION_CLOSE_CODE, REVOCATION_REASONS } = await adapterModule('connection', () => import('svelte-adapter-uws/connection'));
+import { synchronous } from '../shared/callbacks.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { holdsOnClose } from '../shared/close-codes.js';
@@ -36,6 +37,7 @@ export function createRevocation(client, options) {
 		throw new RevocationError('invalid_options');
 	}
 	keepClientCommandDataOutOfErrors(client);
+	const listHeld = synchronous(heldIdentities);
 	const material = Buffer.from(secret);
 	const namespaceKey = client.key('revocation:{' + Buffer.from(JSON.stringify(namespace)).toString('base64url') + '}');
 	const keys = ['events', 'readers', 'owners', 'configuration'].map(name => namespaceKey + ':' + name);
@@ -78,7 +80,7 @@ export function createRevocation(client, options) {
 		try {
 			if (raw === undefined && heldIdentities) {
 				let visited = 0;
-				for (const identity of heldIdentities()) {
+				for (const identity of listHeld()) {
 					if (++visited > maxTracked || !validIdentity(identity)) throw new RevocationError('release_failed');
 					if (digest('identity', identity) === id) { raw = identity; break; }
 				}

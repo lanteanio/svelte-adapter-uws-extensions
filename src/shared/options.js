@@ -28,6 +28,7 @@
  */
 
 import { types } from 'node:util';
+import { containBreaker } from './breaker-containment.js';
 import { redactConnectionUrl } from './sensitive.js';
 
 /**
@@ -986,9 +987,11 @@ export function defineOptions({ factory, label, types, renamedTtl }, schema, { n
 			}
 		}
 		if (unknown !== null) warnUnknown(factory, types, unknown);
-		if (absent === null) return bag;
+		const breaker = known.has('breaker') ? containBreaker(options.breaker) : options.breaker;
+		if (absent === null && breaker === options.breaker) return bag;
 		const copy = Object.assign(Object.create(Object.getPrototypeOf(options)), options);
-		for (const key of absent) delete copy[key];
+		if (breaker !== options.breaker) copy.breaker = breaker;
+		for (const key of absent ?? []) delete copy[key];
 		return copy;
 	};
 }

@@ -284,6 +284,33 @@ describe('cluster clock - leader stamping', () => {
 		expect(clock.stamp()).toBe(LOCAL_MS + 6_000 - 300);
 	});
 
+	it.each([
+		['true', async () => true],
+		['false', async () => false],
+		['a rejection', async () => { throw new Error('no answer'); }]
+	])('an isLeader() that returns a promise of %s counts as no and is reported once', async (_label, isLeader) => {
+		pinLocalClock(LOCAL_MS);
+		const sets = [];
+		const clock = createClusterClock(
+			fakeClient(async () => timeReplyFor(LOCAL_MS - 300), {
+				set: async (...args) => { sets.push(args); return 'OK'; },
+				get: async () => JSON.stringify({ o: 500 })
+			}),
+			{ samples: 1, immediate: false, leader: { isLeader } }
+		);
+		const sink = captureRegistered();
+		try {
+			await clock.sample();
+			await clock.sample();
+			await clock.stop();
+			expect(clock.stamp()).toBe(LOCAL_MS - 300 + 500);
+			expect(sets).toEqual([]);
+			expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.CLOCK_LEADER_PROMISE]);
+		} finally {
+			sink.stop();
+		}
+	});
+
 	it('without a leader option stamp() equals consistent()', async () => {
 		pinLocalClock(LOCAL_MS);
 		const clock = createClusterClock(

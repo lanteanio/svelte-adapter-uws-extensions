@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { runRedisSimSwarm, runPgSimSwarm } from '../../src/sim.js';
 
 // faultMode uses only SURVIVABLE relay faults (reorder / duplicate / jitter, no
@@ -61,6 +61,21 @@ describe('runRedisSimSwarm', () => {
 		expect(summary.determinismFailingSeeds).toEqual([]);
 		expect(runs.every((r) => r.reproduced === true)).toBe(true);
 		expect(summary.ok).toBe(true);
+	});
+});
+
+describe('an async onResult', () => {
+	it('does not hold the swarm up while it is pending', async () => {
+		const onResult = vi.fn(() => new Promise(() => {}));
+		const { summary } = await runRedisSimSwarm({ count: 2, base: { instances: 2 }, onResult });
+		expect(summary.total).toBe(2);
+		expect(onResult).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([1, 3])('fails the swarm of %i when it rejects', async (count) => {
+		const onResult = vi.fn(async () => { throw new Error('assertion failed'); });
+		await expect(runRedisSimSwarm({ count, base: { instances: 2 }, onResult })).rejects.toThrow('assertion failed');
+		expect(onResult).toHaveBeenCalledTimes(1);
 	});
 });
 

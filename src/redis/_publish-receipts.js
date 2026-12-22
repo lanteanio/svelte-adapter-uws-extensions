@@ -1,5 +1,8 @@
 import { relayedBatchLocally } from '../shared/sequence-authority.js';
 import { originalReceiptData, receiptData } from '../shared/receipt-data.js';
+import { handleRejection } from '../shared/callbacks.js';
+import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 
 export { receiptData };
 
@@ -25,6 +28,32 @@ export function receiptWire(wire) {
 	return codec;
 }
 
+const reportRejection = (/** @type {unknown} */ error) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBLISH_ON_COMMIT, { error });
+
+/**
+ * Call the application's onCommit. A throw goes to the adapter. A promise stays
+ * here and its rejection is reported: handing it on as well would report it
+ * twice under an adapter that looks at what its hook returns.
+ */
+export function reportCommit(callback, receipt) {
+	handleRejection(callback(receipt), reportRejection);
+}
+
+/** Options for a publish the bus passes straight to the platform. */
+export function containCommit(options) {
+	const callback = options?.onCommit;
+	return typeof callback === 'function' ? { ...options, onCommit: receipt => reportCommit(callback, receipt) } : options;
+}
+
+/** The same for the entries of a batch. */
+export function containBatchCommits(messages) {
+	if (!Array.isArray(messages) || !messages.some(entry => typeof entry?.options?.onCommit === 'function')) return messages;
+	return messages.map(entry => {
+		const options = containCommit(entry?.options);
+		return options === entry?.options ? entry : { ...entry, options };
+	});
+}
+
 export function hasBatchReceipts(messages, options) {
 	return options?.onCommit !== undefined ||
 		(Array.isArray(messages) && messages.some(entry => entry?.options?.onCommit !== undefined));
@@ -41,7 +70,11 @@ export function relayBatchWithReceipts(platform, messages, options, viaRedis, re
 	const report = options?.onCommit;
 	const entries = local.map((entry, index) => {
 		const original = messages[index];
-		if (!original || original.options?.relay === false) return entry;
+		if (!original) return entry;
+		if (original.options?.relay === false) {
+			const contained = containCommit(entry.options);
+			return contained === entry.options ? entry : { ...entry, options: contained };
+		}
 		const callback = entry.options?.onCommit;
 		if (callback !== undefined && typeof callback !== 'function') return entry;
 		const publication = { ...entry, options: { ...entry.options } };
@@ -52,7 +85,7 @@ export function relayBatchWithReceipts(platform, messages, options, viaRedis, re
 				...publication.options,
 				onCommit(receipt) {
 					relay(publication);
-					callback?.(receipt);
+					if (callback) reportCommit(callback, receipt);
 				}
 			}
 		};
@@ -60,7 +93,7 @@ export function relayBatchWithReceipts(platform, messages, options, viaRedis, re
 	// The adapter's public receipt carries the caller's original data object.
 	const delivery = typeof report === 'function' ? { ...options, onCommit(receipt) {
 		const data = originalReceiptData(receipt.data);
-		report(data === receipt.data ? receipt : { ...receipt, data });
+		reportCommit(report, data === receipt.data ? receipt : { ...receipt, data });
 	} } : options;
 	return platform.batch(entries, delivery);
 }
@@ -72,8 +105,8 @@ export function deliverAdmittedBatch(platform, local, options, withdraw) {
 	const errors = [];
 	let inside = true;
 	const guard = callback => entry => {
-		if (!inside) return callback(entry);
-		try { callback(entry); } catch (error) { errors.push(error); }
+		if (!inside) { reportCommit(callback, entry); return; }
+		try { reportCommit(callback, entry); } catch (error) { errors.push(error); }
 	};
 	try {
 		const entries = local.map(entry => typeof entry?.options?.onCommit === 'function'

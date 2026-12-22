@@ -94,6 +94,7 @@ import { defineOptions, describeValue, option } from '../shared/options.js';
 import { participantKey, sharedCapture } from '../shared/dead-letter-identity.js';
 import { boundedDeadLetterWrite } from '../shared/dead-letter-writes.js';
 import { carriedTraceContext, normalizeTraceContext } from '../shared/trace-context.js';
+import { synchronous } from '../shared/callbacks.js';
 
 // A forget tombstone lives long enough to catch a webhook delivery that was
 // already in flight when `live.forget` ran and only fails (and would be
@@ -473,7 +474,8 @@ export function createDeadLetter(client, options = {}) {
 	// so `live.forget` can drop the user's undelivered payloads. The DLQ is one
 	// bounded collection on a single slot, so the extractor runs at purge time
 	// over a full scan (no write-path index needed). Unset => not user-purgeable.
-	const { forgetUserId, forgetTenantId } = options;
+	const forgetUserId = synchronous(options.forgetUserId);
+	const forgetTenantId = synchronous(options.forgetTenantId);
 	const max = Number.isInteger(options.max) && options.max > 0 ? options.max : 1000;
 	const ttlMs = Number.isInteger(options.ttlMs) && options.ttlMs >= 0 ? options.ttlMs : 0;
 	if (ttlMs === 0 && !forgetUserId && firstReportInProcess(EXTENSIONS_ERROR_IDS.REDIS_DEAD_LETTER_RETENTION_UNBOUNDED)) {

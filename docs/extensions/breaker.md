@@ -89,6 +89,11 @@ The six Redis components above accept a `BreakerObserver` from
 `failure(error)` receives the outcomes directly. If you add `guard()`, throwing
 from it silences both callbacks for that operation. Redis still gets the command.
 
+The methods of a custom breaker may be async, here and in every other module
+that takes a `breaker`. Nobody waits for them. A rejection is
+[logged](../errors.md#extensions-err-breaker-callback) once, until a promise of
+the same breaker resolves again. An async `guard()` admits every call.
+
 When wrapping a shared circuit breaker, return its release function unchanged
 with `guard(key) { return circuit.guard(key); }`. The function identifies the
 admission even if a probe times out and another starts before Redis replies.

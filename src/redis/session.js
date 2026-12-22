@@ -41,6 +41,7 @@ import { defineOptions, option, wholeExpiry } from '../shared/options.js';
 import { randomBytes, wallEpoch, monotonicNow } from '../shared/runtime.js';
 import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
 import { readIdentity, purgeIdentity, sameIdentity, identityKey, identityTuple, tupleIdentity, legacyResidueError } from '../shared/forget-identity.js';
+import { synchronous } from '../shared/callbacks.js';
 
 const UPGRADE_RESPONSE_BRAND = Symbol.for('svelte-adapter-uws.upgrade-response');
 
@@ -353,7 +354,7 @@ export function createDistributedSession(client, options = {}) {
 
 	// Lifecycle-wiring options (used by create/withHooks/of; the raw
 	// get/set/touch/delete/clear surface ignores them).
-	const identify = options.identify;
+	const identify = synchronous(options.identify);
 	if (identify !== undefined && typeof identify !== 'function') {
 		throw new Error('session: identify must be a function (ctx) => token');
 	}
@@ -362,13 +363,13 @@ export function createDistributedSession(client, options = {}) {
 	// the session data at write time and records the token in a per-user index so
 	// `live.forget` can revoke every session a user holds. Unset => sessions are
 	// not user-purgeable (the token is opaque).
-	const forgetUserId = options.forgetUserId;
+	const forgetUserId = synchronous(options.forgetUserId);
 	if (forgetUserId !== undefined && typeof forgetUserId !== 'function') {
 		throw new Error('session: forgetUserId must be a function (data) => userId');
 	}
 	// Tenant-qualified alternative: the identity is extracted once per write,
 	// stored with the record, and indexed by the exact (tenantId, userId).
-	const forgetIdentity = options.forgetIdentity;
+	const forgetIdentity = synchronous(options.forgetIdentity);
 	if (forgetIdentity !== undefined && typeof forgetIdentity !== 'function') {
 		throw new Error('session: forgetIdentity must be a function (data) => { tenantId, userId }');
 	}

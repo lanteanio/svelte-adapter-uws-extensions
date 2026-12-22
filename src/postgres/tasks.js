@@ -92,6 +92,7 @@ import { safeLabelMapper } from '../shared/metric-labels.js';
 import { defineOptions, describeValue, option, timerCeiling } from '../shared/options.js';
 import { createBackgroundMetrics } from '../shared/background-metrics.js';
 import { samplePgBackgroundQueue } from '../shared/background-queue.js';
+import { synchronous } from '../shared/callbacks.js';
 
 export { TaskInFlightError, UnknownTaskError, TaskFenceLostError, TaskEnqueueCapacityError, TaskEnqueueConflictError, TaskEnqueueOutcomeUnknownError, TaskEnqueueUnsettledError };
 
@@ -411,11 +412,11 @@ export function createTaskRunner(client, options = {}) {
 	// Right-to-erasure: a task input may carry the enqueuing user's PII. When set,
 	// this extracts the owning userId at insert time into a user_id column so
 	// `live.forget` can drop the user's task rows. Unset => not user-purgeable.
-	const forgetUserId = options.forgetUserId;
+	const forgetUserId = synchronous(options.forgetUserId);
 	// Tenant-qualified alternative: the identity is extracted once per accepted
 	// insert and stamped as identity_version 1 with tenant_id and user_id. A
 	// throwing or malformed extractor rejects the run or enqueue.
-	const forgetIdentity = options.forgetIdentity;
+	const forgetIdentity = synchronous(options.forgetIdentity);
 	if (forgetIdentity !== undefined && typeof forgetIdentity !== 'function') {
 		throw new Error('postgres tasks: forgetIdentity must be a function (input, name) => { tenantId, userId }');
 	}
@@ -961,7 +962,7 @@ export function createTaskRunner(client, options = {}) {
 					const canRetry =
 						retry &&
 						attempt < retry.maxAttempts &&
-						(typeof retry.on !== 'function' || retry.on(handlerError) !== false);
+						(typeof retry.on !== 'function' || synchronous(retry.on).call(retry, handlerError) !== false);
 
 					if (!canRetry) {
 						lease.stop();
@@ -989,7 +990,7 @@ export function createTaskRunner(client, options = {}) {
 						throw operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed');
 					}
 					mRetry?.inc(taskLabels(name));
-					const backoff = retry.backoff || defaultBackoff;
+					const backoff = synchronous(retry.backoff) || defaultBackoff;
 					const ms = backoff(attempt, handlerError);
 					if (destroyed) {
 						throw operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed');

@@ -51,6 +51,8 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-CLOCK-SAMPLE](#extensions-err-clock-sample) | `redis.clock.sample.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.clock event=redis.clock.sample.failed severity=error] A Redis cluster-clock sample failed; the last good state remains active.` |
 | [EXTENSIONS-ERR-CLOCK-NTP-SAMPLE](#extensions-err-clock-ntp-sample) | `redis.clock.ntp-sample.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.clock event=redis.clock.ntp-sample.failed severity=warn] The auxiliary NTP clock sample failed and was excluded from this round.` |
 | [EXTENSIONS-ERR-CLOCK-LEADER-OFFSET](#extensions-err-clock-leader-offset) | `redis.clock.leader-offset-read.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.clock event=redis.clock.leader-offset-read.failed severity=warn] The cluster-clock leader offset could not be published or read; the prior state remains active.` |
+| [EXTENSIONS-ERR-CLOCK-LEADER-PROMISE](#extensions-err-clock-leader-promise) | `redis.clock.leader-promise.refused` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.clock event=redis.clock.leader-promise.refused severity=error] The isLeader() of the cluster-clock leader option returned a Promise, which counts as no.` |
+| [EXTENSIONS-ERR-BREAKER-CALLBACK](#extensions-err-breaker-callback) | `breaker.callback.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.breaker event=breaker.callback.failed severity=error] A method of a custom circuit breaker returned a Promise that rejected.` |
 | [EXTENSIONS-ERR-CURSOR-INPUT-DROPPED](#extensions-err-cursor-input-dropped) | `redis.cursor.input-dropped` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.cursor event=redis.cursor.input-dropped severity=warn] Cursor input or background work was dropped; inspect the reason and stage counters.` |
 | [EXTENSIONS-ERR-REDIS-REPLAY-INPUT-DROPPED](#extensions-err-redis-replay-input-dropped) | `redis.replay.input-dropped` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.replay event=redis.replay.input-dropped severity=warn] Replay input or background work was dropped; inspect the reason and stage counters.` |
 | [EXTENSIONS-ERR-REDIS-REPLAY-STREAM-INPUT-DROPPED](#extensions-err-redis-replay-stream-input-dropped) | `redis.replay-stream.input-dropped` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.replay-stream event=redis.replay-stream.input-dropped severity=warn] Stream replay input or background work was dropped; inspect the reason and stage counters.` |
@@ -58,6 +60,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-CURSOR-CLEANUP](#extensions-err-cursor-cleanup) | `redis.cursor.cleanup.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.cursor event=redis.cursor.cleanup.failed severity=warn] Cursor stale-entry cleanup failed; the next sweep retries.` |
 | [EXTENSIONS-ERR-CURSOR-FLUSH](#extensions-err-cursor-flush) | `redis.cursor.flush.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.cursor event=redis.cursor.flush.failed severity=warn] A cursor tick could not publish one or more topics; the other topics were flushed.` |
 | [EXTENSIONS-ERR-GROUPS-JOIN-HOOK](#extensions-err-groups-join-hook) | `redis.groups.join-hook.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.groups event=redis.groups.join-hook.failed severity=error] A Redis group onJoin hook returned a Promise that later rejected.` |
+| [EXTENSIONS-ERR-GROUPS-EVENT-HOOK](#extensions-err-groups-event-hook) | `redis.groups.event-hook.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.groups event=redis.groups.event-hook.failed severity=error] A Redis group onLeave, onFull or onClose hook returned a Promise that rejected.` |
 | [EXTENSIONS-ERR-GROUPS-META-INITIALIZE](#extensions-err-groups-meta-initialize) | `redis.groups.meta-initialize.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.groups event=redis.groups.meta-initialize.failed severity=warn] The initial Redis group metadata write failed.` |
 | [EXTENSIONS-ERR-GROUPS-HEARTBEAT](#extensions-err-groups-heartbeat) | `redis.groups.heartbeat.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.groups event=redis.groups.heartbeat.failed severity=warn] A Redis group heartbeat pipeline failed.` |
 | [EXTENSIONS-ERR-GROUPS-SUBSCRIBER](#extensions-err-groups-subscriber) | `redis.groups.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.groups event=redis.groups.subscriber.failed severity=error] The Redis group subscriber connection reported an error.` |
@@ -70,6 +73,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-PRESENCE-KEYSPACE-EVENTS-OFF](#extensions-err-presence-keyspace-events-off) | `redis.presence.keyspace-events.off` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.presence event=redis.presence.keyspace-events.off severity=warn] A Redis server's keyspace notification setting cannot deliver the key deletions the presence cleanup listens for.` |
 | [EXTENSIONS-ERR-PRESENCE-KEYSPACE-RECONCILE](#extensions-err-presence-keyspace-reconcile) | `redis.presence.keyspace-reconcile.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.presence event=redis.presence.keyspace-reconcile.failed severity=error] Presence keyspace subscriber reconciliation failed; it is retried with a backoff.` |
 | [EXTENSIONS-ERR-PRESENCE-SUBSCRIBER](#extensions-err-presence-subscriber) | `redis.presence.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.presence event=redis.presence.subscriber.failed severity=error] The Redis presence subscriber connection reported an error.` |
+| [EXTENSIONS-ERR-PUBLISH-ON-COMMIT](#extensions-err-publish-on-commit) | `redis.publish.on-commit.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.publish event=redis.publish.on-commit.failed severity=error] An onCommit callback of a publish through a Redis bus returned a Promise that rejected.` |
 | [EXTENSIONS-ERR-PUBLISH-RATE-SUBSCRIBER](#extensions-err-publish-rate-subscriber) | `redis.publish-rate.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.publish-rate event=redis.publish-rate.subscriber.failed severity=error] The cluster publish-rate subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-PUBLISH-RATE-LISTENER](#extensions-err-publish-rate-listener) | `redis.publish-rate.listener.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.publish-rate event=redis.publish-rate.listener.failed severity=error] A publish-rate threshold listener threw; aggregation continues.` |
 | [EXTENSIONS-ERR-RATELIMIT-PROXY-COLLAPSE](#extensions-err-ratelimit-proxy-collapse) | `redis.ratelimit.proxy-collapse-risk` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.ratelimit event=redis.ratelimit.proxy-collapse-risk severity=warn] A private or loopback rate-limit key was denied while no trusted address header is configured.` |
@@ -501,6 +505,30 @@ The adapter ships its own reference for its runtime at
 - **Runtime help:** `docs/errors.md#extensions-err-clock-leader-offset`
 - **Runtime sources:** [src/redis/clock.js](../src/redis/clock.js)
 
+<a id="extensions-err-clock-leader-promise"></a>
+## `EXTENSIONS-ERR-CLOCK-LEADER-PROMISE`
+
+- **Code/event:** `redis.clock.leader-promise.refused`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.clock event=redis.clock.leader-promise.refused severity=error] The isLeader() of the cluster-clock leader option returned a Promise, which counts as no.`
+- **Cause:** isLeader() is asynchronous. The clock needs the answer at once, for every stamp().
+- **Consequence:** This instance never publishes the leader offset. While no instance does, stamp() uses consistent() everywhere. Reported once per clock.
+- **Automatic recovery:** None.
+- **Next action:** Pass a leader whose isLeader() returns true or false at once, such as the one of createLeader().
+- **Runtime help:** `docs/errors.md#extensions-err-clock-leader-promise`
+- **Runtime sources:** [src/redis/clock.js](../src/redis/clock.js)
+
+<a id="extensions-err-breaker-callback"></a>
+## `EXTENSIONS-ERR-BREAKER-CALLBACK`
+
+- **Code/event:** `breaker.callback.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.breaker event=breaker.callback.failed severity=error] A method of a custom circuit breaker returned a Promise that rejected.`
+- **Cause:** An async success(), failure() or guard() of the breaker passed to a store or to withBreaker() failed. Nobody waits for these methods.
+- **Consequence:** What the method did not finish stays undone. The operation itself keeps its result. Reported once until a promise of this breaker resolves again.
+- **Automatic recovery:** None for this call; the next operation calls the breaker as usual.
+- **Next action:** Read the error and handle the failure inside the breaker method.
+- **Runtime help:** `docs/errors.md#extensions-err-breaker-callback`
+- **Runtime sources:** [src/shared/breaker-containment.js](../src/shared/breaker-containment.js)
+
 <a id="extensions-err-cursor-input-dropped"></a>
 ## `EXTENSIONS-ERR-CURSOR-INPUT-DROPPED`
 
@@ -583,6 +611,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** A later join calls the hook again; no membership from the refused call is retained.
 - **Next action:** Return false, a valid role or undefined synchronously. Perform asynchronous authorization before calling join().
 - **Runtime help:** `docs/errors.md#extensions-err-groups-join-hook`
+- **Runtime sources:** [src/redis/groups.js](../src/redis/groups.js)
+
+<a id="extensions-err-groups-event-hook"></a>
+## `EXTENSIONS-ERR-GROUPS-EVENT-HOOK`
+
+- **Code/event:** `redis.groups.event-hook.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.groups event=redis.groups.event-hook.failed severity=error] A Redis group onLeave, onFull or onClose hook returned a Promise that rejected.`
+- **Cause:** An async hook failed. The hook attribute names it. The group calls these hooks without waiting for them.
+- **Consequence:** What the hook did not finish stays undone. Membership and events of the group are unaffected.
+- **Automatic recovery:** None for this call; the next leave, refusal or close calls the hook again.
+- **Next action:** Read the error and handle the failure inside the hook.
+- **Runtime help:** `docs/errors.md#extensions-err-groups-event-hook`
 - **Runtime sources:** [src/redis/groups.js](../src/redis/groups.js)
 
 <a id="extensions-err-groups-meta-initialize"></a>
@@ -731,6 +771,18 @@ The adapter ships its own reference for its runtime at
 - **Runtime help:** `docs/errors.md#extensions-err-presence-subscriber`
 - **Runtime sources:** [src/redis/presence/subscriber.js](../src/redis/presence/subscriber.js)
 
+<a id="extensions-err-publish-on-commit"></a>
+## `EXTENSIONS-ERR-PUBLISH-ON-COMMIT`
+
+- **Code/event:** `redis.publish.on-commit.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.publish event=redis.publish.on-commit.failed severity=error] An onCommit callback of a publish through a Redis bus returned a Promise that rejected.`
+- **Cause:** An async onCommit failed. Nobody waits for it.
+- **Consequence:** What the callback did not finish stays undone. The publish itself was committed and relayed as usual.
+- **Automatic recovery:** None for this call; the next publish calls its callback as usual.
+- **Next action:** Read the error and handle the failure inside onCommit.
+- **Runtime help:** `docs/errors.md#extensions-err-publish-on-commit`
+- **Runtime sources:** [src/redis/_publish-receipts.js](../src/redis/_publish-receipts.js)
+
 <a id="extensions-err-publish-rate-subscriber"></a>
 ## `EXTENSIONS-ERR-PUBLISH-RATE-SUBSCRIBER`
 
@@ -748,10 +800,10 @@ The adapter ships its own reference for its runtime at
 
 - **Code/event:** `redis.publish-rate.listener.failed`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.publish-rate event=redis.publish-rate.listener.failed severity=error] A publish-rate threshold listener threw; aggregation continues.`
-- **Cause:** An onPublishRate callback threw while being told about crossings.
+- **Cause:** An onPublishRate callback threw, or returned a promise that rejected, while being told about crossings.
 - **Consequence:** That listener missed this set of crossings; other listeners and the aggregation loop are unaffected.
 - **Automatic recovery:** None; the listener is invoked again on the next crossing.
-- **Next action:** Fix the listener so it does not throw.
+- **Next action:** Handle the failure inside the listener.
 - **Runtime help:** `docs/errors.md#extensions-err-publish-rate-listener`
 - **Runtime sources:** [src/redis/publish-rate.js](../src/redis/publish-rate.js)
 

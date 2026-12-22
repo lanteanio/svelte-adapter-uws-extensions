@@ -67,6 +67,7 @@ import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnosti
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { replayHasHole, replayGap } from '../shared/replay-envelope.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
+import { synchronous } from '../shared/callbacks.js';
 export { ReplayStorageError, ReplaySerializationError };
 
 /**
@@ -207,7 +208,7 @@ export function createReplay(client, options = {}) {
 	// at publish time into a user_id column so `live.forget` can drop the
 	// forgotten user's buffered events (else a resume/gap-fill replays them).
 	// Unset => buffered events are not user-purgeable.
-	const forgetUserId = options.forgetUserId;
+	const forgetUserId = synchronous(options.forgetUserId);
 
 	const rawTable = options.table || 'svti_replay';
 	assertSafeTableName(rawTable, 'postgres replay');

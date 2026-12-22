@@ -33,6 +33,7 @@ import {
 	traceEnabled
 } from '../shared/trace-context.js';
 import { defineOptions, option } from '../shared/options.js';
+import { synchronous } from '../shared/callbacks.js';
 
 // The stream owner returns { data } for an accepted row, including null
 // values. A missing hook keeps the standalone bridge's delivery contract.
@@ -207,7 +208,7 @@ export function createNotifyBridge(client, options) {
 		throw new Error('notify bridge: parse must be a function');
 	}
 	const isDefaultParser = !options.parse;
-	const parse = options.parse || defaultParse;
+	const parse = synchronous(options.parse) || defaultParse;
 
 	const multiListener = options.multiListener ?? 'all';
 	if (multiListener !== 'all' && multiListener !== 'advisory') {

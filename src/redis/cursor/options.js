@@ -7,6 +7,7 @@
 
 import { assertBooleanOption } from '../../shared/options.js';
 import { createSnapshotRateLimit } from '../../shared/snapshot-rate-limit.js';
+import { handleRejection, synchronous } from '../../shared/callbacks.js';
 
 let maxMoversInertWarned = false;
 
@@ -101,7 +102,7 @@ export function resolveCursorOptions(options = {}) {
 	// Zero-config cursors announce only the connection's `id`. An explicit
 	// select is the application's own policy and its result is used as-is.
 	// Any falsy select takes the default, as in the adapter's in-memory plugin.
-	const select = options.select || defaultCursorSelect;
+	const select = synchronous(options.select) || defaultCursorSelect;
 	if (typeof select !== 'function') {
 		throw new Error('redis cursor: select must be a function');
 	}
@@ -130,7 +131,10 @@ export function resolveCursorOptions(options = {}) {
 		let p = null;
 		try { p = position(data); } catch { p = null; }
 		if (p && (typeof p.x !== 'number' || typeof p.y !== 'number'
-			|| !Number.isFinite(p.x) || !Number.isFinite(p.y))) p = null;
+			|| !Number.isFinite(p.x) || !Number.isFinite(p.y))) {
+			handleRejection(p);
+			p = null;
+		}
 		return p;
 	};
 

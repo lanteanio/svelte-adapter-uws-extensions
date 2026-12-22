@@ -38,6 +38,7 @@ import {
 	clearBan, writeBan
 } from './_ratelimit-key.js';
 import { createFloorBuckets } from './_ratelimit-floor.js';
+import { synchronous } from '../shared/callbacks.js';
 
 export { createEmergencyScaleOps as createRateLimitEmergency } from './emergency-scale.js';
 export { createCompositeRateLimit } from './composite-ratelimit.js';
@@ -428,7 +429,9 @@ export function createRateLimit(client, options) {
 	}
 	options = validateOptions(options);
 
-	const { points, interval, blockDuration = 0, keyBy = 'ip', tenant, budget = 'principal' } = options;
+	const { points, interval, blockDuration = 0, budget = 'principal' } = options;
+	const keyBy = synchronous(options.keyBy ?? 'ip');
+	const tenant = synchronous(options.tenant);
 
 	if (!Number.isInteger(points) || points <= 0) {
 		throw new Error('redis ratelimit: points must be a positive integer');

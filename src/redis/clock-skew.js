@@ -33,9 +33,10 @@ import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import { wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
+import { keepClientCommandDataOutOfErrors, reportCommandError } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, option, timerCeiling } from '../shared/options.js';
+import { notify } from '../shared/callbacks.js';
 
 const DEFAULT_INTERVAL_MS = 30_000;
 const DEFAULT_SAMPLES = 5;
@@ -191,7 +192,7 @@ export function createClockSkewSampler(client, options = {}) {
 
 	const redis = client.redis;
 	const breaker = observeBreaker(options.breaker);
-	const { onSkew, onWarn, onTrip, onError, onFence } = options;
+	const { onSkew, onWarn, onTrip, onFence } = options;
 
 	const m = options.metrics;
 	const mSkew = m?.gauge(
@@ -218,7 +219,7 @@ export function createClockSkewSampler(client, options = {}) {
 		if (fenced === next) return;
 		fenced = next;
 		mFenced?.set(next ? 1 : 0);
-		if (onFence) { try { onFence(next); } catch { /* swallow */ } }
+		if (onFence) notify(onFence, next);
 	}
 
 	/** Run one sample. Resolves to the signed median skew, or null on failure. */
@@ -242,14 +243,12 @@ export function createClockSkewSampler(client, options = {}) {
 			lastSkew = skew;
 			mSkew?.set(skew);
 
-			if (onSkew) {
-				try { onSkew(skew); } catch { /* swallow listener errors */ }
-			}
+			if (onSkew) notify(onSkew, skew);
 			const abs = Math.abs(skew);
 			if (abs >= tripMs) {
-				if (onTrip) { try { onTrip(skew); } catch { /* swallow */ } }
+				if (onTrip) notify(onTrip, skew);
 			} else if (abs >= warnMs) {
-				if (onWarn) { try { onWarn(skew); } catch { /* swallow */ } }
+				if (onWarn) notify(onWarn, skew);
 			}
 			if (fenceEnabled) {
 				// Enter on consecutive trips, release on consecutive calm
@@ -272,9 +271,7 @@ export function createClockSkewSampler(client, options = {}) {
 			return skew;
 		} catch (err) {
 			// Keep the last good gauge value rather than emitting a misleading 0.
-			if (onError) {
-				try { onError(withoutCommandData(err)); } catch { /* swallow */ }
-			}
+			reportCommandError(options, err);
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CLOCK_SKEW_SAMPLE, { error: err });
 			return null;
 		}

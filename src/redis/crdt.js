@@ -118,6 +118,7 @@ import { isCluster, keySlot } from '../shared/cluster.js';
 import { TopicPublish } from '../shared/topic-publish.js';
 import { operationError } from '../shared/errors.js';
 import { allOf, defineOptions, option, timerCeiling } from '../shared/options.js';
+import { handleRejection, synchronous } from '../shared/callbacks.js';
 
 /** Relay wire envelope version for base64 binary payloads. */
 const ENVELOPE_VERSION = 2;
@@ -233,10 +234,6 @@ function isBytesLike(value) {
 
 function isThenable(value) {
 	return typeof value?.then === 'function';
-}
-
-async function ignoreRejection(promise) {
-	try { await promise; } catch { /* nothing waits for it */ }
 }
 
 /** Encode a Uint8Array (zero-copy view) or byte array to standard base64. */
@@ -539,7 +536,7 @@ export function createCrdtCluster(client, options = {}) {
 		try {
 			const res = h(declKey, topic, EMPTY_BYTES, localReplyTo);
 			// Only what the handler sent synchronously counts.
-			if (isThenable(res)) ignoreRejection(res);
+			handleRejection(res);
 		} catch {
 			/* a handler that throws holds nothing readable */
 		} finally {
@@ -2059,7 +2056,7 @@ export function createCrdtCluster(client, options = {}) {
 				onUpdate: typeof h.onUpdate === 'function' ? h.onUpdate : null,
 				onSyncRequest: typeof h.onSyncRequest === 'function' ? h.onSyncRequest : null,
 				onSyncReply: typeof h.onSyncReply === 'function' ? h.onSyncReply : null,
-				hasTopic: typeof h.hasTopic === 'function' ? h.hasTopic : null
+				hasTopic: typeof h.hasTopic === 'function' ? synchronous(h.hasTopic) : null
 			};
 			wired = true;
 			ensureSubscriber();

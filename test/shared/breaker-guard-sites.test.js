@@ -1,7 +1,8 @@
 // Internal circuit-breaker admissions go through guardBreaker() so every call
 // site has a release function for early returns, validation errors and
 // cancellations. This scan flags member access and destructuring with a
-// literal guard name outside shared/breaker-admission.js.
+// literal guard name outside shared/breaker-admission.js. The view in
+// shared/breaker-containment.js only forwards the call.
 
 import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -11,7 +12,8 @@ import * as acorn from 'acorn';
 
 const srcDir = fileURLToPath(new URL('../../src', import.meta.url));
 const ALLOWED = new Set([
-	path.join(srcDir, 'shared', 'breaker-admission.js')
+	path.join(srcDir, 'shared', 'breaker-admission.js'),
+	path.join(srcDir, 'shared', 'breaker-containment.js')
 ]);
 const EXCLUDED = [
 	path.join(srcDir, 'testing'),

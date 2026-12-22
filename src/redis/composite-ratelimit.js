@@ -50,6 +50,7 @@ import {
 	clearBan, writeBan
 } from './_ratelimit-key.js';
 import { createFloorBuckets } from './_ratelimit-floor.js';
+import { synchronous } from '../shared/callbacks.js';
 
 // Same version discipline as the single-dimension limiter: a layout change
 // moves to a fresh key space and old keys age out via TTL.
@@ -374,12 +375,12 @@ export function createCompositeRateLimit(client, options) {
 			throw new Error(`redis composite ratelimit: dimension '${name}' keyBy is required ('ip', 'connection', or a function) - each dimension must count along its own axis`);
 		}
 		dimList.push({
-			name, points: d.points, interval: d.interval, blockDuration, keyBy: d.keyBy,
+			name, points: d.points, interval: d.interval, blockDuration, keyBy: synchronous(d.keyBy),
 			// How a refused keyBy result names this dimension.
 			keySurface: "redis composite ratelimit: dimension '" + name + "' keyBy"
 		});
 	}
-	const tenant = options.tenant;
+	const tenant = synchronous(options.tenant);
 	if (tenant !== undefined && typeof tenant !== 'function') {
 		throw new Error('redis composite ratelimit: tenant must be a function (ws) => id | null');
 	}

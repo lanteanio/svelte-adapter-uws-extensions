@@ -113,6 +113,7 @@ const KEYED_ROUNDS = 3;
 // read committed waits for that writer and applies the change on top.
 const READ_COMMITTED_TX = { isolation: 'read committed' };
 import { defineOptions, describeValue, option } from '../shared/options.js';
+import { synchronous } from '../shared/callbacks.js';
 
 /**
  * @typedef {Object} PgDeadLetterOptions
@@ -177,7 +178,8 @@ export function createDeadLetter(client, options = {}) {
 	// find a user's records on its own. When set, this extracts the owning userId
 	// from the record at write time into a user_id column so `live.forget` can drop
 	// the user's undelivered payloads. Unset => not user-purgeable.
-	const { forgetUserId, forgetTenantId } = options;
+	const forgetUserId = synchronous(options.forgetUserId);
+	const forgetTenantId = synchronous(options.forgetTenantId);
 	const rawTable = options.table || 'svti_dead_letter';
 	assertSafeTableName(rawTable, 'postgres dead-letter');
 	const table = rawTable.toLowerCase();

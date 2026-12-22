@@ -1,3 +1,4 @@
+import { settleVerdict } from './breaker-containment.js';
 import { breakerStates } from './breaker-observation.js';
 
 // The release function doubles as a probe token. Keep the token private and
@@ -80,6 +81,7 @@ export function guardBreaker(b, key, observe) {
 	if (guard === undefined) return noCancellation;
 	const result = guard.call(b, key);
 	const release = typeof result === 'function' ? result : noCancellation;
+	if (release === noCancellation && result !== undefined) settleVerdict(b, result);
 	if (!observe) return release;
 	try {
 		if (release[admissionCurrent]) return release;

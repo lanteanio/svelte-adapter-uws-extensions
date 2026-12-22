@@ -47,9 +47,10 @@ import { randomBytes, monotonicNow, setIntervalTimer, clearIntervalTimer, setTim
 import { evalCached } from '../shared/eval-cached.js';
 import { LEASE_RENEW_SCRIPT } from '../shared/lease-scripts.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
+import { keepClientCommandDataOutOfErrors, reportCommandError } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { synchronous } from '../shared/callbacks.js';
 
 const DEFAULT_KEY = 'leader';
 const DEFAULT_LEASE_MS = 30_000;
@@ -184,8 +185,7 @@ export function createLeader(client, options = {}) {
 		throw new Error('leader: mapKey must be a function');
 	}
 
-	const onError = options.onError;
-	const mapKey = options.mapKey || (() => 'all');
+	const mapKey = synchronous(options.mapKey) || (() => 'all');
 	const breaker = observeBreaker(options.breaker);
 	const redis = client.redis;
 	const fullKey = client.key(key);
@@ -237,9 +237,7 @@ export function createLeader(client, options = {}) {
 
 	function reportError(err, operation) {
 		mRenewalFailures?.inc({ key_class: keyClass });
-		if (onError) {
-			try { onError(withoutCommandData(err)); } catch { /* swallow listener errors */ }
-		}
+		reportCommandError(options, err);
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_TICK, { error: err, attributes: { operation, keyClass } });
 	}
 
@@ -382,9 +380,7 @@ export function createLeader(client, options = {}) {
 			const v = await sendRegardless(breaker, () => redis.get(fullKey));
 			return v ? v.replace(OWNER_TOKEN, '') : null;
 		} catch (err) {
-			if (onError) {
-				try { onError(withoutCommandData(err)); } catch { /* swallow */ }
-			}
+			reportCommandError(options, err);
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_READ_CURRENT, { error: err, attributes: { keyClass } });
 			return null;
 		}

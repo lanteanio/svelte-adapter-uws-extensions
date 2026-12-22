@@ -26,6 +26,12 @@ Every factory checks its options when it is called, on the same terms as the ada
 
 TypeScript declarations list each factory's accepted keys; the checks give a JavaScript caller the same answer at startup.
 
+## Callbacks
+
+A callback that tells the application about an event, such as `onError`, `onTrip`, `onStateChange` or `onDegraded`, may be async. It is called at once and nobody waits for it. A failure in it does not stop the server, so handle it inside the callback. These are also logged: [group hooks](./errors.md#extensions-err-groups-event-hook), [`onCommit` of a publish through a Redis bus](./errors.md#extensions-err-publish-on-commit), [publish-rate listeners](./errors.md#extensions-err-publish-rate-listener), [methods of a custom circuit breaker](./errors.md#extensions-err-breaker-callback), [task state listeners](./errors.md#extensions-err-postgres-tasks-state-listener) and [relay handlers](./extensions/crdt.md#relay-handlers).
+
+A callback whose result is used at once, such as `keyBy`, `select`, `identify`, `forgetUserId`, `shardKey` or `mapTopic`, must be synchronous. A promise counts as a wrong result, and its rejection is ignored. Where only true or false is asked for, a promise counts as yes: `hasTopic` and an admission rule written as a function. The `isLeader()` of a cluster clock is the exception: a promise counts as no and is [logged once](./errors.md#extensions-err-clock-leader-promise), because otherwise every instance would lead.
+
 ## Redis plugin capacity
 
 ### Redis presence grace and capacity

@@ -39,6 +39,7 @@ import { resolvePlatformContract } from '../shared/platform-contract.js';
 import { operationError } from '../shared/errors.js';
 import { registerAdmissionRate } from '../shared/_publish-rate-admission.js';
 import { defineOptions, option, timerCeiling } from '../shared/options.js';
+import { handleRejection, synchronous } from '../shared/callbacks.js';
 
 /**
  * @typedef {Object} ClusterSubject
@@ -120,7 +121,7 @@ export function createPublishRateAggregator(client, options = {}) {
 		(typeof topicRateThreshold !== 'number' || !Number.isFinite(topicRateThreshold) || topicRateThreshold < 0)) {
 		throw new Error('publish-rate: topicPublishRatePerSec must be a non-negative number or false');
 	}
-	const subjects = options.subjects;
+	const subjects = synchronous(options.subjects);
 	if (subjects !== undefined && typeof subjects !== 'function') {
 		throw new Error('publish-rate: subjects must be a function returning Array<{topic, count}>');
 	}
@@ -642,11 +643,8 @@ export function createPublishRateAggregator(client, options = {}) {
 			const crossings = overNow.filter((t) => !sub.over.has(t.topic));
 			sub.over = overTopics;
 			if (crossings.length > 0) {
-				try {
-					sub.callback(crossings);
-				} catch (err) {
-					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBLISH_RATE_LISTENER, { error: err });
-				}
+				const failed = (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBLISH_RATE_LISTENER, { error: err });
+				try { handleRejection(sub.callback(crossings), failed); } catch (err) { failed(err); }
 			}
 		}
 	}
