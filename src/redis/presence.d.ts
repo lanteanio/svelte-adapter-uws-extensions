@@ -176,8 +176,9 @@ export interface RedisPresenceOptions {
 	 * Rate limit for client-initiated wire `presence-snapshot` requests.
 	 * Combines a per-`(ws, topic)` cooldown (default `250` ms) with a
 	 * burst-capable per-socket token bucket (default burst `240`, refill
-	 * `40`/sec) so a reconnect across many rooms passes immediately while
-	 * rapid repeat polls or floods are dropped before hitting Redis.
+	 * `40`/sec) so a reconnect across many rooms passes immediately.
+	 * Requests inside the cooldown share one later refresh, and a flood
+	 * waits in a bounded queue instead of reaching Redis.
 	 * Set `false` to disable.
 	 * @default { cooldownMs: 250, burst: 240, refillPerSec: 40 }
 	 */

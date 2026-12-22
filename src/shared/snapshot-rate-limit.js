@@ -1,116 +1,146 @@
 /**
- * Per-socket rate limiter for wire snapshot requests (`presence-snapshot`,
- * `cursor-snapshot`).
+ * Rate limit for the snapshot requests of a client store (`presence-snapshot`
+ * and `cursor-snapshot`), one per tracker.
  *
- * Pairs a per-(ws, topic) cooldown with a burst-capable per-socket token bucket:
- *   - A reconnect burst across many distinct topics (e.g. a 100-board gallery)
- *     passes immediately within the socket's burst allowance.
- *   - Rapid repeat polls for the same (ws, topic) inside the cooldown window
- *     are dropped before hitting Redis.
- *   - Flooding beyond the per-socket burst across distinct topics is throttled
- *     by the token bucket and recovers as tokens refill.
- *
- * State lives in a WeakMap keyed by `ws` with a bounded per-socket topic map so
- * disconnected sockets and arbitrary topic floods cannot leak memory.
+ * Every socket has a token bucket, so a reconnect to many rooms loads them at
+ * once, and every room a cooldown. A remounted store needs a new snapshot even
+ * when its socket is still open, so a request inside the cooldown waits for it
+ * instead of being dropped, and one waiting request per room is enough.
  *
  * @module svelte-adapter-uws-extensions/shared/snapshot-rate-limit
  */
 
-import { monotonicNow } from './runtime.js';
-
-export const DEFAULT_SNAPSHOT_COOLDOWN_MS = 250;
-export const DEFAULT_SNAPSHOT_BURST = 240;
-export const DEFAULT_SNAPSHOT_REFILL_PER_SEC = 40;
-const MIN_TRACKED_TOPICS = 512;
-const MAX_TRACKED_TOPICS = 4096;
+import { MAX_TIMER_INTERVAL_MS, timerCeiling } from './options.js';
+import { clearTimer, monotonicNow, setTimer } from './runtime.js';
 
 export const SNAPSHOT_RATE_LIMIT_KEYS = new Set(['cooldownMs', 'burst', 'refillPerSec']);
 
 /**
- * @typedef {{ cooldownMs: number, burst: number, refillPerSec: number }} SnapshotRateLimitConfig
+ * @typedef {{
+ *   request(ws: any, topic: string): false | Promise<boolean> | undefined,
+ *   close(ws: any): void,
+ *   clear(): void
+ * }} SnapshotRateLimit
  */
 
 /**
- * Resolve and validate the `snapshotRateLimit` option.
+ * Validate the `snapshotRateLimit` option and build its limiter.
  *
  * @param {string} label - Factory error prefix (e.g. `'redis presence'`).
- * @param {boolean | { cooldownMs?: number, burst?: number, refillPerSec?: number } | undefined} opt
- * @returns {SnapshotRateLimitConfig | null}
+ * @param {boolean | { cooldownMs?: number, burst?: number, refillPerSec?: number }} [option]
+ * @returns {SnapshotRateLimit | null} null when the option is `false`
  */
-export function resolveSnapshotRateLimit(label, opt) {
-	if (opt === false) return null;
-	if (opt === undefined || opt === true) {
-		return Object.freeze({
-			cooldownMs: DEFAULT_SNAPSHOT_COOLDOWN_MS,
-			burst: DEFAULT_SNAPSHOT_BURST,
-			refillPerSec: DEFAULT_SNAPSHOT_REFILL_PER_SEC
-		});
+export function createSnapshotRateLimit(label, option) {
+	if (option === false) return null;
+	if (option !== undefined && option !== true && (!option || typeof option !== 'object' || Array.isArray(option))) {
+		throw new Error(`${label}: snapshotRateLimit must be a boolean or an object`);
 	}
-	if (typeof opt !== 'object' || opt === null || Array.isArray(opt)) {
-		throw new Error(`${label}: snapshotRateLimit must be true, false, or { cooldownMs?, burst?, refillPerSec? }`);
-	}
-	const cooldownMs = opt.cooldownMs ?? DEFAULT_SNAPSHOT_COOLDOWN_MS;
-	if (typeof cooldownMs !== 'number' || !Number.isFinite(cooldownMs) || cooldownMs < 0) {
-		throw new Error(`${label}: snapshotRateLimit.cooldownMs must be a non-negative number (ms)`);
-	}
-	const burst = opt.burst ?? DEFAULT_SNAPSHOT_BURST;
-	if (!Number.isInteger(burst) || burst < 1) {
-		throw new Error(`${label}: snapshotRateLimit.burst must be a positive integer`);
-	}
-	const refillPerSec = opt.refillPerSec ?? DEFAULT_SNAPSHOT_REFILL_PER_SEC;
-	if (typeof refillPerSec !== 'number' || !Number.isFinite(refillPerSec) || refillPerSec <= 0) {
-		throw new Error(`${label}: snapshotRateLimit.refillPerSec must be a positive number`);
-	}
-	return Object.freeze({ cooldownMs, burst, refillPerSec });
-}
+	const settings = option === true ? undefined : option;
+	const cooldownMs = settings?.cooldownMs ?? 250;
+	const burst = settings?.burst ?? 240;
+	const refillPerSec = settings?.refillPerSec ?? 40;
+	if (!Number.isFinite(cooldownMs) || cooldownMs < 0) throw new Error(`${label}: snapshotRateLimit.cooldownMs must be a non-negative finite number`);
+	timerCeiling()(`${label}: snapshotRateLimit.cooldownMs`, cooldownMs);
+	if (!Number.isSafeInteger(burst) || burst < 1) throw new Error(`${label}: snapshotRateLimit.burst must be a positive integer`);
+	if (!Number.isFinite(refillPerSec) || refillPerSec <= 0) throw new Error(`${label}: snapshotRateLimit.refillPerSec must be a positive number`);
 
-/**
- * Build a per-socket snapshot admission predicate.
- *
- * @param {SnapshotRateLimitConfig | null} config
- * @returns {(ws: any, topic: string) => boolean}
- */
-export function createSnapshotRateLimiter(config) {
-	if (!config) return () => true;
-	const { cooldownMs, burst, refillPerSec } = config;
-	const maxTrackedTopics = Math.min(Math.max(burst * 2, MIN_TRACKED_TOPICS), MAX_TRACKED_TOPICS);
-	/** @type {WeakMap<object, { tokens: number, lastRefill: number, topics: Map<string, number> }>} */
-	const buckets = new WeakMap();
+	const capacity = Math.min(4096, Math.max(512, burst * 2));
+	let sockets = new WeakMap();
+	const scheduled = new Set();
 
-	return function allowSnapshot(ws, topic) {
-		if (ws == null || (typeof ws !== 'object' && typeof ws !== 'function')) return true;
+	function delay(bucket, topic, now) {
+		const elapsed = now - bucket.at;
+		bucket.tokens = Math.min(burst, bucket.tokens + elapsed * refillPerSec / 1000);
+		bucket.at = now;
+		// Insertion order is expiry order. A full table can reuse the
+		// oldest slot only once its cooldown has elapsed.
+		const until = bucket.topics.get(topic) ?? (bucket.topics.size === capacity ? bucket.topics.values().next().value : 0);
+		const wait = Math.max((1 - bucket.tokens) * 1000 / refillPerSec, until - now);
+		if (wait > 0) return wait;
+		bucket.tokens--;
+		if (cooldownMs) {
+			bucket.topics.delete(topic);
+			if (bucket.topics.size === capacity) bucket.topics.delete(bucket.topics.keys().next().value);
+			bucket.topics.set(topic, now + cooldownMs);
+		}
+		return 0;
+	}
+
+	function schedule(bucket, now, wait) {
+		const ms = Math.min(MAX_TIMER_INTERVAL_MS, Math.ceil(wait));
+		if (bucket.timer !== null) {
+			if (bucket.deadline <= now + ms) return;
+			clearTimer(bucket.timer);
+		}
+		bucket.deadline = now + ms;
+		bucket.timer = setTimer(drain, ms, bucket);
+		bucket.timer?.unref?.();
+		scheduled.add(bucket);
+	}
+
+	function drain(bucket) {
+		bucket.timer = null;
+		scheduled.delete(bucket);
 		const now = monotonicNow();
-		let state = buckets.get(ws);
-		if (!state) {
-			state = { tokens: burst, lastRefill: now, topics: new Map() };
-			buckets.set(ws, state);
-		}
-		if (cooldownMs > 0) {
-			const last = state.topics.get(topic);
-			if (last !== undefined && now >= last && now - last < cooldownMs) return false;
-		}
-		const elapsed = now - state.lastRefill;
-		if (elapsed > 0) {
-			state.tokens = Math.min(burst, state.tokens + (elapsed * refillPerSec) / 1000);
-			state.lastRefill = now;
-		}
-		if (state.tokens < 1) return false;
-		state.tokens -= 1;
-		if (cooldownMs > 0) {
-			if (state.topics.has(topic)) {
-				state.topics.delete(topic);
-			} else if (state.topics.size >= maxTrackedTopics) {
-				for (const [k, ts] of state.topics) {
-					if (now < ts || now - ts >= cooldownMs) state.topics.delete(k);
-					else break;
-				}
-				while (state.topics.size >= maxTrackedTopics) {
-					const oldest = state.topics.keys().next().value;
-					state.topics.delete(oldest);
-				}
+		for (const [topic, resolve] of bucket.waiting) {
+			const wait = delay(bucket, topic, now);
+			if (wait > 0) schedule(bucket, now, wait);
+			else {
+				bucket.waiting.delete(topic);
+				resolve(true);
 			}
-			state.topics.set(topic, now);
+			// No other topic can run before the next token.
+			if (bucket.tokens < 1 && bucket.waiting.size) {
+				schedule(bucket, now, (1 - bucket.tokens) * 1000 / refillPerSec);
+				break;
+			}
 		}
-		return true;
+	}
+
+	function cancel(bucket) {
+		if (!scheduled.delete(bucket)) return;
+		clearTimer(bucket.timer);
+		bucket.timer = null;
+		for (const resolve of bucket.waiting.values()) resolve(false);
+		bucket.waiting.clear();
+	}
+
+	return {
+		/**
+		 * Nothing when the request can run now, a promise when it has to wait
+		 * for its turn, or false when too many topics wait on this socket. The
+		 * promise answers false once a newer request or a close replaced it.
+		 */
+		request(ws, topic) {
+			const now = monotonicNow();
+			let bucket = sockets.get(ws);
+			if (!bucket) {
+				bucket = { tokens: burst, at: now, topics: new Map(), waiting: new Map(), timer: null, deadline: 0 };
+				sockets.set(ws, bucket);
+			}
+			// A store can unsubscribe and subscribe again while waiting.
+			// Keep the newest subscription check at the original deadline.
+			const previous = bucket.waiting.get(topic);
+			if (previous) {
+				previous(false);
+				return new Promise(resolve => bucket.waiting.set(topic, resolve));
+			}
+			const wait = delay(bucket, topic, now);
+			if (!wait) return;
+			if (bucket.waiting.size === capacity) return false;
+			return new Promise(resolve => {
+				bucket.waiting.set(topic, resolve);
+				schedule(bucket, now, wait);
+			});
+		},
+		close(ws) {
+			const bucket = sockets.get(ws);
+			if (bucket) cancel(bucket);
+			sockets.delete(ws);
+		},
+		clear() {
+			for (const bucket of scheduled) cancel(bucket);
+			sockets = new WeakMap();
+		}
 	};
 }

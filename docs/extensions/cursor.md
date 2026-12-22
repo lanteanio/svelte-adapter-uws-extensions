@@ -137,6 +137,7 @@ export async function close(ws, ctx) {
 | `dictionary` | `true` | Send `cursor.protocol:3` clients the short-id form: each cursor key is announced once, then referenced by a 1-2 byte per-connection id. Each capable subscriber's frame is encoded separately; on a single worker with hundreds of subscribers per topic, `false` keeps the one shared full-string encode. Ignored when `binary` is `false`. |
 | `select` | the `id` field only | Extract user data to broadcast and persist alongside position. The default copies only an own `id` that is a string or finite number. An explicit `select` is used as-is, so make it an allowlist. |
 | `ttlSeconds` | `30` | Per-entry TTL in seconds (auto-refreshed on each broadcast). Stale entries from crashed instances are filtered out individually, even if other instances are still active on the same topic. |
+| `snapshotRateLimit` | `{ cooldownMs: 250, burst: 240, refillPerSec: 40 }` | Pace the snapshot requests of the client store per socket. `false` turns it off. See [Snapshot requests](#snapshot-requests). |
 | `maxEnvelopeBytes` | `1048576` (1 MB) | Reject inbound cursor envelopes larger than this before `JSON.parse` runs. The inner topic is always validated against the `__` denylist (the module constructs its own `__cursor:` wrapper prefix), so no `allowSystemTopics` knob is needed here. Must be a positive integer; an invalid value throws at construction. |
 
 ### API
@@ -174,6 +175,20 @@ once, also those who have not moved for longer than `ttlSeconds` and have no
 row in Redis any more. After that, beyond 4096 such rooms, or when its relay
 connection drops, the instance forgets the room. A visitor may then wait up to 30 seconds for a member who
 sits still.
+
+### Snapshot requests
+
+The client store asks for a snapshot with a `cursor-snapshot` frame on every
+open. Each socket may send 240 of them at once and earns 40 more per second,
+so a reconnect to 100 rooms loads them all right away. The same topic is
+served at most every 250 ms: if a store remounts sooner, its requests share
+one pending refresh with the latest state. A socket can have twice the burst
+in distinct topics waiting, at least 512 and at most 4096; further ones are
+dropped. Leaving the room gives up its waiting request.
+
+Set `snapshotRateLimit: { cooldownMs, burst, refillPerSec }` to change any
+of the three. A zero cooldown leaves the socket budget in place. Direct
+calls to `snapshot()` are never delayed.
 
 ### Reducing cursor volume
 

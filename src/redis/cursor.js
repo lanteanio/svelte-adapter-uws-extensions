@@ -80,7 +80,7 @@ import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { createScheduler } from './cursor/scheduler.js';
 import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/options.js';
-import { createSnapshotRateLimiter, SNAPSHOT_RATE_LIMIT_KEYS } from '../shared/snapshot-rate-limit.js';
+import { SNAPSHOT_RATE_LIMIT_KEYS } from '../shared/snapshot-rate-limit.js';
 
 export { WsClosedError, SubscribeDeniedError };
 
@@ -313,9 +313,8 @@ export function createCursor(client, options = {}) {
 		viewportPadding,
 		viewportCell,
 		perSubscriberWalk,
-		snapshotRateLimit
+		snapshots
 	} = resolveCursorOptions(options);
-	const allowSnapshot = createSnapshotRateLimiter(snapshotRateLimit);
 
 	const instanceId = Buffer.from(randomBytes(8)).toString('hex');
 	let nextActivation = 0;
@@ -1101,6 +1100,23 @@ export function createCursor(client, options = {}) {
 	}
 
 	/**
+	 * A client's snapshot request, subject to `snapshotRateLimit`. One that has
+	 * to wait does so in the adapter's pending lane for the tap, so leaving the
+	 * room or the tap gives it up. The lane never grants the tap.
+	 */
+	async function requestSnapshot(ws, topic, platform) {
+		if (invalidTopicReason(topic) !== null) return;
+		const wait = snapshots?.request(ws, topic);
+		if (wait === false) return;
+		let due = !wait;
+		if (wait) await pendingSubscribe(ws, '__cursor:' + topic, async lane => {
+			due = await wait && !lane.cancelled();
+			return hasWsSubscription(ws, '__cursor:' + topic);
+		});
+		if (due) await tracker.snapshot(ws, topic, platform);
+	}
+
+	/**
 	 * Record that this connection was granted `topic`, downstream of
 	 * `authorizeTopic` only. The grant keeps the connection's identity and
 	 * relay interest; client frames are still judged on the live tap.
@@ -1555,6 +1571,7 @@ export function createCursor(client, options = {}) {
 				// A roster read still in flight must not reach a socket that is
 				// gone, nor allocate an identity for it afterwards.
 				supersedeSnapshots(ws);
+				snapshots?.close(ws);
 				// Interest must not survive a closed connection, even if another
 				// path already dropped its idle per-socket record.
 				const watcher = watchRefs.get(ws);
@@ -1888,6 +1905,7 @@ export function createCursor(client, options = {}) {
 		async clear() {
 			const release = guardBreaker(b);
 			clearing++;
+			snapshots?.clear();
 			try {
 				await scanAndUnlink(redis, escapeScanLiteral(client.key('cursor:')) + '*');
 				admittedBreaker(b, release)?.success();
@@ -1923,6 +1941,7 @@ export function createCursor(client, options = {}) {
 
 		destroy() {
 			dispose();
+			snapshots?.clear();
 			pendingReads.clear();
 			for (const [, topicMap] of topics) {
 				for (const [, entry] of topicMap) {
@@ -2025,11 +2044,9 @@ export function createCursor(client, options = {}) {
 				// and bulk state even when the adapter deduplicates a reconnecting
 				// tab's subscribe-batch and skips the subscribe hook.
 				if (data.type === 'cursor-snapshot') {
-					if (allowSnapshot(ws, data.topic)) {
-						// Fire-and-forget, so the rejection needs an owner here: an
-						// unhandled one terminates the worker.
-						tracker.snapshot(ws, data.topic, platform).catch(() => { /* snapshot is best-effort */ });
-					}
+					// Fire-and-forget, so the rejection needs an owner here: an
+					// unhandled one terminates the worker.
+					requestSnapshot(ws, data.topic, platform).catch(() => { /* snapshot is best-effort */ });
 					return true;
 				}
 				// Client-reported viewport rect for culling. Routes ONLY to local

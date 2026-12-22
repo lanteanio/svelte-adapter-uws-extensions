@@ -3138,22 +3138,19 @@ describe('redis cursor: wire cursor-snapshot rate limiting', () => {
 		expect(platform.sent.filter((s) => s.event === 'time')).toHaveLength(100);
 	});
 
-	it('drops rapid repeated cursor-snapshot requests for the same (ws, topic) within cooldown without hitting Redis', async () => {
+	it('answers rapid repeated cursor-snapshot requests for one (ws, topic) with a single later read', async () => {
 		const ws = mockWs({ id: 'viewer' });
 		const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
-
-		cursors.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas-1' }, platform });
-		for (let i = 0; i < 5; i++) {
+		const request = () => cursors.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas-1' }, platform });
+		for (let i = 0; i < 6; i++) {
+			expect(request()).toBe(true);
 			mono += 20;
-			expect(cursors.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas-1' }, platform })).toBe(true);
 		}
 		await new Promise((r) => setTimeout(r, 20));
 		expect(hgetallSpy).toHaveBeenCalledTimes(1);
 
-		// After the 250ms per-(ws, topic) cooldown elapses, the next request passes.
 		mono += 250;
-		cursors.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas-1' }, platform });
-		await new Promise((r) => setTimeout(r, 20));
+		await new Promise((r) => setTimeout(r, 300));
 		expect(hgetallSpy).toHaveBeenCalledTimes(2);
 	});
 

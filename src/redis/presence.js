@@ -94,7 +94,7 @@ import { checkRedisPresenceLocalIndex } from '../shared/invariants.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { assertPositiveInteger, defineOptions, inMemoryOnlyOption, interval, option, timerCeiling, wholeExpiry } from '../shared/options.js';
-import { createSnapshotRateLimiter, SNAPSHOT_RATE_LIMIT_KEYS } from '../shared/snapshot-rate-limit.js';
+import { SNAPSHOT_RATE_LIMIT_KEYS } from '../shared/snapshot-rate-limit.js';
 
 // trackedSubscribe returns one boolean for every refusal. Mirror the adapter's
 // cap to preserve the rate_limited reason and refuse a full socket before I/O.
@@ -238,11 +238,10 @@ export function createPresence(client, options = {}) {
 		emit, emitTo, instanceId, redis, keyspaceNotifications, maxEnvelopeBytes, ensureRedis74, b, mt,
 		mJoins, mJoinsAborted, mLeaves, mHeartbeats, mTotalOnline, mHeartbeatLatency,
 		mKeyspaceCleanups, mDiffFrames, mDiffCoalesced, mSelfPreserveActive, mSelfPreserveHeld,
-		mSelfPreserveActivations, selfPreservation, snapshotRateLimit, wsTopics, localCounts,
+		mSelfPreserveActivations, selfPreservation, snapshots, wsTopics, localCounts,
 		localData, syncObservers, syncCounts, topicHashKey, userHashKey, pendingHashKey, leaseHashKey, eventChannel,
 		readRoster, hgetallInflight
 	} = ctx;
-	const allowSnapshot = createSnapshotRateLimiter(snapshotRateLimit);
 
 	let lastHeartbeatLatency = 0;
 	// Set while heartbeat publishes keep failing, so a failure streak is
@@ -1661,6 +1660,7 @@ export function createPresence(client, options = {}) {
 	 *   willful close, false for dropped-close dead-socket reaping)
 	 */
 	async function leaveAll(ws, platform, graceful = false, retireHolds = !graceful) {
+		snapshots?.close(ws);
 		// Step 1: synchronous cleanup of all local state before any async
 		// work. Prevents the heartbeat from refreshing dead entries and
 		// lets concurrent join() calls detect the closed ws via wsTopics.
@@ -1955,13 +1955,18 @@ export function createPresence(client, options = {}) {
 	 *
 	 * A tap subscribe needs a denial on cancellation. Otherwise the adapter
 	 * can install the tap itself after the hook returns. Public sync resolves void.
+	 * @param {boolean} [limited] - a client's request, subject to `snapshotRateLimit`
 	 * @returns {Promise<string | undefined>}
 	 */
-	async function syncRoster(ws, topic, platform) {
+	async function syncRoster(ws, topic, platform, limited = false) {
+		// Bound a name from the wire before anything reads or keeps it.
+		if (limited && (topic.length === 0 || topic.length > MAX_WIRE_TOPIC_UNITS)) return 'INVALID_TOPIC';
 		if (typeof topic !== 'string' || topic.startsWith('__') || !isFramableTopic(topic)) return;
 		if (destroyed || clearing) return 'FORBIDDEN';
 		// Slow grant checks count against the same limit as pending reads.
 		if (observerMemberships + pendingSyncs >= MAX_PRESENCE_SYNC_OBSERVERS) return 'RATE_LIMITED';
+		const wait = limited ? snapshots?.request(ws, topic) : undefined;
+		if (wait === false) return 'RATE_LIMITED';
 		startHeartbeat();
 		let denial = 'FORBIDDEN';
 		await pendingSubscribe(ws, '__presence:' + topic, async lane => {
@@ -1974,6 +1979,7 @@ export function createPresence(client, options = {}) {
 			requests.add(request);
 			pendingSyncs++;
 			try {
+				if (wait && !await wait) return false;
 				denial = await openTap(ws, topic, platform, request);
 			} finally {
 				const released = request.cancelled ? cancelSync(ws, request) : finishSync(ws, request);
@@ -2871,6 +2877,7 @@ export function createPresence(client, options = {}) {
 
 		async clear() {
 			clearing++;
+			snapshots?.clear();
 			try {
 				const releases = [];
 				for (const ws of syncing.keys()) {
@@ -2921,6 +2928,7 @@ export function createPresence(client, options = {}) {
 			stopOnlineMetric?.();
 			refreshTopics.stop();
 			destroyed = true;
+			snapshots?.clear();
 			for (const ws of syncing.keys()) cancelSyncs(ws);
 			hgetallInflight.clear();
 			restoring.clear();
@@ -2974,9 +2982,7 @@ export function createPresence(client, options = {}) {
 				// The client store asks for the roster on every open, because a
 				// tab that joined through an RPC saw no diff while it was away.
 				if (env && env.type === 'presence-snapshot' && typeof env.topic === 'string') {
-					if (allowSnapshot(ws, env.topic)) {
-						tracker.sync(ws, env.topic, platform).catch(() => { /* surfaced via breaker */ });
-					}
+					syncRoster(ws, env.topic, platform, true).catch(() => { /* surfaced via breaker */ });
 					return true;
 				}
 				if (env && env.type === 'presence-update' && typeof env.topic === 'string' && env.fields && typeof env.fields === 'object') {

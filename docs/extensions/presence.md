@@ -171,6 +171,7 @@ export const { subscribe, message, unsubscribe, close } = presence.hooks;
 | `transient` | `[]` | Dynamic field names (set via `update()`) broadcast live but NEVER persisted to Redis and NEVER included in the `state` snapshot or heartbeat roster. A (re)joining or swept-then-readded client never inherits a stale value (e.g. a disconnected typer). Durable `update()` fields not listed here persist and ride the snapshot. See [Field-level updates](#field-level-updates). |
 | `keyspaceNotifications` | `false` | Subscribe to the server's `__keyevent@*__:del`. When a per-topic presence hash is removed (its last field's TTL lapsed - the instance-died scenario), this instance's local subscribers receive an empty `state` event. See [Keyspace cleanup mode](#keyspace-cleanup-mode). |
 | `binary` | `true` | Send presence frames as compact binary `0x03` frames to clients that negotiated `presence.protocol:1`, and the identical JSON frames to everyone else, as the adapter's presence plugin does. `false` forces JSON for every client. |
+| `snapshotRateLimit` | `{ cooldownMs: 250, burst: 240, refillPerSec: 40 }` | Pace the snapshot requests of the client store per socket. `false` turns it off. See [Snapshot requests](#snapshot-requests). |
 | `consistencyAuditIntervalMs` | `5000` | Interval in ms (`0` up to 2147483647) for the per-instance consistency auditor, a slow unref'd background check that this instance's per-topic member-count map and local reverse index agree on their distinct-user cardinality. Never runs on the hot path. A desync logs and counts under `redis.presence.local-index-desync` (soft); only one that persists across two consecutive audits of the same bounded window escalates to a deferred process restart. Set `0` to disable entirely; a negative or non-number value throws. |
 
 ### API
@@ -215,6 +216,20 @@ cancelled request sends no `state` frame and opens no tap. This also works in
 an app that does not export the `unsubscribe` hook or runs it late. Export
 the hook all the same: only it removes a participant who leaves the room from
 the roster and closes the room's Redis channel when nothing else needs it.
+
+#### Snapshot requests
+
+The client store asks for a snapshot with a `presence-snapshot` frame on every
+open. Each socket may send 240 of them at once and earns 40 more per second,
+so a reconnect to 100 rooms loads them all right away. The same topic is
+served at most every 250 ms: if a store remounts sooner, its requests share
+one pending refresh with the latest state. A socket can have twice the burst
+in distinct topics waiting, at least 512 and at most 4096; further ones are
+dropped. Leaving the room gives up its waiting request.
+
+Set `snapshotRateLimit: { cooldownMs, burst, refillPerSec }` to change any
+of the three. A zero cooldown leaves the socket budget in place. Direct
+calls to `sync()` are never delayed.
 
 **Erasure.** `purgeUser` deletes a member's rows and publishes the leave in one
 atomic step per topic. It also leaves a receipt in Redis for the roster

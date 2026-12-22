@@ -6,7 +6,7 @@
  */
 
 import { assertBooleanOption } from '../../shared/options.js';
-import { resolveSnapshotRateLimit } from '../../shared/snapshot-rate-limit.js';
+import { createSnapshotRateLimit } from '../../shared/snapshot-rate-limit.js';
 
 let maxMoversInertWarned = false;
 
@@ -56,7 +56,7 @@ function defaultCursorSelect(obj) {
  * @property {number} viewportPadding
  * @property {number} viewportCell
  * @property {boolean} perSubscriberWalk
- * @property {import('../../shared/snapshot-rate-limit.js').SnapshotRateLimitConfig | null} snapshotRateLimit
+ * @property {import('../../shared/snapshot-rate-limit.js').SnapshotRateLimit | null} snapshots
  */
 
 /**
@@ -246,7 +246,7 @@ export function resolveCursorOptions(options = {}) {
 	// one reporter (or any topic, under backpressure) takes the per-subscriber
 	// walk instead.
 	const perSubscriberWalk = bpEnabled || viewportEnabled;
-	const snapshotRateLimit = resolveSnapshotRateLimit('redis cursor', options.snapshotRateLimit);
+	const snapshots = createSnapshotRateLimit('redis cursor', options.snapshotRateLimit);
 
 	return Object.freeze({
 		maxDataBytes,
@@ -269,6 +269,6 @@ export function resolveCursorOptions(options = {}) {
 		viewportPadding,
 		viewportCell,
 		perSubscriberWalk,
-		snapshotRateLimit
+		snapshots
 	});
 }
