@@ -1089,13 +1089,11 @@ export function createTaskRunner(client, options = {}) {
 		for (const name of turn.names) {
 			if (handlers.get(name).pool.threadCapacity(maxPayloadBytes)) ready.add(name);
 		}
-		if (!ready.size) return;
-		waiting.delete(sweep);
-		turn.tick(turn, ready);
+		if (ready.size) turn.tick(turn, ready);
 	}
 
 	async function claimWithCapacity(method, limit, admission, only, missed) {
-		const current = () => !destroyed && (!b || admittedBreaker(b, admission) !== undefined);
+		const current = () => !destroyed && (!b || (!!admission.release && admittedBreaker(b, admission.release) !== undefined));
 		if (!current()) return;
 		const dispatch = method === 'claimPending';
 		async function claimRows(count, eligible) {
@@ -1104,7 +1102,13 @@ export function createTaskRunner(client, options = {}) {
 			const status = dispatch ? 'pending' : 'running';
 			const rows = await sql[method](count, eligible, destroyController.signal);
 			missed.remaining -= rows.length;
-			if (!destroyed) admittedBreaker(b, admission)?.success();
+			if (b && current()) {
+				b.success();
+				// A verdict ends its admission. Without a new one, the sweep that
+				// closes the circuit would return the rows it has just claimed.
+				admission.release = undefined;
+				try { admission.release = guardBreaker(b); } catch { /* open again */ }
+			}
 			if (onStateChange) for (const row of rows) fireClaimChange(row, status, 'running');
 			for (let i = 0; i < rows.length; i++) {
 				const row = rows[i];
@@ -1185,13 +1189,15 @@ export function createTaskRunner(client, options = {}) {
 		const tick = async (retry, ready) => {
 			try {
 				await withTraceContext(defaultTracePlatform, null, async () => {
-					if (running || destroyed || handlers.size === 0 || (b && !b.isHealthy)) return;
+					if (running || destroyed || handlers.size === 0) return;
+					const admission = {};
+					// Skip this tick while the circuit is broken or somebody else
+					// probes it. Otherwise the sweep may be the probe that closes it.
+					try { admission.release = guardBreaker(b); } catch { return; }
 					running = true;
 					waiting.delete(sweep);
 					trackWork(sweep);
-					let admission;
 					try {
-						admission = guardBreaker(b);
 						await sql.ensureTable();
 						// Keep one budget across all releases. Only consume the turns
 						// of pools we can actually query on this pass.
@@ -1200,9 +1206,20 @@ export function createTaskRunner(client, options = {}) {
 						await claimWithCapacity(method, missed.remaining, admission, ready, missed);
 						if (!destroyed && missed.names.size && missed.remaining > 0) waiting.set(sweep, missed);
 					} catch (error) {
-						if (admission) pgFailure(b, error, admission);
+						// Destroying the runner can interrupt the query. That says
+						// nothing about the database. A refused statement or schema
+						// fails on every sweep alike, so as a probe it would keep the
+						// circuit open for all others that share it.
+						const refused = b?.isHealthy === false
+							&& (sql.schema.status().state === 'failed' || /^42/.test(sweepFailureCode(error)));
+						if (!destroyed && !refused && admission.release) {
+							pgFailure(b, error, admission.release);
+							admission.release = undefined;
+						}
 						reportSweepFailure(sweep, error);
 					} finally {
+						// A sweep without a verdict must not keep the probe.
+						admission.release?.();
 						running = false;
 						settleWork(sweep);
 						resumeWorkers(sweep === 'dispatch' ? 'recovery' : 'dispatch');

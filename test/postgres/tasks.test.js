@@ -1506,6 +1506,148 @@ describe('postgres tasks sweep failure report', () => {
 		} finally { reply.resolve(); runner.destroy(); breaker.destroy(); }
 	});
 
+	describe('with a half-open breaker', () => {
+		let client, breaker, runner, query, error;
+		beforeEach(() => {
+			client = mockPgClient();
+			breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
+			runner = createTaskRunner(client, { breaker, dispatchInterval: 1000, recoveryInterval: 2000, cleanupInterval: 3000 });
+			query = vi.spyOn(client, 'query');
+			error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		});
+		afterEach(() => { runner.destroy(); breaker.destroy(); });
+		function halfOpen() {
+			breaker.failure(new Error('down'));
+			ticks.get(10)();
+			expect(breaker.state).toBe('probing');
+		}
+		function probeIsFree() {
+			expect(breaker.state).toBe('probing');
+			breaker.guard()();
+		}
+
+		it.each([['dispatch', 1000], ['recovery', 2000]])('lets a %s sweep close it and start the rows it claimed', async (sweep, interval) => {
+			const handler = vi.fn(async () => 'done');
+			runner.register('job', handler);
+			const row = client._getTaskRows().get(await runner.enqueue('job'));
+			if (sweep === 'recovery') Object.assign(row, { status: 'running', attempts: 1, fence_expires_at: 0 });
+			query.mockRejectedValueOnce(new Error('down'));
+			await ticks.get(interval)();
+			expect(breaker.state).toBe('broken');
+
+			// No statement and no second report while the circuit is open.
+			query.mockClear();
+			for (const ms of [1000, 2000, 3000]) await ticks.get(ms)();
+			expect(query).not.toHaveBeenCalled();
+			expect(error).toHaveBeenCalledTimes(1);
+
+			ticks.get(10)();
+			query.mockRejectedValueOnce(new Error('still down'));
+			await ticks.get(interval)();
+			expect(breaker.state).toBe('broken');
+
+			ticks.get(10)();
+			await ticks.get(interval)();
+			expect(breaker.state).toBe('healthy');
+			expect(handler).toHaveBeenCalledTimes(1);
+			await vi.waitFor(() => expect(row.status).toBe('committed'));
+			expect(runner.sweepFailures()).toEqual({});
+		});
+
+		it('leaves the probe of one sweep alone in the other', async () => {
+			const reply = Promise.withResolvers();
+			runner.register('job', async () => {});
+			await runner.ready();
+			halfOpen();
+			query.mockClear();
+			query.mockImplementationOnce(() => reply.promise);
+			const dispatch = ticks.get(1000)();
+			await vi.waitFor(() => expect(query).toHaveBeenCalledTimes(1));
+			await ticks.get(2000)();
+			expect(query).toHaveBeenCalledTimes(1);
+			expect(breaker.state).toBe('probing');
+			reply.resolve({ rows: [], rowCount: 0 });
+			await dispatch;
+			expect(breaker.state).toBe('healthy');
+			expect(error).not.toHaveBeenCalled();
+		});
+
+		it.each(['reply', 'error'])('returns the probe when destroy() comes before the %s of the claim', async (kind) => {
+			const reply = Promise.withResolvers();
+			runner.register('job', async () => {});
+			await runner.ready();
+			halfOpen();
+			query.mockClear();
+			query.mockImplementationOnce(() => reply.promise);
+			const dispatch = ticks.get(1000)();
+			await vi.waitFor(() => expect(query).toHaveBeenCalledTimes(1));
+			runner.destroy();
+			if (kind === 'reply') reply.resolve({ rows: [], rowCount: 0 });
+			else reply.reject(new Error('Connection terminated'));
+			await dispatch;
+			probeIsFree();
+		});
+
+		it('returns the probe after an error that says nothing about the database', async () => {
+			runner.register('job', async () => {});
+			await runner.ready();
+			halfOpen();
+			query.mockRejectedValueOnce(Object.assign(new Error('invalid input syntax'), { severity: 'ERROR', code: '22P02' }));
+			await ticks.get(1000)();
+			expect(error).toHaveBeenCalledTimes(1);
+			probeIsFree();
+		});
+
+		// Both fail on every sweep. Counted as failed probes, they would keep the
+		// circuit open for the other stores that share the breaker.
+		it.each(['statement', 'schema'])('returns the probe when the %s of the sweep is refused', async kind => {
+			if (kind === 'schema') {
+				runner.destroy();
+				client.connect = async () => { throw new Error('postgres schema: missing column'); };
+				runner = createTaskRunner(client, { breaker, dispatchInterval: 1000, recoveryInterval: 2000, cleanupInterval: 0 });
+			}
+			runner.register('job', async () => {});
+			await runner.ready().catch(() => {});
+			expect(runner.status().state).toBe(kind === 'schema' ? 'failed' : 'ready');
+			halfOpen();
+			query.mockRejectedValue(Object.assign(new Error('permission denied'), { severity: 'ERROR', code: '42501' }));
+			for (const interval of [1000, 2000]) {
+				await ticks.get(interval)();
+				probeIsFree();
+			}
+			expect(error).toHaveBeenCalledTimes(2);
+			// With a healthy circuit they count as before.
+			breaker.success();
+			await ticks.get(1000)();
+			expect(breaker.state).toBe('broken');
+		});
+
+		it('returns the probe while every worker is busy, and still resumes a turn that waited for one', async () => {
+			const path = new URL('../helpers/workers/slow.js', import.meta.url);
+			runner.register('cpu', null, { worker: { path, pool: { size: 1 } } });
+			await runner.ready();
+			const busy = runner.run('cpu', { input: { delayMs: 200 } });
+			await vi.waitFor(() => expect(client._getTaskRows().size).toBe(1));
+			const row = client._getTaskRows().get(await runner.enqueue('cpu', { input: { delayMs: 1 } }));
+			await ticks.get(1000)();
+			expect(row.status).toBe('pending');
+			halfOpen();
+			query.mockClear();
+			await ticks.get(1000)();
+			expect(query).not.toHaveBeenCalled();
+			probeIsFree();
+
+			// The thread becomes free while somebody else holds the probe.
+			const release = breaker.guard();
+			await busy.catch(() => {});
+			expect(row.status).toBe('pending');
+			release();
+			await ticks.get(2000)();
+			await vi.waitFor(() => expect(row.status).toBe('committed'));
+			expect(breaker.state).toBe('healthy');
+		});
+	});
+
 	// A table managed with autoMigrate: false that lacks a column this release
 	// reads fails every sweep with Postgres's undefined-column error. Without a
 	// breaker nothing else surfaces that, so each sweep reports it once per

@@ -371,6 +371,33 @@ describe('postgres tasks core (integration)', () => {
 		});
 	});
 
+	it('dispatches again after an outage that only its sweeps have seen', async () => {
+		const url = new URL(process.env.INTEGRATION_POSTGRES_URL);
+		const proxy = await outageProxy({ host: url.hostname, port: Number(url.port || 5432), postgres: true });
+		url.hostname = proxy.host;
+		url.port = String(proxy.port);
+		const via = createPgClient({ connectionString: url.href, autoShutdown: false });
+		const breaker = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 300 });
+		const worker = createTaskRunner(via, { breaker, dispatchInterval: 50, recoveryInterval: 50, cleanupInterval: 0 });
+		const waitForState = async (state) => { for (let i = 0; i < 100 && breaker.state !== state; i++) await wait(50); expect(breaker.state).toBe(state); };
+		try {
+			runner = createTaskRunner(client, { dispatchInterval: 0, recoveryInterval: 0, cleanupInterval: 0 });
+			worker.register('job', async ({ input }) => input);
+			await worker.ready();
+			proxy.cut();
+			await waitForState('broken');
+			const id = await runner.enqueue('job', { input: 'queued' });
+			proxy.restore();
+			await expect(runner.await(id, { timeout: 5000, pollInterval: 20 })).resolves.toBe('queued');
+			await waitForState('healthy');
+		} finally {
+			worker.destroy();
+			breaker.destroy();
+			await via.end();
+			await proxy.down();
+		}
+	});
+
 	describe('idempotency store + task runner across two instances', () => {
 		// Both runners share one Postgres-backed idempotency store. The
 		// store is the cross-instance coordination point: only one runner

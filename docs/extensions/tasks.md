@@ -172,7 +172,7 @@ With `autoMigrate: false`, run `migrate(client, { store: 'tasks' })` with the de
 | `maxPayloadBytes` | `262144` (256KB) | Byte ceiling on an encoded task `input` and `result`, and the point at which a persisted error is truncated to fit. Minimum 80 bytes, so a failed row can retain a valid terminal error shape. Worth setting deliberately, because the two sides fail differently - see below. |
 | `onStateChange` | - | Local-worker callback fired AFTER each state-machine transition commits. See [Live observation](#live-observation) below. |
 | `platform` | - | Default structural Platform request/tracing surface for background dispatch and recovery. Per-call `platform` wins. |
-| `breaker` | - | Circuit breaker; bypassed when broken |
+| `breaker` | - | Circuit breaker. While it is open, calls reject and the dispatch and recovery sweeps wait. The first sweep after `resetTimeout` [probes it](breaker.md#how-extensions-use-it) |
 | `metrics` | - | Prometheus registry; emits `tasks_*_total` counters |
 
 **On `maxPayloadBytes`.** The input and result sides of the bound fail in different places, and only one of them is free:
