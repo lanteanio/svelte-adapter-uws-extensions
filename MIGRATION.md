@@ -2076,6 +2076,32 @@ is reset there.
 
 ## 4. Silent behaviour changes to audit
 
+### Topics can carry the `__realtime.gap` notice
+
+**Symptom.** After Redis or the database connection was away for a moment, a page
+that handles every event of a topic, for example a chat list fed by `on('chat')`,
+shows an extra empty entry.
+
+**Why.** The Redis buses and the NOTIFY bridge tell pages that they may have
+missed something. That [notice](./docs/redis-outages.md#gap-notices-after-lost-pubsub-delivery)
+is an event named `__realtime.gap` on your own topics. In advisory mode the
+NOTIFY bridge also sends one each time a server becomes the leader, so with
+every deploy. Streams of svelte-realtime load their state again by themselves
+and never show it. `on(topic, event)`, `crud()` and `count()` are not affected.
+
+**Action.** Where the code reads every event of a topic, look at `sourceGap`:
+skip the event, or load the data again.
+
+```js
+import { on } from 'svelte-adapter-uws/client';
+
+on('chat').subscribe((event) => {
+  if (!event) return;
+  if (event.sourceGap) return reloadMessages();
+  addMessage(event.data);
+});
+```
+
 ### PostgreSQL task list and state-change errors
 
 **Symptom.** A failed task returned by `tasks.list()` or emitted on `onStateChange` exposes its error `name`, `message`, string or finite numeric `code`, and any boolean flags (`truncated`, `unserialisable`) by default, omitting `stack` and `cause`.

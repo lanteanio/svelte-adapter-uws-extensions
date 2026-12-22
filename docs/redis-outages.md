@@ -352,8 +352,9 @@ Both buses raise the adapter's reserved `__realtime.gap` event (section
 described below. The notice is an ordinary envelope on the topic itself,
 `{ topic, event: '__realtime.gap', data: { source, reason }, j }`, without a
 `seq`. A svelte-realtime stream on that topic drops its resume offsets and
-loads its state again on its own, at a random moment inside the `j` window; a
-client that does not implement the event ignores it. `source` is
+loads its state again on its own, at a random moment inside the `j` window. Other
+stores deliver it like any event of the topic: code that reads every event checks
+`event.sourceGap` and skips it or loads the data again. `source` is
 `redis-pubsub` or `redis-sharded-pubsub`. A bus needs neither a `breaker` nor a
 `systemChannel` for it, and the `recovered` events above are unchanged.
 
