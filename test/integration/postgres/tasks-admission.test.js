@@ -318,6 +318,67 @@ it('stores the rows of application triggers that name a table without its schema
 	]));
 }));
 
+it('shows application triggers a receipt and its task together, and fires none for a call that writes nothing', async () => {
+	await owner.query('CREATE TABLE seen (n serial, event text)');
+	await owner.query(`CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$
+		DECLARE detail text := ''; BEGIN
+			IF TG_LEVEL = 'ROW' THEN detail := format(' task=%s receipt=%s',
+				(SELECT count(*) FROM ${table} WHERE svti_tasks_id = NEW.svti_tasks_id),
+				(SELECT count(*) FROM ${table}_receipts WHERE svti_tasks_id = NEW.svti_tasks_id)); END IF;
+			INSERT INTO seen (event) VALUES (concat(TG_ARGV[0], ' ', TG_WHEN, ' ', TG_OP, ' ', TG_LEVEL, detail,
+				' pending=', (SELECT records FROM ${table}_pending WHERE scope = 'g')));
+			RETURN NEW; END $$`);
+	for (const [target, label] of [[table, 'task'], [table + '_receipts', 'receipt']]) {
+		for (const time of ['BEFORE', 'AFTER']) for (const level of ['ROW', 'STATEMENT']) for (const event of ['INSERT', 'UPDATE']) {
+			// The name sorts after the counting triggers.
+			await owner.query(`CREATE TRIGGER z_${time}_${level}_${event} ${time} ${event} ON ${target} FOR EACH ${level} EXECUTE FUNCTION note(${label})`);
+		}
+	}
+	const r = runner(owner, { maxPending: 2 });
+	const submission = { tenantId: 'east', idempotencyKey: 'key', input: 1 };
+	const events = async () => (await owner.query('WITH gone AS (DELETE FROM seen RETURNING *) SELECT event FROM gone ORDER BY n')).rows.map(row => row.event);
+	const sequence = (write, pending) => [
+		`receipt BEFORE INSERT STATEMENT pending=${pending}`,
+		`receipt BEFORE UPDATE STATEMENT pending=${pending}`,
+		`receipt BEFORE INSERT ROW task=0 receipt=0 pending=${pending}`,
+		...(write === 'UPDATE' ? [`receipt BEFORE UPDATE ROW task=0 receipt=0 pending=${pending}`] : []),
+		`task BEFORE INSERT STATEMENT pending=${pending}`,
+		`task BEFORE INSERT ROW task=0 receipt=1 pending=${pending}`,
+		`receipt AFTER ${write} ROW task=1 receipt=1 pending=${pending}`,
+		`receipt AFTER UPDATE STATEMENT pending=${pending}`,
+		`receipt AFTER INSERT STATEMENT pending=${pending}`,
+		`task AFTER INSERT ROW task=1 receipt=1 pending=${pending}`,
+		`task AFTER INSERT STATEMENT pending=${pending + 1}`
+	];
+	const first = await r.enqueueOnce('send', submission);
+	expect(await events()).toEqual(sequence('INSERT', 0));
+	expect(await r.enqueueOnce('send', submission)).toEqual(first);
+	await expect(r.enqueueOnce('send', { ...submission, input: 2 })).rejects.toMatchObject({ code: 'TASK_ENQUEUE_CONFLICT' });
+	expect(await events()).toEqual([]);
+
+	await owner.query(`UPDATE ${table}_receipts SET created_at = 1, dedup_expires_at = 2`);
+	await events();
+	const second = await r.enqueueOnce('send', submission);
+	expect(second.taskId).not.toBe(first.taskId);
+	expect(await events()).toEqual(sequence('UPDATE', 1));
+	expect(await r.pendingStats()).toMatchObject({ pending: 2, inputBytes: 2 });
+
+	await expect(r.enqueue('send')).rejects.toMatchObject({ limit: 'maxPending' });
+	await expect(r.enqueueOnce('send', { ...submission, idempotencyKey: 'new' })).rejects.toMatchObject({ limit: 'maxPending' });
+	expect(await events()).toEqual([]);
+});
+
+it('returns the receipt and stores the task with the values a BEFORE trigger sets', async () => {
+	const id = '00000000-0000-4000-8000-000000000001';
+	await owner.query(`CREATE FUNCTION rewrite() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN NEW.svti_tasks_id := '${id}'; NEW.dedup_expires_at := NEW.created_at + 60000; RETURN NEW; END $$`);
+	await owner.query(`CREATE TRIGGER rewrite BEFORE INSERT ON ${table}_receipts FOR EACH ROW EXECUTE FUNCTION rewrite()`);
+	const receipt = await runner(owner).enqueueOnce('send', { tenantId: null, idempotencyKey: 'key' });
+	const { rows: [stored] } = await owner.query(`SELECT svti_tasks_id AS id, dedup_expires_at::float8 AS expires FROM ${table}_receipts`);
+	expect(receipt).toEqual({ taskId: id, dedupExpiresAt: stored.expires });
+	expect((await owner.query(`SELECT svti_tasks_id AS id FROM ${table}`)).rows).toEqual([{ id }]);
+});
+
 it('applies row policies whose function names a table without its schema', () => withRuntimeRole(async (runtime, role) => {
 	await owner.query('CREATE TABLE allowed (value text PRIMARY KEY)');
 	await owner.query("INSERT INTO allowed VALUES ('send'), ('east')");

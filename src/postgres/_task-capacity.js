@@ -108,11 +108,16 @@ export const admissionTypes = admissionParams.map(param => param.split(' ')[1]);
 // for an identity with no count row yet.
 // The function has no search_path of its own. Its inserts run the triggers and
 // row policies of the application, which look up their tables on the path of
-// the caller.
+// the caller. A receipt and its task are one statement, so that an AFTER trigger
+// on either table sees both rows.
 export function taskAdmission(table) {
 	const name = table + '_admit';
 	const row = `@S@."${table}"`, pending = `@S@."${table}_pending"`, receipts = `@S@."${table}_receipts"`;
 	const scope = capacityScopes('p_version', 'p_tenant', 'p_user');
+	const columns = `svti_tasks_id, name, input, svti_idempotency_key, request_id, user_id, traceparent, tracestate,
+    status, fence, fence_expires_at, attempts, identity_version, tenant_id, pending_input_bytes`;
+	const values = `p_name, payload, p_key, p_request, p_user, p_parent, p_state,
+    'pending', gen_random_uuid(), now(), 0, p_version, p_tenant, p_bytes`;
 	const body = `DECLARE
   relation oid;
   now_ms bigint;
@@ -160,19 +165,22 @@ BEGIN
   END IF;
 
   IF p_scope IS NOT NULL THEN
-    INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
-    VALUES (p_scope, p_id, p_input, p_version, p_tenant, p_user, now_ms, now_ms + p_ttl)
-    ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id, input = EXCLUDED.input,
-      identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id, user_id = EXCLUDED.user_id,
-      created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
-    WHERE r.dedup_expires_at <= EXCLUDED.created_at;
-    IF NOT FOUND THEN RETURN; END IF;
-    expires := (now_ms + p_ttl)::text;
+    RETURN QUERY WITH receipt AS (
+      INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
+      VALUES (p_scope, p_id, p_input, p_version, p_tenant, p_user, now_ms, now_ms + p_ttl)
+      ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id, input = EXCLUDED.input,
+        identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id, user_id = EXCLUDED.user_id,
+        created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
+      WHERE r.dedup_expires_at <= EXCLUDED.created_at
+      RETURNING r.svti_tasks_id, r.dedup_expires_at
+    ), task AS (
+      INSERT INTO ${row} (${columns})
+      SELECT receipt.svti_tasks_id, ${values} FROM receipt
+    )
+    SELECT receipt.svti_tasks_id, receipt.dedup_expires_at::text, NULL::text, NULL::boolean FROM receipt;
+    RETURN;
   END IF;
-  INSERT INTO ${row} (svti_tasks_id, name, input, svti_idempotency_key, request_id, user_id, traceparent, tracestate,
-    status, fence, fence_expires_at, attempts, identity_version, tenant_id, pending_input_bytes)
-  VALUES (p_id, p_name, payload, p_key, p_request, p_user, p_parent, p_state,
-    'pending', gen_random_uuid(), now(), 0, p_version, p_tenant, p_bytes);
+  INSERT INTO ${row} (${columns}) VALUES (p_id, ${values});
   id := p_id;
   RETURN NEXT;
 END`.replace(/\s+/g, ' ');
