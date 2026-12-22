@@ -152,8 +152,17 @@ export const presence = createPresence(redis, {
 // src/hooks.ws.js
 import { presence } from '#lib/server/presence.js';
 
-export const { subscribe, message, unsubscribe, close } = presence.hooks;
+export async function subscribe(ws, topic, ctx) {
+  // The topics clients may join. Return a reason to refuse the others.
+  if (!topic.startsWith('room:')) return 'FORBIDDEN';
+  return presence.hooks.subscribe(ws, topic, ctx);
+}
+
+export const { message, unsubscribe, close } = presence.hooks;
 ```
+
+Your own `subscribe` hook decides about every topic a client asks for, not
+only about those with a roster. See [who may subscribe](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook).
 
 ### Options
 
@@ -450,7 +459,8 @@ CONFIG SET notify-keyspace-events Eg
 
 ### Zero-config hooks
 
-Instead of writing presence handlers manually, destructure `presence.hooks`:
+Instead of writing presence handlers manually, destructure `presence.hooks`.
+This is enough for public topics in an app without an `upgrade` hook:
 
 ```js
 // src/hooks.ws.js
@@ -460,9 +470,13 @@ export const { subscribe, message, unsubscribe, close } = presence.hooks;
 
 `subscribe` handles both regular topics (calls `join`) and `__presence:*` topics (sends the current list, and resolves the denial reason when the caller may not observe the topic). `close` calls `leave`. The exported `subscribe` is marked as a plugin side effect, so it does not disarm an armed `authorizeWireSubscribe` server-grant gate for application topics; a wrapper function like the one below is app code, and the gate steps aside for it.
 
-If you need custom logic (auth gating, logging), wrap the hooks:
+Behind an `upgrade` hook that gate is armed by default, and the exported hooks
+alone let no client into a topic. Decide in a `subscribe` hook of your own, or
+see the [other ways to allow a topic](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook).
+The same wrapper is the place for logging and other custom logic:
 
 ```js
+// src/hooks.ws.js
 import { presence } from '#lib/server/presence.js';
 
 export async function subscribe(ws, topic, ctx) {
@@ -470,6 +484,8 @@ export async function subscribe(ws, topic, ctx) {
   // adapter reads as ALLOW - so a gate written that way lets every
   // unauthenticated socket straight through.
   if (!ws.getUserData()?.authenticated) return 'UNAUTHENTICATED';
+  // Name the topics too, or every signed-in user can join any topic.
+  if (!topic.startsWith('room:')) return 'FORBIDDEN';
   // RETURN the hook's result. It resolves to the platform's denial reason
   // when the topic is refused; discarding it subscribes the socket to a topic
   // the platform said no to and withholds only the roster.

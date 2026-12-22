@@ -69,3 +69,51 @@ Apply the same steps to every extension. Authenticate the caller, check
 permission, then derive keys and topics from the trusted identity. An
 extension that accepts a user ID as a key cannot tell whether the caller
 is entitled to use that ID.
+
+## Client subscriptions behind an upgrade hook
+
+Once `src/hooks.ws.js` exports `upgrade`, the adapter refuses every topic a
+client asks for until your app allows it. The client receives
+`subscribe-denied` with the reason `FORBIDDEN`. The `subscribe` and
+`subscribeBatch` hooks of presence, cursors, groups and the sharded bus do not
+allow a topic. They keep their own records, so exporting them unchanged lets
+no client in. Only a group admits clients to its own `__group:<name>` channel.
+
+| Who picks the topics | What to do |
+| --- | --- |
+| The client | Export your own `subscribe` hook. It decides about every topic, so refuse each one it does not know. Then return the result of the plugin hook. |
+| The server | Call `platform.subscribe(ws, topic)`, for example in `open` for a topic the page always listens to. This also runs the exported plugin hook, so it can stay unchanged. |
+| Nobody, every topic is public | Set `websocket.authorizeWireSubscribe: false` on the adapter and `uws({ authorizeWireSubscribe: false })` in `vite.config.js`. |
+
+```js
+// src/hooks.ws.js
+import { presence } from '#lib/server/presence.js';
+import { findUser, mayJoin } from '#lib/server/users.js';
+
+export async function upgrade({ cookies }) {
+  const user = await findUser(cookies.session_id);
+  return user ? { id: user.id, name: user.name } : false;
+}
+
+export async function subscribe(ws, topic, ctx) {
+  if (!(await mayJoin(ws.getUserData().id, topic))) return 'FORBIDDEN';
+  return presence.hooks.subscribe(ws, topic, ctx);
+}
+
+export const { message, unsubscribe, close } = presence.hooks;
+```
+
+A grant from the server ends when the page drops its last listener for the
+topic. A request that arrives before the grant is refused, and the client does
+not repeat it. With a Redis hook the grant takes a round trip or more. Call
+`setTopicManaged(topic)` from `svelte-adapter-uws/client` before the page
+listens, so that it waits for the server instead of asking. For topics that
+come and go with a page, your own `subscribe` hook is simpler.
+
+If you also export `subscribeBatch`, the adapter runs that hook for every
+subscription and `subscribe` never decides. Check the topics there, as shown
+for the [sharded bus](../extensions/sharded-pubsub.md#usage).
+
+Adapters up to 0.6.0-next.99 let every client in instead, unless you set
+`authorizeWireSubscribe`. A `subscribe` hook of your own decides on all
+versions. See the adapter's [subscription rules](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/hooks.md#wire-subscribe-authorization).

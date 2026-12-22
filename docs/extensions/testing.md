@@ -13,6 +13,14 @@ not count as hook failures. Repeated failures of the same hook on that instance
 count once. `replayRedisSim` and `replayPgSim` can reproduce a failure as
 faithfully as a successful run.
 
+If your simulated `handler` has an `upgrade` hook, its topics have to be
+[allowed](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook)
+as in production. Grant them in the scenario with `platform.subscribe`, or pass
+`authorizeWireSubscribe: false` to `runRedisSim` or `runPgSim` when they are
+public. The option takes the same values as on the adapter. A `subscribe` hook
+in `handler` can decide too, except with the `presence` plugin, which installs
+its own.
+
 To confirm that a set of seeds is reproducible, pass `checkRatio: 1` to
 `runRedisSimSwarm` or `runPgSimSwarm` and check each run's `reproduced` flag.
 

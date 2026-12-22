@@ -171,6 +171,8 @@ it.runIf(nativeTestServer)('ignores malformed UTF-8 inside a cursor label withou
 		server = await createTestServer({ host: '127.0.0.1', handler: {
 			upgrade: () => ({ id: 'member' }),
 			async open(ws, { platform }) {
+				// The snapshot request below needs the room, not only the cursor channel.
+				await platform.subscribe(ws, topic);
 				await cursors.attach(ws, topic, platform);
 				platform.send(ws, topic, 'ready', {});
 			},

@@ -6,6 +6,8 @@ Two composable defenses for the WebSocket upgrade path, wired inside your `upgra
 
 The adapter already ships an in-process per-IP limiter and a concurrent-upgrade gate (the zero-config defaults, which stay). These modules add cluster-wide per-IP accounting and a page-load proof-of-work credential on top.
 
+If your app had no `upgrade` hook before, adding one also means that your app has to [allow the topics clients subscribe to](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook).
+
 <a id="per-ip-token-bucket"></a>
 
 ## Per-IP upgrade limits

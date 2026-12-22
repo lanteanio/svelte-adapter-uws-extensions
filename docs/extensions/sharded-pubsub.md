@@ -36,7 +36,13 @@ export async function init({ platform }) {
 }
 
 // Wire follow / unfollow against WebSocket subscribe / unsubscribe:
-export const { subscribe, unsubscribe, close } = bus.hooks;
+export const { unsubscribe, close } = bus.hooks;
+
+export function subscribe(ws, topic, ctx) {
+  // The topics clients may join. bus.hooks.subscribe only follows them.
+  if (!topic.startsWith('chat:')) return 'FORBIDDEN';
+  return bus.hooks.subscribe(ws, topic, ctx);
+}
 
 // Or manually:
 // await bus.follow('chat:room-7');
@@ -107,13 +113,36 @@ the follow counted for automatic repair.
 
 **Authorization.** The exported `subscribe` and `subscribeBatch` follow
 channels as plugin side effects. An armed `authorizeWireSubscribe` gate
-still refuses ungranted topics before the hook runs. A `resume` frame
-covers only held topics. The hooks follow channels granted through
-`platform.subscribe`.
+still refuses ungranted topics before the hook runs. The gate is armed by
+default [behind an `upgrade` hook](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook).
+A `resume` frame covers only held topics. The hooks follow channels granted
+through `platform.subscribe`.
 
 A wrapper such as `(ws, topic, ctx) => bus.hooks.subscribe(ws, topic, ctx)`
 is application code. The gate steps aside, so that function must authorize
-every topic.
+every topic. If you export `subscribeBatch`, the adapter calls it for single
+subscriptions too and never calls `subscribe`, so check the topics there:
+
+```js
+// src/hooks.ws.js
+import { bus } from '#lib/server/bus.js';
+
+export async function init({ platform }) {
+  await bus.activate(platform);
+}
+
+export async function subscribeBatch(ws, topics, ctx) {
+  const allowed = topics.map((topic) => topic.startsWith('chat:'));
+  const keep = (_value, i) => allowed[i];
+  // Follow only the allowed topics.
+  await bus.hooks.subscribeBatch(ws, topics.filter(keep), {
+    ...ctx, wireTopics: ctx.wireTopics?.filter(keep)
+  });
+  return Object.fromEntries(topics.map((topic, i) => [topic, allowed[i] || 'FORBIDDEN']));
+}
+
+export const { unsubscribe, close } = bus.hooks;
+```
 
 ### Bulk follow (`followBatch`, `bus.hooks.subscribeBatch`)
 
@@ -155,6 +184,7 @@ const subscribeIndividually = async (ws, topics) => {
 };
 
 // Let the bus group new channels and schedule the commands.
+// Wrap the hook as shown above to decide which topics clients may join.
 export const { subscribeBatch } = bus.hooks;
 ```
 

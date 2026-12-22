@@ -76,8 +76,7 @@ import { bus } from '#lib/server/bus.js';
 // bus.hooks.open subscribes every connection to the systemChannel.
 // Without this wiring, degraded / recovered events publish into an
 // empty subscriber set and clients never hear about the outage.
-// Your subscribe / subscribeBatch hook decides that subscribe too, so
-// it must allow __realtime.
+// Your subscribe / subscribeBatch hook is not asked about it.
 export const { open } = bus.hooks;
 ```
 

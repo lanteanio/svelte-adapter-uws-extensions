@@ -52,6 +52,7 @@ links to individual options and examples.
 - Redis and PostgreSQL connection failures and deadlines carry stable codes and preserve redacted driver causes. Configuration errors no longer report an outage.
 - The public entry reference covers validation, simulation and error helpers. Tests using the removed `_resetCountersForTesting` export from `/assert` can load a fresh module as shown in the migration guide.
 - Socket arguments use the adapter WebSocket type throughout. The testing socket implements the native interface, including fragments, pings and graceful close.
+- Apps with an `upgrade` hook must [allow the topics clients subscribe to](docs/operations/authorization.md#client-subscriptions-behind-an-upgrade-hook). Newer adapters refuse them when the app only exports the hooks of presence, cursors or the sharded bus. See the [migration steps](MIGRATION.md#client-topics-behind-an-upgrade-hook).
 
 ### Added
 
@@ -61,10 +62,12 @@ links to individual options and examples.
 - Redis and PostgreSQL dead-letter stores now accept shared outbound webhooks when both `forgetUserId` and `forgetTenantId` are configured. Erasing a participant preserves equal user IDs in other tenants. PostgreSQL rejects user IDs with NUL or unpaired surrogates before capture or erasure. A direct `add()` for an `@s/` topic throws without both extractors, as Realtime's in-memory store does. See [shared records](MIGRATION.md#shared-dead-letter-records).
 - PostgreSQL `createForgetClusterStore` on `/postgres/forget-jobs` persists per-worker erasure requests and confirmations. The [worker setup guide](docs/extensions/erasure.md#confirm-erasure-on-every-worker) also covers Realtime's Redis store with the Redis or Valkey client. Both require a Realtime build with `startForgetCluster`. A slot that is still held is refused with its name, its owner and the way to take it over after a crash.
 - Redis `createRateLimit` now offers [`consumeKey()` and `peekKey()`](docs/extensions/ratelimit.md#share-a-bucket-with-http) so HTTP handlers can share a bucket with WebSocket clients.
+- `runRedisSim` and `runPgSim` accept `authorizeWireSubscribe` like the adapter's `runSim`. Pass `false` when a simulated handler has an `upgrade` hook and [public topics](docs/extensions/testing.md).
 
 ### Security
 
 - `createForgetStore` finds an untenanted user whose id starts with `@` in the shared rooms of svelte-realtime. The owner role and the presence entry of such a user stayed there after `live.forget`, and a tenant's member could be removed instead. Repeat earlier erasures of such ids.
+- The usage examples of [presence](docs/extensions/presence.md#usage) and [groups](docs/extensions/groups.md#usage) refuse topics they do not name. If your `subscribe` hook follows the earlier examples, every client can join every topic, also in an app with an `upgrade` hook. Add the check to yours.
 - The [failure limiter recipe](docs/extensions/ratelimit.md#spend-only-on-failure-a-recipe) starts `blockDuration` once the budget is spent. The previous recipe never did, so a client could keep failing at the full rate, for example 10 passwords every second. The composite example gives each user an action budget instead of one that a single user could spend for everyone. Check your code if you copied either.
 - A client can no longer stop every PostgreSQL store that shares a circuit breaker by sending values the database refuses. Nonfatal SQLSTATE class 22 errors are not counted as failures, and a refused probe leaves the next call free to test recovery. See [which errors count](docs/extensions/breaker.md#setup).
 - PostgreSQL task dispatch and recovery report tracing-provider failures as sweep errors and retry on the next tick instead of escaping the timer.

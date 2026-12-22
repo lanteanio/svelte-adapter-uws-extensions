@@ -56,7 +56,8 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence observers over 
 				return presence.hooks.subscribe(ws, topic, ctx);
 			};
 		}
-		const server = await createTestServer({ handler });
+		// Clients pick their rooms here; the tests arm the grant gate where they need it.
+		const server = await createTestServer({ handler, authorizeWireSubscribe: false });
 		onTestFinished(() => server.close());
 		const { platform } = server;
 

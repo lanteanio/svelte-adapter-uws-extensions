@@ -405,7 +405,9 @@ export interface RedisPresenceTracker {
 	 * does not count as the app taking over the topic decision: with
 	 * `authorizeWireSubscribe` armed, the server-grant gate stays in force for
 	 * every application topic. A wrapper function is app code and is not
-	 * marked; the gate steps aside for it as the adapter documents.
+	 * marked; the gate steps aside for it as the adapter documents. An app that
+	 * exports `upgrade` arms the gate by default, so it decides in such a wrapper
+	 * or grants topics with `platform.subscribe`.
 	 *
 	 * @example
 	 * ```js

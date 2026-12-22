@@ -79,6 +79,13 @@ export interface SimRedisConfig {
 	pluginOptions?: Record<string, any>;
 	/** The createTestServer handler (merged with plugin hooks; plugin hooks win). */
 	handler?: Record<string, any>;
+	/**
+	 * Client subscription policy of every instance, as the adapter's
+	 * `websocket.authorizeWireSubscribe`. A `handler` with `upgrade` and no
+	 * subscribe hook of its own needs server grants by default; plugin hooks do
+	 * not decide. `false` makes every topic public.
+	 */
+	authorizeWireSubscribe?: boolean | 'strict';
 	scenario?: (api: SimRedisApi, opts: { instances: number; clients: number; topics: string[] }) => void | Promise<void>;
 	gitCommit?: string;
 }
@@ -124,6 +131,13 @@ export interface SimPgConfig {
 	/** Per-plugin options keyed by plugin name. */
 	pluginOptions?: Record<string, any>;
 	handler?: Record<string, any>;
+	/**
+	 * Client subscription policy of every instance, as the adapter's
+	 * `websocket.authorizeWireSubscribe`. A `handler` with `upgrade` and no
+	 * subscribe hook of its own needs server grants by default; plugin hooks do
+	 * not decide. `false` makes every topic public.
+	 */
+	authorizeWireSubscribe?: boolean | 'strict';
 	scenario?: (api: SimPgApi, opts: { instances: number; clients: number; topics: string[] }) => void | Promise<void>;
 	gitCommit?: string;
 }

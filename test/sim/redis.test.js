@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { runRedisSim, replayRedisSim } from '../../src/sim.js';
+import { WsClosedError } from '../../src/shared/errors.js';
+import { runRedisSim, replayRedisSim, runPgSim, replayPgSim } from '../../src/sim.js';
 
 // Decoded data frames a client received for a topic+event.
 const ticksOn = (result, instance, topic = 'room', event = 'tick') =>
@@ -21,6 +22,33 @@ describe('runRedisSim - cross-instance pub/sub convergence', () => {
 		const inst0 = r.clusterFrames[0].clients[0].filter((f) => f && f.event === 'tick');
 		expect(inst0.length).toBe(3);
 		expect(inst0.map((f) => f.data.n)).toEqual([0, 1, 2]);
+	});
+});
+
+describe.each([
+	['runRedisSim', runRedisSim, replayRedisSim],
+	['runPgSim', runPgSim, replayPgSim]
+])('%s - authorizeWireSubscribe', (name, run, replay) => {
+	it.each([
+		[false, { type: 'subscribed' }],
+		[true, { type: 'subscribe-denied', reason: 'FORBIDDEN' }],
+		['strict', { type: 'subscribe-denied', reason: 'FORBIDDEN' }]
+	])('applies %j on every instance and on a replay', async (authorizeWireSubscribe, answer) => {
+		const result = await run({
+			seed: name + '-policy', instances: 2, clients: 0, topics: ['room'], authorizeWireSubscribe,
+			handler: { upgrade: () => ({ id: 'u1' }) },
+			scenario: async (api) => {
+				const clients = [0, 1].map((i) => api.instance(i).connect());
+				await api.advance();
+				for (const client of clients) client.subscribe('room', 1);
+				await api.advance();
+			}
+		});
+		for (const { clients: [frames] } of result.clusterFrames) {
+			expect(frames).toContainEqual(expect.objectContaining({ ...answer, topic: 'room', ref: 1 }));
+		}
+		expect(result.config.authorizeWireSubscribe).toBe(authorizeWireSubscribe);
+		expect((await replay(result)).reproduced).toBe(true);
 	});
 });
 
@@ -79,7 +107,9 @@ describe('runRedisSim - presence (cross-instance roster convergence)', () => {
 	const presenceConfig = {
 		instances: 2, clients: 0, topics: ['room'], plugins: ['presence'],
 		pluginOptions: { presence: { key: 'id', select: (ud) => ({ id: ud.id, name: ud.name }), heartbeat: 60000, ttlSeconds: 180 } },
-		handler: { upgrade: ({ headers }) => ({ id: headers['x-id'], name: headers['x-name'] }) }
+		handler: { upgrade: ({ headers }) => ({ id: headers['x-id'], name: headers['x-name'] }) },
+		// Behind `upgrade` a client needs a grant, and the presence hook gives none.
+		authorizeWireSubscribe: false
 	};
 
 	it('a join on instance A appears in the roster read on instance B', async () => {
@@ -143,13 +173,16 @@ describe('runRedisSim - presence (cross-instance roster convergence)', () => {
 	it('does not record WsClosedError as a failed hook when a client closes during its join', async () => {
 		const result = await runRedisSim({
 			instances: 1, clients: 0, topics: ['secret'], plugins: ['presence'], seed: 'presence-close-during-join',
-			handler: { upgrade: () => ({ id: 'u1' }) },
+			handler: { upgrade: () => ({ id: 'u1' }) }, authorizeWireSubscribe: false,
 			scenario: async (api) => {
+				const join = vi.spyOn(api.instance(0).presence, 'join');
 				const c = api.instance(0).connect();
 				await api.advance();
 				c.subscribe('secret');
 				c.close();
 				await api.advance();
+				expect(join).toHaveBeenCalledOnce();
+				await expect(join.mock.results[0].value).rejects.toThrow(WsClosedError);
 			}
 		});
 		expect(result.invariantViolations).toEqual([]);

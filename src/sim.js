@@ -379,6 +379,7 @@ async function defaultRedisScenario(api, opts) {
  *   seed?: string, instances?: number, clients?: number, topics?: string[],
  *   steps?: number, startEpoch?: number, tz?: string, channel?: string,
  *   faults?: object, relayFaults?: object, commandFaults?: any, handler?: object,
+ *   authorizeWireSubscribe?: boolean | 'strict',
  *   scenario?: (api: any, opts: { instances: number, clients: number, topics: string[] }) => void | Promise<void>,
  *   gitCommit?: string
  * }} [config]
@@ -443,7 +444,7 @@ export async function runRedisSim(config = {}) {
 				recordViolation({ category: 'plugin-hook-failed', context: { instance: i, plugin, hook } });
 			});
 			inst.plugins = plugins;
-			const server = await createTestServer({ handler, __app: app, __uws: uws });
+			const server = await createTestServer({ handler, authorizeWireSubscribe: config.authorizeWireSubscribe, __app: app, __uws: uws });
 			inst.server = server;
 			// Route the subscribe-ack epoch + replay-discovery through the replay
 			// tracker so a resume that presents a matching epoch gap-fills (rather
@@ -600,6 +601,7 @@ export async function runRedisSim(config = {}) {
 			config: {
 				instances, clients, topics, steps: maxSteps, channel,
 				faults: config.faults || {}, relayFaults: config.relayFaults || {},
+				...(config.authorizeWireSubscribe === undefined ? {} : { authorizeWireSubscribe: config.authorizeWireSubscribe }),
 				tz: config.tz ?? null, startEpoch
 			},
 			steps: totalSteps,
@@ -670,6 +672,7 @@ async function defaultPgScenario(api, opts) {
  *   seed?: string, instances?: number, clients?: number, topics?: string[],
  *   steps?: number, startEpoch?: number, tz?: string, channel?: string,
  *   faults?: object, relayFaults?: object, queryFaults?: any, handler?: object,
+ *   authorizeWireSubscribe?: boolean | 'strict',
  *   scenario?: (api: any, opts: { instances: number, clients: number, topics: string[] }) => void | Promise<void>,
  *   gitCommit?: string
  * }} [config]
@@ -741,7 +744,7 @@ export async function runPgSim(config = {}) {
 					recordViolation({ category: 'plugin-hook-failed', context: { instance: i, plugin, hook } });
 				});
 			}
-			const server = await createTestServer({ handler, __app: app, __uws: uws });
+			const server = await createTestServer({ handler, authorizeWireSubscribe: config.authorizeWireSubscribe, __app: app, __uws: uws });
 			inst.server = server;
 			if (plugins.replay) {
 				server.platform.replay = plugins.replay;
@@ -892,6 +895,7 @@ export async function runPgSim(config = {}) {
 			config: {
 				instances, clients, topics, steps: maxSteps, channel,
 				faults: config.faults || {}, relayFaults: config.relayFaults || {},
+				...(config.authorizeWireSubscribe === undefined ? {} : { authorizeWireSubscribe: config.authorizeWireSubscribe }),
 				tz: config.tz ?? null, startEpoch
 			},
 			steps: totalSteps,

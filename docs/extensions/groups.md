@@ -28,9 +28,9 @@ Note: the API signature is `createGroup(client, name, options)` instead of `crea
 import { lobby } from '#lib/server/lobby.js';
 
 export async function subscribe(ws, topic, { platform, authorizationOnly }) {
-  // Put your own access checks above this line and return a reason to deny.
-  if (topic !== 'lobby' || authorizationOnly) return;
-  if (!(await lobby.join(ws, platform))) return 'LOBBY_UNAVAILABLE';
+  // This hook decides about every topic, so refuse the ones it does not know.
+  if (topic !== 'lobby') return 'FORBIDDEN';
+  if (!authorizationOnly && !(await lobby.join(ws, platform))) return 'LOBBY_UNAVAILABLE';
 }
 
 export async function unsubscribe(ws, topic, { platform }) {
@@ -48,6 +48,8 @@ would acknowledge the subscription. An `authorizationOnly` call only asks
 whether the socket may see the room, so it must not take a seat. Leaving in
 `unsubscribe` frees the seat while the socket stays connected; a second
 `leave` on close does nothing.
+
+A client joins by listening to the `lobby` topic. See [who may subscribe](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook).
 
 ### Options
 

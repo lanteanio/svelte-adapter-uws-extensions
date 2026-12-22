@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createPresence } from '../../src/redis/presence.js';
@@ -7,6 +7,7 @@ import { createGroup } from '../../src/redis/groups.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createReplay } from '../../src/redis/replay.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
+import { loadDocExample } from '../helpers/doc-example.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 
 let uWS;
@@ -19,9 +20,9 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function connect(url) {
+async function connect(url, headers) {
 	const { WebSocket } = await import('ws');
-	const ws = new WebSocket(url);
+	const ws = new WebSocket(url, { headers });
 	const messages = [];
 	ws.on('message', (raw, binary) => {
 		if (!binary) {
@@ -205,6 +206,132 @@ describeUWS('sharded bus subscribe hooks keep the server-grant gate armed', () =
 		const replayed = (client) => client.messages.filter((m) => m.topic === '__replay:private-room').map((m) => m.event);
 		expect(replayed(member)).toEqual(['msg', 'msg', 'end']);
 		expect(replayed(stranger)).toEqual([]);
+	});
+});
+
+// The handler files the guides print, in an app that exports `upgrade`.
+describeUWS('documented ways to allow topics behind an upgrade hook', () => {
+	async function serve(handler, options) {
+		const server = await createTestServer({ handler, ...options });
+		cleanups.push(() => server.close());
+		return server;
+	}
+	async function answer(client, topic) {
+		const ref = 'to-' + topic;
+		client.send({ type: 'subscribe', topic, ref });
+		const { type, reason } = await client.ack(ref);
+		return type === 'subscribed' ? 'subscribed' : reason;
+	}
+	function trackPresence() {
+		const presence = plugins.presence(mockRedisClient('guide-presence:'));
+		cleanups.push(() => presence.destroy());
+		const names = async (topic) => (await presence.list(topic)).map(user => user.id);
+		return { presence, names, modules: { '#lib/server/presence.js': { presence } } };
+	}
+
+	it('a subscribe hook of the app admits the topics it allows', async () => {
+		const { modules, names } = trackPresence();
+		const handler = await loadDocExample('docs/operations/authorization.md', 'mayJoin', { modules: {
+			...modules,
+			'#lib/server/users.js': {
+				findUser: async session => (session === 's1' ? { id: 'ann', name: 'Ann' } : undefined),
+				mayJoin: async (id, topic) => id === 'ann' && topic === 'team'
+			}
+		} });
+		const server = await serve(handler);
+		const client = await connect(server.wsUrl, { cookie: 'session_id=s1' });
+		expect(await answer(client, 'team')).toBe('subscribed');
+		expect(await answer(client, 'board')).toBe('FORBIDDEN');
+		expect(await names('team')).toEqual(['ann']);
+		expect(await names('board')).toEqual([]);
+		await expect(connect(server.wsUrl)).rejects.toThrow('401');
+	});
+
+	it('the presence wrapper admits signed-in users to the topics it names', async () => {
+		const { modules, names } = trackPresence();
+		const handler = await loadDocExample('docs/extensions/presence.md', 'UNAUTHENTICATED', { modules });
+		const upgrade = ({ headers }) => ({ id: headers['x-id'], authenticated: headers['x-id'] !== 'guest' });
+		const server = await serve({ ...handler, upgrade });
+		const ann = await connect(server.wsUrl, { 'x-id': 'ann' });
+		expect(await answer(ann, 'room:1')).toBe('subscribed');
+		expect(await answer(ann, 'invoices')).toBe('FORBIDDEN');
+		expect(await answer(await connect(server.wsUrl, { 'x-id': 'guest' }), 'room:1')).toBe('UNAUTHENTICATED');
+		expect(await names('room:1')).toEqual(['ann']);
+		expect(await names('invoices')).toEqual([]);
+	});
+
+	it.each([
+		['presence', 'The topics clients may join', 'room:1'],
+		['groups', "topic !== 'lobby'", 'lobby']
+	])('the usage example of %s lets clients into no other topic', async (page, marker, topic) => {
+		const lobby = createGroup(mockRedisClient('guide-group:'), 'lobby', { maxMembers: 1, platformContract: TEST_PLATFORM_CONTRACT });
+		cleanups.push(() => lobby.destroy());
+		const { modules } = trackPresence();
+		const handler = await loadDocExample(`docs/extensions/${page}.md`, marker, { modules: { ...modules, '#lib/server/lobby.js': { lobby } } });
+		const server = await serve({ ...handler, upgrade: ({ headers }) => ({ id: headers['x-id'] }) });
+		const ann = await connect(server.wsUrl, { 'x-id': 'ann' });
+		expect(await answer(ann, topic)).toBe('subscribed');
+		expect(await answer(ann, 'invoices')).toBe('FORBIDDEN');
+		// The group has one place.
+		const bob = await connect(server.wsUrl, { 'x-id': 'bob' });
+		expect(await answer(bob, topic)).toBe(page === 'groups' ? 'LOBBY_UNAVAILABLE' : 'subscribed');
+	});
+
+	it('the cursor example opens only the boards the user may open', async () => {
+		const cursors = plugins.cursor(mockRedisClient('guide-cursor:'));
+		cleanups.push(() => cursors.destroy());
+		const { joinBoard } = await loadDocExample('docs/extensions/cursor.md', 'mayOpenBoard', { modules: {
+			'#lib/server/cursors.js': { cursors }, '#lib/server/boards.js': { mayOpenBoard: async (id, topic) => id === 'ann' && topic === 'board:1' }
+		} });
+		let socket;
+		const server = await serve({ upgrade: () => ({ id: 'ann' }), open(ws) { socket = ws; } });
+		await connect(server.wsUrl);
+		expect(await joinBoard(socket, { topic: 'board:2', platform: server.platform })).toEqual({ error: 'FORBIDDEN' });
+		expect(server.platform.subscribers('__cursor:board:2')).toBe(0);
+		expect(await joinBoard(socket, { topic: 'board:1', platform: server.platform })).toBeUndefined();
+		expect(server.platform.subscribers('__cursor:board:1')).toBe(1);
+	});
+
+	it.each([
+		['a grant from the server', { open: (ws, { platform }) => platform.subscribe(ws, 'team') }, {}, 'FORBIDDEN'],
+		['public topics', {}, { authorizeWireSubscribe: false }, 'subscribed']
+	])('the exported presence hooks work with %s', async (_name, hooks, options, other) => {
+		const { modules, names } = trackPresence();
+		const handler = await loadDocExample('docs/extensions/presence.md', 'export const { subscribe, message', { modules });
+		// Adapters without the default have to arm the gate themselves.
+		const server = await serve({ ...handler, ...hooks, upgrade: () => ({ id: 'ann' }) }, { authorizeWireSubscribe: true, ...options });
+		const client = await connect(server.wsUrl);
+		expect(await answer(client, 'team')).toBe('subscribed');
+		expect(await names('team')).toEqual(['ann']);
+		expect(await answer(client, 'board')).toBe(other);
+	});
+
+	it.each([
+		['subscribe', 'let distributed;', 'subscribe'],
+		['subscribeBatch', 'wireTopics: ctx.wireTopics', 'subscribe-batch']
+	])('the sharded bus follows only the topics its %s wrapper allows', async (name, marker, type) => {
+		const bus = createShardedBus(mockRedisClient('guide-sharded:'), { platformContract: TEST_PLATFORM_CONTRACT });
+		const handler = await loadDocExample('docs/extensions/sharded-pubsub.md', marker, { modules: { '#lib/server/bus.js': { bus } } });
+		expect(Object.keys(handler)).toContain(name);
+		const server = await serve({ ...handler, upgrade: () => ({ id: 'ann' }) });
+		cleanups.push(() => bus.deactivate());
+		const client = await connect(server.wsUrl);
+		expect(await answer(client, 'chat:one')).toBe('subscribed');
+		expect(await answer(client, 'private')).toBe('FORBIDDEN');
+		if (type === 'subscribe-batch') {
+			client.send({ type, topics: ['secret', 'chat:two', 'hidden', 'chat:three'], ref: 'batch' });
+			await expect.poll(() => client.messages.filter(m => m.ref === 'batch')).toHaveLength(4);
+			expect(client.messages.filter(m => m.ref === 'batch').map(m => [m.topic, m.type, m.reason]).sort()).toEqual([
+				['chat:three', 'subscribed', undefined], ['chat:two', 'subscribed', undefined],
+				['hidden', 'subscribe-denied', 'FORBIDDEN'], ['secret', 'subscribe-denied', 'FORBIDDEN']
+			]);
+			// A prefix gate passes the wire names beside the rewritten topics.
+			const follow = vi.spyOn(bus.hooks, 'subscribeBatch').mockResolvedValue(undefined);
+			await handler.subscribeBatch({}, ['off', 'chat:four'], { platform: server.platform, wireTopics: ['@t/off', '@t/four'] });
+			expect(follow).toHaveBeenCalledWith({}, ['chat:four'], { platform: server.platform, wireTopics: ['@t/four'] });
+		}
+		const followed = bus.localSubjects(server.platform).map(({ topic }) => topic).sort();
+		expect(followed).toEqual(type === 'subscribe' ? ['chat:one'] : ['chat:one', 'chat:three', 'chat:two']);
 	});
 });
 

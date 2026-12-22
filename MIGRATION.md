@@ -40,6 +40,8 @@ stored is lost.
    install so replay `rehydrate` handling, `Uint8Array` CRDT state vectors,
    and room erasure forwarding stay aligned. See
    [Prerequisites and upgrade order](#prerequisites-and-upgrade-order).
+   If your app exports an `upgrade` hook, also
+   [allow the topics clients subscribe to](#client-topics-behind-an-upgrade-hook).
 2. **Rename `ttl` to `ttlSeconds` (seconds).** Update Redis `createPresence`,
    `createCursor`, `createConnectionRegistry`, and Redis/PostgreSQL
    `createReplay` and `createIdempotencyStore` (keep the same numeric value;
@@ -1281,6 +1283,26 @@ read-only; a present migration ledger also requires SELECT access and known
 versions/checksums. Await this gate before serving traffic.
 
 ## 3. Fails on a call that used to succeed
+
+### Client topics behind an upgrade hook
+
+**Symptom.** After the adapter update, clients of an app that exports
+`upgrade` receive `subscribe-denied` with the reason `FORBIDDEN`, and presence
+and cursor rosters stay empty. The hook returned by `sessions.withHooks()`
+counts as well.
+
+**Why.** Adapters after 0.6.0-next.99 require a server grant for each topic
+when the app exports `upgrade` and no subscribe hook of its own. Exporting
+`presence.hooks`, `cursors.hooks` or the `bus.hooks` of the sharded bus
+unchanged does not decide.
+
+**Action.** Check the topic in a `subscribe` hook of your own, grant it with
+`platform.subscribe(ws, topic)`, or declare every topic public. See
+[the three ways with an example](docs/operations/authorization.md#client-subscriptions-behind-an-upgrade-hook).
+If your `subscribe` hook follows the earlier usage examples of presence or
+groups, every client can join every topic, so add a check of the topic there too.
+If `runRedisSim` or `runPgSim` runs such a handler with public topics, pass
+`authorizeWireSubscribe: false`.
 
 ### Direct `purgeUser` tenant validation
 

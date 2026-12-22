@@ -2189,9 +2189,8 @@ ${LEAVE_SCRIPT}`;
 							close: presence.hooks.close,
 							upgrade: ({ headers }) => ({ id: headers['x-id'], name: headers['x-id'] })
 						};
-				const server = await createTestServer({ handler });
+				const server = await createTestServer({ handler, authorizeWireSubscribe: mode === 'grant-gated message hook' });
 				servers.push(server);
-				if (mode === 'grant-gated message hook') server.platform.authorizeWireSubscribe();
 				const outsider = await connectWs(server, 'outsider');
 				const ws = [...server.wsConnections].find((s) => s.getUserData().id === 'outsider');
 				const channel = client.key('presence:events:' + room);

@@ -107,7 +107,9 @@ export interface RedisGroup {
 	 *
 	 * `subscribe` is marked as a plugin side effect, so exporting it as-is does
 	 * not disarm an armed `authorizeWireSubscribe` server-grant gate for
-	 * application topics.
+	 * application topics. The gate is armed by default when the app exports
+	 * `upgrade`; clients then join this group, and no other topic, without a
+	 * decision of the app.
 	 *
 	 * @example
 	 * ```js

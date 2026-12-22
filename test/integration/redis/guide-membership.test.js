@@ -28,6 +28,7 @@ function example(name, plugin, sections, client, extra) {
 	const guide = readFileSync(new URL('../../../docs/extensions/' + name + '.md', import.meta.url), 'utf8');
 	const imports = {
 		'./redis.js': { redis: client },
+		'#lib/server/boards.js': { mayOpenBoard: () => true },
 		...extra?.(client),
 		['svelte-adapter-uws-extensions/redis/' + name]: plugin
 	};
@@ -134,7 +135,7 @@ it.runIf(nativeTestServer)('stops lobby broadcasts and renews only the remaining
 	const { lobby, connect, platform, client } = await lobbyServer();
 	const player = await connect('player'), peer = await connect('peer');
 	await player.subscribe('lobby');
-	await player.subscribe('chat');
+	trackedSubscribe(player.ws, 'chat');
 	await peer.subscribe('lobby');
 	player.send('unsubscribe', 'chat');
 	await poll(() => platform.subscribers('chat')).toBe(0);
@@ -142,7 +143,7 @@ it.runIf(nativeTestServer)('stops lobby broadcasts and renews only the remaining
 	await poll(() => player.frames.some(f => f.event === 'before')).toBe(true);
 	player.send('unsubscribe', 'lobby');
 	player.send('unsubscribe', 'lobby');
-	await player.subscribe('chat');
+	trackedSubscribe(player.ws, 'chat');
 	const timestamps = () => client.redis.zrange(client.key('group:{lobby}:exp'), 0, -1, 'WITHSCORES');
 	await poll(() => lobby.count()).toBe(1);
 	const before = await timestamps();
@@ -176,31 +177,31 @@ it.runIf(nativeTestServer && hashFieldTtl).each(['Usage', 'Zero-config hooks'])(
 	const subscriptions = presenceSubscriptions(client);
 	if (section === 'Zero-config hooks') {
 		const guest = await connect('guest');
-		await guest.subscribe('a', 'UNAUTHENTICATED');
-		expect(trackedSubscribe(guest.ws, 'a')).toBe(true);
-		expect(await platform.checkSubscribe(guest.ws, 'a', { requireGrant: true })).toBe('UNAUTHENTICATED');
+		await guest.subscribe('room:a', 'UNAUTHENTICATED');
+		expect(trackedSubscribe(guest.ws, 'room:a')).toBe(true);
+		expect(await platform.checkSubscribe(guest.ws, 'room:a', { requireGrant: true })).toBe('UNAUTHENTICATED');
 	}
 	const member = await connect('member');
-	await member.subscribe('a');
-	await member.subscribe('b');
+	await member.subscribe('room:a');
+	await member.subscribe('room:b');
 	// The client store asks for a snapshot, which makes the participant an observer too.
 	member.frames.length = 0;
-	member.send('presence-snapshot', 'a');
-	await poll(() => member.frames.some(f => f.topic === '__presence:a' && f.event === 'state')).toBe(true);
-	expect(await subscriptions('a')).toBe(1);
-	member.send('unsubscribe', 'a');
-	member.send('unsubscribe', 'a');
-	await poll(() => presence.count('a')).toBe(0);
-	await poll(() => subscriptions('a')).toBe(0);
-	expect(member.ws.isSubscribed('__presence:a')).toBe(false);
+	member.send('presence-snapshot', 'room:a');
+	await poll(() => member.frames.some(f => f.topic === '__presence:room:a' && f.event === 'state')).toBe(true);
+	expect(await subscriptions('room:a')).toBe(1);
+	member.send('unsubscribe', 'room:a');
+	member.send('unsubscribe', 'room:a');
+	await poll(() => presence.count('room:a')).toBe(0);
+	await poll(() => subscriptions('room:a')).toBe(0);
+	expect(member.ws.isSubscribed('__presence:room:a')).toBe(false);
 	member.frames.length = 0;
-	await poll(() => member.frames.some(f => f.topic === '__presence:b' && f.event === 'heartbeat' && f.data.member)).toBe(true);
-	expect(await presence.count('a')).toBe(0);
-	expect(await presence.count('b')).toBe(1);
-	expect(await subscriptions('b')).toBe(1);
+	await poll(() => member.frames.some(f => f.topic === '__presence:room:b' && f.event === 'heartbeat' && f.data.member)).toBe(true);
+	expect(await presence.count('room:a')).toBe(0);
+	expect(await presence.count('room:b')).toBe(1);
+	expect(await subscriptions('room:b')).toBe(1);
 	member.socket.close();
-	await poll(() => presence.count('b')).toBe(0);
-	await poll(() => subscriptions('b')).toBe(0);
+	await poll(() => presence.count('room:b')).toBe(0);
+	await poll(() => subscriptions('room:b')).toBe(0);
 });
 
 async function cursorRoom() {
@@ -233,7 +234,7 @@ it.runIf(nativeTestServer)('keeps both active cursors on a missing or invalid le
 
 it.runIf(nativeTestServer)('withdraws the cursor on a room unsubscribe while another room stays live', async () => {
 	const { peer, mover } = await cursorRoom();
-	await mover.subscribe('a');
+	trackedSubscribe(mover.ws, 'a');
 	mover.send('unsubscribe', 'a');
 	await poll(() => peer.cursors.list('a')).toEqual([]);
 	expect(mover.ws.isSubscribed('__cursor:a')).toBe(false);
@@ -249,7 +250,7 @@ it.runIf(nativeTestServer && hashFieldTtl)('shares one set of hooks between curs
 		return { '#lib/server/presence.js': { presence } };
 	});
 	const member = await connect('member');
-	await member.subscribe('a');
+	expect(await platform.subscribe(member.ws, 'a')).toBeNull();
 	await joinBoard(member.ws, { topic: 'a', platform });
 	member.frames.length = 0;
 	member.send('cursor', 'a', { x: 1, y: 0 });

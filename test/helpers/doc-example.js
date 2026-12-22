@@ -33,6 +33,10 @@ export async function loadDocExample(page, marker, { modules = {}, globals = {},
 		.replace(/^export ((?:async )?function|const|let) (\w+)/gm, (_line, kind, name) => {
 			exported.push(name);
 			return `${kind} ${name}`;
+		})
+		.replace(/^export const \{([\w, ]+)\}/gm, (_line, names) => {
+			exported.push(...names.split(',').map(name => name.trim()));
+			return `const {${names}}`;
 		});
 	return new AsyncFunction('modules', ...Object.keys(globals), `${body}\nreturn { ${exported.join(', ')} };`)(modules, ...Object.values(globals));
 }

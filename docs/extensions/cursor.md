@@ -38,17 +38,24 @@ Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive 
 
 `attach` validates the name first and throws a `TypeError` for one `update()` would reject (empty, longer than `maxTopicLength`, `__`-prefixed, or carrying a double quote, backslash or control character).
 
-`attach` runs the same `platform.checkSubscribe(ws, topic)` a wire subscribe would, and throws `SubscribeDeniedError` (`err.code === 'SUBSCRIBE_DENIED'`, `err.reason` carrying the platform's denial reason) without subscribing or emitting anything, also with `FORBIDDEN` when the socket held the room as authorization began and no longer holds it when it resolves.
+`attach` runs the same `platform.checkSubscribe(ws, topic)` a wire subscribe would, and throws `SubscribeDeniedError` (`err.code === 'SUBSCRIBE_DENIED'`, `err.reason` carrying the platform's denial reason) without subscribing or emitting anything, also with `FORBIDDEN` when the socket held the room as authorization began and no longer holds it when it resolves. Only a `subscribe` hook of your own can deny here. Without one `attach` admits every valid name, also [behind an `upgrade` hook](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook), so check in `joinBoard` that the user may open the board.
+
+Behind an `upgrade` hook, a snapshot the client asks for itself is sent only
+while the socket also holds the room. `attach` always sends one, so run
+`joinBoard` again after a reconnect and when a board is opened again, or grant
+the room as well with `platform.subscribe(ws, topic)`.
 
 The live `__cursor:` subscription that `attach` (or an authorized `hooks.subscribe`) installs is also what gates the high-frequency `cursor` / `cursor-viewport` frames, so a socket that never attached, or whose subscription `detach` or `platform.unsubscribe` of the room withdrew, cannot write into a room, and the roster reads and catch-up bound to that subscription stop. That gate lives in `cursors.hooks.message`, so route inbound frames through it rather than calling `cursors.update()` yourself - see the handler below.
 
 ```js
 // src/lib/server/rpc.js (or wherever you handle joinBoard / leaveBoard)
 import { cursors } from '#lib/server/cursors.js';
+import { mayOpenBoard } from '#lib/server/boards.js';
 
 export async function joinBoard(ws, { topic, platform }) {
+  if (!(await mayOpenBoard(ws.getUserData().id, topic))) return { error: 'FORBIDDEN' };
   try {
-    await cursors.attach(ws, topic, platform); // authorizes, subscribes ws, sends snapshot
+    await cursors.attach(ws, topic, platform); // asks your subscribe hook, subscribes ws, sends snapshot
   } catch (err) {
     if (err.code === 'SUBSCRIBE_DENIED') return { error: err.reason };
     throw err;
@@ -119,6 +126,9 @@ export async function close(ws, ctx) {
   await Promise.all([cursors.hooks.close(ws, ctx), presence.hooks.close(ws, ctx)]);
 }
 ```
+
+Behind an `upgrade` hook, wrap `subscribe` as shown for [presence](presence.md#usage)
+so that clients may join a room.
 
 ### Options
 

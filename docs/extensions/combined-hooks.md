@@ -58,6 +58,11 @@ the greeting on every instance. [Presence](presence.md) tracks room membership
 and the [registry](registry.md) tracks the open connection. Both close hooks
 receive the original close context, even if presence cleanup fails.
 
+The `subscribe` hook names the topics clients may join. Exporting the presence
+hook unchanged would let nobody in, because
+[an app with an `upgrade` hook](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook)
+has to allow its topics itself.
+
 Give each frame to every plugin with a `message` hook before the application
 handles it. The presence client sends frames of its own, for example to request
 the roster after it connects, and its hook returns `true` for them.
