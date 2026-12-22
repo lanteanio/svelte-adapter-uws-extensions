@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createJobQueue } from '../../../src/postgres/jobs.js';
-import { loadDocExample } from '../../helpers/doc-example.js';
+import { docExample, loadDocExample } from '../../helpers/doc-example.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 
 const TABLE = 'svti_jobs_examples';
@@ -12,7 +12,7 @@ describe('documented job queue examples', () => {
 	let client, queue;
 	beforeEach(async () => {
 		client = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
-		queue = createJobQueue(client, { table: TABLE });
+		queue = createJobQueue(client, { table: TABLE, maxAttempts: 5 });
 		await queue.ready();
 	});
 	afterEach(async () => {
@@ -33,8 +33,8 @@ describe('documented job queue examples', () => {
 	}
 
 	/** Start the printed loop; `stop` parks it at its next claim. */
-	async function start({ jobs = {}, send = () => {}, archive = () => {} } = {}) {
-		const log = { sent: [], archived: [], errors: [], events: [] };
+	async function start({ jobs = {}, send = () => {} } = {}) {
+		const log = { sent: [], errors: [], events: [], deadlines: [] };
 		let parked;
 		const stopped = new Promise(resolve => { parked = resolve; });
 		let running = true;
@@ -46,8 +46,9 @@ describe('documented job queue examples', () => {
 				log.events.push('claim');
 				return methods.claim(...args);
 			} },
-			sendEmail: async (payload, options) => { await send(payload); log.sent.push([payload, options.idempotencyKey]); },
-			logToDeadLetter: async (job, error) => { await archive(job); log.archived.push([job.id, error.message]); },
+			sendEmail: async (payload, options) => { await send(payload, options); log.sent.push([payload, options.idempotencyKey]); },
+			// Record the deadline of each send and keep it short.
+			AbortSignal: { timeout: ms => { log.deadlines.push(ms); return AbortSignal.timeout(200); } },
 			console: { error: (_label, error) => log.errors.push(error.message) },
 			// Record each pause and keep it short.
 			setTimeout: (done, ms) => { log.events.push(ms); setTimeout(done, 20); }
@@ -73,29 +74,40 @@ describe('documented job queue examples', () => {
 		expect(await row(id)).toBeUndefined();
 	});
 
-	it('archives the last failed attempt before deleting the job and keeps it when the archive fails', async () => {
+	/** The jobs the printed query lists. */
+	const exhausted = async () => (await client.query(docExample(page, 'attempts >= max_attempts', 'sql').replace('svti_jobs\n', TABLE + '\n'))).rows;
+
+	it('keeps a job whose last attempt failed and lists it with the printed query', async () => {
 		const id = await enqueueLastAttempt('bounces');
 		const healthy = await queue.enqueue('email', 'healthy');
-		let archiveUp = false;
-		const kept = [];
-		const loop = await start({
-			send: payload => { if (payload === 'bounces') throw new Error('no such mailbox'); },
-			archive: async job => { kept.push((await row(job.id)).attempts); if (!archiveUp) throw new Error('archive down'); }
-		});
-		// The next job does not wait for the one that could not be archived.
+		const loop = await start({ send: payload => { if (payload === 'bounces') throw new Error('no such mailbox'); } });
 		await vi.waitFor(() => expect(loop.sent).toEqual([['healthy', String(healthy)]]));
-		expect(loop.errors).toEqual(['archive down']);
-		expect((await row(id)).held).toBeGreaterThan(20_000);
+		expect(loop.errors).toEqual(['no such mailbox']);
+		expect(await exhausted()).toEqual([]); // the claim is still running
 
-		archiveUp = true;
 		await client.query(`UPDATE ${TABLE} SET claimed_at = now() - interval '2 s', claimed_until = now() - interval '1 s'`);
-		await vi.waitFor(async () => expect(await row(id)).toBeUndefined());
+		const claims = loop.events.length;
+		await vi.waitFor(() => expect(loop.events.length).toBeGreaterThan(claims + 3));
 		await loop.stop();
-		expect(loop.archived).toEqual([[id, 'no such mailbox']]);
-		expect(kept).toEqual([5, 6]);
+		expect(loop.errors).toHaveLength(1);
+		expect(await exhausted()).toEqual([{ svti_jobs_id: id, payload: 'bounces', attempts: 5 }]);
 	});
 
-	it('waits before it retries and never archives a mail that was sent', async () => {
+	it('goes on after a send that never settles', async () => {
+		const hanging = await queue.enqueue('email', 'hangs');
+		const healthy = await queue.enqueue('email', 'healthy');
+		let aborted = false;
+		const loop = await start({ send: (payload, { signal }) => payload === 'hangs' && new Promise(() => {
+			signal.addEventListener('abort', () => { aborted = true; });
+		}) });
+		await vi.waitFor(() => expect(loop.sent).toEqual([['healthy', String(healthy)]]));
+		await loop.stop();
+		expect(aborted).toBe(true);
+		expect(loop.deadlines).toEqual([20_000, 20_000]);
+		expect((await row(hanging)).held).toBeGreaterThan(20_000);
+	});
+
+	it('waits before it retries', async () => {
 		const sent = await enqueueLastAttempt('sent');
 		let refused = false;
 		const loop = await start({
@@ -112,7 +124,6 @@ describe('documented job queue examples', () => {
 		await loop.stop();
 		expect((await row(flaky)).attempts).toBe(1);
 		expect(loop.sent).toEqual([['sent', String(sent)]]);
-		expect(loop.archived).toEqual([]);
 	});
 
 	it('extends a claim to one visibility timeout from now, however often it is called', async () => {

@@ -4,7 +4,7 @@
 
 `createJobQueue` (`svelte-adapter-uws-extensions/postgres/jobs`) is a minimal `SELECT ... FOR UPDATE SKIP LOCKED` queue for vanilla Postgres 16+ - no extensions required. The UTF-8 JSON payload limit defaults to 256 KiB and is configurable with `maxPayloadBytes`. A producer sets `maxAttempts` (default 10) per new job. After the last claim fails or expires, the row stays in PostgreSQL for inspection and workers skip it. Older rows retain their original retry range. See the [PostgreSQL support matrix and read-only preflight](../postgres-support.md) before initializing stores.
 
-Enqueue jobs into a named queue and claim them atomically. Completing a claim deletes the job. A failed or expired claim releases it for retry while attempts remain. Each claim reports `attempts`. For dead-letter handling, archive the payload before completing the last claim. The queue leaves exhausted rows out of `pending()` and the queue depth gauge.
+Enqueue jobs into a named queue and claim them atomically. Completing a claim deletes the job. A failed or expired claim releases it for retry while attempts remain. Each claim reports `attempts`. The queue leaves exhausted rows out of `pending()` and the queue depth gauge.
 
 > **Authorization:** the queue does not check who is allowed to enqueue. If your handler calls `queue.enqueue('emails', payload)` with a wire-supplied payload, an attacker can enqueue arbitrary background work for your workers to execute. Validate every enqueue at the handler boundary; treat the `claimed` payload server-side as untrusted input. See [Authorize every extension call](../operations/authorization.md).
 
@@ -16,7 +16,8 @@ import { pg } from './pg.js';
 import { createJobQueue } from 'svelte-adapter-uws-extensions/postgres/jobs';
 
 export const jobs = createJobQueue(pg, {
-  visibilityTimeout: 30000  // the 30 s default; per-call override on claim()
+  visibilityTimeout: 30000,  // the 30 s default; per-call override on claim()
+  maxAttempts: 5             // stored with each job when it is enqueued
 });
 ```
 
@@ -43,7 +44,7 @@ claimed, so a worker can correlate logs and continue the distributed trace.
 
 ### Consumer (worker loop)
 
-<!-- doc-code: ambient names="jobs,logToDeadLetter,running,sendEmail" -->
+<!-- doc-code: ambient names="jobs,running,sendEmail" -->
 ```js
 // In a separate worker process or background loop:
 export async function workerLoop() {
@@ -54,15 +55,19 @@ export async function workerLoop() {
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
+      // Stop waiting after 20 s, well before the 30 s claim runs out.
+      const signal = AbortSignal.timeout(20000);
+      const timeout = new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason));
+      });
+      const send = async () => sendEmail(job.payload, { idempotencyKey: String(job.id), signal });
       try {
-        await sendEmail(job.payload, { idempotencyKey: String(job.id) });
+        await Promise.race([send(), timeout]);
       } catch (err) {
-        if (job.attempts < 5) {
-          // Keep the claim, so the retry waits for the timeout plus this time.
-          await jobs.extend(job, job.attempts * 5000);
-          continue;
-        }
-        await logToDeadLetter(job, err);  // archive first: complete() deletes the job
+        console.error(`email job ${job.id}, attempt ${job.attempts}`, err);
+        // Keep the claim, so the retry waits for the timeout plus this time.
+        await jobs.extend(job, job.attempts * 5000);
+        continue;
       }
       await jobs.complete(job);
     } catch (err) {
@@ -73,7 +78,19 @@ export async function workerLoop() {
 }
 ```
 
-When the database or the archive fails, the loop logs the error, pauses and goes on. The job stays claimed and comes back after its visibility timeout. `jobs.fail(job)` would release it for an immediate retry instead. The loop claims one job at a time because the jobs of a batch share one timeout; run several loops for more throughput.
+`sendEmail` is your function. Pass its `signal` on, for example to `fetch`, so that it stops at the deadline. A send that ignores the signal can still deliver after the loop has given up, and the loop then sends again; the provider drops the repeat by the `idempotencyKey`.
+
+A failed job stays claimed, so its attempts are 35 to 50 seconds apart and the fifth comes about three minutes after the first. Raise `maxAttempts` to cover longer provider outages. `jobs.fail(job)` would release the job for an immediate retry instead, and a loop can spend every attempt that way within a second. When the database fails, the loop logs the error, pauses and goes on. It claims one job at a time because the jobs of a batch share one timeout; run several loops for more throughput.
+
+After its last attempt the queue never hands a job out again. The row stays in PostgreSQL until you delete it, so nothing is lost, but nothing reports it either. List these jobs with SQL and alert on them:
+
+```sql
+SELECT svti_jobs_id, payload, attempts FROM svti_jobs
+ WHERE queue = 'email' AND attempts >= max_attempts
+   AND (claimed_until IS NULL OR claimed_until < now());
+```
+
+The reason of each failure is only in the log. Attempts count claims, so a listed email may have been delivered if the worker crashed after the send.
 
 Every claim writes a new opaque `claimToken` on the row, and `complete`, `fail` and `extend` take the claimed job (or `{ id, claimToken }`, or an array of them) and act only on rows whose current token matches. A worker whose visibility timeout ran out and whose job another worker claimed since therefore changes nothing: each method resolves the number of rows it changed, and `0` means the job was completed, released or claimed again.
 
@@ -138,6 +155,7 @@ enough. `postgresMigrations({ store: 'jobs' })` lists the exact SQL; see
 | `table` | `'svti_jobs'` | Table name |
 | `autoMigrate` | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
 | `visibilityTimeout` | `30000` | Default ms a claim is held before another worker can re-claim |
+| `maxAttempts` | `10` | Claims a new job gets before the queue stops handing it out |
 
 ### API
 
