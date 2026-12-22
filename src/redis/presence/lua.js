@@ -198,7 +198,7 @@ if reserved then
   version = (tonumber(metadata.version) or 0) + 1
   metadata.version, metadata.ts, metadata.token = version, ts, token
 end
-if not joined or joined <= (tonumber(after) or 0) then joined = nextStamp(ts, joined, after) end
+if not joined or joined <= (tonumber(after) or 0) then joined = nextStamp(ts, math.max(tonumber(left) or 0, joined or 0), after) end
 metadata.joined = joined
 metadata.after = after
 local pendingTTL = ARGV[7] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0

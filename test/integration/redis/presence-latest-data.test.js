@@ -203,16 +203,19 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		expect(b.name()).toBe('Alice');
 	});
 
-	it('comes from a server that does not number its events', async () => {
+	it('comes from a server that does not number its events until one is numbered', async () => {
 		const { servers: [a, b] } = start(2);
 		await b.watch();
+		const tell = (event, name) => a.redis.publish(a.client.key('presence:events:room'), JSON.stringify({
+			instanceId: 'other', topic: 'room', event, payload: { key: 'alice', data: { id: 'alice', name } }
+		}));
+		for (const [event, name] of [['join', 'Plain'], ['updated', 'Renamed']]) {
+			await tell(event, name);
+			await poll(() => b.name()).toBe(name);
+		}
 		await a.join('Numbered');
 		await poll(() => b.name()).toBe('Numbered');
-		const tell = payload => a.redis.publish(a.client.key('presence:events:room'), JSON.stringify({
-			instanceId: 'other', topic: 'room', event: 'updated', payload: { key: 'alice', ...payload }
-		}));
-		await tell({ data: { id: 'alice', name: 'Plain' } });
-		await poll(() => b.name()).toBe('Plain');
+		await tell('updated', 'Renamed');
 		await a.join('Numbered again');
 		await poll(() => b.name()).toBe('Numbered again');
 	});

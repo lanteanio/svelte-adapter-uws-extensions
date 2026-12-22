@@ -100,6 +100,8 @@ import { notify } from '../shared/callbacks.js';
 // trackedSubscribe returns one boolean for every refusal. Mirror the adapter's
 // cap to preserve the rate_limited reason and refuse a full socket before I/O.
 const MAX_SUBSCRIPTIONS_PER_CONNECTION = 65_536;
+// Memberships before the present one that a late frame of 0.6.0-next.66 can name.
+const MAX_FORMER_MEMBERSHIPS = 8;
 const MAX_RESTORE_CHANGES = 4096;
 const MAX_RESTORE_RECHECKS = 3;
 
@@ -426,6 +428,8 @@ export function createPresence(client, options = {}) {
 		if (erasures.size >= MAX_PRESENCE_RECENT_ERASURES) dropErasure(erasures.keys().next().value);
 		erasures.set(id, { topic, stamp, until: monotonicNow() + presenceTtlMs });
 		erasureCounts.set(topic, (erasureCounts.get(topic) || 0) + 1);
+		const member = recentMemberships.get(id);
+		if (member && !(member.joined > stamp)) member.ended = member.legacyClosed = true;
 		return true;
 	}
 	// All owners of one Redis membership share a stamp. A departure closes
@@ -437,9 +441,14 @@ export function createPresence(client, options = {}) {
 		if (recentMemberships.size >= MAX_PRESENCE_RECENT_ERASURES) recentMemberships.delete(recentMemberships.keys().next().value);
 		recentMemberships.set(id, record);
 	}
-	/** @returns {boolean | 'refresh'} whether to apply an event, or refresh only its existing heartbeat key */
-	function acceptMembership(topic, key, joined, leaving = false, heartbeat = false, id) {
+	/**
+	 * @param {string} [incarnation] - names the membership also without a stamp
+	 * @param {boolean} [identity] - a join or update, which can begin a membership
+	 * @returns {boolean | 'refresh'} whether to apply an event, or refresh only its existing heartbeat key
+	 */
+	function acceptMembership(topic, key, joined, leaving = false, heartbeat = false, id, incarnation, identity = false) {
 		const stamped = Number.isSafeInteger(joined);
+		const named = typeof incarnation === 'string';
 		id ??= fingerprint(topic, key);
 		const now = monotonicNow();
 		const erasure = erasureCounts.has(topic) ? erasures.get(id) : undefined;
@@ -456,24 +465,40 @@ export function createPresence(client, options = {}) {
 		}
 		const until = now + presenceTtlMs;
 		if (!prior) {
-			storeMembership(id, { joined: stamped ? joined : null, ended: leaving, legacyClosed: leaving || erased, until });
+			storeMembership(id, { joined: stamped ? joined : null, ended: leaving, legacyClosed: leaving || erased, reopens: leaving && !stamped, incarnation: named ? incarnation : undefined, revision: undefined, until });
 			return true;
 		}
 		if (!stamped) {
-			if (prior.ended) return false;
-			if (heartbeat) return prior.legacyClosed ? 'refresh' : true;
-			if (prior.legacyClosed) return false;
-			if (leaving) storeMembership(id, { joined: prior.joined, ended: true, legacyClosed: true, until });
+			if (heartbeat) return !prior.ended && (prior.legacyClosed ? 'refresh' : true);
+			if (leaving) {
+				// Redis publishes a leave when it removes the last owner, behind
+				// everything that membership sent. A later frame with its stamp
+				// proves that the leave belonged to an earlier one.
+				if (prior.ended) return false;
+				storeMembership(id, { ...prior, ended: true, legacyClosed: true, reopens: true, until });
+				return true;
+			}
+			if (named && prior.incarnation === incarnation) return !prior.ended;
+			if (named && prior.former?.includes(incarnation)) return false;
+			// A 0.6.0-next.66 worker whose own write lost repeats what it read
+			// without a name. The winner has announced its write with one.
+			if (!prior.ended) return !prior.legacyClosed && !(identity && !named && prior.incarnation !== undefined);
+			// A join under another name begins a new membership, between the
+			// last stamp of the earlier one and the next that Redis assigns.
+			if (!identity || !named || (prior.incarnation === undefined && !prior.reopens)) return false;
+			storeMembership(id, { joined: prior.joined === null ? null : Math.floor(prior.joined) + 0.5, ended: false, legacyClosed: false, reopens: false, incarnation,
+				former: [prior.incarnation, ...prior.former ?? []].slice(0, MAX_FORMER_MEMBERSHIPS), revision: undefined, until });
 			return true;
 		}
 		// A stamped event after an unknown or older generation is authoritative,
 		// but closes full-data writes from the ambiguous legacy generation.
 		if (prior.joined === null || joined > prior.joined) {
-			storeMembership(id, { joined, ended: leaving, legacyClosed: true, until });
+			const same = named ? incarnation === prior.incarnation : !prior.ended;
+			storeMembership(id, { joined, ended: leaving, legacyClosed: true, reopens: false, incarnation: named ? incarnation : same ? prior.incarnation : undefined, revision: same ? prior.revision : undefined, until });
 			return true;
 		}
-		if (joined < prior.joined || prior.ended) return false;
-		if (leaving) storeMembership(id, { joined, ended: true, legacyClosed: true, until });
+		if (joined < prior.joined || (prior.ended && !prior.reopens)) return false;
+		if (leaving || prior.ended) storeMembership(id, { ...prior, ended: leaving, legacyClosed: true, reopens: false, incarnation: named ? incarnation : prior.incarnation, until });
 		return true;
 	}
 
@@ -505,10 +530,12 @@ export function createPresence(client, options = {}) {
 	 * after the erasure.
 	 * @param {string} topic
 	 * @param {string} key
-	 * @param {number} stamp
+	 * @param {number} [stamp] - without one, everything that joined so far is meant,
+	 *   also when this worker's clock is behind
 	 * @param {boolean} [visible] - another worker presents the member again
 	 */
 	function applyErasure(topic, key, stamp, visible = false) {
+		stamp ??= Math.max(wallEpoch(), Math.ceil(recentMemberships.get(fingerprint(topic, key))?.joined ?? 0), localData.get(topic)?.get(key)?.joined ?? 0);
 		const replaced = retireErased(topic, key, stamp);
 		const newest = rememberErasure(topic, key, stamp);
 		if (restoring.size) markChanged(topic, key);
@@ -1283,12 +1310,16 @@ export function createPresence(client, options = {}) {
 			// previous departure in its receive buffer.
 			const current = localData.get(topic)?.get(key) ?? record?.entry;
 			const token = current?.relayClock?.incarnation;
+			// A member with a tab here has not left. This leave was on its way
+			// before that tab joined.
+			if (!incarnation && joined === undefined && localData.get(topic)?.has(key)) return false;
 			if (token && incarnation ? token !== incarnation : current?.joined > joined) return false;
 		}
 		const id = fingerprint(topic, key);
-		if (!acceptMembership(topic, key, joined, leaving, false, id)) return false;
+		const identity = event === INTERNAL_EVENTS.JOIN || event === INTERNAL_EVENTS.UPDATED;
+		if (!acceptMembership(topic, key, joined, leaving, false, id, incarnation, identity)) return false;
 		if (record !== undefined) record.entry = null;
-		if (event !== INTERNAL_EVENTS.JOIN && event !== INTERNAL_EVENTS.UPDATED) return true;
+		if (!identity) return true;
 		const newer = acceptIdentity(id, incarnation, payload.revision);
 		// A member of this worker is compared with its own entry. A join that
 		// still waits for its reply has none and takes the event afterwards.

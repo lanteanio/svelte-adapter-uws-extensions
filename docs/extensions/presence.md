@@ -246,7 +246,7 @@ update events carry the number Redis gave that write, and a worker drops the
 lower one when they arrive in the other order. A field update leaves the
 selected data alone, and a row written back after a data loss gives way to
 any join. Events without a number, from an older version, apply in the order
-they arrive.
+they arrive until a numbered one is known for that member.
 
 #### Snapshot requests
 
@@ -297,12 +297,15 @@ membership cannot replace the new one or bring back a departed member.
 Each worker remembers up to one million member fingerprints and their
 latest stamps for one roster TTL. These stamps stay off the client connection.
 
-Frames without stamps remain valid for an active, first-known legacy
-membership. After a departure or replacement, unstamped data events are
-rejected. An unstamped heartbeat then refreshes only an existing client key,
-without replacing its data or adding a member that is absent. A wholly
-unstamped rejoin after a known departure waits for the retained fingerprint
-to expire or be evicted.
+Workers of 0.6.0-next.66 send no stamp. Their joins and updates name the
+membership instead, and a leave ends whichever one is active, so members who
+join or leave there appear and disappear here at once. A late join or update
+of a membership that has ended is still dropped. An unstamped heartbeat after
+a departure or replacement refreshes only an existing client key, without
+replacing its data or adding a member that is absent. After `purgeUser`, a
+user who joins again on such a worker shows up here only when the erasure
+memory runs out, after one roster TTL. Frames of older versions, without a
+stamp or a name, are ignored after a known departure for the same time.
 
 **Lost rows.** Missing rows without a receipt are not a departure. After a
 Redis restart without persistence, an outage longer than `ttlSeconds` or

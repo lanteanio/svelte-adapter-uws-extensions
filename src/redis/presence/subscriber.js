@@ -20,7 +20,7 @@
  */
 
 import { registerClusterHealth, redisConnectionState } from '../../shared/cluster-dashboard.js';
-import { setTimer, clearTimer, monotonicNow, wallEpoch } from '../../shared/runtime.js';
+import { setTimer, clearTimer, monotonicNow } from '../../shared/runtime.js';
 import { isCluster } from '../../shared/cluster.js';
 import { createBusValidator } from '../../shared/bus-validate.js';
 import { mergeFields, newFieldMap } from './field-policy.js';
@@ -141,7 +141,7 @@ function isValidPresencePayload(event, payload) {
  *   bufferDiff: (topic: string, op: string, key: any, data: any, platform: any) => void,
  *   bufferUpdate: (topic: string, key: string, changed: Record<string, any>, platform: any) => void,
  *   hasRecipients: (topic: string) => boolean,
- *   applyErasure: (topic: string, key: string, stamp: number) => void,
+ *   applyErasure: (topic: string, key: string, stamp?: number) => void,
  *   observeErasure: (topic: string, key: string, stamp: number) => boolean,
  *   acceptMembership: (topic: string, key: string, joined: number | undefined, leaving?: boolean, heartbeat?: boolean, id?: string) => boolean | 'refresh',
  *   localData: Map<string, Map<string, { data: Record<string, any>, fields: Record<string, any> | null }>>,
@@ -915,8 +915,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 						return;
 					}
 					if (ev === INTERNAL_EVENTS.LEAVE && payload.data === null) {
-						// Without a stamp, everything joined so far is meant.
-						applyErasure(topic, payload.key, payload.erased ?? wallEpoch());
+						applyErasure(topic, payload.key, payload.erased);
 						return;
 					}
 					// A join names the erasure it followed, whose own leave can
