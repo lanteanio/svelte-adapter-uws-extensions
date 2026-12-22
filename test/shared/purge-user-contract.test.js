@@ -70,27 +70,63 @@ function definesPurgeUser(source) {
 		if (Array.isArray(node)) return node.forEach(walk);
 		if (node.type === 'Property' || node.type === 'MethodDefinition' || node.type === 'PropertyDefinition') found = named(node.key, node.computed);
 		else if (node.type === 'AssignmentExpression' && node.left.type === 'MemberExpression') found = named(node.left.property, node.left.computed);
+		else if (node.type === 'CallExpression') found = node.callee.property?.name === 'defineProperty' && named(node.arguments[1], true);
 		else if (node.type === 'FunctionDeclaration' || node.type === 'VariableDeclarator') found = named(node.id, false);
 		if (!found) for (const key in node) walk(node[key]);
 	})(acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module' }));
 	return found;
 }
 
-const modules = ['redis', 'postgres'].flatMap(backend => readdirSync(path.join(root, 'src', backend), { recursive: true })
-	.map(file => backend + '/' + file.replaceAll('\\', '/')).filter(file => file.endsWith('.js')));
+const sources = new Map(readdirSync(path.join(root, 'src'), { recursive: true }).map(file => file.replaceAll('\\', '/'))
+	.filter(file => file.endsWith('.js')).map(file => [file, readFileSync(path.join(root, 'src', file), 'utf8')]));
+const modules = [...sources.keys()].filter(file => /^(redis|postgres)\//.test(file));
+
+// Files with a purgeUser of their own that are no store.
+const COMPOSERS = { 'shared/forget-store.js': 'calls purgeUser of the stores it is given' };
+
+/** The files a module imports, directly or through others, without those in `stop`. */
+function importsOf(file, files, stop = [], seen = new Set()) {
+	for (const [, from] of files.get(file).matchAll(/(?:^|[;\s}])(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g)) {
+		const target = path.posix.join(path.posix.dirname(file), from);
+		if (seen.has(target) || !files.has(target)) continue;
+		seen.add(target);
+		if (!stop.includes(target)) importsOf(target, files, stop, seen);
+	}
+	return seen;
+}
+
+/** Modules that define purgeUser or import a file that does, and helpers that define it. */
+function purgeUserFiles(files, entries) {
+	const definers = [...files].filter(([, source]) => definesPurgeUser(source)).map(([file]) => file);
+	const users = [...files.keys()].filter(file => /^(redis|postgres)\//.test(file) && !entries.includes(file)
+		&& [...importsOf(file, files, entries)].some(target => definers.includes(target)));
+	return [...new Set([...definers, ...users])].sort();
+}
 
 describe('stores that keep application data', () => {
 	it('asks every module with a purgeUser method', () => {
-		const found = modules.filter(file => definesPurgeUser(readFileSync(path.join(root, 'src', file), 'utf8')));
-		expect(found.sort()).toEqual(ENTRIES.map(entry => entry.module).sort());
-		expect(found).toHaveLength(13);
+		const entries = ENTRIES.map(entry => entry.module);
+		expect(purgeUserFiles(sources, entries)).toEqual([...entries, ...Object.keys(COMPOSERS)].sort());
+		expect(entries).toHaveLength(13);
+	});
+
+	it.each([
+		['spreads', "import { erasable } from '../shared/erasable.js';\nexport const createJobQueue = client => ({ ...erasable(client) });"],
+		['wraps with', "import { erasable } from '../shared/erasable.js';\nexport const createJobQueue = client => erasable({ enqueue() {} });"],
+		['reaches through another file', "export * from './_jobs.js';"],
+		['builds on another store', "import { createReplay } from './replay.js';\nexport const createJobQueue = client => ({ ...createReplay(client) });"]
+	])('names a known module that %s a helper with purgeUser', (_, source) => {
+		const files = new Map([...sources, ['postgres/jobs.js', source],
+			['postgres/_jobs.js', "import { erasable } from '../shared/erasable.js';\nexport const createJobQueue = erasable;"],
+			['shared/erasable.js', 'export const erasable = store => Object.assign(store, { purgeUser: async () => 0 });']]);
+		expect(purgeUserFiles(files, ENTRIES.map(entry => entry.module))).toContain('postgres/jobs.js');
 	});
 
 	it.each([
 		'export const a = () => ({ async purgeUser() {} })', 'export class A { purgeUser() {} }', 'export class A { purgeUser = () => 0 }',
-		"export const a = { ['purgeUser']: b }", 'a.purgeUser = b', 'export function purgeUser() {}', 'const purgeUser = b; export const a = { purgeUser }'
+		"export const a = { ['purgeUser']: b }", 'a.purgeUser = b', "Object.defineProperty(a, 'purgeUser', { value: b })", 'export function purgeUser() {}', 'const purgeUser = b; export const a = { purgeUser }'
 	])('sees the method in: %s', source => expect(definesPurgeUser(source)).toBe(true));
-	it.each(['a.purgeUser(null, id)', '// purgeUser\nexport const a = "purgeUser"', 'export const a = { [purgeUser]: b }'])(
+	it.each(['a.purgeUser(null, id)', "has(a, 'purgeUser')", '// purgeUser\nexport const a = "purgeUser"', 'export const a = { [purgeUser]: b }'])(
 		'sees none in: %s', source => expect(definesPurgeUser(source)).toBe(false));
 
 	it('gives a reason for every deliberate difference', () => {
