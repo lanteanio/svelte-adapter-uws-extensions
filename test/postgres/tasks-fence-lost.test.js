@@ -110,6 +110,66 @@ describe('postgres tasks - fenced-out caller reports the canonical result', () =
 		});
 	});
 
+	describe.each([60_000, 0])('with awaitTimeout %i and a row deleted while the handler runs', (awaitTimeout) => {
+		let reads;
+		beforeEach(() => {
+			reads = 0;
+			const query = pg.query.bind(pg);
+			pg.query = (config, values) => {
+				if (config?.name?.startsWith('tasks_read_')) reads++;
+				return query(config, values);
+			};
+		});
+		const start = (options = {}) => runner = createTaskRunner(pg, {
+			dispatchInterval: 0, recoveryInterval: 0, cleanupInterval: 0, awaitPollInterval: 5, awaitTimeout, ...options
+		});
+
+		it.each([
+			['returns', undefined, undefined],
+			['throws', undefined, undefined],
+			['throws', { maxAttempts: 3, backoff: () => 0 }, undefined],
+			['returns', undefined, 20],
+			['throws', undefined, 20]
+		])('rejects with TASK_NOT_FOUND after one read when the handler %s, retry %j, heartbeat %s', async (ending, retry, heartbeatInterval) => {
+			const idempotency = createIdempotencyStore(pg, { cleanupInterval: 0 });
+			start({ idempotency, heartbeatInterval });
+			let id, runs = 0;
+			runner.register('t', async ({ signal }) => {
+				runs++;
+				[id] = pg._getTaskRows().keys();
+				pg._getTaskRows().clear();
+				// With a short heartbeat the attempt notices the loss first.
+				if (heartbeatInterval) await new Promise(resolve => signal.addEventListener('abort', resolve));
+				if (ending === 'throws') throw new Error('failed');
+				return 'secret';
+			}, { retry });
+			const error = await runner.run('t', { input: null, idempotencyKey: 'k' }).catch(e => e);
+			expect(error).toMatchObject({ name: 'Error', code: 'TASK_NOT_FOUND', taskId: id, taskName: 't' });
+			expect({ runs, reads }).toEqual({ runs: 1, reads: 1 });
+			expect(await idempotency.acquire('k')).not.toHaveProperty('result');
+			idempotency.destroy();
+		});
+
+		it('stops waiting for a successor whose row is deleted', async () => {
+			start().register('t', async ({ fence }) => {
+				rowByFence(fence).fence = 'successor';
+				setTimeout(() => pg._getTaskRows().clear(), 30);
+				return 'stale';
+			});
+			await expect(runner.run('t', { input: null })).rejects.toMatchObject({ code: 'TASK_NOT_FOUND' });
+			expect(reads).toBeGreaterThan(2);
+		});
+
+		it('reports a failed read as it is', async () => {
+			start().register('t', async () => {
+				pg._getTaskRows().clear();
+				const query = pg.query;
+				pg.query = (config, values) => config?.name?.startsWith('tasks_read_') ? Promise.reject(new Error('read failed')) : query(config, values);
+			});
+			await expect(runner.run('t', { input: null })).rejects.toThrow('read failed');
+		});
+	});
+
 	it('idempotency caches the CANONICAL result of a fenced-out run, not the stale local one', async () => {
 		const idempotency = createIdempotencyStore(pg, { cleanupInterval: 0 });
 		runner = createTaskRunner(pg, {

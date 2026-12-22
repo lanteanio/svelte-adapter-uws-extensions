@@ -664,7 +664,8 @@ export function createTaskRunner(client, options = {}) {
 	// stale local attempt. Reads the row; if terminal, returns { result } or
 	// throws the canonical error. When `poll` is true (a foreground run() caller
 	// that must report a value) it polls until terminal, bounded by awaitTimeout,
-	// then throws TaskFenceLostError. When `poll` is false (a background
+	// then throws TaskFenceLostError. A deleted row ends the wait at once with
+	// TASK_NOT_FOUND. When `poll` is false (a background
 	// dispatch/recovery caller whose result is discarded) it reads once and
 	// returns null if the row is not yet terminal - no polling, so a fenced-out
 	// background worker never piles readback load onto the winner during a
@@ -681,21 +682,28 @@ export function createTaskRunner(client, options = {}) {
 				if (abandonedFence !== undefined) return null;
 				throw error;
 			}
-			if (row && row.status === 'committed') {
+			if (!row) {
+				// Deleted, for example with the data of its user. Nobody will
+				// write this row again, so there is nothing to wait for.
+				if (!poll) return null;
+				const error = operationError('TASK_NOT_FOUND', `postgres tasks: task "${taskId}" (${name}) was deleted during run(), and its outcome was discarded`);
+				throw Object.assign(error, { taskId, taskName: name });
+			}
+			if (row.status === 'committed') {
 				mRunCommit?.inc(taskLabels(name));
 				return { result: decodeJsonb(row.result) };
 			}
-			if (row && row.status === 'failed') {
+			if (row.status === 'failed') {
 				mRunFail?.inc(taskLabels(name));
 				throw deserialiseError(decodeErrorJsonb(row.error));
 			}
 			// A confidence lapse leaves our own running row for recovery. Only a
 			// successor's fence needs canonical polling on this abandonment path.
-			if (abandonedFence !== undefined && row?.fence === abandonedFence) return null;
-			// Not terminal (missing / pending / running under the new fence).
+			if (abandonedFence !== undefined && row.fence === abandonedFence) return null;
+			// Not terminal (pending / running under the new fence).
 			if (!poll) return null;
 			if (awaitTimeout > 0 && monotonicNow() - start >= awaitTimeout) {
-				throw new TaskFenceLostError(taskId, name, row ? row.status : 'missing');
+				throw new TaskFenceLostError(taskId, name, row.status);
 			}
 			const remaining = awaitTimeout > 0 ? Math.max(1, awaitTimeout - (monotonicNow() - start)) : awaitPollInterval;
 			await delay(Math.min(awaitPollInterval, remaining), destroyController.signal);

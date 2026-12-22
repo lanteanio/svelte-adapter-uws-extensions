@@ -344,11 +344,12 @@ The `signal` fires when the heartbeat detects another worker has reclaimed the r
 
 `enqueue()` and `enqueueOnce()` reject with `TaskEnqueueCapacityError` (`TASK_ENQUEUE_CAPACITY`) when a new task would exceed a pending count or byte limit. Check `error.limit` and `pendingStats()` before retrying. The rejected submission creates no task or receipt. You can still recover an existing matching receipt with `enqueueOnce()`.
 
-`run()` throws four error shapes:
+`run()` throws five error shapes:
 
 - `UnknownTaskError` - no handler registered for that name in this process. Dispatch and recovery skip unknown names before claiming because the handler may live on a different deployment.
 - `TaskInFlightError` - The cache slot is pending, the caller lost the slot, or another runner is executing the task or publishing its result. Retry after a backoff or return HTTP 409 to the caller.
 - `TaskFenceLostError` (`err.code === 'TASK_FENCE_LOST'`) - this worker's fence was superseded by another worker before it could record its outcome, and the canonical result did not become terminal within `awaitTimeout`. `run()` reports the durable outcome the winning worker commits, never this worker's stale local attempt; if that outcome is not yet available it throws this rather than the local value (which the idempotency store would otherwise cache). Retry, or `await(taskId)`, to read the canonical result once it lands. On a lost fence `run()` polls the durable row up to `awaitTimeout` (default 60s) - the same bound as `await()`; `awaitTimeout: 0` polls until the winning worker's outcome lands rather than giving up. `run()` throws the same error without that wait when the worker could not renew its fence in time, for example while PostgreSQL stalled. The task has not failed then, recovery runs it again once the fence expires, and `err.cause` holds the handler's error or the reason for the abort.
+- An `Error` with `err.code === 'TASK_NOT_FOUND'`, `err.taskId` and `err.taskName` - the row was deleted while the task ran, for example because `purgeUser()` erased its user. The outcome is discarded and nothing reaches the idempotency store. Do not call `run()` again: the handler may have done its work already, and a second run would store data of the erased user.
 - The handler's own thrown error, after retries are exhausted. Errors are serialised to `{name, message, stack, code, cause}` for the failed-row record and reconstructed as a plain `Error` if a sibling caller reads the row.
 
 ### Async path: `enqueue` + `await`

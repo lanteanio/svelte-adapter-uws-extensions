@@ -44,6 +44,34 @@ afterAll(async () => {
 });
 
 describe('postgres tasks tenant-qualified identity (integration)', () => {
+	it.each(['returns', 'throws', 'loses its fence'])('ends run() and leaves nothing behind when its user is erased and the handler then %s', async (ending) => {
+		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0 });
+		runners.push(idempotency);
+		const r = runner({ idempotency, awaitTimeout: 0, fenceTtl: 2, heartbeatInterval: ending === 'loses its fence' ? 50 : 1000 });
+		const entered = Promise.withResolvers(), erased = Promise.withResolvers();
+		let runs = 0;
+		r.register('mail', async ({ signal }) => {
+			runs++;
+			entered.resolve(signal);
+			await erased.promise;
+			if (ending === 'throws') throw new Error('failed');
+			return 'sent to ann';
+		});
+		const outcome = r.run('mail', { input: owner('acme', 'ann'), idempotencyKey: 'erased' }).catch(error => error);
+		const signal = await entered.promise;
+		const [{ id }] = await r.list();
+		expect(await createForgetStore({ tasks: r, idempotency }).purgeUser('acme', 'ann')).toMatchObject({ idempotency: 1 });
+		if (ending === 'loses its fence') while (!signal.aborted) await wait(10);
+		const start = Date.now();
+		erased.resolve();
+		expect(await outcome).toMatchObject({ code: 'TASK_NOT_FOUND', taskId: id, taskName: 'mail' });
+		expect(Date.now() - start).toBeLessThan(1000);
+		expect(runs).toBe(1);
+		for (const table of [TABLE, TABLE + '_receipts', 'svti_idempotency']) {
+			expect((await client.query(`SELECT * FROM ${table} t WHERE t::text LIKE '%ann%' OR t::text LIKE '%erased%'`)).rows).toEqual([]);
+		}
+	});
+
 	it('recovers a committed result after the pending lease and erases both task identity modes', async () => {
 		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0, maxResultBytes: 16 });
 		runners.push(idempotency);

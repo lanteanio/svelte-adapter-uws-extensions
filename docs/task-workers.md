@@ -74,7 +74,8 @@ PostgreSQL lease expires, then a recovery worker may claim a new fence. A confir
 successor's terminal result still wins over the old attempt's local outcome.
 Active worker capacity remains reserved until the handler actually settles.
 `run()` then rejects with `TaskFenceLostError` (`TASK_FENCE_LOST`), which carries
-the task ID and the handler's error or the abort reason as `cause`. When an external
+the task ID and the handler's error or the abort reason as `cause`. If the row was
+deleted in the meantime, `run()` rejects with `TASK_NOT_FOUND`. When an external
 fence renewal is already pending at handler completion, success waits for its result or the
 watchdog deadline; late ownership loss is not silently discarded. Shutdown stops
 future ticks and late external replies cannot start another database renewal.

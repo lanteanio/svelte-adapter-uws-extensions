@@ -23,7 +23,7 @@ Values in angle brackets vary at runtime. A remote handler can supply any messag
 | `LOCK_LOST` | `LockLostError: lock: lost ownership of` | Redis locks | The lease is no longer owned; stop work that requires ownership. |
 | `TASK_IN_FLIGHT` | `TaskInFlightError: task in flight for idempotency key` | PostgreSQL tasks | Another call holds the idempotency slot, ownership was superseded, or a live or uncertain retry receipt blocks a cache miss. |
 | `UNKNOWN_TASK` | `UnknownTaskError: no handler registered for task` | PostgreSQL task execution | This runner has no registered handler for the task name. |
-| `TASK_NOT_FOUND` | `postgres tasks: task "<id>" not found` | PostgreSQL task `await()` | No row exists for the requested task ID. |
+| `TASK_NOT_FOUND` | `postgres tasks: task "<id>" not found` or `postgres tasks: task "<id>" (<name>) was deleted during run()` | PostgreSQL task `await()` and `run()` | No row exists for the requested task ID, or the row was deleted while `run()` worked on it. The handler may have done its work already. |
 | `TASK_AWAIT_TIMEOUT` | `postgres tasks: await timeout for task` | PostgreSQL task `await()` | The row exists but did not become terminal within the wait deadline. |
 | `TASK_FENCE_LOST` | `TaskFenceLostError: task "<id>" (<name>) was fenced out` or `... could not renew its fence` | PostgreSQL task execution | Another worker owns the task and its canonical outcome was not available before the deadline, or this worker could not renew its fence and recovery runs the task again. |
 | `TASK_ENQUEUE_CONFLICT` | `TaskEnqueueConflictError: a live enqueue receipt for task` | PostgreSQL task `enqueueOnce()` | A live receipt for this tenant, task name and key holds different input or a different owner; nothing was inserted. |

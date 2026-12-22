@@ -369,6 +369,10 @@ export interface TaskRunner extends PostgresStoreReadiness {
 	 * Run a registered task inline. Awaits the handler's result. The
 	 * current process is the worker; if it dies the recovery sweep on
 	 * a live instance with that handler registered reclaims the row and re-drives it.
+	 *
+	 * Rejects with `code: 'TASK_NOT_FOUND'`, `taskId` and `taskName` when the
+	 * row was deleted in the meantime, for example by `purgeUser()`. The
+	 * outcome is discarded, and the handler may already have done its work.
 	 */
 	run<TResult = unknown>(name: string, options: TaskRunOptions): Promise<TResult>;
 
