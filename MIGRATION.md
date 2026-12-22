@@ -69,7 +69,8 @@ stored is lost.
    See [Replay epochs are opaque random integers](#replay-epochs-are-opaque-random-integers).
 5. **Multiple adapters and CommonJS.** When more than one adapter is
    installed, set `SVELTE_REALTIME_ADAPTER` in the environment before static
-   imports and builds. `require()` of an entry keeps working. If CommonJS code
+   imports and builds. On Node `require()` of an entry keeps working, on Bun
+   load entries with `import`. If CommonJS code
    requires an ES module of your own that imports `redis/pubsub`,
    `redis/sharded-pubsub`, `redis/presence`, `redis/cursor`,
    `redis/ratelimit`, `redis/registry`, `redis/groups`, `redis/publish-rate`,
@@ -95,7 +96,8 @@ stored is lost.
 9. **Database error wrapping.** Redis and PostgreSQL outages and timeouts now
    reject with `ConnectionError` (`CONNECTION_FAILED`) or `TimeoutError`
    (`OPERATION_TIMEOUT`) with the redacted driver error in `error.cause`
-   if the driver reported one. Missing connection settings throw `TypeError`. See
+   if the driver reported one. Missing connection settings and a malformed
+   Redis URL throw a `TypeError` without a `code`. See
    [Database error codes](#database-error-codes).
 10. **Shared circuit breaker admission.** On an open circuit, Redis registry
     lookups still return `null` and requests to a user on another worker still
@@ -178,7 +180,9 @@ stored is lost.
     `snapshotRateLimit` if your clients need more. See
     [snapshot requests](docs/extensions/presence.md#snapshot-requests). A server
     that does not own a smooth room forwards up to 256 command batches per
-    player and room every 400 ms.
+    player and room every 400 ms and drops the rest. The bundled client sends
+    about a tenth of that. Only a client of your own that sends more has to put
+    several commands into [one batch](docs/extensions/smooth.md).
 18. **Numeric ids in the connection registry.** `identify` and
     `sessionIdentify` may return a finite number or a `bigint` and register its
     text. `identify` returning `0` used to mean anonymous, return `null` for
@@ -192,6 +196,16 @@ stored is lost.
     Redis does not answer. Presence messages between workers are a few bytes
     longer. Raise a `maxEnvelopeBytes` that you set just above your largest
     member.
+21. **Changes you may notice without touching your code.**
+    - Presence heartbeats now reach the viewers on every server. A client gets
+      one heartbeat frame per server and interval, and Redis carries them.
+    - A connection registry rejects with `REGISTRY_DESTROYED` after `destroy()`,
+      no longer with `REGISTRY_TARGET_OFFLINE`.
+    - If Redis loses the leader key, the next leader starts after up to one
+      `leaseMs`, so that two never lead at once.
+    - Failed renewals of a leader's own lease and a failed cursor erasure no
+      longer count against a shared circuit breaker.
+    - `purgeUser(null, '*')` erases the user whose id is `*`. It used to throw.
 
 ### PostgreSQL JSON values
 
