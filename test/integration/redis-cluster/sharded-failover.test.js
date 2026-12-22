@@ -3,6 +3,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import Redis from 'ioredis';
 import { clusterClient } from '../helpers/cluster-client.js';
+import { clusterReady } from '../helpers/cluster-ready.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
 import { shardedPubsub } from '../helpers/capabilities.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -46,13 +47,7 @@ it.skipIf(!shardedPubsub).each([false, true])('follows new rooms while their slo
 	const direct = [];
 	let proxy, redis, bus, master, replica;
 	try {
-		// After a promotion a node can still omit the new replica from SLOTS
-		// while the pair already reports a healthy replication link.
-		const slots = await until(async () => {
-			const rows = await admin.cluster('SLOTS');
-			expect(rows.find(([a, b]) => a <= slot && slot <= b)?.[3]).toBeDefined();
-			return rows;
-		}, 15000);
+		const slots = await admin.cluster('SLOTS');
 		const rangeOf = slot => slots.find(([a, b]) => a <= slot && slot <= b);
 		const [, , from, to] = rangeOf(slot);
 		// Moved slots split the ranges, down to a single slot. Any room on
@@ -100,6 +95,8 @@ it.skipIf(!shardedPubsub).each([false, true])('follows new rooms while their slo
 		await proxy?.down();
 		try {
 			if (replica && (await replica.role())[0] === 'master') await promote(master, replica, true);
+			// The next case and the next file must find the whole cluster again.
+			await clusterReady(15000);
 		} finally {
 			for (const connection of direct) connection.disconnect();
 			admin.disconnect();

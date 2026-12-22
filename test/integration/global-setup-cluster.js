@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { clusterReady } from './helpers/cluster-ready.js';
 import { removeFailedStack, runCompose, stopStack } from './helpers/failed-start.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -83,46 +84,6 @@ function compose(args, opts = {}) {
 	return result;
 }
 
-// A fresh ioredis Cluster can discover or run its ready check on any of
-// the six endpoints. Wait for every node to advertise the full, reachable
-// plaintext topology, including a synchronized replica for each master.
-async function waitForClusterReady() {
-	const { default: Redis } = await import('ioredis');
-	const deadlineMs = Date.now() + 60_000;
-	let lastError;
-	async function checkNode(port) {
-		const redis = new Redis(port, '127.0.0.1', {
-			lazyConnect: true, retryStrategy: null, connectTimeout: 1500, commandTimeout: 1500
-		});
-		try {
-			await redis.connect();
-			const [info, slots] = await Promise.all([redis.cluster('INFO'), redis.cluster('SLOTS')]);
-			const owners = new Set();
-			for (const range of slots) {
-				if (range.length < 4) throw new Error('a slot range has no replica');
-				for (const [host, memberPort] of range.slice(2)) {
-					const address = host + ':' + memberPort;
-					if (!NAT_MAP[address]) throw new Error('unmapped cluster address ' + address);
-					owners.add(address);
-				}
-			}
-			if (!/cluster_state:ok\b/.test(info) || !/cluster_slots_ok:16384\b/.test(info) || owners.size !== NODE_PORTS.length) {
-				throw new Error('incomplete slot map (' + owners.size + ' reachable members)');
-			}
-		} catch (error) {
-			throw new Error('127.0.0.1:' + port + ': ' + error.message, { cause: error });
-		} finally { redis.disconnect(); }
-	}
-	while (Date.now() < deadlineMs) {
-		const checks = await Promise.allSettled(NODE_PORTS.map(checkNode));
-		const failed = checks.find(result => result.status === 'rejected');
-		if (!failed) return;
-		lastError = failed.reason;
-		await new Promise(resolve => setTimeout(resolve, 500));
-	}
-	throw new Error('Redis cluster was not ready on all six endpoints within 60s', { cause: lastError });
-}
-
 /**
  * Remove this tier's Compose project, whatever state it is in. Safe to call
  * before `up` has run or after it failed part way, so a caller can register it
@@ -150,7 +111,7 @@ export default async function setup({ largeRelayBuffers = false } = {}) {
 		const legacyRelay = largeRelayBuffers && process.env.INTEGRATION_SERVER_LINE === '6.2';
 		compose([...extraFiles, 'up', '-d', '--wait'], { nodeTimeoutMs: legacyRelay ? 30000 : 5000 });
 		console.log('[integration-cluster] containers healthy; waiting for cluster bootstrap...');
-		await waitForClusterReady();
+		await clusterReady();
 	} catch (error) {
 		removeFailedStack(composeDown, PROJECT_NAME, composePath);
 		throw error;

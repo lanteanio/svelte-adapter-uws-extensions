@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { clusterReady } from './helpers/cluster-ready.js';
 import { removeFailedStack, runCompose, stopStack } from './helpers/failed-start.js';
 
 // Valkey Cluster global-setup: the Valkey analogue of global-setup-cluster.js.
@@ -73,38 +74,6 @@ function compose(args) {
 	return result;
 }
 
-async function waitForClusterReady() {
-	const { default: Redis } = await import('ioredis');
-	const probeUrl = `redis://127.0.0.1:${NODE_PORTS[0]}`;
-	const deadlineMs = Date.now() + 60_000;
-	let lastErr = null;
-	while (Date.now() < deadlineMs) {
-		const r = new Redis(probeUrl, { maxRetriesPerRequest: 0, lazyConnect: true });
-		try {
-			await r.connect();
-			const info = await r.cluster('info');
-			const state = /cluster_state:(\w+)/.exec(info)?.[1];
-			const slotsOk = /cluster_slots_ok:(\d+)/.exec(info)?.[1];
-			if (state === 'ok' && Number(slotsOk) === 16384) {
-				// Valkey leaves a replica out of CLUSTER SLOTS until its first
-				// sync completes, so a client started before then never learns
-				// of it.
-				const slots = await r.cluster('slots');
-				if (slots.length && slots.every(range => range.length >= 4)) return;
-				lastErr = new Error('cluster_state=ok, but a replica has not finished its first sync');
-			} else {
-				lastErr = new Error(`cluster_state=${state}, cluster_slots_ok=${slotsOk}`);
-			}
-		} catch (err) {
-			lastErr = err;
-		} finally {
-			r.disconnect();
-		}
-		await new Promise((res) => setTimeout(res, 500));
-	}
-	throw new Error('Valkey cluster was not ready within 60s. Last: ' + (lastErr?.message || 'unknown'));
-}
-
 export default async function setup({ largeRelayBuffers = false } = {}) {
 	process.env.INTEGRATION_REDIS_CLUSTER_NODES = NODE_PORTS.map((p) => `127.0.0.1:${p}`).join(',');
 	process.env.INTEGRATION_REDIS_CLUSTER_NAT_MAP = JSON.stringify(NAT_MAP);
@@ -114,7 +83,7 @@ export default async function setup({ largeRelayBuffers = false } = {}) {
 		const extraFiles = largeRelayBuffers ? ['-f', path.join(__dirname, 'docker-compose.valkey-cluster-relay.yml')] : [];
 		compose([...extraFiles, 'up', '-d', '--wait']);
 		console.log('[integration-valkey-cluster] containers healthy; waiting for cluster bootstrap...');
-		await waitForClusterReady();
+		await clusterReady();
 	} catch (error) {
 		removeFailedStack(() => compose(['down', '-v']), PROJECT_NAME, composePath);
 		throw error;
