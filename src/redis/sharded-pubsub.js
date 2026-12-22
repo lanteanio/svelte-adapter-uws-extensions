@@ -35,6 +35,7 @@ import { fallbackRandom, fallbackHlc } from '../shared/platform-fallback.js';
 import { parseRedisVersion } from '../shared/redis-version.js';
 import { MAX_SHARDED_BUS_TOPICS } from '../shared/caps.js';
 import { createBusValidator } from '../shared/bus-validate.js';
+import { FOLLOW_SIGNALS, createSignalRouting, isSignal } from './_signals.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
 import {
@@ -254,8 +255,12 @@ export function createShardedBus(client, options = {}) {
 	// Whether this bus carries a frame to the other workers of this process at
 	// all: their receivers apply this same envelope rule, so a frame it refuses
 	// (a `__` topic it does not admit, a malformed name) can only reach them
-	// through the adapter's relay. Only read on a multi-worker runtime (see
+	// through the adapter's relay. So does a signal, which the receivers in
+	// other processes accept. Only read on a multi-worker runtime (see
 	// relayedLocally).
+	const signals = createSignalRouting(options.allowSystemTopics);
+	let processId; // of the platform this bus wraps, for signals.stamp()
+	const relayedEntry = signals.stamps ? (m) => signals.stamp(relayEntry(m), processId) : relayEntry;
 	const reachesSiblings = (topic, event) => validator.acceptEnvelope(topic, event);
 	const entryReachesSiblings = (m) => reachesSiblings(m.topic, m.event);
 
@@ -540,9 +545,16 @@ export function createShardedBus(client, options = {}) {
 		return scheduleRelay(channel, plain, topics);
 	}
 
-	function acceptInboundEnvelope(topic, event, data) {
-		return validator.acceptEnvelope(topic, event)
-			&& (!(topic === HEALTH_TOPIC) || isHealthEvent(event, data));
+	function acceptInboundEnvelope({ topic, event, data, processId: origin }, receivedShard) {
+		const signal = !validator.acceptEnvelope(topic, event);
+		if ((signal ? !isSignal(topic, event) : topic === HEALTH_TOPIC && !isHealthEvent(event, data))
+			|| String(shardKey(topic)) !== receivedShard) {
+			mParseErrors?.inc();
+			return false;
+		}
+		// A signal this bus declines, or the adapter's relay already
+		// delivered here, is not malformed.
+		return !signal || signals.admits(origin, activePlatform?.processId);
 	}
 
 	let lastInboundRefetchAt = -Infinity;
@@ -570,10 +582,7 @@ export function createShardedBus(client, options = {}) {
 		// Precedes the batch/single branches so a coalesced frame is never
 		// broadcast.
 		if (parsed.coalesced === true) {
-			if (!acceptInboundEnvelope(parsed.topic, parsed.event, parsed.data) || String(shardKey(parsed.topic)) !== receivedShard) {
-				mParseErrors?.inc();
-				return;
-			}
+			if (!acceptInboundEnvelope(parsed, receivedShard)) return;
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc({ topic: mt(parsed.topic) });
 			// A platform without sendCoalesced cannot coalesce per key at all, so
@@ -600,10 +609,11 @@ export function createShardedBus(client, options = {}) {
 		// codec is not registered here (a pure-subscriber instance) - still a
 		// correct delivery. Precedes the batch/single branches.
 		if (parsed.wire === true) {
-			if (typeof parsed.capability !== 'string' || !acceptInboundEnvelope(parsed.topic, parsed.event, parsed.data) || String(shardKey(parsed.topic)) !== receivedShard) {
+			if (typeof parsed.capability !== 'string') {
 				mParseErrors?.inc();
 				return;
 			}
+			if (!acceptInboundEnvelope(parsed, receivedShard)) return;
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc({ topic: mt(parsed.topic) });
 			const codec = wireCodecs.codecs.get(parsed.capability);
@@ -624,10 +634,7 @@ export function createShardedBus(client, options = {}) {
 			const local = [];
 			for (let i = 0; i < parsed.batch.length; i++) {
 				const m = parsed.batch[i];
-				if (!m || !acceptInboundEnvelope(m.topic, m.event, m.data) || String(shardKey(m.topic)) !== receivedShard) {
-					mParseErrors?.inc();
-					continue;
-				}
+				if (!acceptInboundEnvelope(m ?? {}, receivedShard)) continue;
 				if (!admitInboundRefetch(m.topic, m.event, m.data)) continue;
 				mReceived?.inc({ topic: mt(m.topic) });
 				local.push({
@@ -655,10 +662,7 @@ export function createShardedBus(client, options = {}) {
 				}
 			}
 		} else {
-			if (!acceptInboundEnvelope(parsed.topic, parsed.event, parsed.data) || String(shardKey(parsed.topic)) !== receivedShard) {
-				mParseErrors?.inc();
-				return;
-			}
+			if (!acceptInboundEnvelope(parsed, receivedShard)) return;
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc({ topic: mt(parsed.topic) });
 			// A peer bus's gap notice: the topic is owed a notice here, which
@@ -697,7 +701,7 @@ export function createShardedBus(client, options = {}) {
 		if (s !== undefined) /** @type {any} */ (env).s = s;
 		if (s !== false && opts?.epoch != null) /** @type {any} */ (env).epoch = opts.epoch;
 		if (typeof opts?.compress === 'boolean') /** @type {any} */ (env).compress = opts.compress;
-		return env;
+		return signals.stamps ? signals.stamp(env, processId) : env;
 	}
 
 	function batchEnvelope(batch, options) {
@@ -753,7 +757,7 @@ export function createShardedBus(client, options = {}) {
 		const s = opts ? carriedSeq(opts.seq) : undefined;
 		if (s !== undefined) /** @type {any} */ (env).s = s;
 		if (s !== false && opts?.epoch != null) /** @type {any} */ (env).epoch = opts.epoch;
-		return env;
+		return signals.stamps ? signals.stamp(env, processId) : env;
 	}
 
 	/** @returns {Map<string, Array<{topic: string, event: string, data: unknown}>>} */
@@ -768,7 +772,7 @@ export function createShardedBus(client, options = {}) {
 				arr = [];
 				byChannel.set(ch, arr);
 			}
-			arr.push(relayEntry(mes));
+			arr.push(relayedEntry(mes));
 		}
 		return byChannel;
 	}
@@ -2992,7 +2996,9 @@ export function createShardedBus(client, options = {}) {
 
 	const bus = {
 		resolvePublishData: originalReceiptData,
+		[FOLLOW_SIGNALS]: () => signals.accepted,
 		wrap(platform) {
+			processId = platform.processId;
 			// The relaying methods below are the untraced relay: they read no
 			// trace context and allocate nothing for tracing. When the Platform
 			// has a tracing provider, the traced versions defined here replace

@@ -2,13 +2,15 @@
 
 [Package overview](../README.md)
 
-Both buses expose the adapter's `platform.processId` on the wrapped platform and drop incoming envelopes that carry this process's id. Every event the bus relays, coalesced ones included and whatever its `seq` option, also goes to sibling workers through Redis, so a sibling receives it even when local admission on this worker refuses or defers it, and single and coalesced publishes arrive in the order they were sent.
+Both buses expose the adapter's `platform.processId` on the wrapped platform and drop incoming envelopes that carry this process's id. Every event the bus relays except [signals](extensions/pubsub.md#signals), coalesced ones included and whatever its `seq` option, also goes to sibling workers through Redis, so a sibling receives it even when local admission on this worker refuses or defers it, and single and coalesced publishes arrive in the order they were sent.
 
 On an adapter that runs several worker threads, each worker loads its own copy of the bus and of every module in this package, with its own Redis subscriber, so each worker is an instance like any other. A frame published through the bus reaches the other workers of the process the way it reaches other instances, through Redis, and the bus turns the adapter's in-process relay off for it (`relay: false`) so they receive it once.
 
 What Redis does not carry misses the other workers as it misses the other instances: anything published while Redis is unreachable, an envelope over `maxEnvelopeBytes`, and on the sharded bus a topic the receiving worker does not follow.
 
-The one exception is a frame the bus never carries by rule, because its receivers refuse the envelope (a `__` topic the bus does not admit, see `allowSystemTopics`): the bus leaves the adapter's relay on for it, so the other workers of this process still get it, unless it has an authoritative seq, which the adapter refuses to relay.
+One exception is a frame the bus never carries by rule, because its receivers refuse the envelope (a `__` topic the bus does not admit, see `allowSystemTopics`): the bus leaves the adapter's relay on for it, so the other workers of this process still get it, unless it has an authoritative seq, which the adapter refuses to relay.
+
+The other is a signal (`__signal:<userId>`) without an authoritative seq. It takes the adapter's relay too, and its Redis envelope carries this process's id, so the other workers get it once and other processes get it through Redis. With `allowSystemTopics: true` it goes through Redis only, like any other event.
 
 On a single worker, the platform gets the options unchanged. Both buses return the local publish result unless the Redis relay accepted a multi-worker publish or a gap notice. In those cases the bus returns true even without local subscribers. Queue admission does not confirm delivery.
 

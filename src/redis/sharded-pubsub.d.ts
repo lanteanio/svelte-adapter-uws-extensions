@@ -63,12 +63,11 @@ export interface ShardedBusOptions {
 	maxEnvelopeBytes?: number;
 
 	/**
-	 * When `false` (default), inbound envelopes addressed to `__`-prefixed
-	 * topics are dropped. Closes the bus-injection class in shared-Redis
-	 * deployments. Apps that legitimately bus-relay user-defined
-	 * `__`-prefixed topics (rare) can opt back in via
-	 * `allowSystemTopics: true`.
-	 * @default false
+	 * By default, the bus accepts signals (`__signal:<userId>`) from Redis
+	 * and drops envelopes for every other `__`-prefixed topic, so that a
+	 * foreign publisher on a shared Redis cannot inject `__rpc` or
+	 * plugin-internal frames. `false` drops signals too, `true` admits every
+	 * `__` topic.
 	 */
 	allowSystemTopics?: boolean;
 }

@@ -64,6 +64,20 @@ local subscriber, so effects, derived streams, aggregates and outbound webhooks
 can see all of them. This needs a `svelte-realtime` version that watches
 coalesced relays. On the sharded bus the instance has to follow the topic.
 
+### Signals
+
+`ctx.signal(userId, event, data)` of `svelte-realtime` publishes on
+`__signal:<userId>`. Both buses carry it to the other instances. The other
+workers of the same process get it through the adapter, which works without an
+active bus and while Redis is down, and they ignore the copy from Redis. On the
+sharded bus an instance has to follow the topic, which needs a
+`svelte-realtime` version that does so.
+
+Whoever can publish on the bus channel can send a signal to a user, as it can
+any event on an application topic. With `allowSystemTopics: false` the bus
+drops signals from Redis, and they stay within the sending process. It does not
+count them as parse errors.
+
 ### Local publish middleware
 
 Middleware on the platform passed to `bus.wrap(platform)` receives the
@@ -135,7 +149,7 @@ If local delivery throws, the call's relay is withdrawn, also when the bus
 | `onRecovered` | - | Server-side handler invoked once when the breaker returns to the healthy state |
 | `degradationPolicy` | - | A `createDegradationPolicy()` result (from `svelte-adapter-uws-extensions/degradation`). When the breaker degrades, the bus ships the policy's precomputed client mitigation alongside the `degraded` event and de-herds the push, so clients act on the recommendation spread across the cooldown instead of all retrying at t+0. See [Proactive degradation policy](#proactive-degradation-policy) |
 | `maxEnvelopeBytes` | `1048576` (1 MB) | Bound inbound bus envelopes before `JSON.parse` and outbound relays after encoding. Oversized ordinary outbound relays are withheld and reported; local delivery remains intact. `publishBatched` preflights every relay envelope and throws `RangeError` before any delivery if one exceeds the cap or the relay queue cannot admit the call. Also available on `createConnectionRegistry`, `createGroup` and `createPresence`, where it bounds both directions: registry and groups throw; presence warns and drops. Must be a positive integer; an invalid value throws at construction. |
-| `allowSystemTopics` | `false` | When `false` (default), inbound envelopes addressed to `__`-prefixed topics are dropped; the configured `systemChannel` (default `__realtime`) remains in an explicit allowlist so the bus's own degraded / recovered events still flow. Closes the bus-injection class in shared-Redis deployments where a foreign publisher could otherwise inject forged `__signal:*` / `__rpc` / plugin-internal frames into the local platform. Apps that legitimately bus-relay user-defined `__`-prefixed topics (rare) can opt back in with `true`. |
+| `allowSystemTopics` | - | By default, the bus accepts [signals](#signals) and the configured `systemChannel` (default `__realtime`) from Redis and drops envelopes for every other `__`-prefixed topic, so that a foreign publisher on a shared Redis cannot inject `__rpc` or plugin-internal frames. `false` drops signals too. `true` admits every `__` topic. |
 
 See [Notifying clients of degradation](../operations/failure-handling.md#notifying-clients-of-degradation) for the full pattern.
 

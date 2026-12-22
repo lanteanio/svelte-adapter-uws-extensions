@@ -371,8 +371,10 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 
 	it('leaves the adapter relay on for a frame the other workers\' buses drop', async () => {
 		const { busA, busB, a, b, wrapped } = await pair('cw-bus7:');
+		b.processId = a.processId;
 		const options = { seq: false };
 		try {
+			wrapped.publish('__presence:room', 'join', 0, options);
 			wrapped.publish('__signal:alice', 'ping', 1, options);
 			wrapped.publish('chat', 'after', 2, { seq: false });
 			await until(() => b.published.some((f) => f.event === 'after'));
@@ -382,9 +384,10 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 			await busB.deactivate();
 		}
 		expect(a.refused).toEqual([]);
-		// Their receivers drop a `__` topic this bus does not admit, so only the
-		// adapter's own relay can reach them.
+		// Their receivers drop a `__` topic this bus does not admit, and the
+		// copy of a signal, so only the adapter's own relay can reach them.
 		expect(a.published[0].options).toBe(options);
+		expect(a.published[1].options).toBe(options);
 		expect(b.published.map((f) => f.event)).toEqual(['after']);
 	});
 

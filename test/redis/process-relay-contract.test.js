@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
+import { createMetrics } from '../../src/prometheus/index.js';
 import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
 import { MULTI_WORKER_RUNTIME } from '../../src/shared/sequence-authority.js';
 import { assertClusterSequenceAuthority } from '../../node_modules/svelte-adapter-uws/src/runtime/handler/cluster-sequence-policy.js';
@@ -15,7 +16,7 @@ afterEach(async () => {
 
 for (const [name, factory] of [['standard', createPubSubBus], ['sharded', createShardedBus]]) {
 	for (const tracing of [false, true]) describe(`${name} process-aware relay, tracing ${tracing}`, () => {
-		async function setup({ processAware = true } = {}) {
+		async function setup({ processAware = true, activate = true, topic = 'room', ...options } = {}) {
 			const client = mockRedisClient();
 			const source = mockPlatform();
 			const sibling = mockPlatform();
@@ -36,6 +37,7 @@ for (const [name, factory] of [['standard', createPubSubBus], ['sharded', create
 				return result;
 			};
 			source.publishWire = (topic, event, data, codec, options) => source.publish(topic, event, data, options);
+			source.batch = (messages) => messages.map(m => source.publish(m.topic, m.event, m.data, m.options));
 			const sourceBatch = source.publishBatched;
 			source.publishBatched = (messages, options) => {
 				for (const entry of messages) assertClusterSequenceAuthority(entry.options, { totalWorkers: 2 });
@@ -44,15 +46,15 @@ for (const [name, factory] of [['standard', createPubSubBus], ['sharded', create
 				if (relayed.length) sibling.publishBatched(relayed.map(entry => ({ ...entry, options: { relay: false, seq: false } })), options);
 			};
 			const nodes = [source, sibling, remote].map(platform => {
-				const bus = factory(client, processAware ? undefined : { platformContract: mockPlatformContractWithout('processId') });
+				const bus = factory(client, processAware ? options : { platformContract: mockPlatformContractWithout('processId') });
 				buses.push(bus);
 				return { bus, platform };
 			});
-			for (const { bus, platform } of nodes) {
+			for (const { bus, platform } of activate ? nodes : []) {
 				await bus.activate(platform);
-				if (bus.follow) await bus.follow('room');
+				if (bus.follow) await bus.follow(topic);
 			}
-			return { source, sibling, remote, wrapped: nodes[0].bus.wrap(source), client };
+			return { source, sibling, remote, bus: nodes[0].bus, wrapped: nodes[0].bus.wrap(source), client };
 		}
 
 		it('reports admission to the sibling relay even without local subscribers', async () => {
@@ -144,6 +146,84 @@ for (const [name, factory] of [['standard', createPubSubBus], ['sharded', create
 			wrapped.relayCoalesced('room', 'second', 2, 'cursor');
 			await new Promise(resolve => setTimeout(resolve, 10));
 			expect(received).toEqual(['first', 'second']);
+		});
+
+		describe('signals', () => {
+			const topic = '__signal:alice';
+			const seen = (platform) => platform.published.filter(entry => entry.topic === topic).map(entry => entry.data);
+			const wire = { shared: true, capability: 'sample:1' };
+			const send = {
+				publish: (wrapped, options) => wrapped.publish(topic, 'offer', 1, options),
+				receipt: (wrapped, options) => wrapped.publish(topic, 'offer', 1, { ...options, onCommit() {} }),
+				batch: (wrapped, options) => wrapped.batch([{ topic, event: 'offer', data: 1, options }]),
+				publishBatched: (wrapped, options) => wrapped.publishBatched([{ topic, event: 'offer', data: 1, options }]),
+				wire: (wrapped, options) => wrapped.publishWire(topic, 'offer', 1, wire, options)
+			};
+			const settle = () => new Promise(resolve => setTimeout(resolve, 10));
+
+			it.each(Object.keys(send))('reach a sibling and another process once each through %s', async lane => {
+				const { sibling, remote, wrapped } = await setup({ topic });
+				send[lane](wrapped, { seq: false });
+				await settle();
+				expect(seen(sibling)).toEqual([1]);
+				expect(seen(remote)).toEqual([1]);
+			});
+
+			it.each(Object.keys(send))('with an authoritative seq reach both once through Redis on %s', async lane => {
+				const { sibling, remote, wrapped } = await setup({ topic });
+				send[lane](wrapped, { seq: 7 });
+				await settle();
+				expect(seen(sibling)).toEqual([1]);
+				expect(seen(remote)).toEqual([1]);
+			});
+
+			it('leave the other entries of a batch on Redis', async () => {
+				const { sibling, remote, wrapped } = await setup({ topic, ...(name === 'sharded' && { shardKey: () => 'all' }) });
+				wrapped.publishBatched([
+					{ topic, event: 'offer', data: 1, options: { seq: false } },
+					{ topic: 'room', event: 'offer', data: 2, options: { seq: 7 } }
+				]);
+				await settle();
+				for (const platform of [sibling, remote]) expect(platform.published.map(entry => entry.data).sort()).toEqual([1, 2]);
+			});
+
+			it('reach a sibling while no bus of the process is active', async () => {
+				const { sibling, wrapped } = await setup({ topic, activate: false });
+				wrapped.publish(topic, 'offer', 1, { seq: false });
+				await settle();
+				expect(seen(sibling)).toEqual([1]);
+			});
+
+			it('reach a sibling once while the sending bus restarts', async () => {
+				const { source, sibling, remote, bus, wrapped } = await setup({ topic });
+				wrapped.publish(topic, 'offer', 1, { seq: false });
+				await bus.deactivate();
+				wrapped.publish(topic, 'offer', 2, { seq: false });
+				await bus.activate(source);
+				wrapped.publish(topic, 'offer', 3, { seq: false });
+				await settle();
+				expect(seen(sibling)).toEqual([1, 2, 3]);
+				expect(seen(remote)).toEqual([1, 2, 3]);
+			});
+
+			it('stay in the process with allowSystemTopics: false, without a parse error', async () => {
+				const metrics = createMetrics();
+				const { sibling, remote, wrapped } = await setup({ topic, allowSystemTopics: false, metrics });
+				wrapped.publish(topic, 'offer', 1, { seq: false });
+				await settle();
+				expect(seen(sibling)).toEqual([1]);
+				expect(seen(remote)).toEqual([]);
+				expect(metrics.serialize()).not.toMatch(/parse_errors_total [1-9]/);
+			});
+
+			it('take Redis to a sibling with allowSystemTopics: true', async () => {
+				const { source, sibling, remote, wrapped } = await setup({ topic, allowSystemTopics: true });
+				wrapped.publish(topic, 'offer', 1, { seq: false });
+				await settle();
+				expect(source.published[0].options).toEqual({ seq: false, relay: false });
+				expect(seen(sibling)).toEqual([1]);
+				expect(seen(remote)).toEqual([1]);
+			});
 		});
 
 		it('retains the Redis sibling route on adapters without a process id', async () => {

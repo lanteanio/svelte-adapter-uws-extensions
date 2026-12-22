@@ -70,15 +70,11 @@ export interface PubSubBusOptions {
 	maxEnvelopeBytes?: number;
 
 	/**
-	 * When `false` (default), inbound envelopes addressed to `__`-prefixed
-	 * topics are dropped; the configured `systemChannel` remains in an
-	 * explicit allowlist so the bus's own degraded / recovered events
-	 * still flow. Closes the bus-injection class in shared-Redis
-	 * deployments where a foreign publisher could otherwise inject
-	 * forged `__signal:*` / `__rpc` / plugin-internal frames. Apps that
-	 * legitimately bus-relay user-defined `__`-prefixed topics (rare)
-	 * can opt back in via `allowSystemTopics: true`.
-	 * @default false
+	 * By default, the bus accepts signals (`__signal:<userId>`) and the
+	 * configured `systemChannel` from Redis and drops envelopes for every
+	 * other `__`-prefixed topic, so that a foreign publisher on a shared
+	 * Redis cannot inject `__rpc` or plugin-internal frames. `false` drops
+	 * signals too, `true` admits every `__` topic.
 	 */
 	allowSystemTopics?: boolean;
 }

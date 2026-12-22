@@ -1999,6 +1999,15 @@ raw topic. Purging payloads does not erase previously scraped series; apply
 your monitoring backend's retention or deletion policy to historical labels.
 See [cardinality control](docs/reference/metrics.md#cardinality-control) for a bounded mapper.
 
+### Redis buses accept `__signal:<userId>`
+
+Both Redis buses now deliver a signal another instance published, where they
+dropped it like every other `__` topic. `allowSystemTopics: false` still refuses
+signals; a bus that sets it only because it was the default can drop it for
+`ctx.signal` to reach users on other instances. If you set
+`allowSystemTopics: true` for signals alone, remove it, since `true` admits every
+`__` topic. See [signals](docs/extensions/pubsub.md#signals).
+
 ### Malformed relay envelopes are parse errors, not assertion violations
 
 An inbound pub/sub or sharded envelope without a string `instanceId` printed an

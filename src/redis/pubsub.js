@@ -31,6 +31,7 @@ import { createRelayCodecs } from './_relay-codec.js';
 import { resolvePlatformContract, PLATFORM_ACTIVATION_FAILED } from '../shared/platform-contract.js';
 import { createGapNotices, collectApplicationTopics, GAP_EVENT, GAP_MAX_JITTER_MS, GAP_SLICE } from './_gap-notices.js';
 import { createBusValidator } from '../shared/bus-validate.js';
+import { createSignalRouting, isSignal } from './_signals.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
 import { isCluster } from '../shared/cluster.js';
@@ -72,7 +73,7 @@ const MAX_PENDING_RELAY_MS = 5000;
  * @property {() => void} [onDegraded] - Called once when the breaker leaves the healthy state. Requires a `breaker` to be passed.
  * @property {() => void} [onRecovered] - Called once when the breaker returns to the healthy state. Requires a `breaker` to be passed.
  * @property {number} [maxEnvelopeBytes=1048576] - Bound inbound JSON and outbound relay bytes. Oversized publishBatched calls, and calls the relay queue cannot admit, throw RangeError before delivery; other oversized relays are withheld and reported while local delivery remains intact.
- * @property {boolean} [allowSystemTopics=false] - Default false: drop inbound envelopes whose topic starts with `__` apart from this bus's own `systemChannel`. Defense against bus-side topic injection on shared-Redis deployments where a foreign publisher could otherwise inject forged `__signal:*` / `__rpc` / plugin-internal frames into the local platform. Apps that legitimately bus-relay user-defined `__`-prefixed topics (rare) can opt back in via `allowSystemTopics: true`.
+ * @property {boolean} [allowSystemTopics] - By default accept `__signal:<userId>` and this bus's own `systemChannel` from Redis and drop every other `__` topic, so that a foreign publisher on a shared Redis cannot inject `__rpc` or plugin-internal frames. `false` drops signals too, `true` admits every `__` topic.
  */
 
 /**
@@ -194,8 +195,12 @@ export function createPubSubBus(client, options = {}) {
 	// Whether this bus carries a frame to the other workers of this process at
 	// all: their receivers apply this same envelope rule, so a frame it refuses
 	// (a `__` topic it does not admit, a malformed name) can only reach them
-	// through the adapter's relay. Only read on a multi-worker runtime (see
+	// through the adapter's relay. So does a signal, which the receivers in
+	// other processes accept. Only read on a multi-worker runtime (see
 	// relayedLocally).
+	const signals = createSignalRouting(options.allowSystemTopics);
+	let processId; // of the platform this bus wraps, for signals.stamp()
+	const relayedEntry = signals.stamps ? (m) => signals.stamp(relayEntry(m), processId) : relayEntry;
 	const reachesSiblings = (topic, event) => validator.acceptEnvelope(topic, event);
 	const entryReachesSiblings = (m) => reachesSiblings(m.topic, m.event);
 
@@ -480,9 +485,15 @@ export function createPubSubBus(client, options = {}) {
 		});
 	}
 
-	function acceptInboundEnvelope(topic, event, data) {
-		return validator.acceptEnvelope(topic, event)
-			&& (!(topic === '__realtime' || topic === systemChannel) || isHealthEvent(event, data));
+	function acceptInboundEnvelope({ topic, event, data, processId: origin }) {
+		const signal = !validator.acceptEnvelope(topic, event);
+		if (signal ? !isSignal(topic, event) : (topic === '__realtime' || topic === systemChannel) && !isHealthEvent(event, data)) {
+			mParseErrors?.inc();
+			return false;
+		}
+		// A signal this bus declines, or the adapter's relay already
+		// delivered here, is not malformed.
+		return !signal || signals.admits(origin, activePlatform?.processId);
 	}
 
 	let lastInboundRefetchAt = -Infinity;
@@ -511,10 +522,7 @@ export function createPubSubBus(client, options = {}) {
 		// precede the batch/single branches - a plain publish would
 		// broadcast and defeat the per-key coalesce.
 		if (parsed.coalesced === true) {
-			if (!acceptInboundEnvelope(parsed.topic, parsed.event, parsed.data)) {
-				mParseErrors?.inc();
-				return;
-			}
+			if (!acceptInboundEnvelope(parsed)) return;
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc();
 			// A platform without sendCoalesced cannot coalesce per key at all, so
@@ -545,10 +553,11 @@ export function createPubSubBus(client, options = {}) {
 		// pure-subscriber instance that never registered it) - still a
 		// correct delivery. Precedes the batch/single branches.
 		if (parsed.wire === true) {
-			if (typeof parsed.capability !== 'string' || !acceptInboundEnvelope(parsed.topic, parsed.event, parsed.data)) {
+			if (typeof parsed.capability !== 'string') {
 				mParseErrors?.inc();
 				return;
 			}
+			if (!acceptInboundEnvelope(parsed)) return;
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc();
 			const codec = wireCodecs.codecs.get(parsed.capability);
@@ -569,10 +578,7 @@ export function createPubSubBus(client, options = {}) {
 			const local = [];
 			for (let i = 0; i < parsed.batch.length; i++) {
 				const m = parsed.batch[i];
-				if (!m || !acceptInboundEnvelope(m.topic, m.event, m.data)) {
-					mParseErrors?.inc();
-					continue;
-				}
+				if (!acceptInboundEnvelope(m ?? {})) continue;
 				if (!admitInboundRefetch(m.topic, m.event, m.data)) continue;
 				local.push({
 					topic: m.topic,
@@ -600,10 +606,7 @@ export function createPubSubBus(client, options = {}) {
 				}
 			}
 		} else {
-			if (!acceptInboundEnvelope(parsed.topic, parsed.event, parsed.data)) {
-				mParseErrors?.inc();
-				return;
-			}
+			if (!acceptInboundEnvelope(parsed)) return;
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc();
 			// A peer bus's gap notice: the topic is owed a notice here, which
@@ -642,7 +645,7 @@ export function createPubSubBus(client, options = {}) {
 		if (s !== undefined) /** @type {any} */ (env).s = s;
 		if (s !== false && options?.epoch != null) /** @type {any} */ (env).epoch = options.epoch;
 		if (typeof options?.compress === 'boolean') /** @type {any} */ (env).compress = options.compress;
-		return env;
+		return signals.stamps ? signals.stamp(env, processId) : env;
 	}
 
 	function batchEnvelope(batch, options) {
@@ -696,7 +699,7 @@ export function createPubSubBus(client, options = {}) {
 		const s = options ? carriedSeq(options.seq) : undefined;
 		if (s !== undefined) /** @type {any} */ (env).s = s;
 		if (s !== false && options?.epoch != null) /** @type {any} */ (env).epoch = options.epoch;
-		return env;
+		return signals.stamps ? signals.stamp(env, processId) : env;
 	}
 
 	function relayableBatch(messages) {
@@ -705,7 +708,7 @@ export function createPubSubBus(client, options = {}) {
 			const m = messages[i];
 			if (!m) return null;
 			if (!m.options || m.options.relay !== false) {
-				relayable.push(relayEntry(m));
+				relayable.push(relayedEntry(m));
 			}
 		}
 		return relayable;
@@ -1186,6 +1189,7 @@ export function createPubSubBus(client, options = {}) {
 	const bus = {
 		resolvePublishData: originalReceiptData,
 		wrap(platform) {
+			processId = platform.processId;
 			// The relaying methods below are the untraced relay: they read no
 			// trace context and allocate nothing for tracing. When the Platform
 			// has a tracing provider, the traced versions defined here replace
@@ -1342,7 +1346,7 @@ export function createPubSubBus(client, options = {}) {
 				for (let i = 0; i < messages.length; i++) {
 					const m = messages[i];
 					if (!m) return platform.publishBatched(messages, options);
-					if (!m.options || m.options.relay !== false) relayable[count++] = relayEntry(m);
+					if (!m.options || m.options.relay !== false) relayable[count++] = relayedEntry(m);
 				}
 				if (count === 0) return platform.publishBatched(messages, options);
 				if (count !== messages.length) relayable.length = count;
@@ -1399,6 +1403,7 @@ export function createPubSubBus(client, options = {}) {
 					if (s !== undefined) /** @type {any} */ (env).s = s;
 					if (s !== false && options?.epoch != null) /** @type {any} */ (env).epoch = options.epoch;
 					if (typeof options?.compress === 'boolean') /** @type {any} */ (env).compress = options.compress;
+					if (signals.stamps) signals.stamp(env, processId);
 					const scheduled = scheduleRelay(stringifyRelayEnvelope(env), 1, topic);
 					// Recovery notices retry only when neither local delivery nor relay admission occurred.
 					return scheduled && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
