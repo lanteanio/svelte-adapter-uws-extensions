@@ -41,8 +41,8 @@
 import { guardRedisConnection, reportRedisErrors } from '../shared/redis-connection.js';
 import { closeConnection } from '../shared/redis-subscriber.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
-import { clusterTag, execMultiSlot, needsClusterTag } from '../shared/cluster.js';
-import { escapeScanLiteral, scanNodes } from '../shared/redis-scan.js';
+import { clusterTag, execMultiSlot, firstCommandError, isCluster, needsClusterTag } from '../shared/cluster.js';
+import { escapeScanLiteral, scanAndUnlink, scanEach, scanNodes } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
@@ -58,6 +58,9 @@ const EVICTION_BATCH = 16;
  * next lowest are checked.
  */
 const EVICTION_ROUNDS = 4;
+
+/** Registry entries removed at once by clear(). */
+const CLEAR_BATCH = 100;
 
 /** Seed lease; extended on every scanned batch. */
 const SEED_LEASE_MS = 30_000;
@@ -763,6 +766,72 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 			sk, bufKey, ek, uk, vk, drawEpoch(), ttl)));
 	}
 
+	const topicPrefixes = Object.keys(keys).map((name) => client.key('replay:' + name + ':{'));
+	const idempotencyPrefix = client.key('replay:idmp');
+
+	/** The topic a key belongs to, or null for a key that is not part of a topic's state. */
+	function topicOf(key) {
+		const prefix = key.endsWith('}') && topicPrefixes.find((p) => key.startsWith(p));
+		if (!prefix) return null;
+		const topic = key.slice(prefix.length, -1);
+		// A Cluster cannot store such a topic: its keys are in different slots.
+		return tagRequired && (topic === '' || topic[0] === '}') ? null : topic;
+	}
+
+	const unlinkEach = (units) => execMultiSlot(redis, units.filter((unit) => unit.length > 0)
+		.map((unit) => /** @type {[string, ...string[]]} */ (['unlink', ...unit])));
+
+	/**
+	 * Delete topics with their registry entries, and the keys in `others`. All
+	 * keys of a topic go in one command, so a publish finds the whole topic or
+	 * none of it. The registry is in another slot: an entry stays when its topic
+	 * was registered again after its score was read.
+	 */
+	async function drop(topics, others = []) {
+		const scores = await execMultiSlot(redis, topics.map((t) => ['zscore', registryKey, t]));
+		const units = [...topics.map((t) => Object.values(keys).map((key) => key(t))), ...others.map((key) => [key])];
+		// Only a Cluster needs a command per slot.
+		let replies = await unlinkEach(isCluster(redis) ? units : [units.flat()]);
+		// While a slot moves, Redis refuses a command when some of its keys are
+		// missing, and a topic has only one of the two buffers. Redis 6.2 and older
+		// redirect it back and forth instead. A publish to a topic with missing
+		// keys fails the same way, so here they can go one by one.
+		const refused = (reply) => /TRYAGAIN|Too many Cluster redirections/.test(reply?.[0]?.message);
+		const moving = units.filter((_, i) => refused(replies[i]));
+		if (moving.length > 0) {
+			replies = [...replies.filter((reply) => !refused(reply)), ...await unlinkEach(moving.flat().map((key) => [key]))];
+		}
+		const error = firstCommandError([...scores, ...replies]);
+		if (error) throw error;
+		const settle = topics.flatMap((t, i) => scores[i][1] === null ? [] : [t, scores[i][1], '']);
+		if (settle.length > 0) await evalCached(redis, SETTLE_SCRIPT, 1, registryKey, ...settle);
+	}
+
+	/** Delete the state of every topic. The seed state stays, so the deployment is not scanned again. */
+	async function clear() {
+		// Dedup entries name the epoch they belong to and are ignored under any
+		// other. They go first, so that none of a topic published during the
+		// clear is deleted.
+		await scanAndUnlink(redis, escapeScanLiteral(idempotencyPrefix) + '*');
+		const [, newest] = await redis.zrange(registryKey, -1, -1, 'WITHSCORES');
+		await scanEach(redis, escapeScanLiteral(driverPrefix + client.key('replay:')) + '*', async (found) => {
+			const topics = new Set();
+			const others = [];
+			for (const physical of found) {
+				const key = physical.slice(driverPrefix.length);
+				if (key === seedKey || key === registryKey || key.startsWith(idempotencyPrefix)) continue;
+				const topic = topicOf(key);
+				if (topic === null) others.push(key);
+				else topics.add(topic);
+			}
+			await drop([...topics], others);
+		});
+		// What is left are entries of topics whose keys had expired.
+		for (let left = newest === undefined ? 0 : await redis.zcard(registryKey); left > 0; left -= CLEAR_BATCH) {
+			await drop(await redis.zrangebyscore(registryKey, '-inf', newest, 'LIMIT', 0, CLEAR_BATCH));
+		}
+	}
+
 	function reset() {
 		missing = new Set();
 		appendDraw = '';
@@ -771,7 +840,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	}
 
 	return {
-		keys, seedKey, registryKey, remember, register, registerDelivery, reset, destroy, clearTopic, readStampDue, drawEpoch, appendEpoch,
+		keys, seedKey, registryKey, remember, register, registerDelivery, clear, reset, destroy, clearTopic, readStampDue, drawEpoch, appendEpoch,
 		touchCommand: () => evalCachedName(redis, TOUCH_SCRIPT)
 	};
 }

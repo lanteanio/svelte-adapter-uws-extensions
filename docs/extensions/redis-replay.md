@@ -269,7 +269,7 @@ All methods except `cachedEpoch` are async (they hit Redis). The core plugin's `
 | `replay(ws, topic, sinceSeq, platform, reqId?, epoch?)` | Send missed messages to one client. A stale `epoch` emits one `rehydrate` with the optional request ID and the current epoch (`null` if absent) |
 | `currentEpoch(topic)` | Stored seq-space generation, an opaque random 32-bit integer; an empty topic receives an expiring vacant generation adopted by its first publish |
 | `cachedEpoch(topic)` | Sync read of the epoch from the in-process cache (`0` until observed in this process) |
-| `clear()` | Delete all replay data, epochs and the topic registry; a republished topic draws a new epoch |
+| `clear()` | Delete all replay data, epochs and the topic registry, one whole topic at a time; a topic published during or after the call starts a new epoch |
 | `clearTopic(topic)` | Clear one topic. A written topic starts a new epoch. An empty topic keeps its current epoch |
 | `purgeUser(tenantId, userId)` | Erase one user's buffered messages (needs `forgetUserId`); returns the count removed, or rejects with `ERASURE_INCOMPLETE` (with `removed`) on storage, decode or extractor failure |
 | `resumeHook()` | Returns a hook for the WebSocket `resume` export; see [Session resumption](#session-resumption-resumehook) |

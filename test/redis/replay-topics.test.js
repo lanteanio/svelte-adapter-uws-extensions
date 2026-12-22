@@ -508,6 +508,35 @@ for (const backend of BACKENDS) {
 			expect(await replay.currentEpoch('a')).not.toBe(before);
 		});
 
+		it('clear leaves a topic published meanwhile whole and registered', async () => {
+			const replay = create({ maxTopics: 5 });
+			await publishAt(replay, 1000, 'a', 3);
+			await publishAt(replay, 2000, 'b', 3);
+			await publishAt(replay, 2500, 'gone');
+			for (const kind of ['seq', 'epoch', 'used', 'vacant', backend.buf]) await client.redis.del(key(kind, 'gone'));
+			// The scan hands out one key at a time and a publish lands after each.
+			const scan = client.redis.scan.bind(client.redis);
+			const pages = new Map();
+			let n = 0;
+			client.redis.scan = async (cursor, ...args) => {
+				if (cursor === '0') pages.set(args[1], (await scan('0', ...args))[1]);
+				const found = pages.get(args[1]);
+				clock++;
+				for (const topic of ['a', 'b', 'new']) await replay.publish(platform, topic, 'msg', { n: ++n });
+				const at = Number(cursor);
+				return [at + 1 < found.length ? String(at + 1) : '0', found.slice(at, at + 1)];
+			};
+			await replay.clear();
+			client.redis.scan = scan;
+			for (const topic of ['a', 'b', 'new']) {
+				await replay.publish(platform, topic, 'msg', { n: ++n });
+				const rows = await replay.since(topic, 0);
+				expect(rows.map(({ seq }) => seq)).toEqual(Array.from({ length: await replay.seq(topic) }, (_, i) => i + 1));
+				expect(await replay.currentEpoch(topic)).toBeGreaterThan(0);
+			}
+			expect((await client.redis.zrange(registryKey(), 0, -1)).toSorted()).toEqual(['a', 'b', 'new']);
+		});
+
 		it('clearTopic counts as a use and registers the topic', async () => {
 			const replay = create({ maxTopics: 2 });
 			await publishAt(replay, 1000, 'a');

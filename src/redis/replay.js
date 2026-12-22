@@ -32,7 +32,6 @@ import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { ScriptWrite, evalWrite } from '../shared/script-write.js';
 import { trackWriteShutdown } from '../shared/redis-write-lifecycle.js';
-import { escapeScanLiteral, scanUnlinkExcept } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, CREATED_EPOCH } from './_replay-topics.js';
 import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
@@ -566,12 +565,7 @@ export function createReplay(client, options = {}) {
 			// stays, so the deployment is not scanned again. A topic published
 			// after the clear draws a new random epoch, so a client that straddled
 			// the clear mismatches on resume and rehydrates.
-			await withBreaker(b, () => scanUnlinkExcept(
-				redis,
-				escapeScanLiteral(client.key('replay:')) + '*',
-				(k) => k === topics.seedKey,
-				async () => {}
-			));
+			await withBreaker(b, topics.clear);
 			// The in-process epoch cache backs the synchronous ack carrier; drop it
 			// so a read after the clear reflects the dropped epochs.
 			epochCache.clear();

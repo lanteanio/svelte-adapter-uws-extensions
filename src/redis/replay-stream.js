@@ -21,7 +21,6 @@
 
 import { needsClusterTag, clusterTag, keySlot } from '../shared/cluster.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
-import { escapeScanLiteral, scanUnlinkExcept } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, CREATED_EPOCH } from './_replay-topics.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { ScriptWrite, evalWrite } from '../shared/script-write.js';
@@ -798,12 +797,7 @@ export function createStreamReplay(client, options = {}) {
 			// stays, so the deployment is not scanned again. A topic published
 			// after the clear draws a new random epoch, so a client that straddled
 			// the clear mismatches on resume and rehydrates.
-			await withBreaker(b, () => scanUnlinkExcept(
-				redis,
-				escapeScanLiteral(client.key('replay:')) + '*',
-				(k) => k === topics.seedKey,
-				async () => {}
-			));
+			await withBreaker(b, topics.clear);
 			epochCache.clear();
 			await topics.reset();
 		},

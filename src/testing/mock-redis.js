@@ -753,6 +753,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				const set = sortedSets.get(key);
 				if (!set) return 0;
 				const removed = set.splice(start, stop - start + 1);
+				if (set.length === 0) sortedSets.delete(key);
 				return removed.length;
 			},
 			zremrangebyscore(key, min, max) {
@@ -774,6 +775,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				for (let i = set.length - 1; i >= 0; i--) {
 					if (want.has(String(set[i].member))) { set.splice(i, 1); removed++; }
 				}
+				if (set.length === 0) sortedSets.delete(key);
 				return removed;
 			},
 
