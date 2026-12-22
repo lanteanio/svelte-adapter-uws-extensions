@@ -318,7 +318,7 @@ it('stores the rows of application triggers that name a table without its schema
 	]));
 }));
 
-it('shows application triggers a receipt and its task together, and fires none for a call that writes nothing', async () => {
+it('shows application triggers a receipt and its task together, and fires none for a call over a limit', async () => {
 	await owner.query('CREATE TABLE seen (n serial, event text)');
 	await owner.query(`CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$
 		DECLARE detail text := ''; BEGIN
@@ -352,9 +352,12 @@ it('shows application triggers a receipt and its task together, and fires none f
 	];
 	const first = await r.enqueueOnce('send', submission);
 	expect(await events()).toEqual(sequence('INSERT', 0));
+	const unchanged = sequence('INSERT', 1).filter(event => event.includes('STATEMENT') || event.startsWith('receipt BEFORE'))
+		.map(event => event.replace('pending=2', 'pending=1'));
 	expect(await r.enqueueOnce('send', submission)).toEqual(first);
+	expect(await events()).toEqual(unchanged);
 	await expect(r.enqueueOnce('send', { ...submission, input: 2 })).rejects.toMatchObject({ code: 'TASK_ENQUEUE_CONFLICT' });
-	expect(await events()).toEqual([]);
+	expect(await events()).toEqual(unchanged);
 
 	await owner.query(`UPDATE ${table}_receipts SET created_at = 1, dedup_expires_at = 2`);
 	await events();
@@ -365,6 +368,7 @@ it('shows application triggers a receipt and its task together, and fires none f
 
 	await expect(r.enqueue('send')).rejects.toMatchObject({ limit: 'maxPending' });
 	await expect(r.enqueueOnce('send', { ...submission, idempotencyKey: 'new' })).rejects.toMatchObject({ limit: 'maxPending' });
+	expect(await r.enqueueOnce('send', submission)).toEqual(second);
 	expect(await events()).toEqual([]);
 });
 
@@ -378,6 +382,39 @@ it('returns the receipt and stores the task with the values a BEFORE trigger set
 	expect(receipt).toEqual({ taskId: id, dedupExpiresAt: stored.expires });
 	expect((await owner.query(`SELECT svti_tasks_id AS id FROM ${table}`)).rows).toEqual([{ id }]);
 });
+
+it('returns the receipt when a BEFORE trigger drops the task', async () => {
+	await owner.query("CREATE FUNCTION drop_row() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'");
+	await owner.query(`CREATE TRIGGER drop_row BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION drop_row()`);
+	const receipt = await runner(owner).enqueueOnce('send', { tenantId: null, idempotencyKey: 'key' });
+	const { rows } = await owner.query(`SELECT svti_tasks_id AS id FROM ${table}_receipts`);
+	expect(rows).toEqual([{ id: receipt.taskId }]);
+	expect(await runner(owner).counts()).toMatchObject({ total: 0 });
+});
+
+const suspend = (level, target) => `CREATE FUNCTION suspend() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''suspended''; END';
+	CREATE TRIGGER suspend BEFORE INSERT ON ${target} FOR EACH ${level} EXECUTE FUNCTION suspend()`;
+const policies = (...rules) => [`ALTER TABLE ${table}_receipts ENABLE ROW LEVEL SECURITY`,
+	...rules.map((rule, i) => `CREATE POLICY rule_${i} ON ${table}_receipts FOR ${rule}`)].join(';');
+it.each([
+	['a row trigger on the receipts', 'P0001', suspend('ROW', table + '_receipts')],
+	['a statement trigger on the receipts', 'P0001', suspend('STATEMENT', table + '_receipts')],
+	['a statement trigger on the tasks', 'P0001', suspend('STATEMENT', table)],
+	['an INSERT policy', '42501', policies('SELECT USING (true)', 'INSERT WITH CHECK (false)', 'UPDATE USING (true)')],
+	['a missing UPDATE policy', '42501', policies('SELECT USING (true)', 'INSERT WITH CHECK (true)')],
+	['an UPDATE policy', '42501', policies('SELECT USING (true)', 'INSERT WITH CHECK (true)', 'UPDATE USING (false)')]
+])('lets %s refuse a repeat and a conflict', (_, code, ddl) => withRuntimeRole(async runtime => {
+	const r = runner(runtime);
+	const submission = { tenantId: 'east', idempotencyKey: 'key', input: 1 };
+	const receipt = await r.enqueueOnce('send', submission);
+	await owner.query(ddl);
+	await expect(r.enqueueOnce('send', submission)).rejects.toMatchObject({ code });
+	await expect(r.enqueueOnce('send', { ...submission, input: 2 })).rejects.toMatchObject({ code });
+	expect(await r.lookupEnqueueReceipt('send', submission)).toEqual(receipt);
+	expect(await r.counts()).toMatchObject({ total: 1 });
+	// A full queue refuses before the insert, so only the lookup runs.
+	expect(await runner(runtime, { maxPending: 1 }).enqueueOnce('send', submission)).toEqual(receipt);
+}));
 
 it('applies row policies whose function names a table without its schema', () => withRuntimeRole(async (runtime, role) => {
 	await owner.query('CREATE TABLE allowed (value text PRIMARY KEY)');

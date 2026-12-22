@@ -109,7 +109,8 @@ export const admissionTypes = admissionParams.map(param => param.split(' ')[1]);
 // The function has no search_path of its own. Its inserts run the triggers and
 // row policies of the application, which look up their tables on the path of
 // the caller. A receipt and its task are one statement, so that an AFTER trigger
-// on either table sees both rows.
+// on either table sees both rows. A repeat tries that insert before it reads the
+// receipt, because a trigger or policy may refuse the call.
 export function taskAdmission(table) {
 	const name = table + '_admit';
 	const row = `@S@."${table}"`, pending = `@S@."${table}_pending"`, receipts = `@S@."${table}_receipts"`;
@@ -145,44 +146,45 @@ BEGIN
     LEFT JOIN ${pending} t ON t.scope=${scope.tenant}
     LEFT JOIN ${pending} u ON u.scope=${scope.user};
 
-  IF p_scope IS NOT NULL AND refused IS DISTINCT FROM 'missing' THEN
+  IF p_scope IS NOT NULL THEN
     now_ms := floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint;
-    SELECT r.svti_tasks_id, r.dedup_expires_at::text,
-           r.input COLLATE "C" = p_input AND r.identity_version IS NOT DISTINCT FROM p_version
-           AND r.tenant_id COLLATE "C" IS NOT DISTINCT FROM p_tenant
-           AND r.user_id COLLATE "C" IS NOT DISTINCT FROM p_user
-      INTO id, expires, matched FROM ${receipts} r
-     WHERE r.scope = p_scope AND r.dedup_expires_at > now_ms;
-    IF FOUND THEN
-      refused := NULL;
-      RETURN NEXT;
-      RETURN;
+    IF refused IS NULL THEN
+      RETURN QUERY WITH receipt AS (
+        INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
+        VALUES (p_scope, p_id, p_input, p_version, p_tenant, p_user, now_ms, now_ms + p_ttl)
+        ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id, input = EXCLUDED.input,
+          identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id, user_id = EXCLUDED.user_id,
+          created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
+        WHERE r.dedup_expires_at <= EXCLUDED.created_at
+        RETURNING r.svti_tasks_id, r.dedup_expires_at
+      ), task AS (
+        INSERT INTO ${row} (${columns})
+        SELECT receipt.svti_tasks_id, ${values} FROM receipt
+      )
+      SELECT receipt.svti_tasks_id, receipt.dedup_expires_at::text, NULL::text, NULL::boolean FROM receipt;
+      IF FOUND THEN RETURN; END IF;
+    END IF;
+    IF refused IS DISTINCT FROM 'missing' THEN
+      SELECT r.svti_tasks_id, r.dedup_expires_at::text,
+             r.input COLLATE "C" = p_input AND r.identity_version IS NOT DISTINCT FROM p_version
+             AND r.tenant_id COLLATE "C" IS NOT DISTINCT FROM p_tenant
+             AND r.user_id COLLATE "C" IS NOT DISTINCT FROM p_user
+        INTO id, expires, matched FROM ${receipts} r
+       WHERE r.scope = p_scope AND r.dedup_expires_at > now_ms;
+      IF FOUND THEN
+        refused := NULL;
+        RETURN NEXT;
+        RETURN;
+      END IF;
     END IF;
   END IF;
   IF refused IS NOT NULL THEN
     RETURN NEXT;
-    RETURN;
+  ELSIF p_scope IS NULL THEN
+    INSERT INTO ${row} (${columns}) VALUES (p_id, ${values});
+    id := p_id;
+    RETURN NEXT;
   END IF;
-
-  IF p_scope IS NOT NULL THEN
-    RETURN QUERY WITH receipt AS (
-      INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
-      VALUES (p_scope, p_id, p_input, p_version, p_tenant, p_user, now_ms, now_ms + p_ttl)
-      ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id, input = EXCLUDED.input,
-        identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id, user_id = EXCLUDED.user_id,
-        created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
-      WHERE r.dedup_expires_at <= EXCLUDED.created_at
-      RETURNING r.svti_tasks_id, r.dedup_expires_at
-    ), task AS (
-      INSERT INTO ${row} (${columns})
-      SELECT receipt.svti_tasks_id, ${values} FROM receipt
-    )
-    SELECT receipt.svti_tasks_id, receipt.dedup_expires_at::text, NULL::text, NULL::boolean FROM receipt;
-    RETURN;
-  END IF;
-  INSERT INTO ${row} (${columns}) VALUES (p_id, ${values});
-  id := p_id;
-  RETURN NEXT;
 END`.replace(/\s+/g, ' ');
 	const statement = `DO $migration$ DECLARE target text; BEGIN
 		SELECT '"' || replace(n.nspname, '"', '""') || '"' INTO target

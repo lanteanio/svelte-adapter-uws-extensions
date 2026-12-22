@@ -342,8 +342,10 @@ It also installs `<table>_admit`, which runs with the rights and the `search_pat
 of its caller. Your own triggers and row policies on the task and receipt tables
 therefore find their tables as they do when you insert a row yourself. `enqueueOnce()`
 writes the receipt and its task in one statement, so an `AFTER` trigger on either
-table sees both rows. A refused call, a conflict and a repeat that returns its
-receipt write nothing and fire no trigger. Readiness
+table sees both rows. A repeat or a conflict tries the same insert first, so a
+trigger or policy on the receipt table can still refuse the call. A call refused
+by a limit, and a repeat while the queue is full, insert nothing and fire no
+trigger, not even a statement trigger. Readiness
 refuses the function if it has a `search_path` or another setting of its own.
 `enqueue()` and `enqueueOnce()` call it once to take the producer locks, check
 the limits and insert, so no producer holds the table lock while it waits for its
