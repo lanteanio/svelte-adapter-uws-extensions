@@ -74,8 +74,8 @@ stored is lost.
    `redis/sharded-pubsub`, `redis/presence`, `redis/cursor`,
    `redis/ratelimit`, `redis/registry`, `redis/groups`, `redis/publish-rate`,
    `redis/revocation`, `postgres/notify`, `admission` or `safe-url`, load that
-   module with `await import()` instead. Rollup needs two options to bundle
-   these entries as CommonJS. See
+   module with `await import()` instead. Rollup, and Vite outside production,
+   need extra options to bundle these entries as CommonJS. See
    [CommonJS and server bundles](docs/setup.md#commonjs-and-server-bundles).
 6. **Replace degradation `bannerCopy` with `messageKey`.** Static `bannerCopy`
    throws at construction. A dynamic callback that returns `bannerCopy` drops
@@ -2738,7 +2738,9 @@ may observe stricter refusals and updated return values that match `svelte-adapt
   `true` only when the topic has a live recipient (`false` with no subscribers), and
   `batch` returns the corresponding `boolean[]`, while still appending every valid publish
   to `published`. If a test asserts a `true` return value, use `platform.subscribe(ws, topic)`
-  or pass an already subscribed socket in `sockets`. All publish lanes and
+  or pass an already subscribed socket in `sockets`. A spy on `publish` no longer sees
+  `publishWire` and `publishWireBatch`, which presence and cursors use. Check `published`
+  instead. All publish lanes and
   `publishGame` now advance one shared per-topic sequence counter (cleared by `reset()`),
   and `requestTopic` dispatches through `request()` to each live subscriber.
 

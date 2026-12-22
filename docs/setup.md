@@ -72,7 +72,9 @@ modules that import an entry in turn.
 Vite SSR builds, Rolldown's Node target and esbuild's Node platform can bundle
 the entries as ES modules or CommonJS with their default conditions. For
 CommonJS output from Rollup, pass `exportConditions: ['node', 'module-sync']`
-to `nodeResolve()` and `transformMixedEsModules: true` to `commonjs()`. A
+to `nodeResolve()` and `transformMixedEsModules: true` to `commonjs()`. For
+CommonJS output from Vite with a `NODE_ENV` other than `production`, set
+`ssr.resolve.conditions` to `['node', 'module-sync']`. A
 bundle carries the `svelte-adapter-uws` helpers it needs. With another
 adapter, keep that package installed beside the output.
 
