@@ -212,8 +212,9 @@ export interface RedisRateLimiter {
 	 * the same rules as `reset`: `null` addresses the shared no-key bucket.
 	 * Redis validates the deadline on its own clock. When storage is unavailable or
 	 * the breaker refuses the call, a deadline that requires this check may instead
-	 * reject with the storage or breaker error. An unseen bucket starts with an empty
-	 * allowance and refills on the configured schedule.
+	 * reject with the storage or breaker error.
+	 * A ban leaves the allowance alone: afterwards a key has what it would have had
+	 * without the ban, and a key the limiter has not seen starts with a full allowance.
 	 */
 	ban(key: RateLimitAdminKey, duration?: number, tenant?: string | null): Promise<void>;
 	/**
@@ -333,8 +334,9 @@ export interface CompositeRateLimiter {
 	 * a `TypeError`. The key follows the same rules as `reset`.
 	 * Redis validates the deadline on its own clock. When storage is unavailable or
 	 * the breaker refuses the call, a deadline that requires this check may instead
-	 * reject with the storage or breaker error. An unseen bucket starts with an empty
-	 * allowance and refills on the configured schedule.
+	 * reject with the storage or breaker error.
+	 * A ban leaves the allowance alone: afterwards a key has what it would have had
+	 * without the ban, and a key the limiter has not seen starts with a full allowance.
 	 */
 	ban(dimension: string, key: RateLimitAdminKey, duration?: number, tenant?: string | null): Promise<void>;
 	/**

@@ -457,7 +457,8 @@ describe('redis ratelimit', () => {
 				expect((await rl.peek(mockWs({ key: '\0no-key' }))).allowed).toBe(true);
 				expect((await rl.peek(mockWs({ key: undefined }))).allowed).toBe(false);
 				await rl.unban(null);
-				expect((await rl.consume(mockWs({ key: null }))).allowed).toBe(false);
+				expect((await rl.consume(mockWs({ key: null }))).allowed).toBe(true);
+				expect((await rl.consume(mockWs({ key: undefined }))).allowed).toBe(false);
 				// Literal string admin ops never touch the no-key bucket.
 				await rl.reset(null);
 				await rl.ban('\0no-key', 60000);

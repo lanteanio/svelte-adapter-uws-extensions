@@ -23,11 +23,9 @@ const BAN_SCRIPT = `
 pcall(redis.replicate_commands)
 local key = KEYS[1]
 local duration = tonumber(ARGV[1])
-local points = tonumber(ARGV[2])
-local interval = tonumber(ARGV[3])
-local refill = ARGV[4]
-if duration == nil or points == nil or interval == nil then
-  return redis.error_reply('BAN: duration/defaultPoints/defaultInterval must be numeric')
+local refill = ARGV[2]
+if duration == nil then
+  return redis.error_reply('BAN: duration must be numeric')
 end
 
 local rtime = redis.call('TIME')
@@ -38,29 +36,17 @@ if duration > 9007199254740991 - now or ttl > 9007199254740991 then
 end
 
 local previousTtl = redis.call('pttl', key)
-local bannedUntil = now + duration
-local window = interval
-local seeded
-if refill == 'sliding' then
-  local state = redis.call('hmget', key, 'curr', 'prev', 'windowStart')
-  seeded = not state[1]
-  redis.call('hset', key, 'curr', state[1] or points, 'prev', state[2] or 0,
-    'windowStart', state[3] or (now - (now % interval)), 'bannedUntil', bannedUntil)
-  window = interval * 2
-elseif refill == 'gcra' then
-  local tat = redis.call('hget', key, 'tat')
-  seeded = not tat
-  redis.call('hset', key, 'tat', tat or (now + interval), 'bannedUntil', bannedUntil)
-else
-  local state = redis.call('hmget', key, 'points', 'resetAt')
-  seeded = not state[1]
-  redis.call('hset', key, 'points', state[1] or 0, 'resetAt', state[2] or (now + interval), 'bannedUntil', bannedUntil)
+local counter = 'points'
+if refill == 'sliding' then counter = 'curr' elseif refill == 'gcra' then counter = 'tat' end
+local unseen = redis.call('hexists', key, counter) == 0
+-- The ban never touches the allowance. The fixed-window scripts ignore a ban
+-- stored without a window, so an unseen key gets one that is already over.
+if unseen and counter == 'points' then
+  redis.call('hset', key, 'points', 0, 'resetAt', 0)
 end
-if seeded then
-  ttl = math.max(ttl, math.min(9007199254740991, math.ceil(window + 60000)))
-end
+redis.call('hset', key, 'bannedUntil', now + duration)
 -- Retain longer TTLs and initialized buckets with no expiry.
-if (previousTtl < 0 and seeded) or (previousTtl >= 0 and previousTtl < ttl) then
+if (previousTtl < 0 and unseen) or (previousTtl >= 0 and previousTtl < ttl) then
   redis.call('pexpire', key, ttl)
 end
 return 1
@@ -109,11 +95,11 @@ export function clearBan(redis, breaker, key) {
 }
 
 /** Set a ban using the same Redis clock reading for validation and storage. */
-export async function writeBan(redis, breaker, key, duration, points, interval, surface, refill = 'window') {
+export async function writeBan(redis, breaker, key, duration, surface, refill = 'window') {
 	if (Math.ceil(duration + 60000) > Number.MAX_SAFE_INTEGER) {
 		throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
 	}
-	const result = await withBreaker(breaker, () => evalCached(redis, BAN_SCRIPT, 1, key, duration, points, interval, refill));
+	const result = await withBreaker(breaker, () => evalCached(redis, BAN_SCRIPT, 1, key, duration, refill));
 	if (result === 0) throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
 }
 

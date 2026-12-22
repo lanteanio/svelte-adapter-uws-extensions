@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRateLimit, createCompositeRateLimit } from '../../src/redis/ratelimit.js';
 import { createFloorBuckets } from '../../src/redis/_ratelimit-floor.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
@@ -101,4 +101,92 @@ it('refuses composite ban timestamp overflow only after reading the Redis clock'
 
 	breaker.failure(new Error('store unavailable'));
 	await expect(limiter.ban('account', 'alice', duration)).rejects.toMatchObject({ name: 'CircuitBrokenError' });
+});
+
+describe.each(['window', 'sliding', 'gcra', 'composite'])('%s allowance after a manual ban', refill => {
+	const interval = 60000;
+	const start = 1_800_000_000_000;
+	let time, client, limiter, name;
+
+	beforeEach(() => {
+		time = start;
+		setRuntimeEnv({ clock: { wallEpoch: () => time } });
+		client = mockRedisClient();
+		const composite = refill === 'composite';
+		limiter = composite
+			? createCompositeRateLimit(client, { dimensions: { account: { points: 5, interval, keyBy }, control } })
+			: createRateLimit(client, { points: 5, interval, refill, keyBy });
+		name = key => composite ? ['account', key] : [key];
+	});
+
+	const left = verdict => ({ ...verdict, remaining: verdict.remaining.account ?? verdict.remaining });
+
+	it('gives an unseen key its full allowance once the ban ends or is lifted', async () => {
+		await limiter.ban(...name('ended'), 379);
+		await limiter.ban(...name('lifted'), 10000);
+		await limiter.unban(...name('lifted'));
+		const fresh = await limiter.peek(ws('never banned'));
+		expect(left(fresh)).toMatchObject({ allowed: true, remaining: 4 });
+		await expect(limiter.peek(ws('lifted'))).resolves.toEqual(fresh);
+
+		time = start + 378;
+		expect(left(await limiter.consume(ws('ended')))).toMatchObject({ allowed: false, remaining: 0, resetMs: 1 });
+		time = start + 379;
+		const expected = await limiter.peek(ws('never banned'));
+		await expect(limiter.peek(ws('ended'))).resolves.toEqual(expected);
+		await expect(limiter.consume(ws('ended'), 5)).resolves.toMatchObject({ allowed: true });
+		await expect(limiter.consume(ws('ended'))).resolves.toMatchObject({ allowed: false });
+	});
+
+	it('keeps what a known key had spent and when it comes back', async () => {
+		for (const [key, cost] of [['partial', 2], ['partial, not banned', 2], ['empty', 5], ['empty, not banned', 5]]) {
+			await limiter.consume(ws(key), cost);
+		}
+		await limiter.ban(...name('partial'), 379);
+		await limiter.ban(...name('empty'), 379);
+		time = start + 378;
+		await expect(limiter.peek(ws('partial'))).resolves.toMatchObject({ allowed: false, resetMs: 1 });
+		for (const at of [379, 1000, interval - 1, interval, 2 * interval]) {
+			time = start + at;
+			for (const key of ['partial', 'empty']) {
+				await expect(limiter.peek(ws(key)), `${key} after ${at} ms`).resolves
+					.toEqual(await limiter.peek(ws(key + ', not banned')));
+			}
+		}
+	});
+
+	it('does not depend on whether Redis still holds the finished window', async () => {
+		await limiter.consume(ws('kept'), 5);
+		time = start + 2 * interval;
+		await limiter.ban(...name('kept'), 379);
+		await limiter.ban(...name('gone'), 379);
+		time += 379;
+		const kept = await limiter.peek(ws('kept'));
+		expect(left(kept)).toMatchObject({ allowed: true, remaining: 4 });
+		await expect(limiter.peek(ws('gone'))).resolves.toEqual(kept);
+	});
+
+	it('keeps the bucket of an unseen key only for the ban', async () => {
+		await limiter.ban(...name('alice'), 379);
+		const [bucket] = client._hashes.keys();
+		expect(await client.redis.pttl(bucket)).toBe(60379);
+		await limiter.ban(...name('alice'), 5000);
+		expect(await client.redis.pttl(bucket)).toBe(65000);
+		await limiter.ban(...name('alice'), 1000);
+		expect(await client.redis.pttl(bucket)).toBe(65000);
+
+		// Older releases left a hash without an expiry when they unbanned a missing key.
+		await client.redis.del(bucket);
+		await client.redis.hset(bucket, 'bannedUntil', 0);
+		await limiter.ban(...name('alice'), 1000);
+		expect(await client.redis.pttl(bucket)).toBe(61000);
+	});
+
+	it('gives no expiry to a known bucket that has none', async () => {
+		await limiter.consume(ws('bob'));
+		const bucket = [...client._hashes.keys()].find(key => key.includes('bob'));
+		await client.redis.persist(bucket);
+		await limiter.ban(...name('bob'), 1000);
+		expect(await client.redis.pttl(bucket)).toBe(-1);
+	});
 });

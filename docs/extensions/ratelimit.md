@@ -84,8 +84,8 @@ All methods are asynchronous. Socket and explicit-key checks return the same `{ 
 | `consumeKey(key, cost?, tenant?)` | Spend a positive integer cost (default 1) from the [explicit bucket](#share-a-bucket-with-http). |
 | `peekKey(key, cost?, tenant?)` | Return the verdict for the same cost without spending, creating a bucket or recording an allowed or denied request. |
 | `reset(key, tenant?)` | Clear a principal bucket, or the tenant aggregate selected by `tenant`. For principal buckets, pass `null` to `reset`, `ban` or `unban` to address the shared no-key bucket. Pass `keyBy(ws) ?? null` when forwarding a custom key. |
-| `ban(key, duration?, tenant?)` | Manually ban a principal bucket or tenant aggregate. Supply a positive finite duration in milliseconds or pass `undefined` for the default. Redis checks the deadline on its own clock. A call that needs this check rejects with a storage or breaker error if Redis cannot answer. An unseen bucket starts with no allowance. |
-| `unban(key, tenant?)` | Remove the corresponding ban |
+| `ban(key, duration?, tenant?)` | Manually ban a principal bucket or tenant aggregate. Supply a positive finite duration in milliseconds or pass `undefined` for the default. Redis checks the deadline on its own clock. A call that needs this check rejects with a storage or breaker error if Redis cannot answer. A ban leaves the allowance alone: afterwards a key has what it would have had without the ban, and a key the limiter has not seen starts with a full allowance. |
+| `unban(key, tenant?)` | Remove the corresponding ban. The allowance stays as it is. |
 | `clear(tenant?)` | Reset this budget/refill mode, optionally just one tenant |
 
 ### Refill modes

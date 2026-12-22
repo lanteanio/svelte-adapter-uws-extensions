@@ -19,8 +19,7 @@ export function ratelimitIdentityContract(getClient) {
 			for (const other of others) expect((await limiter.consume(other, 2)).allowed).toBe(true);
 			expect((await limiter.consume(target, 2)).allowed).toBe(true);
 			await limiter.reset(null, id);
-			// A ban on an unused bucket seeds an exhausted allowance. Spend
-			// one point first so unban must preserve the other point.
+			// One point is spent first, so the ban must preserve the other one.
 			expect((await limiter.consume(target)).allowed).toBe(true);
 			await limiter.ban(null, 60000, id);
 			expect((await limiter.peek(target)).allowed).toBe(false);

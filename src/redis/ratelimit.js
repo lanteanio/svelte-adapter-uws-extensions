@@ -771,7 +771,7 @@ export function createRateLimit(client, options) {
 			if (budget !== 'tenant') assertAdminKeyGiven('redis ratelimit', 'ban', key);
 			const dur = validateBanDuration(duration, blockDuration || 60000, 'redis ratelimit');
 			const bk = explicitBucketKey(key, tenantId, 'ban');
-			await writeBan(redis, b, bk, dur, points, interval, 'redis ratelimit', refill);
+			await writeBan(redis, b, bk, dur, 'redis ratelimit', refill);
 			mBans?.inc(labelTenants ? { tenant_id: mapTenant(tenantId || '') } : undefined);
 		},
 

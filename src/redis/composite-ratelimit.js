@@ -727,7 +727,7 @@ export function createCompositeRateLimit(client, options) {
 			assertAdminKeyGiven('redis composite ratelimit', 'ban', key);
 			const dur = validateBanDuration(duration, d.blockDuration || 60000, 'redis composite ratelimit');
 			const bk = adminDimBucketKey(tenantId, dimName, key, 'ban');
-			await writeBan(redis, b, bk, dur, d.points, d.interval, 'redis composite ratelimit');
+			await writeBan(redis, b, bk, dur, 'redis composite ratelimit');
 		},
 
 		/**

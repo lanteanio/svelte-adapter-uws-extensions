@@ -207,6 +207,7 @@ links to individual options and examples.
 - `instanceof WebhookCircuitOpenError` from `/redis/webhook-controls` also matches the error of an adapter that carries the same brand, and the reverse. The code stays `WEBHOOK_CIRCUIT_OPEN`.
 - Reject non-string named webhook control keys before they can consume or reset another endpoint's allowance.
 - Single Redis rate limiters with `budget: 'tenant'` separate tenant IDs containing lone surrogates from literal replacement characters. [Reapply bans](MIGRATION.md#rate-limit-no-key-bucket-encoding-and-admin-validation) for malformed IDs after upgrading.
+- `ban()` of the Redis rate limiters on a key they have not seen, or have forgotten, no longer blocks it beyond the ban until a full `interval` has passed. A key keeps the allowance it would have had without the ban, in every `refill` mode and in `createCompositeRateLimit()`.
 - Count reads that skip malformed Redis dead-letter records without exposing their payloads.
 - Keep all upgrade refusals in the unlabelled `upgrade_bucket_rejected_total`. The new `upgrade_bucket_capacity_rejected_total` counts the subset caused by local capacity. Evict idle replay ASK sockets in least recently used order.
 - Pin PostgreSQL replay cleanup to READ COMMITTED and align replay publish options with the adapter.

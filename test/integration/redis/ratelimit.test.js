@@ -385,10 +385,48 @@ describe('redis ratelimit (integration)', () => {
 			await limiter.unban(...name(spent));
 			await expect(limiter.peek(spentWs)).resolves.toMatchObject({ allowed: false });
 
-			await limiter.ban(...name(fresh), 1000);
-			expect(await client.redis.pttl(redisKey(fresh))).toBeGreaterThan(interval - 1000);
-			await limiter.unban(...name(fresh));
+			await limiter.ban(...name(fresh), 60_000);
 			await expect(limiter.peek(freshWs)).resolves.toMatchObject({ allowed: false });
+			expect(await client.redis.pttl(redisKey(fresh))).toBeGreaterThan(60_000);
+			await limiter.unban(...name(fresh));
+			await expect(limiter.peek(freshWs)).resolves.toMatchObject({ allowed: true });
+		});
+
+		it.each(['window', 'sliding', 'gcra', 'composite'])('leaves the %s allowance a key would have had without the ban', async (refill) => {
+			const composite = refill === 'composite';
+			const interval = 3_600_000;
+			const limiter = composite
+				? createCompositeRateLimit(client, { dimensions: {
+					ip: { points: 5, interval, keyBy: 'ip' }, lane: { points: 1000, interval, keyBy: () => 'control' }
+				} })
+				: createRateLimit(client, { points: 5, interval, refill });
+			const name = ip => composite ? ['ip', ip] : [ip];
+			const verdict = async (ip) => {
+				const { allowed, remaining } = await limiter.peek(fakeWs({ ip }));
+				return { allowed, remaining: composite ? remaining.ip : remaining };
+			};
+			const spent = { unseen: 0, partial: 2, empty: 5 };
+			const expected = {
+				unseen: { allowed: true, remaining: 4 }, partial: { allowed: true, remaining: 2 }, empty: { allowed: false, remaining: 0 }
+			};
+			for (const end of ['ended', 'lifted']) {
+				for (const [state, cost] of Object.entries(spent)) {
+					const ip = `${state}-${end}`;
+					if (cost > 0) await expect(limiter.consume(fakeWs({ ip }), cost)).resolves.toMatchObject({ allowed: true });
+					await limiter.ban(...name(ip), 60_000);
+					expect(await verdict(ip), ip).toEqual({ allowed: false, remaining: 0 });
+					if (end === 'lifted') await limiter.unban(...name(ip));
+					else await limiter.ban(...name(ip), 1);
+				}
+			}
+			await waitRedisMs(client, 5);
+			for (const end of ['ended', 'lifted']) {
+				for (const state of Object.keys(spent)) {
+					expect(await verdict(`${state}-${end}`), `${state}-${end}`).toEqual(expected[state]);
+				}
+			}
+			await expect(limiter.consume(fakeWs({ ip: 'unseen-ended' }), 5)).resolves.toMatchObject({ allowed: true });
+			await expect(limiter.consume(fakeWs({ ip: 'unseen-ended' }))).resolves.toMatchObject({ allowed: false });
 		});
 	});
 
