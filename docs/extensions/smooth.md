@@ -52,6 +52,13 @@ A non-owner forwards a client's command batch to the owner in one envelope witho
 for a reply. This preserves order within the batch. A joining client's
 sync request carries a correlation ID for the owner's targeted catalog reply.
 
+Each player can send 256 batches per room every 400 ms this way, about ten
+times what the client sends by default. That leaves room for the input that
+arrives at once after a connection or server stalled for up to four seconds.
+The server drops the rest and reports
+[`EXTENSIONS-ERR-SMOOTH-COMMANDS-DROPPED`](../errors.md#extensions-err-smooth-commands-dropped).
+Other players and rooms keep their full rate.
+
 The owner publishes each update, event and removal once. Upgraded peers
 receive acknowledgements and sync replies through their own inbox. The
 coordinator uses the legacy channel for older recipients. See the

@@ -117,6 +117,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	SMOOTH_LEASE_FAILED: 'EXTENSIONS-ERR-SMOOTH-LEASE-FAILED',
 	SMOOTH_RELAY_BACKLOG: 'EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG',
 	SMOOTH_ROOM_UNLISTED: 'EXTENSIONS-ERR-SMOOTH-ROOM-UNLISTED',
+	SMOOTH_COMMANDS_DROPPED: 'EXTENSIONS-ERR-SMOOTH-COMMANDS-DROPPED',
 	RESUME_TOPICS_TRUNCATED: 'EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED',
 	RESUME_REPLAY_FAILED: 'EXTENSIONS-ERR-RESUME-REPLAY-FAILED',
 	PROMETHEUS_SERIES_CAP: 'EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP',
@@ -1068,6 +1069,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'None while roomTopics omits the topic.',
 		nextAction: 'Add every exact logical wire topic visitors of this server can join to roomTopics (the base topic covers its cells), or leave roomTopics unset on servers whose visitors join topics created at run time (per board, match or tenant).',
 		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-room-unlisted'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.SMOOTH_COMMANDS_DROPPED,
+		event: 'redis.smooth.commands.dropped', component: 'runtime.redis.smooth', severity: 'warn',
+		problemPrefix: 'A player sent smooth commands faster than this server forwards them to the room owner. The excess was dropped.',
+		cause: 'One player sent more than 256 command batches for one room within 400 ms. The default client sends 60 a second, and after a stall of the connection or of this server they arrive all at once, so a stall of more than four seconds can cause this. So can a modified client, or one with a very high or unlimited cmdRate.',
+		consequence: 'Only the excess commands of that player in that room are lost. Other players and rooms are unaffected. Reported once per streak (60 s quiet window); the batches attribute counts dropped batches since coordinator creation.',
+		automaticRecovery: 'The next 400 ms window accepts commands again.',
+		nextAction: 'Check this server for a blocked event loop and the player for an unstable connection. Lower cmdRate if your own client sends this fast. If one player keeps exceeding the limit, throttle that player in the WebSocket message hook.',
+		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-commands-dropped'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.RESUME_TOPICS_TRUNCATED,

@@ -94,7 +94,7 @@ export interface SmoothCluster {
 	readonly instanceId: string;
 	/** Register the inbound handlers and start the relay subscriber (once). Owner frames without a valid epoch are dropped. */
 	onMessage(handlers: SmoothClusterHandlers): void;
-	/** Forward a client's command batch to the topic's owner (fire-and-forget, one envelope). */
+	/** Forward a client's command batch to the topic's owner (fire-and-forget, one envelope). Drops a player's batches beyond 256 per room in 400 ms. */
 	relayCommand(wireTopic: string, identity: string, originInstance: string, batch: unknown[]): void;
 	/** Forward a client's shot to the topic's owner (fire-and-forget; the hit rides the owner's event broadcast back). `payload` carries edge-measured durations, never an absolute stamp. */
 	relayShoot(wireTopic: string, shooterIdentity: string, originInstance: string, payload: unknown): void;

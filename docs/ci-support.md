@@ -56,7 +56,8 @@ that connect real WebSocket clients:
 
 - all of Redis `coalesced-native`, `combined-hooks-example`,
   `cursor-movers-native`, `cursor-withdrawal`, `gap-notices`,
-  `platform-inventory`, `system-envelope` and `upgrade-admission-examples`;
+  `platform-inventory`, `smooth-stalls`, `system-envelope` and
+  `upgrade-admission-examples`;
 - single cases of Redis `breaker-compatibility`, `cursor-purge-native`,
   `presence`, `presence-recovery`, `relay-queue`, `replay`, `replay-stream`,
   `session` and `sharded-pubsub`, and of PostgreSQL `notify` and `replay`.

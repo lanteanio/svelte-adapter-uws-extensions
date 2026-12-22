@@ -126,6 +126,37 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		}
 	});
 
+	it.each(shardedPubsub ? [undefined, 'publish'] : [undefined])('bounds the commands of a flooding player and no other traffic with shard mode %s', async (shardedRooms) => {
+		const room = '__smooth:flood';
+		const options = { roomTopics: [room], shardedRooms };
+		const owner = track(createSmoothCluster(client, options));
+		const edge = track(createSmoothCluster(client, options));
+		const seen = recorder(owner);
+		recorder(edge);
+		await waitFor(() => {
+			if (seen.syncs.length > 0) return true;
+			edge.requestSync(room, 'p1', edge.instanceId, 'start');
+			return false;
+		});
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			for (let id = 1; id <= 1500; id++) edge.relayCommand(room, 'flooder', edge.instanceId, [{ id }]);
+			for (let id = 1; id <= 10; id++) edge.relayCommand(room, 'player', edge.instanceId, [{ id }]);
+			edge.relayLeave(room, 'flooder', edge.instanceId);
+			await waitFor(() => seen.leaves.length === 1);
+			const ids = (player) => seen.commands.filter((frame) => frame.identity === player).map((frame) => frame.batch[0].id);
+			const flooded = ids('flooder');
+			// On a slow machine the burst can reach into the next window.
+			expect(flooded.length).toBeLessThan(1500);
+			expect(flooded.slice(0, 256)).toEqual(Array.from({ length: 256 }, (_, i) => i + 1));
+			expect(flooded).toEqual(flooded.toSorted((x, y) => x - y));
+			expect(ids('player')).toEqual(Array.from({ length: 10 }, (_, i) => i + 1));
+			registeredRecord(warn.mock.calls[0][0], EXTENSIONS_ERROR_IDS.SMOOTH_COMMANDS_DROPPED);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
 	it.each(shardedPubsub ? [undefined, 'publish'] : [undefined])('routes room and inbox frames in fence order with shard mode %s', async (shardedRooms) => {
 		const room = '__smooth:routed';
 		const a = track(createSmoothCluster(client, { roomTopics: [room], shardedRooms }));

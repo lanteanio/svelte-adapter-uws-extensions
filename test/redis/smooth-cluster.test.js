@@ -104,6 +104,91 @@ describe('createSmoothCluster relay', () => {
 		expect(ra.commands).toEqual([]); // sender does not receive its own relay
 	});
 
+	it('forwards 256 command batches per player and room every 400 ms and drops the rest', async () => {
+		let clock = 1000;
+		setRuntimeEnv({ clock: { monotonic: () => clock } });
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			let id = 0;
+			const flood = (topic, player, count) => {
+				for (let i = 0; i < count; i++) a.relayCommand(topic, player, a.instanceId, [{ id: ++id }]);
+			};
+			const received = async () => {
+				await settle();
+				const counts = {};
+				for (const { wireTopic, identity } of rb.commands.splice(0)) {
+					const key = wireTopic + ' ' + identity;
+					counts[key] = (counts[key] ?? 0) + 1;
+				}
+				return counts;
+			};
+			flood('__smooth:arena', 'secret-player', 256);
+			expect(warn).not.toHaveBeenCalled();
+			flood('__smooth:arena', 'secret-player', 68);
+			// A cell of the room shares its count; other rooms and players do not.
+			flood('__smoothcell:arena#1,2', 'secret-player', 5);
+			flood('__smooth:arena2', 'secret-player', 3);
+			flood('__smooth:arena', 'p2', 3);
+			a.relayShoot('__smooth:arena', 'secret-player', a.instanceId, { cmd: 1, reach: 1, rewindAge: 0 });
+			a.relayLeave('__smooth:arena', 'secret-player', a.instanceId);
+			expect(await received()).toEqual({ '__smooth:arena secret-player': 256, '__smooth:arena2 secret-player': 3, '__smooth:arena p2': 3 });
+			expect(rb.shoots).toHaveLength(1);
+			expect(rb.leaves).toHaveLength(1);
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(warn.mock.calls[0][0]).not.toMatch(/arena|secret-player/);
+			expect(registeredRecord(warn.mock.calls[0][0], EXTENSIONS_ERROR_IDS.SMOOTH_COMMANDS_DROPPED).attributes).toEqual({ batches: 1 });
+
+			clock += 399;
+			flood('__smooth:arena', 'secret-player', 1);
+			expect(await received()).toEqual({});
+			clock += 1;
+			flood('__smooth:arena', 'secret-player', 264);
+			expect(await received()).toEqual({ '__smooth:arena secret-player': 256 });
+			expect(warn).toHaveBeenCalledTimes(1);
+
+			// A quiet minute ends the streak.
+			clock += 60_000;
+			flood('__smooth:arena', 'secret-player', 257);
+			expect(registeredRecord(warn.mock.calls[1][0], EXTENSIONS_ERROR_IDS.SMOOTH_COMMANDS_DROPPED).attributes).toEqual({ batches: 83 });
+			clock += 60_000;
+			a.destroy();
+			flood('__smooth:arena', 'secret-player', 264);
+			expect(warn).toHaveBeenCalledTimes(2);
+		} finally {
+			resetRuntimeEnv();
+		}
+	});
+
+	it('keeps every command of a player at a normal rate while the relay waits for Redis', async () => {
+		let clock = 1000;
+		const gate = Promise.withResolvers();
+		const duplicate = client.duplicate.bind(client);
+		vi.spyOn(client, 'duplicate').mockImplementationOnce((...args) => {
+			const sub = duplicate(...args);
+			const subscribe = sub.subscribe.bind(sub);
+			sub.subscribe = async (...channels) => { await gate.promise; return subscribe(...channels); };
+			return sub;
+		});
+		setRuntimeEnv({ clock: { monotonic: () => clock } });
+		const c = createSmoothCluster(client);
+		try {
+			c.onMessage({});
+			// Five seconds at 60 per second, more than one window's 256.
+			for (let id = 1; id <= 300; id++) {
+				c.relayCommand('__smooth:arena', 'p1', c.instanceId, [{ id }]);
+				clock += 1000 / 60;
+			}
+			await settle();
+			expect(rb.commands).toEqual([]);
+			gate.resolve();
+			await settle();
+			expect(rb.commands.map((frame) => frame.batch[0].id)).toEqual(Array.from({ length: 300 }, (_, i) => i + 1));
+		} finally {
+			resetRuntimeEnv();
+			c.destroy();
+		}
+	});
+
 	it('forwards a shot to the OTHER instance (durations payload) and echo-suppresses its own', async () => {
 		const payload = { cmd: { aim: 0.5 }, reach: 120, rewindAge: 47, detect: { minUplink: 10, maxUplink: 12, divergence: 2 } };
 		b.relayShoot('__smooth:room:1', 'shooter-9', b.instanceId, payload);

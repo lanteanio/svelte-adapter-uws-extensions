@@ -111,6 +111,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-SMOOTH-LEASE-FAILED](#extensions-err-smooth-lease-failed) | `redis.smooth.lease.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.lease.failed severity=error] A smooth ownership lease call failed at Redis.` |
 | [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog) | `redis.smooth.relay.backlog` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames exceeded a topic or shared backlog limit. The relay dropped queued frames.` |
 | [EXTENSIONS-ERR-SMOOTH-ROOM-UNLISTED](#extensions-err-smooth-room-unlisted) | `redis.smooth.room.unlisted` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.room.unlisted severity=warn] A smooth sync request targeted a topic outside roomTopics; visitors on this server cannot receive that world, so roomTopics must name every topic they can join.` |
+| [EXTENSIONS-ERR-SMOOTH-COMMANDS-DROPPED](#extensions-err-smooth-commands-dropped) | `redis.smooth.commands.dropped` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.commands.dropped severity=warn] A player sent smooth commands faster than this server forwards them to the room owner. The excess was dropped.` |
 | [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated) | `replay.resume.topics-truncated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.topics-truncated severity=warn] A resume request presented more topics than the per-request bound; the remainder were not resumed.` |
 | [EXTENSIONS-ERR-RESUME-REPLAY-FAILED](#extensions-err-resume-replay-failed) | `replay.resume.replay-failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.replay-failed severity=error] A resume gap-fill failed for one or more topics; those topics were told to rehydrate.` |
 | [EXTENSIONS-ERR-HEALTH-POLICY](#extensions-err-health-policy) | `health.policy.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.health event=health.policy.failed severity=warn] The health notice omitted a field or the policy details.` |
@@ -1224,6 +1225,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** None while roomTopics omits the topic.
 - **Next action:** Add every exact logical wire topic visitors of this server can join to roomTopics (the base topic covers its cells), or leave roomTopics unset on servers whose visitors join topics created at run time (per board, match or tenant).
 - **Runtime help:** `docs/errors.md#extensions-err-smooth-room-unlisted`
+- **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
+
+<a id="extensions-err-smooth-commands-dropped"></a>
+## `EXTENSIONS-ERR-SMOOTH-COMMANDS-DROPPED`
+
+- **Code/event:** `redis.smooth.commands.dropped`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.commands.dropped severity=warn] A player sent smooth commands faster than this server forwards them to the room owner. The excess was dropped.`
+- **Cause:** One player sent more than 256 command batches for one room within 400 ms. The default client sends 60 a second, and after a stall of the connection or of this server they arrive all at once, so a stall of more than four seconds can cause this. So can a modified client, or one with a very high or unlimited cmdRate.
+- **Consequence:** Only the excess commands of that player in that room are lost. Other players and rooms are unaffected. Reported once per streak (60 s quiet window); the batches attribute counts dropped batches since coordinator creation.
+- **Automatic recovery:** The next 400 ms window accepts commands again.
+- **Next action:** Check this server for a blocked event loop and the player for an unstable connection. Lower cmdRate if your own client sends this fast. If one player keeps exceeding the limit, throttle that player in the WebSocket message hook.
+- **Runtime help:** `docs/errors.md#extensions-err-smooth-commands-dropped`
 - **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
 
 <a id="extensions-err-resume-topics-truncated"></a>

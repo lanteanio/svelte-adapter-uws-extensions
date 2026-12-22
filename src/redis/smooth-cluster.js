@@ -85,7 +85,16 @@ const KIND_ACK = 'ack';
 const KIND_LEAVE = 'leave';
 const KIND_SHOOT = 'shoot';
 
-/** Quiet window ending a streak of throwing relay handlers. */
+/**
+ * Command batches one player can send to a room's owner per window. The
+ * client flushes 60 a second by default. After a stalled connection or a
+ * blocked server they arrive all at once, so one window has to hold several
+ * seconds of play. 256 is also the most commands the client keeps waiting.
+ */
+const MAX_COMMAND_BATCHES = 256;
+const COMMAND_WINDOW_MS = 400;
+
+/** Quiet window ending a streak of repeated reports. */
 const HANDLER_STREAK_MS = 60_000;
 
 /** Diagnostic handler names by wire message kind. */
@@ -822,17 +831,47 @@ export function createSmoothCluster(client, options = {}) {
 		}
 	}
 
-	let unlistedRoomAt = -Infinity;
-	let unlistedRoomRequests = 0;
-	function reportUnlistedRoom() {
-		unlistedRoomRequests++;
+	/** Call `report` for the first event of a streak, with the number seen since creation. */
+	function oncePerStreak(report) {
+		let lastAt = -Infinity;
+		let count = 0;
+		return (now) => {
+			count++;
+			const reported = now - lastAt < HANDLER_STREAK_MS;
+			lastAt = now;
+			if (!reported) report(count);
+		};
+	}
+	const reportUnlistedRoom = oncePerStreak((requests) => {
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_ROOM_UNLISTED, { attributes: { requests } });
+	});
+	const reportCommandsDropped = oncePerStreak((batches) => {
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_COMMANDS_DROPPED, { attributes: { batches } });
+	});
+
+	// Batches sent in the current window, by room, then by player. The first
+	// command after a window clears it, so it needs no timer and never holds
+	// more than the players of one window.
+	/** @type {Map<string, Map<string, number>>} */
+	const commandCounts = new Map();
+	let commandWindowEnd = -Infinity;
+	function admitCommands(wireTopic, identity) {
 		const now = monotonicNow();
-		const reported = now - unlistedRoomAt < HANDLER_STREAK_MS;
-		unlistedRoomAt = now;
-		if (reported) return;
-		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_ROOM_UNLISTED, {
-			attributes: { requests: unlistedRoomRequests }
-		});
+		if (now >= commandWindowEnd) {
+			commandCounts.clear();
+			commandWindowEnd = now + COMMAND_WINDOW_MS;
+		}
+		// Cells share their room's count: moving between them must not raise it.
+		const room = leaseTopicOf(wireTopic);
+		let players = commandCounts.get(room);
+		if (players === undefined) commandCounts.set(room, players = new Map());
+		const sent = players.get(identity) ?? 0;
+		if (sent >= MAX_COMMAND_BATCHES) {
+			reportCommandsDropped(now);
+			return false;
+		}
+		players.set(identity, sent + 1);
+		return true;
 	}
 
 	const subscriberRecovery = createSubscriberRecovery();
@@ -1024,6 +1063,7 @@ export function createSmoothCluster(client, options = {}) {
 		 * @param {any[]} batch
 		 */
 		relayCommand(wireTopic, identity, originInstance, batch) {
+			if (destroyed || !admitCommands(wireTopic, identity)) return;
 			publish({ i: instanceId, k: KIND_COMMAND, t: wireTopic, id: identity, o: originInstance, b: batch });
 		},
 
@@ -1057,7 +1097,7 @@ export function createSmoothCluster(client, options = {}) {
 			ensureSubscriber(); // so the targeted reply finds a live subscriber
 			publish({ i: instanceId, k: KIND_SYNC_REQUEST, t: wireTopic, id: identity, o: originInstance, c: corr });
 			if (!destroyed && roomTopics && isValidBusTopic(wireTopic) && !roomTopics.has(leaseTopicOf(wireTopic))) {
-				reportUnlistedRoom();
+				reportUnlistedRoom(monotonicNow());
 			}
 		},
 
