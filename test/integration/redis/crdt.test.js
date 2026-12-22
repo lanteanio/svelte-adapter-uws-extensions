@@ -120,6 +120,34 @@ describe('redis crdt cluster coordinator (integration)', () => {
 		expect(ra.syncReplies).toEqual([]); // not addressed to A
 	});
 
+	it.each(['doc:write', 'doc}write'])('bounds fence retention and recovers a missing counter for %s', async topic => {
+		const a = track(createCrdtCluster(client));
+		const b = track(createCrdtCluster(client));
+		const suffix = topic.includes('}') ? topic : '{' + client.key('crdt:persist:' + topic) + '}';
+		const key = client.key('crdt:persist:fence:' + suffix);
+		const mint = async holder => {
+			const result = await holder.withPersistLease(topic, ({ fence }) => fence);
+			expect(result.acquired).toBe(true);
+			expect(result.value).toBe(result.fence);
+			expect(Number.isSafeInteger(result.fence)).toBe(true);
+			expect(await client.redis.get(key)).toBe(String(result.fence));
+			return result.fence;
+		};
+		const first = await mint(a);
+		await client.redis.del(key);
+		const second = await mint(b);
+		expect(second).toBeGreaterThan(first);
+		const ttl = await client.redis.pttl(key);
+		expect(ttl).toBeGreaterThan(86_390_000);
+		expect(ttl).toBeLessThanOrEqual(86_400_000);
+
+		// A restored counter ahead of the clock must still advance.
+		const ahead = second + 60_000_000;
+		await client.redis.set(key, String(ahead));
+		expect(await mint(a)).toBe(ahead + 1);
+		expect(await client.redis.pttl(key)).toBeGreaterThan(0);
+	});
+
 	it('grants the per-topic persist lease to exactly one instance', async () => {
 		const a = track(createCrdtCluster(client));
 		const b = track(createCrdtCluster(client));

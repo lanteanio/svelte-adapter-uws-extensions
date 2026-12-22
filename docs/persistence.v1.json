@@ -848,9 +848,14 @@
 					"id": "persistence-lease",
 					"type": "string",
 					"template": "crdt:persist:<topic>"
+				},
+				{
+					"id": "persistence-fence",
+					"type": "string",
+					"template": "crdt:persist:fence:<tagged-topic>"
 				}
 			],
-			"notes": "Redis holds a persistence lease, not the document snapshot. The application owns its snapshot callback storage and recovery."
+			"notes": "Redis holds a persistence lease and a fence counter that expires after a day, not the document snapshot. A lost counter starts again above the earlier fences. The application owns its snapshot callback storage and recovery."
 		},
 		{
 			"id": "fences",

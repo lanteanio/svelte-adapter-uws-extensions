@@ -52,7 +52,25 @@ Redis grants a cooperative write lease per topic. A stalled `persist.store`
 call can finish after the lease expires and overwrite a successor's snapshot.
 A live peer with the missing edits can restore them on a cold join. Losing
 the last copy makes recovery impossible. Have the backing store merge updates
-atomically or check the writer's generation at commit.
+atomically, or refuse a late write by its fence.
+
+### Refusing a late write
+
+`withPersistLease` and `persistWithLease` renew the lease while your callback
+runs and hand it a `fence`, a number that grows with every lease of the topic.
+Store it next to the snapshot and write only when it is larger:
+
+```sql
+INSERT INTO documents (topic, state, fence) VALUES ($1, $2, $3)
+ON CONFLICT (topic) DO UPDATE SET state = EXCLUDED.state, fence = EXCLUDED.fence
+WHERE documents.fence < EXCLUDED.fence
+```
+
+Throw from `store` when no row was written, or the caller takes the snapshot
+for saved. Fences skip numbers and need a 64-bit column (`BIGINT`). Redis
+keeps the last one for a day. After that, or after Redis lost its data, the
+next fence starts at the server time in microseconds, which is above every
+earlier one unless the clock of the new server is behind.
 
 ### When a write can proceed
 

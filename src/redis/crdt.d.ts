@@ -82,9 +82,9 @@ export interface CrdtPersistLeaseContext {
 	/** True when this acquisition started a fresh lease for this instance. */
 	readonly fresh: boolean;
 	/**
-	 * Strictly monotonic positive safe integer fencing token minted when this
-	 * persist lease was acquired. Forward to storage so stale writers after a
-	 * pause can be atomically rejected.
+	 * A safe integer that grows with every lease of the topic, though not by
+	 * one. Pass it to the storage and write only when it is larger than the
+	 * stored one, so a writer that stalled past its lease changes nothing.
 	 */
 	readonly fence: number;
 	/**
@@ -101,7 +101,7 @@ export interface CrdtPersistLeaseResult<T> {
 	acquired: boolean;
 	/** True when the acquired lease was fresh. */
 	fresh: boolean;
-	/** Monotonic fencing token minted for this lease, or null when not acquired. */
+	/** Fence of this lease, or null when not acquired. */
 	fence: number | null;
 	/** True if the lease was lost or coordinator destroyed before `fn` settled. */
 	aborted: boolean;
@@ -111,7 +111,7 @@ export interface CrdtPersistLeaseResult<T> {
 
 /** Optional third argument forwarded to `persist.store(topic, state, options)`. */
 export interface CrdtPersistStoreOptions {
-	/** Strictly monotonic positive safe integer fencing token. */
+	/** Grows with every lease of the topic. Write only when it is larger than the stored one. */
 	readonly fence: number;
 	/** Abort signal fired if lease renewal detects lease loss. */
 	readonly signal: AbortSignal;
@@ -141,7 +141,7 @@ export interface CrdtPersistRunResult {
 	stored: boolean;
 	/** True when the acquired lease was fresh. */
 	fresh: boolean;
-	/** Monotonic fencing token minted for this lease, or null when not acquired. */
+	/** Fence of this lease, or null when not acquired. */
 	fence: number | null;
 	/** True if lease loss or coordinator destruction aborted the lease. */
 	aborted: boolean;
@@ -204,8 +204,8 @@ export interface CrdtCluster {
 	 */
 	acquirePersistDetailed(topic: string): Promise<CrdtPersistLease>;
 	/**
-	 * Acquire a per-topic persist lease with a unique owner token and a strictly
-	 * monotonic fencing token, periodically renew it every `persistLeaseMs / 3`
+	 * Acquire a per-topic persist lease with a unique owner token and a
+	 * growing fence, periodically renew it every `persistLeaseMs / 3`
 	 * via owner-checked `PEXPIRE` while `fn` runs, abort `signal` if renewal
 	 * observes lease loss, and release via owner-checked `DEL` in `finally`.
 	 */
@@ -216,8 +216,8 @@ export interface CrdtCluster {
 	/**
 	 * Run a full snapshot persistence cycle (`load` -> optional `merge` ->
 	 * `getState` -> `store(topic, state, { fence, signal })`) under a renewed
-	 * and monotonically fenced persist lease. Skips `store` if lease renewal
-	 * observes lease loss during `load` or before `store`.
+	 * and fenced persist lease. Skips `store` when the lease was lost or ran
+	 * out before it.
 	 */
 	persistWithLease<TState = Uint8Array>(
 		topic: string,

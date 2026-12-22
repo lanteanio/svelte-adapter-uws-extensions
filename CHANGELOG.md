@@ -55,6 +55,7 @@ links to individual options and examples.
 
 ### Added
 
+- `withPersistLease` and `persistWithLease` on the Redis document coordinator renew the write lease while a slow `persist.store` runs and pass it a growing `fence`, so the store can [refuse a late write](docs/extensions/crdt.md#refusing-a-late-write).
 - Nightly integration checks run the Redis and PostgreSQL drivers on Bun, including recovery after dropped connections. See [runtime coverage](docs/ci-support.md#nightly-bun-checks).
 - Redis `createTopicBroadcast` adds [`ready()`](docs/extensions/topic-broadcast.md#before-admitting-traffic) so workers can wait for fresh presence and a confirmed subscription on the current connection before accepting traffic. The command connection must stay up through confirmation. `onRequest` stays synchronous.
 - PostgreSQL `createForgetClusterStore` on `/postgres/forget-jobs` persists per-worker erasure requests and confirmations. The [worker setup guide](docs/extensions/erasure.md#confirm-erasure-on-every-worker) also covers Realtime's Redis store with the Redis or Valkey client. Both require a Realtime build with `startForgetCluster`.

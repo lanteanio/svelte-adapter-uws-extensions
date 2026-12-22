@@ -2327,13 +2327,13 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 			loadGate.resolve();
 			await vi.advanceTimersByTimeAsync(7000);
 			expect(storeCalled).toBe(true);
-			expect(observedFence).toBe(1);
+			expect(observedFence).toBeGreaterThan(0);
 			expect(observedSignal.aborted).toBe(false);
 			expect(await b.acquirePersist('board:slow')).toBe(false);
 
 			storeGate.resolve();
 			const result = await pending;
-			expect(result).toEqual({ acquired: true, stored: true, fresh: true, fence: 1, aborted: false });
+			expect(result).toEqual({ acquired: true, stored: true, fresh: true, fence: expect.any(Number), aborted: false });
 			expect(observedSignal.aborted).toBe(false);
 			expect(metrics.serialize()).toMatch(/crdt_persist_lease_renewals_total\s+[6-9]/);
 			// Lease was cleanly released in finally so peer B can now acquire.
@@ -2368,8 +2368,10 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 			const r1 = await a.persistWithLease('board:seq', fencedPersist, () => new Uint8Array([1]));
 			const r2 = await b.persistWithLease('board:seq', fencedPersist, () => new Uint8Array([2]));
 			const r3 = await a.persistWithLease('board:seq', fencedPersist, () => new Uint8Array([3]));
-			expect([r1.fence, r2.fence, r3.fence]).toEqual([1, 2, 3]);
-			expect(seenFences).toEqual([1, 2, 3]);
+			expect(r1.fence).toBeGreaterThan(0);
+			expect(r2.fence).toBeGreaterThan(r1.fence);
+			expect(r3.fence).toBeGreaterThan(r2.fence);
+			expect(seenFences).toEqual([r1.fence, r2.fence, r3.fence]);
 			expect(committedValue).toEqual(new Uint8Array([3]));
 
 			// A 2-arg store(topic, state) implementation works unchanged.
@@ -2377,7 +2379,8 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 			const r4 = await a.persistWithLease('board:seq', {
 				store(topic, state) { twoArgWrites.push({ topic, state }); }
 			}, () => new Uint8Array([4]));
-			expect(r4).toEqual({ acquired: true, stored: true, fresh: true, fence: 4, aborted: false });
+			expect(r4).toEqual({ acquired: true, stored: true, fresh: true, fence: expect.any(Number), aborted: false });
+			expect(r4.fence).toBeGreaterThan(r3.fence);
 			expect(twoArgWrites).toEqual([{ topic: 'board:seq', state: new Uint8Array([4]) }]);
 		} finally {
 			a.destroy();
@@ -2397,7 +2400,7 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 			};
 			try {
 				const res = await a.withPersistLease(topic, ({ fence }) => fence);
-				expect(res).toMatchObject({ acquired: true, fence: 1, value: 1 });
+				expect(res).toMatchObject({ acquired: true, fence: expect.any(Number), value: res.fence });
 				expect(evalKeys).toHaveLength(1);
 				expect(keySlot(evalKeys[0][0])).toBe(keySlot(evalKeys[0][1]));
 			} finally {
@@ -2412,8 +2415,9 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 		try {
 			const r1 = await c.withPersistLease('weird}topic', ({ fence }) => fence);
 			const r2 = await c.withPersistLease('weird}topic', ({ fence }) => fence);
-			expect(r1).toMatchObject({ acquired: true, fence: 1, value: 1 });
-			expect(r2).toMatchObject({ acquired: true, fence: 2, value: 2 });
+			expect(r1).toMatchObject({ acquired: true, fence: expect.any(Number), value: r1.fence });
+			expect(r2.fence).toBeGreaterThan(r1.fence);
+			expect(r2).toMatchObject({ acquired: true, fence: expect.any(Number), value: r2.fence });
 		} finally {
 			c.destroy();
 		}
@@ -2468,7 +2472,7 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 
 			loadGate.resolve();
 			const result = await pending;
-			expect(result).toEqual({ acquired: true, stored: false, fresh: true, fence: 1, aborted: true });
+			expect(result).toEqual({ acquired: true, stored: false, fresh: true, fence: expect.any(Number), aborted: true });
 			expect(merged).toBe(false);
 			expect(stored).toBe(false);
 			expect(metrics.serialize()).toMatch(/crdt_persist_lease_lost_total\s+1/);
@@ -2484,6 +2488,7 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 		const leaseKey = client.key('crdt:persist:board:stolen');
 		const aStoreGate = Promise.withResolvers();
 		const bStoreGate = Promise.withResolvers();
+		let firstFence;
 		let aEnteredStore = false;
 		let bOwner = null;
 
@@ -2501,7 +2506,7 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 			const runA = a.persistWithLease('board:stolen', {
 				async store(_topic, _state, opts) {
 					aEnteredStore = true;
-					expect(opts.fence).toBe(1);
+					firstFence = opts.fence;
 					await aStoreGate.promise;
 				}
 			}, () => new Uint8Array([1]));
@@ -2516,7 +2521,7 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 			// Node B acquires the expired lease with a higher fence and its own owner token.
 			const runB = b.persistWithLease('board:stolen', {
 				async store(_topic, _state, opts) {
-					expect(opts.fence).toBe(2);
+					expect(opts.fence).toBeGreaterThan(firstFence);
 					bOwner = await client.redis.get(leaseKey);
 					await bStoreGate.promise;
 				}
@@ -2529,7 +2534,7 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 			// Stale Node A wakes up and finishes its finally compare-and-delete.
 			aStoreGate.resolve();
 			const resA = await runA;
-			expect(resA).toMatchObject({ acquired: true, fence: 1, aborted: true });
+			expect(resA).toMatchObject({ acquired: true, fence: expect.any(Number), aborted: true });
 
 			// Node B's live persist lease MUST still be intact in Redis.
 			expect(await client.redis.get(leaseKey)).toBe(bOwner);
@@ -2537,7 +2542,7 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 			// When Node B finishes, its own compare-and-delete releases the key cleanly.
 			bStoreGate.resolve();
 			const resB = await runB;
-			expect(resB).toEqual({ acquired: true, stored: true, fresh: true, fence: 2, aborted: false });
+			expect(resB).toEqual({ acquired: true, stored: true, fresh: true, fence: expect.any(Number), aborted: false });
 			expect(await client.redis.get(leaseKey)).toBeNull();
 		} finally {
 			a.destroy();
@@ -2570,8 +2575,8 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 			// Advance past syncWindowMs (300ms); normal doc must NOT freeze persistence.
 			await vi.advanceTimersByTimeAsync(350);
 			const result = await pending;
-			expect(result).toEqual({ acquired: true, stored: true, fresh: true, fence: 1, aborted: false });
-			expect(storedFence).toBe(1);
+			expect(result).toEqual({ acquired: true, stored: true, fresh: true, fence: expect.any(Number), aborted: false });
+			expect(storedFence).toBe(result.fence);
 			expect(metrics.serialize()).toMatch(/crdt_sync_window_incomplete_total\s+1/);
 		} finally {
 			a.destroy();
@@ -2640,7 +2645,20 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 		expect(seenSignal.aborted).toBe(true);
 		gate.resolve();
 		const result = await pending;
-		expect(result).toEqual({ acquired: true, fresh: true, fence: 1, aborted: true, value: 'done' });
+		expect(result).toEqual({ acquired: true, fresh: true, fence: expect.any(Number), aborted: true, value: 'done' });
+	}));
+
+	it('does not store a state whose encoding outlasted the lease', () => withLeaseClock(async () => {
+		const a = createCrdtCluster(mockRedisClient('crdtencode:'), { persistLeaseMs: 6000 });
+		const store = vi.fn();
+		try {
+			const result = await a.persistWithLease('board:big', { store }, () => {
+				vi.setSystemTime(Date.now() + 6000);
+				return new Uint8Array([1]);
+			});
+			expect(result).toMatchObject({ acquired: true, stored: false, aborted: true });
+			expect(store).not.toHaveBeenCalled();
+		} finally { a.destroy(); }
 	}));
 
 	it('validates arguments to withPersistLease and persistWithLease', async () => {
