@@ -155,7 +155,8 @@ return 0
  * recognise another owner's pending slot.
  *
  * Returns one of:
- *   { 1, '',    0 }  acquired (caller runs work)
+ *   { 1, '',    0 }  acquired (caller runs work), also when the driver sent
+ *                    the call again after a lost reply and finds its own token
  *   { 0, '',    1 }  pending  (another caller is mid-flight)
  *   { 0, value, 0 }  result   (cached, value is JSON)
  */
@@ -169,6 +170,7 @@ if not v then
   if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then return {1, '', 0} end
   return {0, '', 1}
 end
+if v == ARGV[1] then return {1, '', 0} end
 if string.sub(v, 1, string.len(ARGV[3])) == ARGV[3] then
   return {0, '', 1}
 end

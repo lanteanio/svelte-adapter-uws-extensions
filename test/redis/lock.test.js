@@ -542,10 +542,7 @@ describe('redis distributed lock', () => {
 			expect(lostError.key).toBe('contested');
 		});
 
-		it('does not call the release script after the lock was lost', async () => {
-			// If we no longer own it, release would be a no-op via the
-			// compare-and-delete guard, but skipping it entirely avoids the
-			// pointless eval call. Verify the key absent after fn finishes.
+		it('leaves the key of the next holder alone after the lock was lost', async () => {
 			const lock = createDistributedLock(client, {
 				defaultTtlMs: 1000,
 				heartbeatMs: 10
@@ -560,8 +557,8 @@ describe('redis distributed lock', () => {
 			await client.redis.set(client.key('lock:k'), 'foreign-token', 'XX');
 
 			await expect(result).rejects.toBeInstanceOf(LockLostError);
-			// Foreign-token still in place: our release skipped, AND the
-			// compare-and-delete shape would have refused anyway.
+			// The background release compares the token first.
+			await sleep(300);
 			expect(await client.redis.get(client.key('lock:k'))).toBe('foreign-token');
 		});
 

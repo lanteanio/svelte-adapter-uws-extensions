@@ -31,7 +31,9 @@
 
 import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { assert } from '../shared/assert.js';
+import { isCluster } from '../shared/cluster.js';
 import { evalCached } from '../shared/eval-cached.js';
+import { isOnline, retryRelease } from '../shared/retry-release.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import {
 	randomBytes,
@@ -170,6 +172,18 @@ export function createDistributedLock(client, options = {}) {
 		return client.key(keyPrefix + key);
 	}
 
+	// A driver that sends an unanswered SET again can miss NX on its own key.
+	const replays = isCluster(redis) || redis.options?.autoResendUnfulfilledCommands === true;
+
+	function release(key, token) {
+		return evalCached(redis, RELEASE_SCRIPT, 1, key, token);
+	}
+
+	async function abandon(key, token, ttlMs) {
+		try { await release(key, token); }
+		catch { retryRelease(client, release, key, token, ttlMs); }
+	}
+
 	async function withLock(key, fn, callOpts = {}) {
 		if (typeof key !== 'string' || key.length === 0) {
 			throw new Error('lock.withLock: key must be a non-empty string');
@@ -217,10 +231,16 @@ export function createDistributedLock(client, options = {}) {
 		const usableMs = ttlMs - driftMs;
 		let leaseDeadline = start + usableMs, acknowledgedAt;
 		while (true) {
-			let result;
+			let result, sent = false;
 			try {
-				result = await sendRegardless(breaker, () => redis.set(fullK, leaseToken, 'NX', 'PX', ttlMs));
+				result = await sendRegardless(breaker, () => {
+					sent = isOnline(redis);
+					return redis.set(fullK, leaseToken, 'NX', 'PX', ttlMs);
+				});
+				if (result !== 'OK' && replays && await redis.get(fullK) === leaseToken) result = 'OK';
 			} catch (err) {
+				// Redis may have run the SET although its reply never arrived.
+				if (sent && err?.name !== 'ReplyError') retryRelease(client, release, fullK, leaseToken, ttlMs);
 				// The refused SET carries the lock key and the lease token.
 				throw withoutCommandData(err);
 			}
@@ -244,14 +264,14 @@ export function createDistributedLock(client, options = {}) {
 					} catch (error) {
 						// Our own verdicts are not backend failures.
 						if (error instanceof LockLostError) mLost?.inc({ key_class: keyClass });
-						try { await evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken); } catch { /* the TTL releases it */ }
+						await abandon(fullK, leaseToken, ttlMs);
 						throw error;
 					}
 					acknowledgedAt = monotonicNow();
 				}
 				if (acknowledgedAt >= leaseDeadline) {
 					mLost?.inc({ key_class: keyClass });
-					try { await evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken); } catch { /* the TTL releases it */ }
+					await abandon(fullK, leaseToken, ttlMs);
 					throw new LockLostError(key);
 				}
 				break;
@@ -366,13 +386,16 @@ export function createDistributedLock(client, options = {}) {
 			// controller without lostLock firing. No context: the lock key is the
 			// application's, and it can embed a user or an order id.
 			assert(!lost || controller.signal.aborted, 'lock.heartbeat.signal-aborted-iff-lost');
-			if (!lost && inFlight && inTime) {
+			if (lost) {
+				// A renewal whose reply went missing may have kept the key alive.
+				retryRelease(client, release, fullK, leaseToken, ttlMs);
+			} else if (inFlight && inTime) {
 				// The callback completed inside its lease, but its refresh never
 				// replied. Release best-effort without delaying completed work.
-				void evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken).catch(() => {});
-			} else if (!lost) {
+				void abandon(fullK, leaseToken, ttlMs);
+			} else {
 				try {
-					const released = await evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken);
+					const released = await release(fullK, leaseToken);
 					// Only the full TTL can explain a missing key by natural
 					// expiry. Starting the drift margin is no proof of expiry.
 					if (Number(released) !== 1 && (settledAt >= leaseDeadline || monotonicNow() < leaseDeadline + driftMs)) {
@@ -382,6 +405,7 @@ export function createDistributedLock(client, options = {}) {
 						controller.abort(lostError);
 					}
 				} catch (err) {
+					retryRelease(client, release, fullK, leaseToken, ttlMs);
 					// Cleanup latency cannot invalidate work completed inside the lease.
 					if (settledAt >= leaseDeadline) {
 						lost = true;

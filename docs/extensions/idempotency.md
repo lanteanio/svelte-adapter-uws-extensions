@@ -158,6 +158,12 @@ return result;
 
 Keeping `acquireTtl` comfortably above the handler's worst-case latency makes lease loss rare; the token guarantee is the safety net for the tail that exceeds it.
 
+### Interrupted operations
+
+When the reply to `acquire()` is lost or `abort()` fails, the call rejects at once and the store releases the slot in the background, so that a retry does not have to wait for `acquireTtl`. The release is repeated [like that of a lock](../distributed-locks.md#interrupted-releases) and only removes a pending slot with the same owner token. A PostgreSQL store repeats one release at a time, so that an outage with many open slots does not use up the `maxInFlight` of its client. On Redis the [erasure registration](../idempotency-erasure.md#retention-and-failures) stays, because a delayed write could still arrive.
+
+Once `commit()` was called, nothing is released in the background, not even after a failed `abort()`: the work may be done, and an early release would let a retry run it again.
+
 ### Pairing with the Dedup plugin
 
 The adapter's in-memory `createDedup` plugin (`svelte-adapter-uws/plugins/dedup`) synchronously claims message IDs and exposes `claim` / `has` / `delete` / `size` / `clear`. This distributed idempotency store has a different contract: await `acquire` and handle its pending, cached-result, or acquired slot; acquired slots require `commit` or `abort`. Moving between them requires adapting the caller's control flow. Use the bundled plugin for process-local message deduplication and this store for cross-instance operation results.

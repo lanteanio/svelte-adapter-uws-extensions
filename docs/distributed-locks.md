@@ -9,7 +9,7 @@ This guide describes how `createDistributedLock` holds its lease, what it guaran
 1. **Acquire.** `SET <fullKey> <leaseToken> NX PX <ttlMs>` is an atomic test-and-set with a TTL. The lease token is a per-call random value, so a stale heartbeat or release from a previous holder can never affect a new holder.
 2. **Retry.** When another holder has the key, the call sleeps `retryDelayMs` (with +/-25% jitter) and tries again. After `maxWaitMs` of total wait it throws `LockAcquireTimeoutError`.
 3. **Hold.** While `fn` runs, a heartbeat refreshes the full TTL with a Lua-atomic `if get == leaseToken then pexpire end`. After acquisition and each heartbeat reply, the next delay is the shorter of `heartbeatMs` (default `defaultTtlMs / 3`) and half the usable time left, rounded down with a 1 ms minimum. A failed request leaves the previous deadline in force. Only one heartbeat can be in flight.
-4. **Release.** When `fn` settles, the lock stops scheduling renewals. Unless ownership was lost, it releases the key with a Lua-atomic `if get == leaseToken then del end`. A confirmed loss rejects the call with `LockLostError`. An error thrown by `fn` keeps precedence.
+4. **Release.** When `fn` settles, the lock stops scheduling renewals and releases the key with a Lua-atomic `if get == leaseToken then del end`. After a loss this runs [in the background](#interrupted-releases), where the token keeps it away from a new holder. A confirmed loss rejects the call with `LockLostError`. An error thrown by `fn` keeps precedence.
 
 ### Local deadline
 
@@ -53,6 +53,14 @@ the timer fired, release must confirm ownership for the call to succeed.
 ### Circuit breaker
 
 Acquisition and fencing report results to the optional circuit breaker only when admitted. An open circuit still allows lock commands, including heartbeats and release. The usual ownership and deadline checks apply.
+
+### Interrupted releases
+
+A connection that drops at the wrong moment can leave a key behind that nobody holds: Redis ran the `SET` but its reply never arrived, or the release failed. `withLock` still settles at once. The release is then repeated in the background after 250 ms and at doubling intervals up to 5 seconds, until Redis has answered or `ttlMs` has passed. It compares the token every time, so it never frees a key that somebody else took in the meantime, and it neither asks the circuit breaker nor reports to it.
+
+Up to 1,000 releases per process can wait, counted together with those of the [idempotency stores](extensions/idempotency.md#interrupted-operations). Their timers do not keep the process running, and closing the client ends its repeats. Beyond that limit, after the client was closed or the process has ended, or if Redis runs a delayed `SET` only after the release, the key lasts until its TTL ends. The same applies to a `SET` that was issued while the client was still connecting.
+
+A Redis Cluster client sends an unanswered `SET` again. If the first one took the key, the call recognizes its own token and holds the lock.
 
 ## Stalled holders
 

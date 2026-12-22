@@ -33,6 +33,8 @@ import { sendRegardless } from '../shared/breaker-admission.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { decodeJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
+import { refusedBeforeAdmission, rejectedStatement } from './_pool-operations.js';
+import { retryRelease } from '../shared/retry-release.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { randomUuid, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
@@ -213,6 +215,7 @@ export function createIdempotencyStore(client, options = {}) {
 	function commitFor(idempotencyKey, owner, resultTtl, inFlightEntry) {
 		const { ownerToken } = owner;
 		return async function commit(result) {
+			owner.committing = true;
 			if (resultTtl === 0) {
 				let res;
 				try {
@@ -265,19 +268,36 @@ export function createIdempotencyStore(client, options = {}) {
 		};
 	}
 
-	function abortFor(idempotencyKey, ownerToken, inFlightEntry, breaker) {
+	function removePending(idempotencyKey, ownerToken) {
+		return client.query({
+			name: 'idem_abort_' + table,
+			text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
+			values: [idempotencyKey, ownerToken]
+		});
+	}
+
+	// One at a time. Many slots can wait for the end of one outage, and their
+	// repeats must not use up the operations the client allows its callers.
+	let lastRepeat = Promise.resolve();
+	function repeatRemoval(idempotencyKey, ownerToken) {
+		const repeat = lastRepeat.then(() => removePending(idempotencyKey, ownerToken));
+		lastRepeat = repeat.catch(() => {});
+		return repeat;
+	}
+
+	function abortFor(idempotencyKey, owner, inFlightEntry, breaker) {
 		return async function abort() {
 			// Token- and status-guarded DELETE: release the row only if this
 			// owner still holds it in the pending state. A token mismatch (a
 			// successor re-acquired) or an already-committed row matches zero
 			// rows and is a silent no-op.
 			try {
-				await withBreaker(breaker, () => client.query({
-					name: 'idem_abort_' + table,
-					text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
-					values: [idempotencyKey, ownerToken]
-				}));
+				await withBreaker(breaker, () => removePending(idempotencyKey, owner.ownerToken));
 				mAborts?.inc();
+			} catch (error) {
+				// Once a commit was tried, the work may be done.
+				if (!owner.committing) retryRelease(client, repeatRemoval, idempotencyKey, owner.ownerToken, acquireTtl * 1000);
+				throw error;
 			} finally {
 				settleZeroTtl(inFlightEntry, { committed: false });
 			}
@@ -294,7 +314,9 @@ export function createIdempotencyStore(client, options = {}) {
 		// A distinct owner_token is minted here and re-stamped on takeover, so a
 		// prior owner's token no longer matches the row - its commit/abort no-op.
 		const ownerToken = randomUuid();
-		const ins = await client.query({
+		const values = [idempotencyKey, acquireTtl, userId ?? null, tenantId ?? null, ownerToken];
+		let bound = false;
+		const insert = {
 			name: 'idem_acquire_' + table,
 			text: `INSERT INTO ${table} (svti_idempotency_key, status, result, expires_at, user_id, tenant_id, owner_token)
 			       VALUES ($1, 'pending', NULL, now() + ($2 || ' seconds')::interval, $3, $4, $5)
@@ -307,8 +329,19 @@ export function createIdempotencyStore(client, options = {}) {
 			             owner_token = EXCLUDED.owner_token
 			         WHERE ${table}.expires_at < now()
 			       RETURNING owner_token, current_database() AS database, tableoid AS relation`,
-			values: [idempotencyKey, acquireTtl, userId ?? null, tenantId ?? null, ownerToken]
-		});
+			// Read only once a connection is about to send the statement.
+			get values() { bound = true; return values; }
+		};
+		let ins;
+		try {
+			ins = await client.query(insert);
+		} catch (error) {
+			// The row may be there although the reply never arrived.
+			if (bound && !refusedBeforeAdmission(error) && !rejectedStatement(error)) {
+				retryRelease(client, repeatRemoval, idempotencyKey, ownerToken, acquireTtl * 1000);
+			}
+			throw error;
+		}
 
 		if (ins.rowCount > 0) {
 			if (resultTtl !== 0) {
@@ -435,7 +468,7 @@ export function createIdempotencyStore(client, options = {}) {
 				return {
 					acquired: true,
 					commit: commitFor(idempotencyKey, outcome, resultTtl, inFlightEntry),
-					abort: abortFor(idempotencyKey, outcome.ownerToken, inFlightEntry, cacheBreaker)
+					abort: abortFor(idempotencyKey, outcome, inFlightEntry, cacheBreaker)
 				};
 			}
 			if (outcome.pending) {

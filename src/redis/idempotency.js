@@ -36,6 +36,7 @@ import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { RESULT_PREFIX, ACQUIRE_SCRIPT, COMMIT_SCRIPT, ABORT_SCRIPT, OWNERSHIP_SCRIPT, ERASE_SCRIPT, LEGACY_ERASE_SCRIPT } from './_idempotency-ownership.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
 import { evalCached } from '../shared/eval-cached.js';
+import { isOnline, retryRelease } from '../shared/retry-release.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { withBreaker } from '../shared/breaker.js';
 import { randomUuid, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
@@ -177,6 +178,10 @@ export function createIdempotencyStore(client, options = {}) {
 		return client.key(keyPrefix + userKey);
 	}
 
+	function removePending(key, token) {
+		return evalCached(redis, ABORT_SCRIPT, 1, key, token);
+	}
+
 	// A v2 per-user hash records every pending owner before primary acquisition.
 	// Fields carry owner tokens, values carry state + full primary key. Unarmed
 	// registrations keep the hash persistent; acknowledged claims use a safe
@@ -285,7 +290,7 @@ export function createIdempotencyStore(client, options = {}) {
 			const cacheBreaker = task?.release ? undefined : b;
 			const ownership = (op, ...args) => withBreaker(cacheBreaker, () =>
 				evalCached(redis, OWNERSHIP_SCRIPT, 1, idxKey, op, ownerToken, k, ...args));
-			let raw;
+			let raw, sent = false;
 			try {
 				if (idxKey !== null) {
 					let existing = null;
@@ -304,8 +309,10 @@ export function createIdempotencyStore(client, options = {}) {
 				if (raw === undefined) {
 					// A command error can have an ambiguous outcome. Keep its durable
 					// registration so a later purge can retry erasing the primary.
-					raw = await withBreaker(cacheBreaker, () =>
-						evalCached(redis, ACQUIRE_SCRIPT, 1, k, ownerToken, acquireTtl, PENDING_PREFIX));
+					raw = await withBreaker(cacheBreaker, () => {
+						sent = isOnline(redis);
+						return evalCached(redis, ACQUIRE_SCRIPT, 1, k, ownerToken, acquireTtl, PENDING_PREFIX);
+					});
 					if (raw[0] === 1 && resultTtl !== 0) {
 						settleZeroTtl(inFlightZeroTtl.get(userKey), { committed: false });
 					}
@@ -319,7 +326,8 @@ export function createIdempotencyStore(client, options = {}) {
 								const armed = await ownership('arm', (acquireTtl + resultTtl) * 1000, hexOk ? '1' : '0');
 								if (armed !== 1) {
 									settleZeroTtl(inFlightEntry, { committed: false });
-									await withBreaker(cacheBreaker, () => evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken));
+									await withBreaker(cacheBreaker, () => removePending(k, ownerToken));
+									raw = [0];
 									throw new IdempotencyLeaseLostError(userKey);
 								}
 							} catch (error) {
@@ -330,6 +338,10 @@ export function createIdempotencyStore(client, options = {}) {
 					}
 				}
 			} catch (error) {
+				// Free a slot that this call took, or may have taken without a reply.
+				if (raw ? raw[0] === 1 : sent && error?.name !== 'ReplyError') {
+					retryRelease(client, removePending, k, ownerToken, acquireTtl * 1000);
+				}
 				settleZeroTtl(inFlightEntry, { committed: false, fallbackToDb: true, error });
 				throw error;
 			}
@@ -349,13 +361,15 @@ export function createIdempotencyStore(client, options = {}) {
 						return typeof value === 'string' && value.startsWith(RESULT_PREFIX + '[' + JSON.stringify(ownerToken) + ',');
 					} };
 				}
+				let committing = false;
 				return {
 					acquired: true,
 					async commit(result) {
+						committing = true;
 						if (resultTtl === 0) {
 							let won;
 							try {
-								won = await withBreaker(b, () => evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken));
+								won = await withBreaker(b, () => removePending(k, ownerToken));
 							} catch (error) {
 								settleZeroTtl(inFlightEntry, { committed: false });
 								throw error;
@@ -395,9 +409,14 @@ export function createIdempotencyStore(client, options = {}) {
 						// still holds it. A token mismatch (a successor re-acquired)
 						// is a silent no-op - never delete their slot.
 						try {
-							const removed = await withBreaker(cacheBreaker, () =>
-								evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken)
-							);
+							let removed;
+							try {
+								removed = await withBreaker(cacheBreaker, () => removePending(k, ownerToken));
+							} catch (error) {
+								// Once a commit was tried, the work may be done.
+								if (!committing) retryRelease(client, removePending, k, ownerToken, acquireTtl * 1000);
+								throw error;
+							}
 							// An abort after commit must not drop that result's index.
 							if (removed === 1 && idxKey !== null) await ownership('drop');
 							mAborts?.inc();

@@ -12,13 +12,14 @@ const pgIdle = Buffer.from([0x5a, 0, 0, 0, 5, 0x49]);
  * @param {number} [listenPort]
  */
 export async function outageProxy(target, listenPort = 0) {
-	let cut = false;
 	const sockets = new Set();
 	let marker = null;
 	let disconnect = null;
+	let once = false;
+	let offline = false;
 	let seen = 0;
 	const server = createServer(inbound => {
-		if (cut) return inbound.destroy();
+		if (offline) return inbound.destroy();
 		const outbound = connect(target.port, target.host);
 		let silent = false;
 		let tail = Buffer.alloc(0);
@@ -35,6 +36,7 @@ export async function outageProxy(target, listenPort = 0) {
 				return;
 			}
 			if (!silent && marker !== null && chunk.includes(marker)) {
+				if (once) marker = null;
 				seen++;
 				silent = true;
 				if (!target.postgres) setTimeout(() => inbound.destroy(), 150);
@@ -60,13 +62,15 @@ export async function outageProxy(target, listenPort = 0) {
 		/** Requests dropped or forwarded without passing the answer back. */
 		get lost() { return seen; },
 		/** Forward a request containing `text`, then drop its connection instead of answering. */
-		loseRepliesTo(text) { marker = text; },
-		/** Drop all open connections and reject new ones until restored. */
+		loseRepliesTo(text) { marker = text; once = false; },
+		/** The same for the first such request only, so that the driver can repeat it. */
+		loseOneReplyTo(text) { marker = text; once = true; },
+		/** Drop every connection and refuse new ones until `restore()`. */
 		cut() {
-			cut = true;
+			offline = true;
 			for (const socket of sockets) socket.destroy();
 		},
-		restore() { cut = false; marker = null; },
+		restore() { offline = false; marker = null; },
 		/** Refuse every connection from now on. */
 		async down() {
 			if (!server.listening) return;
