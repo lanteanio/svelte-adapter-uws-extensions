@@ -178,6 +178,20 @@ reads the record and `set` and `create` parse the serialized value.
 
 CRDT documents are not purgeable here - merged edits in a shared document are not surgically erasable; use svelte-realtime's `onForget` hook to delete app-owned documents.
 
+### Stores without `purgeUser`
+
+These modules can hold data of a user and `live.forget` does not reach them. Keep
+personal data out of them, or remove it yourself from the `onForget` hook.
+
+- `postgres/jobs` keeps the payload of a job in `svti_jobs` until the job is completed. A job whose last attempt failed stays in the table. Delete the rows of the user with SQL, or enqueue an ID instead of the data.
+- `redis/smooth` keeps the last state of each entity by its key when `live.smooth({ snapshot: true })` is on. A snapshot is replaced while the topic runs and expires three leases after the last write by default (`snapshotTtlMs`).
+- `redis/alarm-store` and `postgres/alarm-store` keep the topic, the time and the handler's name and tenant of a pending alarm. A topic name can contain a user ID. Cancel such an alarm with `delete(topic, generation)`.
+- `redis/groups` keeps the `meta` object of a group until `setMeta` replaces it or the unused group expires. The member entries hold a role and random IDs and expire.
+- `createCompositeRateLimit` keeps counters under the keys you give it, and `redis/upgrade-bucket` under IP addresses. Both expire after the window and any ban. `reset(...)` removes one at once.
+- `redis/revocation` keeps a keyed digest of the revoked identity, not the ID, so that late workers still close its sockets.
+- `redis/forget-jobs` and `postgres/forget-jobs` keep the user ID of an erasure that is still open. Completing or abandoning the job removes it.
+- `redis/crdt` relays the edits of [shared documents](#shared-documents).
+
 ## Confirm erasure on every worker
 
 Use a Realtime build that exports `startForgetCluster`. A shared purge can remove stored rows while a replica still holds a connection or a pending push. Give every process that holds user state a stable slot. Configure the same stores, tenant rules and aggregate generations on each process. Use one backend for the whole deployment and await catch-up before accepting traffic.
