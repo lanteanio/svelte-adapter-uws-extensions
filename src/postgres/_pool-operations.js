@@ -129,6 +129,18 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 	function failed(error) { inFlight--; throw redactError(error); }
 	function rethrow(error) { throw redactError(error); }
 
+	function record(operation, started, error, rejectedOperation) {
+		try { active?.dec(operationLabels[operation].active); }
+		catch (failure) { metricFailed('postgres_operations_in_flight', failure); }
+		const timeout = isPgTimeout(error);
+		if (timeout) {
+			try { timeouts?.inc(operationLabels[operation].active); }
+			catch (failure) { metricFailed('postgres_operation_timeouts_total', failure); }
+		}
+		try { duration?.observe(operationLabels[operation][timeout ? 'timeout' : rejectedOperation ? 'error' : 'ok'], Math.max(0, monotonicNow() - started) / 1000); }
+		catch (failure) { metricFailed('postgres_operation_duration_seconds', failure); }
+	}
+
 	function run(operation, text, values, signal, slot) {
 		if (signal !== undefined && (!signal || typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function' || typeof signal.aborted !== 'boolean')) {
 			return Promise.reject(new TypeError('signal must be an AbortSignal'));
@@ -167,16 +179,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			finished = true;
 			if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch { /* foreign signal cleanup */ } }
 			free();
-			if (!metrics) return;
-			try { active?.dec(operationLabels[operation].active); }
-			catch (failure) { metricFailed('postgres_operations_in_flight', failure); }
-			const timeout = isPgTimeout(error);
-			if (timeout) {
-				try { timeouts?.inc(operationLabels[operation].active); }
-				catch (failure) { metricFailed('postgres_operation_timeouts_total', failure); }
-			}
-			try { duration?.observe(operationLabels[operation][timeout ? 'timeout' : rejectedOperation ? 'error' : 'ok'], Math.max(0, monotonicNow() - started) / 1000); }
-			catch (failure) { metricFailed('postgres_operation_duration_seconds', failure); }
+			if (metrics) record(operation, started, error, rejectedOperation);
 		}
 		return new Promise((resolve, reject) => {
 			onAbort = signal ? () => {
