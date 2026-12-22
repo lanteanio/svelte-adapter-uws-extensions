@@ -1822,6 +1822,14 @@ explicitly enabled in driver options; subscriber duplicates keep bounded bufferi
 [Redis outage behavior](./docs/redis-outages.md) for overrides and ambiguous
 write outcomes. A timeout after a write was sent does not prove it was rejected.
 
+**Check your `open` and `message` hooks.** In 0.5 a call made while Redis was
+away waited until it came back. Now it throws at once, and an error the hook does
+not catch closes the connection of that client with 1011. This includes the
+`await limiter.consume(ws)` of the 0.5 README. Set
+`localFloorOnStorageFailure: true` on the limiter, so that each process counts on
+its own while Redis is away, or catch the error and drop the message. Catch the
+errors of other Redis calls in these hooks.
+
 ### Worker admission and fence confidence are bounded
 
 Worker pools reserve jobs and input bytes before durable claims. Saturated foreground worker
@@ -2191,13 +2199,17 @@ registry's `request()` and `requestSession()` errors for an invalid target or
 event, an offline target, the pending cap and a cross-instance timeout, the
 invalid-target errors of `send()` and `sendCoalesced()`, and the circuit
 breaker's `CircuitBrokenError` - end with ` [EXTENSIONS-ERR-...] See:
-https://svti.me/...`. The text before the suffix is unchanged. Other registry
+https://svti.me/...`. The text before the suffix is unchanged, except that the
+offline error no longer names the user or session: `target user "42" is offline`
+is now `target user is offline`. Other registry
 errors, including the other `send()`, `sendCoalesced()` and `sendTo()`
 validation errors, carry no suffix.
 
 **How to migrate.** Code that compares `err.message` for equality breaks
-silently. Match on `err.message.startsWith(...)`, on the stable ID, or on the
-error class and `code` instead.
+silently, and so does a match on the offline text of 0.5. Match on `err.code`:
+`REGISTRY_TARGET_OFFLINE` when the target is not connected,
+`REGISTRY_PENDING_LIMIT` at the pending cap and `REGISTRY_REQUEST_TIMEOUT` when
+no answer came in time. For errors without a code use the stable ID or the class.
 
 ### Diagnostics print the adapter's canonical grammar
 

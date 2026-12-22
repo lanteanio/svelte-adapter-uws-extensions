@@ -88,6 +88,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The rate limiter examples set `localFloorOnStorageFailure`, so a Redis outage no longer disconnects whoever sends a message. The [upgrade guide](MIGRATION.md#redis-clients-bound-waits-and-disconnected-buffering) names the Redis calls that now throw in `open` and `message`, and the error codes to match instead of the old offline text.
 - `cursor.attach()` works in the `subscribe` hook of the topic it attaches. It asks that hook whether the connection may have the topic, so the hook ran about two thousand times for one subscribe frame, each run logged an error, and the topic was refused with `INTERNAL_ERROR`. The hook now [runs twice](MIGRATION.md#cursorattach-runs-your-subscribe-hook). A user who is taken out of the topic while the hook runs gets none of the cursors that it attaches afterwards.
 - Redis presence sends the updates of a room again to a member that the server removed and let back in while its first subscribe hook still ran. Until its next connection it was in the room and on the list, but heard of no join or leave.
 - A transient presence field such as `typing` that is set in the same moment as a join reaches the other members. They did not hear of it before its next change.

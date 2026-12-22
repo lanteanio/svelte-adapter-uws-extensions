@@ -16,9 +16,17 @@ import { createRateLimit } from 'svelte-adapter-uws-extensions/redis/ratelimit';
 export const limiter = createRateLimit(redis, {
   points: 10,
   interval: 1000,
-  blockDuration: 30000
+  blockDuration: 30000,
+  localFloorOnStorageFailure: true
 });
 ```
+
+`localFloorOnStorageFailure` keeps the limiter answering while Redis is away.
+Each process then counts on its own, so a client connected to several processes
+can use up to `points` on each of them. Where that is too much, for example
+when you limit password attempts, leave the option out. `consume()` then rejects
+while Redis is away: catch the error and drop the message. An error that leaves
+the `message` hook closes the connection of the sender with 1011.
 
 ### Usage
 
@@ -186,7 +194,8 @@ const limits = createCompositeRateLimit(redis, {
     account: { points: 100, interval: 60000, keyBy: (ws) => ws.getUserData().userId },
     action:  { points: 10,  interval: 1000,  keyBy: (ws) => ws.getUserData().userId },
     ip:      { points: 300, interval: 60000, keyBy: 'ip' }
-  }
+  },
+  localFloorOnStorageFailure: true // each process counts on its own while Redis is away
 });
 
 const { allowed, tripped, remaining, resetMs } = await limits.consume(ws);

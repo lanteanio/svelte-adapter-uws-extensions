@@ -58,12 +58,13 @@ that connect real WebSocket clients:
   `cursor-empty-room`, `cursor-message-native`, `cursor-movers-native`,
   `cursor-withdrawal`, `gap-notices`, `groups-pacing`, `guide-membership`,
   `membership-orders`, `platform-inventory`, `presence-join-takeback`,
-  `presence-observer-parity`, `presence-observers`, `registry-tabs`,
-  `registry-tabs-cap`, `smooth-stalls`, `snapshot-rate-limit`,
-  `system-envelope` and `upgrade-admission-examples`;
+  `presence-observer-parity`, `presence-observers`, `registry-tabs-cap`,
+  `registry-tabs`, `smooth-stalls`, `snapshot-rate-limit`, `system-envelope`
+  and `upgrade-admission-examples`;
 - single cases of Redis `breaker-compatibility`, `cursor-purge-native`,
-  `presence`, `presence-recovery`, `relay-queue`, `replay`, `replay-stream`,
-  `session` and `sharded-pubsub`, and of PostgreSQL `notify` and `replay`.
+  `presence-recovery`, `presence`, `ratelimit-doc-outage`, `relay-queue`,
+  `replay-stream`, `replay`, `session` and `sharded-pubsub`, and of PostgreSQL
+  `notify` and `replay`.
 
 ## Server lines
 

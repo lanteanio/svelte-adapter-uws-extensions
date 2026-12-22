@@ -89,6 +89,12 @@ and other instances get no leave event. The connection registry keeps the row of
 a closed connection, and `request()` to that user fails with
 `REGISTRY_REMOTE_ERROR`. Both end after `ttlSeconds`, 90 seconds by default.
 
+In a WebSocket hook, a rejection nobody catches closes the connection. When
+`await limiter.consume(ws)` or another Redis call throws in `open` or `message`,
+the adapter closes that client with 1011 and the message is lost. Catch the error
+and decide what the client should see. For a rate limiter, setting
+[`localFloorOnStorageFailure`](extensions/ratelimit.md#setup) is enough.
+
 `client.duplicate()` is intended for subscriber connections. It keeps bounded
 offline buffering across reconnects, with the same finite deadlines. The bundled
 subscriber owner restores membership after reconnect. Raw `client.redis.duplicate()`
