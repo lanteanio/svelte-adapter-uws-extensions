@@ -120,7 +120,8 @@ stored is lost.
       cursor, Redis replay (sorted-set and stream), and PostgreSQL replay now
       require `null` (for the untenanted scope) or 1-64 characters of
       `[a-zA-Z0-9_.:-]` and reject `''`, `undefined`, non-strings, `/`, and
-      longer values with `TypeError`. See
+      longer values with `TypeError`. The idempotency stores reject `''` and
+      `undefined`. See
       [Direct `purgeUser` tenant validation](#direct-purgeuser-tenant-validation).
     - Prometheus async `gauge.collect()` keeps samples set before the first
       `await` and omits the gauge with a diagnostic otherwise;
@@ -1294,6 +1295,12 @@ argument, so a missing or empty tenant erased the untenanted scope instead of
 failing, a number was coerced to a string tenant, and a tenant containing `/`
 matched another tenant's topic namespace. They now enforce the same tenant
 identifier rule as `createForgetStore` and both dead-letter stores.
+
+**Idempotency stores.** On Redis and PostgreSQL they refuse only `undefined` and
+`''`. The tenant is an exact part of the stored key there, so a number still
+matches its text and `'a/b'` cannot reach tenant `a`. PostgreSQL now stores a
+result acquired with tenant `''` in the untenanted scope, as Redis does, and
+`purgeUser(null, userId)` also removes older rows with an empty tenant.
 
 **Action.** Pass `null` explicitly for the untenanted scope instead of `''` or
 `undefined`, and pass validated tenant strings (`1-64` characters of

@@ -464,12 +464,16 @@ export function createIdempotencyStore(client, options = {}) {
 		 * Right-to-erasure: revoke pending owners and delete their cached results.
 		 * Index revocation and each owner-checked primary deletion run separately
 		 * on their respective Redis slots. Failures retain retryable ownership.
-		 * `tenantId` disambiguates the user across tenants.
+		 * `tenantId` disambiguates the user across tenants; pass `null` for the
+		 * untenanted scope. A missing or empty tenant throws.
 		 * @param {string | null} tenantId
 		 * @param {string} userId
 		 * @returns {Promise<number>} pending or committed primary entries removed
 		 */
 		async purgeUser(tenantId, userId) {
+			if (tenantId === undefined || tenantId === '') {
+				throw new TypeError('redis idempotency: purgeUser needs a non-empty tenant id, or null for the untenanted scope');
+			}
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
 			validateForgetIdentity(tenantId, userId);
 			const targetTenant = tenantSegment(tenantId);

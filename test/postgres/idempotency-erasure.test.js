@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { mockPgClient } from '../../src/testing/mock-pg.js';
 import { createIdempotencyStore } from '../../src/postgres/idempotency.js';
+import { expectExactTenantErasure } from '../helpers/idempotency-tenant-scope.js';
 
 describe('Postgres idempotency erasure', () => {
 	it('removes only the matching user and tenant, including a null tenant', async () => {
@@ -57,6 +58,22 @@ describe('Postgres idempotency erasure', () => {
 			expect((await store.acquire('num-tenant')).acquired).toBe(true);
 			expect(await store.purgeUser(true, 'alice')).toBe(1);
 			expect((await store.acquire('bool-tenant')).acquired).toBe(true);
+		} finally { store.destroy(); }
+	});
+
+	it('refuses a missing tenant and matches every other one exactly', async () => {
+		const store = createIdempotencyStore(mockPgClient(), { cleanupInterval: 0 });
+		try { await expectExactTenantErasure(store); } finally { store.destroy(); }
+	});
+
+	it('removes an older row with an empty tenant from the untenanted scope only', async () => {
+		const client = mockPgClient();
+		const store = createIdempotencyStore(client, { cleanupInterval: 0 });
+		try {
+			await (await store.acquire('old', 60, { user: 'ann', tenant: null })).commit('old');
+			client._getIdemRows().get('old').tenant_id = '';
+			expect(await store.purgeUser('a', 'ann')).toBe(0);
+			expect(await store.purgeUser(null, 'ann')).toBe(1);
 		} finally { store.destroy(); }
 	});
 });

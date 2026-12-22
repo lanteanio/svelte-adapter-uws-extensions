@@ -381,9 +381,10 @@ export function createIdempotencyStore(client, options = {}) {
 			}
 			// The caller's user and tenant identify the row for erasure.
 			// Coerce non-null tenant values to string to match purgeUser() and
-			// the Redis backend so non-string tenants never miss erasure.
+			// the Redis backend so non-string tenants never miss erasure. An
+			// empty tenant is the untenanted scope there too.
 			const userId = meta && typeof meta.user === 'string' ? meta.user : null;
-			const tenantId = meta && meta.tenant != null ? String(meta.tenant) : null;
+			const tenantId = String(meta?.tenant ?? '') || null;
 			validateText(userId, 'user');
 			validateText(tenantId, 'tenant');
 			const wideKey = exceedsBytes(idempotencyKey, MAX_KEY_BYTES);
@@ -497,15 +498,20 @@ export function createIdempotencyStore(client, options = {}) {
 		/**
 		 * Right-to-erasure: delete every cached/pending row this user owns.
 		 * `tenantId` disambiguates the user across tenants (a userId alone is
-		 * insufficient); pass `null` for the single-tenant default. `IS NOT
-		 * DISTINCT FROM` makes the NULL tenant match NULL-stamped rows.
+		 * insufficient); pass `null` for the untenanted scope. A missing or empty
+		 * tenant throws. Rows of earlier versions with an empty tenant belong to
+		 * the untenanted scope. Each scope has its own statement, so both use the
+		 * (tenant_id, user_id) index.
 		 * @param {string | null} tenantId
 		 * @param {string} userId
 		 * @returns {Promise<number>} rows deleted
 		 */
 		async purgeUser(tenantId, userId) {
+			if (tenantId === undefined || tenantId === '') {
+				throw new TypeError('postgres idempotency: purgeUser needs a non-empty tenant id, or null for the untenanted scope');
+			}
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
-			const normalizedTenant = tenantId != null ? String(tenantId) : null;
+			const normalizedTenant = tenantId === null ? null : String(tenantId);
 			validateText(userId, 'user');
 			validateText(normalizedTenant, 'tenant');
 			for (const entry of [...inFlightZeroTtl.values()]) {
@@ -515,10 +521,14 @@ export function createIdempotencyStore(client, options = {}) {
 			}
 			return withBreaker(b, async () => {
 				await ensureTable();
-				const res = await client.query({
+				const res = await client.query(normalizedTenant === null ? {
+					name: 'idem_untenanted_' + table,
+					text: `DELETE FROM ${table} WHERE user_id = $1 AND (tenant_id IS NULL OR tenant_id = '')`,
+					values: [userId]
+				} : {
 					name: 'idem_purge_user_' + table,
-					text: `DELETE FROM ${table} WHERE user_id = $2 AND tenant_id IS NOT DISTINCT FROM $1`,
-					values: [normalizedTenant, userId]
+					text: `DELETE FROM ${table} WHERE user_id = $1 AND tenant_id = $2`,
+					values: [userId, normalizedTenant]
 				});
 				return res.rowCount || 0;
 			});

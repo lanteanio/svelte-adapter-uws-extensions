@@ -97,7 +97,7 @@ export interface RedisIdempotencyStore {
 	acquire<T = unknown>(key: string, ttlSec?: number, meta?: { user?: string; tenant?: string | null }): Promise<IdempotencySlot<T>>;
 	/** Drop a single cached result. Keys beginning with byuser: are reserved and rejected. */
 	purge(key: string): Promise<void>;
-	/** Revoke pending owners and erase their cached results. Rejects incomplete erasure for retry. */
+	/** Revoke pending owners and erase their cached results. `null` is the untenanted scope; `undefined` and an empty string throw a TypeError. Rejects incomplete erasure for retry. */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 	/** Drop every key under this store's prefix. */
 	clear(): Promise<void>;

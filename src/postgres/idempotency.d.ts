@@ -34,7 +34,7 @@ export interface PgIdempotencyStore extends PostgresStoreReadiness {
 	acquire<T = unknown>(idempotencyKey: string, ttlSec?: number, meta?: { user?: string; tenant?: string | null }): Promise<IdempotencySlot<T>>;
 	/** Drop a single cached result. */
 	purge(idempotencyKey: string): Promise<void>;
-	/** Right-to-erasure: delete every row this user owns (DELETE WHERE tenant_id, user_id). */
+	/** Delete every row acquired with this user and tenant. `null` is the untenanted scope; `undefined` and an empty string throw a TypeError. */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 	/** Drop every row in the store's table. */
 	clear(): Promise<void>;

@@ -707,11 +707,11 @@ export function mockPgClient(options = {}) {
 			return { rows: [], rowCount: 0 };
 		}
 
-		// Tenant-scoped erasure includes pending ownership and NULL tenants.
-		if (sql.startsWith('DELETE FROM') && sql.includes('WHERE user_id = $2 AND tenant_id IS NOT DISTINCT FROM $1')) {
+		// Tenant-scoped erasure includes pending ownership. An empty tenant counts as NULL.
+		if (sql.startsWith('DELETE FROM') && sql.includes('WHERE user_id = $1 AND ') && sql.includes('tenant_id = ')) {
 			let count = 0;
 			for (const [key, row] of idemRows) {
-				if (row.user_id === values[1] && row.tenant_id === (values[0] ?? null)) {
+				if (row.user_id === values[0] && (row.tenant_id || null) === (values[1] ?? null)) {
 					idemRows.delete(key);
 					count++;
 				}

@@ -7,7 +7,7 @@ import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
  * stamp a denormalized `user_id` (idempotency also `tenant_id`) via an
  * `ALTER TABLE ADD COLUMN IF NOT EXISTS` forward-migration and erase with
  * `DELETE WHERE user_id = $1`. The mock (`mock-pg`) approximates DDL and
- * `tenant_id IS NOT DISTINCT FROM NULL` matching with in-memory JS, so the
+ * NULL tenant matching with in-memory JS, so the
  * actual DELETE row-counts, the real-NULL tenant match, and the forward
  * migration against a pre-existing table are only proven here. These are the
  * durable erasure paths a GDPR Article 17 request leans on, so the deletion
@@ -47,14 +47,14 @@ describe('postgres right-to-erasure (purgeUser, integration)', () => {
 		afterEach(() => { if (store) store.destroy(); });
 		afterAll(async () => { await client.query(`DROP TABLE IF EXISTS ${TABLE}`); await forgetFixtureMigrations(client, [TABLE]); });
 
-		it('deletes only the (tenant,user) rows and matches NULL tenant via IS NOT DISTINCT FROM', async () => {
+		it('deletes only the (tenant,user) rows and matches the NULL tenant', async () => {
 			await store.acquire('k-alice-t1', 60, { user: 'alice', tenant: 't1' });
 			await store.acquire('k-bob-t1', 60, { user: 'bob', tenant: 't1' });
 			await store.acquire('k-alice-t2', 60, { user: 'alice', tenant: 't2' });
 			await store.acquire('k-alice-null', 60, { user: 'alice' }); // tenant null
 
 			// Erase alice in t1 only: bob (other user), alice@t2 (other tenant),
-			// and alice@null (NULL != 't1' under IS NOT DISTINCT FROM) all survive.
+			// and alice@null (NULL is not 't1') all survive.
 			expect(await store.purgeUser('t1', 'alice')).toBe(1);
 			let keys = (await client.query(`SELECT svti_idempotency_key AS k FROM ${TABLE} ORDER BY k`)).rows.map((r) => r.k);
 			expect(keys).toEqual(['k-alice-null', 'k-alice-t2', 'k-bob-t1']);

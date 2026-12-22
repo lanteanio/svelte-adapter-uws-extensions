@@ -78,7 +78,11 @@ The migration also adds `owner_token` (lease-token safety, below) and `user_id` 
 export async function placeOrder(input, ctx) {
   const idempotencyKey = JSON.stringify(['order', ctx.user.id, input.clientOrderId]);
 
-  const slot = await idempotency.acquire(idempotencyKey);
+  // The user and tenant let purgeUser() erase the result later.
+  const slot = await idempotency.acquire(idempotencyKey, undefined, {
+    user: ctx.user.id,
+    tenant: null // or the tenant's ID
+  });
   if (slot.acquired) {
     let order;
     try {
@@ -124,8 +128,9 @@ in the database as well, since a pending lease eventually expires.
 
 | Method | Description |
 |---|---|
-| `acquire(key)` | Returns `{acquired, commit, abort}` or `{acquired: false, pending: true}` or `{acquired: false, result}` |
+| `acquire(key, ttlSec?, { user, tenant }?)` | Returns `{acquired, commit, abort}` or `{acquired: false, pending: true}` or `{acquired: false, result}` |
 | `purge(key)` | Drop a single cached result |
+| `purgeUser(tenantId, userId)` | Erase the results acquired with this user and tenant; `null` is the untenanted scope ([tenant rules](erasure.md#tenant-scope-and-store-configuration)) |
 | `clear()` | Drop every key under the configured prefix / table |
 | `destroy()` (Postgres only) | Stop the cleanup timer |
 
