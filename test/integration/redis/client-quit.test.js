@@ -111,4 +111,24 @@ describe('Redis client terminal shutdown', () => {
 			await admin.quit();
 		}
 	});
+
+	it('sends the commands of automatic pipelines before QUIT, also those waiting for an earlier pipeline', async () => {
+		const admin = createBackendClient({ keyPrefix: 'inttest-client-quit:' });
+		const client = createBackendClient({ keyPrefix: admin.keyPrefix, options: { enableAutoPipelining: true } });
+		const [first, second, last] = ['1', '2', '3'].map(name => client.key('{auto}' + name));
+		try {
+			await client.redis.ping();
+			const replies = [client.redis.set(first, 'a', 'EX', 60)];
+			// The first pipeline is on its way now, and the next one waits for its reply.
+			await new Promise(resolve => setImmediate(resolve));
+			replies.push(client.redis.set(second, 'b', 'EX', 60), client.redis.set(last, 'c', 'EX', 60));
+			await client.quit();
+			expect(await Promise.all(replies.map(settled))).toEqual(['resolved', 'resolved', 'resolved']);
+			expect(await admin.redis.mget(first, second, last)).toEqual(['a', 'b', 'c']);
+		} finally {
+			await client.quit();
+			await admin.redis.del(first, second, last);
+			await admin.quit();
+		}
+	});
 });

@@ -15,8 +15,8 @@ export interface LeaderOptions<B extends BreakerObserver = CircuitBreaker> {
 	 */
 	instanceId?: string;
 	/**
-	 * TTL on the lease in milliseconds. Worst-case window between
-	 * leader death and successor takeover.
+	 * TTL on the lease in milliseconds. After a crash no worker leads
+	 * for up to `leaseMs + renewMs`.
 	 * @default 30000
 	 */
 	leaseMs?: number;
@@ -59,9 +59,9 @@ export interface Leader {
 	currentLeader(): Promise<string | null>;
 	/**
 	 * Stop the renewal interval and best-effort release the lease so a
-	 * sibling can take over within `renewMs` instead of `leaseMs`.
-	 * Idempotent. Never throws - a release failure just means the lease
-	 * will expire on its own.
+	 * sibling can take over within `renewMs`. The client's `quit()`
+	 * calls it as well. Idempotent. Never throws - a release failure
+	 * just means the lease will expire on its own.
 	 */
 	stop(): Promise<void>;
 	/** This worker's identity (provided or generated). */

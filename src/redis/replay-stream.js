@@ -24,7 +24,7 @@ import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { createReplayTopics, parseMaxTopics, CREATED_EPOCH } from './_replay-topics.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { ScriptWrite, evalWrite } from '../shared/script-write.js';
-import { trackWriteShutdown } from '../shared/redis-write-lifecycle.js';
+import { trackWriteShutdown } from '../shared/redis-lifecycle.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, SERVER_NOW, STAMP_REPLAY } from './_replay-sequence.js';

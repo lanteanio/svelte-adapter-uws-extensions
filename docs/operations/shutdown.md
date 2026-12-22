@@ -26,11 +26,14 @@ Use the calls for the components you created. Each `await` below marks a Promise
 | Redis and Postgres alarm stores | `await store.destroy()` |
 | Redis and Postgres replay, dead-letter and forget-job stores | `store.destroy()` |
 | Redis aggregate generation store | `store.destroy()` |
-| Redis leader, cluster clock and clock-skew sampler | `await instance.stop()` |
+| Redis leader | none, [`redis.quit()` releases its lease](../extensions/leader.md#shutdown-and-takeover) |
+| Cluster clock and clock-skew sampler | `await instance.stop()` |
 | Shared circuit breaker, after its last user stops | `breaker.destroy()` |
 | Clients | `await redis.quit()` and `await pg.end()` |
 
 A Redis bus first [sends the relays it still holds](../relay-metrics.md). Its `deactivate()` can take up to 2.5 seconds when Redis does not answer.
+
+When a leader is running, `redis.quit()` first releases its lease. Then it waits for the commands already sent and closes the connections. All of it takes five seconds at most. What is not finished by then is cut off, for example because Redis stopped answering or because a blocking command of your own is still running. When Redis cannot be reached it does not wait, and the lease expires. A blocking command on the connection of the leader also holds up the release, so run it on a `redis.duplicate()`. The adapter allows 30 seconds for the whole shutdown by default (`SHUTDOWN_TIMEOUT`).
 
 A task runner's `destroy()` returns at once. `await pg.end()` then waits up to five seconds while the runner [returns claims that never started](../task-workers.md), so the next process can take them. It does not wait for a handler that is still running on the main thread. `pg.end()` also destroys the remaining task runners of a client that owns its pool.
 

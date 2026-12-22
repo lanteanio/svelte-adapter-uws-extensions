@@ -17,10 +17,10 @@
 import { evalCachedName } from './eval-cached.js';
 import { ConnectionError } from './errors.js';
 
-export const WRITE_SHUTDOWN = Symbol.for('svti.redis.writeShutdown');
+export const REDIS_LIFECYCLE = Symbol.for('svti.redis.lifecycle');
 
 export function writesClosed(redis) {
-	const shutdown = redis[WRITE_SHUTDOWN];
+	const shutdown = redis[REDIS_LIFECYCLE];
 	return redis.status === 'end' || redis.status === 'disconnecting' ||
 		(shutdown !== undefined && shutdown.epoch === redis.connectionEpoch);
 }

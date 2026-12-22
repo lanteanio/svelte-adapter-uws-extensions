@@ -2,7 +2,7 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
-Cluster-wide leader-election primitive via Redis lease. At most one worker across the cluster leads for as long as [Redis keeps the lease key](#redis-has-to-keep-the-key); the synchronous `isLeader()` getter is microsecond-cost and cached. Use for cluster-wide singletons (cron schedulers, periodic cleanup, health probes that should run from one place) where firing N times across N workers would be wrong. Designed to plug into `svelte-realtime`'s `live.configureCron({ leader })` hook.
+Cluster-wide leader-election primitive via Redis lease. At most one worker across the cluster leads for as long as [Redis keeps the lease key](#redis-has-to-keep-the-key); the synchronous `isLeader()` getter is microsecond-cost and cached. Use for cluster-wide singletons (cron schedulers, periodic cleanup, health probes that should run from one place) where firing N times across N workers would be wrong. Pass `leader.isLeader` to `configureCron({ leader })` or `realtime({ leader })` from `svelte-realtime/server`.
 
 ### Setup
 
@@ -24,13 +24,9 @@ import { configureCron } from 'svelte-realtime/server';
 export function init() {
   configureCron({ leader: leader.isLeader });
 }
-
-export async function shutdown() {
-  // Best-effort release so a sibling takes over within `renewMs`
-  // instead of waiting for the full lease to expire.
-  await leader.stop();
-}
 ```
+
+The lease is released when the Redis client closes; see [shutdown and takeover](#shutdown-and-takeover).
 
 `isLeader()` checks the cached lease against a monotonic deadline without Redis I/O. The deadline runs from the time the acquire or renewal was sent, so a pause cannot extend the lease. Skip the job when the check returns false. Missed intervals during a stalled command are discarded, and the next interval resumes normal operation.
 
@@ -44,6 +40,22 @@ Each worker writes its own owner value into the lease. A generated `instanceId` 
 4. **Release.** `stop()` replaces this worker's value with an empty one that lasts `leaseMs`. The next worker to tick takes it over and leads at once. `currentLeader()` returns `null` meanwhile.
 
 The compare-on-mutate guard on both renew and release means a stale tick from a worker that already lost leadership cannot extend or release somebody else's lease.
+
+### Shutdown and takeover
+
+`redis.quit()` stops the leaders of its client before it closes the connection, also those of which you kept only `isLeader` and those on a `redis.duplicate()`. A client from `createRedisClient` or `createRedisClusterClient` calls it on `sveltekit:shutdown`. With `autoShutdown: false`, call it yourself.
+
+| The leader | Nobody leads for |
+|---|---|
+| shuts down cleanly | up to `renewMs` (10 seconds by default) |
+| crashes, or cannot reach Redis while it shuts down | up to `leaseMs + renewMs` (40 seconds by default) |
+
+Jobs that are due in that time are skipped, not made up for.
+
+Call `leader.stop()` yourself in two cases:
+
+- To release the lease as soon as the server has drained: `onShutdown(() => leader.stop())` with `onShutdown` from `svelte-realtime/server`. A later `redis.quit()` does not release it again.
+- When `quit()` does not do it: with a connection you opened without one of these two, and with `0.6.0-next.66` and earlier, 0.5 included. For svelte-realtime 0.5, which has no `onShutdown`, export `async function shutdown() { await leader.stop(); }` from `src/hooks.ws.js`.
 
 ### Failure model: fail-closed
 
@@ -72,7 +84,7 @@ A Redis user with restricted commands needs `EVALSHA`, `EVAL`, `GET`, `SET`, `PE
 |---|---|---|
 | `key` | `'leader'` | Redis key for the lease (prefixed by the client `keyPrefix`). |
 | `instanceId` | random hex | This worker's identity. Override only if you want a stable identity for diagnostics; correctness does not depend on it. |
-| `leaseMs` | `30000` | TTL on the lease in milliseconds. Worst-case window between leader death and successor takeover. |
+| `leaseMs` | `30000` | TTL on the lease in milliseconds. After a crash nobody leads for up to `leaseMs + renewMs`. |
 | `renewMs` | `leaseMs / 3` | Renewal interval. Non-leaders attempt a fresh acquire at least this often. Must be `< leaseMs`. |
 | `onError` | - | Called on every Redis failure. Use for structured logging. Errors never escape the renewal interval regardless. |
 | `mapKey` | `() => 'all'` | Map the lease key to a bounded label value for cardinality control on the four `leader_*` counters. |
@@ -85,7 +97,7 @@ A Redis user with restricted commands needs `EVALSHA`, `EVAL`, `GET`, `SET`, `PE
 |---|---|
 | `isLeader()` | Synchronous cached check. Microsecond-cost. Call at the top of every scheduled-job entry. |
 | `currentLeader()` | Single-GET diagnostic read of the current owner's `instanceId`. Returns `null` if unowned or on Redis failure. |
-| `stop()` | Stop the renewal interval and best-effort release the lease so that another worker takes over within `renewMs`. Idempotent. Never throws. |
+| `stop()` | Stop the renewal interval and best-effort release the lease so that another worker takes over within `renewMs`. `redis.quit()` calls it as well. Idempotent. Never throws. |
 | `instanceId` | This worker's identity (provided or generated). |
 | `key` | The fully-prefixed lease key (useful for diagnostics). |
 

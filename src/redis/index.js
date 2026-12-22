@@ -10,7 +10,6 @@
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
 import { isCluster } from '../shared/cluster.js';
 import { keepCommandDataOutOfErrors } from '../shared/command-errors.js';
-import { closeConnection } from '../shared/redis-subscriber.js';
 import { domainToASCII } from 'node:url';
 import Redis from 'ioredis';
 import { ConnectionError, nameAndCodeOnly } from '../shared/errors.js';
@@ -20,7 +19,7 @@ import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { credential, defineOptions, option } from '../shared/options.js';
 import { tlsConnector } from '../shared/redis-reset.js';
 import { guardRedisConnection, reportRedisErrors } from '../shared/redis-connection.js';
-import { quitCluster, stopSlotRefresh } from './cluster-lifecycle.js';
+import { quitConnections, stopSlotRefresh, trackOwedWork } from '../shared/redis-lifecycle.js';
 
 /**
  * @typedef {Object} RedisClientOptions
@@ -36,7 +35,7 @@ import { quitCluster, stopSlotRefresh } from './cluster-lifecycle.js';
  * @property {string} keyPrefix - The key prefix
  * @property {(key: string) => string} key - Prefix a key: `keyPrefix + key`
  * @property {(overrides?: import('ioredis').RedisOptions) => import('ioredis').Redis} duplicate - Create a new connection with the same config (for subscribers)
- * @property {() => Promise<void>} quit - Gracefully disconnect and remove the `sveltekit:shutdown` listener
+ * @property {() => Promise<void>} quit - Release the leases of this client's leaders, gracefully disconnect and remove the `sveltekit:shutdown` listener
  */
 
 const READONLY_ERROR = /^READONLY\b/;
@@ -211,6 +210,7 @@ function manageClient(redis, keyPrefix, autoShutdown, duplicate) {
 	const duplicates = new Set();
 	let duplicatesWarnFired = false;
 
+	trackOwedWork(redis);
 	/** @type {boolean} */
 	let shuttingDown = false;
 	/** @type {Promise<void> | null} */
@@ -227,35 +227,10 @@ function manageClient(redis, keyPrefix, autoShutdown, duplicate) {
 		stopDashboard();
 		// A client released by a development reload must not keep its listener.
 		if (typeof process !== 'undefined') process.removeListener('sveltekit:shutdown', quit);
-		(async () => {
-			try {
-				const all = [redis, ...duplicates];
-				await Promise.allSettled(all.map(async (connection) => {
-					if (isCluster(connection)) return quitCluster(connection);
-					// A connection without a ready socket cannot drain through QUIT.
-					// Terminal shutdown cancels its next attempt and rejects its queue.
-					if (connection.status !== 'ready') {
-						closeConnection(connection);
-						return;
-					}
-					// The socket can close after this check but before QUIT is written.
-					// Never reconnect just to replay the work ahead of a queued QUIT.
-					const stopRetry = () => closeConnection(connection);
-					connection.once('reconnecting', stopRetry);
-					try { await connection.quit(); }
-					catch { /* closed below */ }
-					finally {
-						connection.removeListener('reconnecting', stopRetry);
-						// QUIT may resolve before the peer's FIN arrives. Make the
-						// retiring socket unwritable before returning to the caller.
-						if (connection.status !== 'end') closeConnection(connection);
-					}
-				}));
-				duplicates.clear();
-			} finally {
-				finishQuit();
-			}
-		})();
+		quitConnections([redis, ...duplicates]).finally(() => {
+			duplicates.clear();
+			finishQuit();
+		});
 		return quitPromise;
 	}
 
@@ -275,6 +250,7 @@ function manageClient(redis, keyPrefix, autoShutdown, duplicate) {
 			if (shuttingDown) throw new ConnectionError('redis', 'client is shut down');
 			const dup = duplicate(overrides);
 			duplicates.add(dup);
+			trackOwedWork(dup);
 			if (duplicates.size >= MAX_REDIS_DUPLICATES_PER_CLIENT && !duplicatesWarnFired) {
 				duplicatesWarnFired = true;
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_DUPLICATES, {

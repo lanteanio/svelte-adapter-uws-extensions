@@ -26,7 +26,7 @@ export interface RedisClient {
 	key(key: string): string;
 	/** Create a subscriber connection with bounded offline buffering and the same finite deadlines. Pass overrides to change options (e.g. `{ enableReadyCheck: false }` for subscriber clients). */
 	duplicate(overrides?: RedisOptions): Redis;
-	/** Gracefully disconnect all connections and remove the `sveltekit:shutdown` listener. */
+	/** Release the leases of this client's leaders, gracefully disconnect all connections and remove the `sveltekit:shutdown` listener. Takes five seconds at most. */
 	quit(): Promise<void>;
 }
 
@@ -51,7 +51,7 @@ export interface RedisClusterClient {
 	key(key: string): string;
 	/** Open another Cluster with the same nodes and options. `redisOptions` are merged. */
 	duplicate(overrides?: ClusterOptions): Cluster;
-	/** Close the Cluster and its duplicates. */
+	/** Release the leases of this client's leaders, then close the Cluster and its duplicates. Takes five seconds at most. */
 	quit(): Promise<void>;
 }
 

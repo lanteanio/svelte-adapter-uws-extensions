@@ -8,10 +8,12 @@
  * guards under genuine GET-then-mutate atomicity, early key-loss holdoff, and
  * cross-instance handoff via clean stop() or real TTL expiry.
  */
-import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createLeader } from '../../../src/redis/leader.js';
-import { createRedisClient } from '../../../src/redis/index.js';
+import { createRedisClient, createRedisClusterClient } from '../../../src/redis/index.js';
+import { clusterClient } from '../helpers/cluster-client.js';
+import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
 
@@ -43,6 +45,183 @@ describe('redis leader (integration)', () => {
 
 	afterAll(async () => {
 		await client.quit();
+	});
+
+	describe('release when the client quits', () => {
+		const slow = { leaseMs: 30_000, renewMs: 10_000 };
+		const opened = [];
+		const open = ({ autoShutdown = false, url = process.env.INTEGRATION_REDIS_URL, options } = {}) => {
+			const { keyPrefix } = client;
+			const own = isClusterBackend()
+				? createRedisClusterClient(clusterClient(options), { keyPrefix, autoShutdown })
+				: createRedisClient({ url, keyPrefix, autoShutdown, options });
+			opened.push(own);
+			return own;
+		};
+		const sent = (own) => vi.spyOn(own.redis, 'sendCommand').mock;
+		const scripts = (mock) => mock.calls.filter(([command]) => command.name === 'evalsha').length;
+		const lease = (leader) => client.redis.get(leader.key);
+
+		afterEach(async () => {
+			for (const own of opened.splice(0)) await own.quit();
+		});
+
+		it('hands over on sveltekit:shutdown when the app kept only isLeader', async () => {
+			const own = open({ autoShutdown: true });
+			const isLeader = createLeader(own, slow).isLeader;
+			await waitFor(isLeader);
+			const next = createLeader(client, { ...slow, renewMs: 200 });
+			try {
+				await next.currentLeader();
+				process.emit('sveltekit:shutdown');
+				await own.quit();
+				expect(isLeader()).toBe(false);
+				expect(await lease(next)).not.toBeNull();
+				await waitFor(next.isLeader, { timeoutMs: 2000 });
+			} finally { await next.stop(); }
+		});
+
+		it('releases every leader, one that is still acquiring and one created during quit()', async () => {
+			const own = open();
+			const first = createLeader(own, { ...slow, key: 'first' });
+			const second = createLeader(own, { ...slow, key: 'second' });
+			await waitFor(() => first.isLeader() && second.isLeader());
+			const acquiring = createLeader(own, { ...slow, key: 'acquiring' });
+			const quitting = own.quit();
+			const late = createLeader(own, { ...slow, key: 'late' });
+			await quitting;
+			await expect.poll(() => own.redis.status).toBe('end');
+			for (const leader of [first, second, acquiring]) expect(await lease(leader)).toBe('');
+			expect(await lease(late) || '').toBe('');
+			for (const leader of [first, second, acquiring, late]) expect(leader.isLeader()).toBe(false);
+		});
+
+		it('leaves no lease of a leader created right after quit() of a client without one', async () => {
+			const own = open();
+			await own.redis.ping();
+			const quitting = own.quit();
+			const late = createLeader(own, slow);
+			await quitting;
+			expect(await lease(late) || '').toBe('');
+			await late.stop();
+		});
+
+		it('leaves the lease of a successor alone', async () => {
+			const own = open();
+			const leader = createLeader(own, slow);
+			await waitFor(leader.isLeader);
+			await client.redis.set(leader.key, 'successor', 'PX', 30_000);
+			await own.quit();
+			expect(await lease(leader)).toBe('successor');
+		});
+
+		it('releases once when the app stops the leader before or after quit()', async () => {
+			const before = open();
+			const stopped = createLeader(before, { ...slow, key: 'before' });
+			await waitFor(stopped.isLeader);
+			const beforeQuit = sent(before);
+			const stopping = stopped.stop();
+			await before.quit();
+			await stopping;
+			expect(scripts(beforeQuit)).toBe(1);
+			expect(await lease(stopped)).toBe('');
+
+			const after = open();
+			const leader = createLeader(after, { ...slow, key: 'after' });
+			await waitFor(leader.isLeader);
+			const duringQuit = sent(after);
+			await after.quit();
+			await leader.stop();
+			expect(scripts(duringQuit)).toBe(1);
+			expect(await lease(leader)).toBe('');
+		});
+
+		it('releases through a wrapper of the client and while the circuit is open', async () => {
+			const own = open();
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60_000 });
+			const leader = createLeader({ ...own, key: (k) => own.key('tenant:' + k) }, { ...slow, breaker });
+			await waitFor(leader.isLeader);
+			breaker.failure(new Error('down'));
+			expect(breaker.state).toBe('broken');
+			await own.quit();
+			breaker.destroy();
+			expect(await lease(leader)).toBe('');
+		});
+
+		it('releases next to commands of an automatic pipeline that is already open', async () => {
+			const own = open({ options: { enableAutoPipelining: true } });
+			const leader = createLeader(own, slow);
+			await waitFor(leader.isLeader);
+			const reads = [own.redis.get(leader.key), own.redis.get(own.key('missing'))];
+			await own.quit();
+			expect(await Promise.all(reads)).toEqual([expect.stringContaining(leader.instanceId), null]);
+			expect(await lease(leader)).toBe('');
+		});
+
+		it('releases a leader on a duplicate of the client', async () => {
+			const own = open();
+			const leader = createLeader({ ...own, redis: own.duplicate() }, slow);
+			await waitFor(leader.isLeader);
+			await own.quit();
+			expect(await lease(leader)).toBe('');
+		});
+
+		it('gives a running command of the application time, but no more than five seconds', async () => {
+			const own = open();
+			const leader = createLeader(own, slow);
+			await waitFor(leader.isLeader);
+			const deadlines = { commandTimeout: undefined, socketTimeout: undefined };
+			const queue = own.duplicate(isClusterBackend() ? { redisOptions: deadlines } : deadlines);
+			const stuck = own.duplicate(isClusterBackend() ? { redisOptions: deadlines } : deadlines);
+			await Promise.all([queue.ping(), stuck.ping()]);
+			const job = queue.blpop(own.key('jobs'), 0);
+			const never = stuck.blpop(own.key('nothing'), 0).catch((error) => error);
+			const started = Date.now();
+			const quitting = own.quit();
+			await waitFor(async () => (await lease(leader)) === '', { timeoutMs: 1000 });
+			await wait(2000);
+			await client.redis.rpush(client.key('jobs'), 'one');
+			expect(await job).toEqual([client.key('jobs'), 'one']);
+			await quitting;
+			expect(Date.now() - started).toBeGreaterThan(4900);
+			expect(Date.now() - started).toBeLessThan(6000);
+			expect(await never).toBeInstanceOf(Error);
+		}, 10_000);
+
+		it.skipIf(isClusterBackend())('does not wait for a Redis that is gone, or was never there', async () => {
+			const proxy = await outageProxy(client.redis.options);
+			const url = `redis://${proxy.host}:${proxy.port}`;
+			const own = open({ url });
+			const leader = createLeader(own, slow);
+			await waitFor(leader.isLeader);
+			await proxy.down();
+			let started = Date.now();
+			await own.quit();
+			expect(Date.now() - started).toBeLessThan(1000);
+			expect(await client.redis.pttl(leader.key)).toBeGreaterThan(1000);
+
+			const never = open({ url });
+			createLeader(never, slow);
+			started = Date.now();
+			await never.quit();
+			expect(Date.now() - started).toBeLessThan(1000);
+		});
+
+		it('ends after five seconds when Redis stops answering and the app switched the deadlines off', async () => {
+			const deadlines = { commandTimeout: undefined, socketTimeout: undefined };
+			const own = open({ options: isClusterBackend() ? { redisOptions: deadlines } : deadlines });
+			const leader = createLeader(own, slow);
+			const subscriber = own.duplicate();
+			await subscriber.ping();
+			await waitFor(leader.isLeader);
+			for (const redis of [own.redis, subscriber]) {
+				for (const node of isClusterBackend() ? redis.nodes() : [redis]) node.stream?.pause();
+			}
+			const started = Date.now();
+			await own.quit();
+			expect(Date.now() - started).toBeLessThan(6000);
+			await expect.poll(() => [own.redis.status, subscriber.status]).toEqual(['end', 'end']);
+		}, 10_000);
 	});
 
 	describe('acquire (SET ... NX PX)', () => {
@@ -298,10 +477,9 @@ describe('redis leader (integration)', () => {
 				const winner = a.isLeader() ? a : b;
 				const loser = winner === a ? b : a;
 
-				// Quit the winner's redis connection without calling stop().
-				// The renewal eval will fail; the lease will expire on its
-				// own after leaseMs.
-				await (winner === a ? clientA.quit() : clientB.quit());
+				// Drop the winner's connection as a crash would. quit() releases
+				// the lease; without it the lease expires after leaseMs.
+				(winner === a ? clientA : clientB).redis.disconnect();
 
 				// Wait for the lease to expire server-side, then verify
 				// the loser acquires.

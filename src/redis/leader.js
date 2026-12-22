@@ -45,6 +45,7 @@ import { observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import { randomBytes, monotonicNow, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
+import { beforeQuit } from '../shared/redis-lifecycle.js';
 import { LEASE_RENEW_SCRIPT } from '../shared/lease-scripts.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, reportCommandError } from '../shared/command-errors.js';
@@ -88,7 +89,7 @@ return 0
  * @typedef {Object} LeaderOptions
  * @property {string} [key='leader'] - Redis key for the lease (prefixed by the client's keyPrefix).
  * @property {string} [instanceId] - This worker's identity. Default: `randomBytes(8).toString('hex')`. Override only if you want a stable identity for diagnostics; correctness does not depend on it.
- * @property {number} [leaseMs=30000] - TTL on the lease in milliseconds. Worst-case window between leader death and successor takeover.
+ * @property {number} [leaseMs=30000] - TTL on the lease in milliseconds. After a crash no worker leads for up to `leaseMs + renewMs`.
  * @property {number} [renewMs] - Renewal interval in milliseconds. Must be `< leaseMs`. Default: `leaseMs / 3`. Non-leaders attempt a fresh acquire at least this often.
  * @property {(err: Error) => void} [onError] - Called on every Redis failure (renewal, fresh acquire, release). Use for structured logging. Errors never escape the renewal interval regardless.
  * @property {(key: string) => string} [mapKey] - Map the lease key to a bounded label value for cardinality control on the four leader counters. Default: the identifier-free class "all".
@@ -100,7 +101,7 @@ return 0
  * @typedef {Object} Leader
  * @property {() => boolean} isLeader - Synchronous cached check. Microsecond-cost. Call at the top of every cron tick / scheduled job.
  * @property {() => Promise<string | null>} currentLeader - Single-GET diagnostic read of the current owner's instanceId. Returns null if unowned or on Redis failure.
- * @property {() => Promise<void>} stop - Stop the renewal interval and best-effort release the lease so a sibling can take over within `renewMs` instead of `leaseMs`. Idempotent. Never throws.
+ * @property {() => Promise<void>} stop - Stop the renewal interval and best-effort release the lease so a sibling can take over within `renewMs`. The `quit()` of the client calls it as well. Idempotent. Never throws.
  * @property {string} instanceId - This worker's identity (provided or generated).
  * @property {string} key - The fully-prefixed lease key (useful for diagnostics).
  */
@@ -138,10 +139,7 @@ const validateOptions = defineOptions({
  * const leader = createLeader(redis);
  * configureCron({ leader: leader.isLeader });
  *
- * // On clean shutdown, release the lease so a sibling takes over fast.
- * export async function shutdown() {
- *   await leader.stop();
- * }
+ * // redis.quit(), which runs on `sveltekit:shutdown`, releases the lease.
  * ```
  */
 export function createLeader(client, options = {}) {
@@ -374,6 +372,7 @@ export function createLeader(client, options = {}) {
 
 	timer = setIntervalTimer(startTick, renewMs);
 	if (timer.unref) timer.unref();
+	const forget = beforeQuit(redis, stop);
 
 	async function currentLeader() {
 		try {
@@ -421,6 +420,7 @@ export function createLeader(client, options = {}) {
 				mayHoldLease = false;
 				leaseDeadline = 0;
 			}
+			forget();
 		})();
 		return stopPromise;
 	}

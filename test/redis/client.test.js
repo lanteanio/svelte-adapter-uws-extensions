@@ -27,6 +27,7 @@ vi.mock('ioredis', () => {
 });
 
 const { createRedisClient } = await import('../../src/redis/index.js');
+const { beforeQuit, quitConnections } = await import('../../src/shared/redis-lifecycle.js');
 const { EXTENSIONS_ERROR_IDS } = await import('../../src/error-registry.js');
 const { MAX_REDIS_DUPLICATES_PER_CLIENT } = await import('../../src/shared/caps.js');
 const { registeredRecord } = await import('../helpers/diagnostic-line.js');
@@ -111,6 +112,102 @@ describe('createRedisClient', () => {
 		dup._emit('end');
 		await client.quit();
 		expect(dup.quit).not.toHaveBeenCalled();
+	});
+});
+
+describe('createRedisClient quit() with work to finish', () => {
+	/** Register work the way a store does, which withdraws it once it is done. */
+	function owe(redis, work) {
+		const done = beforeQuit(redis, () => work().finally(done));
+		return done;
+	}
+
+	it('sends QUIT once all of it is done, including what was added meanwhile', async () => {
+		const client = createRedisClient({ autoShutdown: false });
+		const dup = client.duplicate();
+		const order = [];
+		client.redis.quit.mockImplementation(async () => { order.push('quit'); });
+		owe(client.redis, async () => {
+			order.push('first');
+			await Promise.resolve();
+			owe(client.redis, async () => { order.push('second'); });
+		});
+		owe(client.redis, () => Promise.reject(new Error('failed')));
+		owe(client.redis, async () => { order.push('withdrawn'); })();
+		const quitting = client.quit();
+		expect(() => client.duplicate()).toThrow(/shut down/);
+		await quitting;
+		expect(order).toEqual(['first', 'second', 'quit']);
+		expect(dup.quit).toHaveBeenCalledOnce();
+	});
+
+	it('finishes the work of a duplicate before that connection quits', async () => {
+		const client = createRedisClient({ autoShutdown: false });
+		const dup = client.duplicate();
+		const order = [];
+		dup.quit.mockImplementation(async () => { order.push('quit'); });
+		owe(dup, async () => { await Promise.resolve(); order.push('work'); });
+		await client.quit();
+		expect(order).toEqual(['work', 'quit']);
+	});
+
+	it('starts the work but does not wait for it without a connection, and leaves no timer', async () => {
+		vi.useFakeTimers();
+		try {
+			const client = createRedisClient({ autoShutdown: false });
+			client.redis.status = 'reconnecting';
+			const work = vi.fn(() => new Promise(() => {}));
+			owe(client.redis, work);
+			await client.quit();
+			expect(work).toHaveBeenCalledOnce();
+			expect(client.redis.quit).not.toHaveBeenCalled();
+			expect(client.redis.disconnect).toHaveBeenCalledOnce();
+			expect(vi.getTimerCount()).toBe(0);
+		} finally { vi.useRealTimers(); }
+	});
+
+	it('has two wrappers of one connection wait for the same work', async () => {
+		const client = createRedisClient({ autoShutdown: false });
+		let finish;
+		const work = new Promise(resolve => { finish = resolve; });
+		owe(client.redis, () => work);
+		const quitting = [quitConnections([client.redis]), quitConnections([client.redis])];
+		await new Promise(resolve => setImmediate(resolve));
+		expect(client.redis.quit).not.toHaveBeenCalled();
+		finish();
+		await Promise.all(quitting);
+		expect(client.redis.quit).toHaveBeenCalled();
+	});
+
+	it('closes every connection after five seconds, counted from quit()', async () => {
+		vi.useFakeTimers();
+		try {
+			const client = createRedisClient({ autoShutdown: false });
+			const [blocked, idle] = [client.duplicate(), client.duplicate()];
+			owe(client.redis, () => new Promise(resolve => setTimeout(resolve, 3000)));
+			client.redis.quit.mockImplementation(() => new Promise(() => {}));
+			owe(blocked, () => new Promise(() => {}));
+			let done = false;
+			const quitting = client.quit().then(() => { done = true; });
+			await vi.advanceTimersByTimeAsync(4999);
+			expect(done).toBe(false);
+			expect(idle.disconnect).toHaveBeenCalledOnce();
+			expect(client.redis.quit).toHaveBeenCalledOnce();
+			expect(client.redis.disconnect).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			await quitting;
+			expect(client.redis.disconnect).toHaveBeenCalledOnce();
+			expect(blocked.disconnect).toHaveBeenCalledOnce();
+			expect(vi.getTimerCount()).toBe(0);
+		} finally { vi.useRealTimers(); }
+	});
+
+	it('leaves a connection the application opened itself alone', () => {
+		const finish = vi.fn();
+		const redis = {};
+		expect(() => beforeQuit(redis, finish)()).not.toThrow();
+		expect(Reflect.ownKeys(redis)).toEqual([]);
+		expect(finish).not.toHaveBeenCalled();
 	});
 });
 

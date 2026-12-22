@@ -31,7 +31,7 @@ import { ReplicationTimeoutError } from './replay-helpers.js';
 import { closeConnection } from './redis-subscriber.js';
 import { resetOnSocketDeadline, resetSocket, tlsConnector } from './redis-reset.js';
 import { followQueued, writesClosed } from './script-write.js';
-import { watchWriterShutdown } from './redis-write-lifecycle.js';
+import { watchWriterShutdown } from './redis-lifecycle.js';
 
 /** A redirect or a transient Cluster state: the script did not run. */
 const REDIRECT = /^(MOVED|ASK|TRYAGAIN|CLUSTERDOWN)\b/;

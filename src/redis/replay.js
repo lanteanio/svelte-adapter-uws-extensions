@@ -31,7 +31,7 @@ import { createStreamReplay } from './replay-stream.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { ScriptWrite, evalWrite } from '../shared/script-write.js';
-import { trackWriteShutdown } from '../shared/redis-write-lifecycle.js';
+import { trackWriteShutdown } from '../shared/redis-lifecycle.js';
 import { createReplayTopics, parseMaxTopics, CREATED_EPOCH } from './_replay-topics.js';
 import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
