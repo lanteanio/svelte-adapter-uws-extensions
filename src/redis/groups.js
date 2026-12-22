@@ -58,6 +58,14 @@ registerPluginOwnedPrefix('__group:');
 // draw its per-worker counter (`seq: false`).
 const FRAME_OPTIONS = Object.freeze({ relay: false, seq: false });
 
+// A member list that an event showed to be wrong is sent again once no member
+// has joined or left for LIST_QUIET_MS, or after LIST_MAX_WAIT_MS while they
+// keep coming. An event that arrives later than LIST_SETTLE_MS after a list
+// is not checked against it.
+const LIST_QUIET_MS = 100;
+const LIST_MAX_WAIT_MS = 5000;
+const LIST_SETTLE_MS = 5000;
+
 /** Wire-protocol event names this module emits. */
 const EVENTS = Object.freeze({
 	JOIN: 'join',
@@ -170,7 +178,7 @@ end
  * ARGV[3] = member data JSON
  * ARGV[4] = memberTtl (ms)
  *
- * Returns {-1} if closed, {0} if full, {1, count} on success.
+ * Returns {-1} if closed, {0} if full, {1, count, now} on success.
  */
 const JOIN_SCRIPT = `
 local key = KEYS[1]
@@ -199,7 +207,7 @@ if liveCount >= maxMembers then
 end
 redis.call('hset', key, memberId, stamp(memberData))
 redis.call('zadd', expKey, string.format('%.0f', now), memberId)
-return {1, redis.call('zcard', expKey)}
+return {1, redis.call('zcard', expKey), now}
 `;
 
 const HEARTBEAT_SCRIPT = `-- GROUP_HEARTBEAT
@@ -230,7 +238,7 @@ redis.call('hdel', key, memberId)
 redis.call('zrem', expKey, memberId)
 ` + EVICT_EXPIRED_LUA + `
 evictExpired(key, expKey, now, memberTtl)
-return redis.call('zcard', expKey)
+return {redis.call('zcard', expKey), now}
 `;
 
 // The retirement marker and roster removal share a slot. A delayed close
@@ -443,7 +451,9 @@ export function createGroup(client, name, options = {}) {
 	// writes every entry here back into the roster, so leave() removes the
 	// entry before anything else and no later beat can name the member.
 	// `joining` stays true until join() resolves true for the entry.
-	/** @type {Map<any, { role: GroupRole, memberId: string, joining: boolean }>} */
+	/** @typedef {{ ws: any, platform: any, role: GroupRole, memberId: string, joining: boolean, list: SentList | null }} LocalMember */
+	/** @typedef {{ entry: LocalMember, readAt: number, sentAt: number }} SentList */
+	/** @type {Map<any, LocalMember>} */
 	const localMembers = new Map();
 	// Pace of the joins of the subscribe hook, the same as in the adapter's
 	// groups plugin.
@@ -478,7 +488,9 @@ export function createGroup(client, name, options = {}) {
 	// time each was queued. The heartbeat retries them. One older than
 	// memberTtl is dropped: nothing refreshes it, so the cleanup pass has
 	// already reaped it.
-	/** @type {Map<string, number>} */
+	// `seat` is set if no join event named the member; see seatsGone.
+	/** @typedef {{ id: string, from: number | undefined, sentAt: number }} Seat */
+	/** @type {Map<string, { queuedAt: number, seat: Seat | null }>} */
 	const pendingRemovals = new Map();
 	// Heartbeat pipelines sent and not yet answered. A leave sends its HDEL
 	// only after these settle, so a beat built while the member was still
@@ -497,6 +509,164 @@ export function createGroup(client, name, options = {}) {
 	// monotonic clock.
 	const beatIntervalMs = memberTtlMs < 15000 ? Math.floor(memberTtlMs / 3) : 5000;
 	let memberCounter = 0;
+
+	// A client adds an entry to its member list for every join event and drops
+	// one for every leave event. A list read from the roster can already
+	// contain a change whose event is still on its way, and the client would
+	// count it twice. Events carry the roster time of their change, so an
+	// event no newer than the read of a list shows that this list needs to be
+	// sent again.
+	/** @type {SentList[]} in the order of readAt */
+	const recentLists = [];
+	/** @type {Set<LocalMember>} */
+	const staleLists = new Set();
+	// The last change that local members were told about. Changes are linked,
+	// so a roster read finds those that arrived while it was open, and nothing
+	// keeps the ones before the oldest open read.
+	/** @type {{ event: string, id: unknown, role: unknown, next: any }} */
+	let lastChange = { event: '', id: null, role: null, next: null };
+	let changedAt = 0;
+	// Members who left although the roster may still hold them, with the time
+	// this was noticed. Ids are never reused, and nothing refreshes the entry,
+	// so it is gone after memberTtl.
+	/** @type {Map<string, number>} */
+	const goneMembers = new Map();
+	/** @type {any} */
+	let listTimer = null;
+
+	/** Leave this member out of every list, even if the roster still holds it. */
+	function forgetMember(memberId) {
+		const now = monotonicNow();
+		goneMembers.delete(memberId);
+		goneMembers.set(memberId, now);
+		for (const [id, since] of goneMembers) {
+			if (now - since <= memberTtlMs && goneMembers.size <= MAX_GROUPS_LOCAL_MEMBERS) break;
+			goneMembers.delete(id);
+		}
+	}
+
+	function dropOldLists(now) {
+		while (recentLists.length > 0 && now - recentLists[0].sentAt > LIST_SETTLE_MS) recentLists.shift();
+	}
+
+	/** Record a join or leave event that local members have just received. */
+	function noteChange(event, id, role, at) {
+		changedAt = monotonicNow();
+		lastChange = lastChange.next = { event, id, role, next: null };
+		dropOldLists(changedAt);
+		const timed = Number.isFinite(at);
+		// Without a time the removal was not confirmed: the roster may still
+		// hold the member. An event of an older release has no id either.
+		if (!timed && event === EVENTS.LEAVE && typeof id === 'string') forgetMember(id);
+		for (let i = recentLists.length - 1; i >= 0 && !(timed && recentLists[i].readAt < at); i--) staleLists.add(recentLists[i].entry);
+		if (staleLists.size > 0) scheduleLists(changedAt);
+	}
+
+	/**
+	 * Describe roster entries that are gone although no event named them: a
+	 * join was undone before it was announced. Such a seat can be in a list that
+	 * was read meanwhile, and its clients would keep it for good. `from` is the
+	 * roster time of the join if it is known, and `age` the time since the join
+	 * was sent. The time of the removal is left out: a roster read just before it
+	 * can be stamped just after it.
+	 * @param {Seat[]} seats
+	 */
+	function seatsGone(seats) {
+		/** @type {number | undefined} */
+		let from = Infinity;
+		let sentAt = Infinity;
+		for (const seat of seats) {
+			from = seat.from === undefined || from === undefined ? undefined : Math.min(from, seat.from);
+			sentAt = Math.min(sentAt, seat.sentAt);
+		}
+		return { id: seats.length === 1 ? seats[0].id : null, from, age: monotonicNow() - sentAt };
+	}
+
+	/** Correct the lists that can hold a seat described by seatsGone. No client gets an event for it. */
+	function noteSeatsGone({ id, from, age }) {
+		if (isClosed) return;
+		changedAt = monotonicNow();
+		lastChange = lastChange.next = { event: EVENTS.LEAVE, id, role: null, next: null };
+		// Without its roster time, go by when the lists were sent, with room for the way here.
+		const since = changedAt - age - LIST_SETTLE_MS;
+		for (const { list } of localMembers.values()) {
+			if (list !== null && (from === undefined ? list.sentAt >= since : list.readAt >= from)) staleLists.add(list.entry);
+		}
+		if (staleLists.size > 0) scheduleLists(changedAt);
+	}
+
+	/**
+	 * Tell the peers about it. They filter by role, and no member has an empty
+	 * one, so releases that do not know `gone` deliver nothing.
+	 */
+	function publishSeatsGone(gone) {
+		if (isClosed) return;
+		publishEvent(EVENTS.ROLE_FILTERED, { event: EVENTS.LEAVE, role: '' }, { gone }).catch(() => {});
+	}
+
+	/** Read the roster. `since` is the last change known before the read. */
+	async function readRoster() {
+		const since = lastChange;
+		const [entries, readAt] = await Promise.all([redis.hgetall(membersKey), evalCached(redis, READ_REDIS_NOW, 1, membersKey)]);
+		return { entries, readAt: Number(readAt), since };
+	}
+
+	/** Send the roster that was read, with the changes since, to these members. */
+	function sendLists(members, { entries, readAt, since }) {
+		const roles = new Map();
+		for (const [id, raw] of Object.entries(entries)) {
+			try {
+				const parsed = JSON.parse(raw);
+				if (parsed.ts && (readAt - parsed.ts) <= memberTtlMs) roles.set(id, parsed.role);
+			} catch { /* skip corrupted */ }
+		}
+		let unknown = false;
+		for (let change = since.next; change !== null; change = change.next) {
+			if (typeof change.id !== 'string') unknown = true;
+			else if (change.event === EVENTS.JOIN) roles.set(change.id, change.role);
+			else roles.delete(change.id);
+		}
+		for (const id of goneMembers.keys()) roles.delete(id);
+		const list = Array.from(roles.values(), (role) => ({ role }));
+		const sentAt = monotonicNow();
+		// Reads can finish in another order than they started.
+		let at = recentLists.length;
+		while (at > 0 && recentLists[at - 1].readAt > readAt) at--;
+		const later = recentLists.splice(at);
+		for (const entry of members) {
+			entry.list = { entry, readAt, sentAt };
+			recentLists.push(entry.list);
+			if (unknown) staleLists.add(entry);
+			try {
+				entry.platform.send(entry.ws, internalTopic, EVENTS.MEMBERS, list);
+			} catch {
+				// ws closed after subscribe
+			}
+		}
+		for (const sent of later) recentLists.push(sent);
+		if (unknown) scheduleLists(sentAt);
+	}
+
+	function scheduleLists(since, delay = LIST_QUIET_MS) {
+		if (listTimer !== null || destroyed) return;
+		listTimer = setTimer(async () => {
+			listTimer = null;
+			const now = monotonicNow();
+			for (const entry of staleLists) if (localMembers.get(entry.ws) !== entry) staleLists.delete(entry);
+			if (staleLists.size === 0) return;
+			if (now - changedAt < LIST_QUIET_MS && now - since < LIST_MAX_WAIT_MS) { scheduleLists(since); return; }
+			let read = null;
+			if (!b || b.isHealthy) {
+				try { read = await readRoster(); } catch { /* the heartbeat reports a Redis failure */ }
+			}
+			if (destroyed || isClosed) return;
+			if (read === null) { scheduleLists(now, beatIntervalMs); return; }
+			const members = [...staleLists].filter((entry) => localMembers.get(entry.ws) === entry);
+			staleLists.clear();
+			sendLists(members, read);
+		}, delay);
+		listTimer.unref?.();
+	}
 	let isClosed = false;
 
 	/**
@@ -556,6 +726,7 @@ export function createGroup(client, name, options = {}) {
 				.catch(() => { /* retried on the next beat */ });
 		}
 		const beatAt = monotonicNow();
+		dropOldLists(beatAt);
 		const pipe = redis.pipeline();
 		if (localMembers.size > 0) {
 			const hsetArgs = [];
@@ -569,8 +740,8 @@ export function createGroup(client, name, options = {}) {
 		}
 		/** @type {string[]} */
 		const removals = [];
-		for (const [memberId, queuedAt] of pendingRemovals) {
-			if (beatAt - queuedAt > memberTtlMs) pendingRemovals.delete(memberId);
+		for (const [memberId, { queuedAt, seat }] of pendingRemovals) {
+			if (seat === null && beatAt - queuedAt > memberTtlMs) pendingRemovals.delete(memberId);
 			else removals.push(memberId);
 		}
 		for (let i = 0; i < removals.length; i += 512) {
@@ -597,7 +768,14 @@ export function createGroup(client, name, options = {}) {
 			if (err) beatFailed(err);
 			else {
 				heartbeatFailing = false;
-				for (const memberId of removals) pendingRemovals.delete(memberId);
+				const seats = [];
+				for (const memberId of removals) {
+					const seat = pendingRemovals.get(memberId)?.seat;
+					if (seat) seats.push(seat);
+					pendingRemovals.delete(memberId);
+				}
+				// This instance leaves them out since they were queued.
+				if (seats.length > 0) publishSeatsGone(seatsGone(seats));
 			}
 		}, beatFailed);
 		beatsInFlight.set(sent, beatAt);
@@ -740,6 +918,10 @@ export function createGroup(client, name, options = {}) {
 		if (destroyed) return;
 		if (parsed.event === EVENTS.ROLE_FILTERED) {
 			const { event, data, role } = parsed.data ?? {};
+			if (role === '' && parsed.gone !== null && typeof parsed.gone === 'object') {
+				noteSeatsGone(parsed.gone);
+				return;
+			}
 			if (typeof event !== 'string' || !isFramableTopic(event) || typeof role !== 'string') return;
 			const targets = [];
 			for (const [ws, entry] of localMembers) {
@@ -763,6 +945,7 @@ export function createGroup(client, name, options = {}) {
 			return;
 		}
 		platform.publish(internalTopic, parsed.event, parsed.data, FRAME_OPTIONS);
+		if (parsed.event === EVENTS.JOIN || parsed.event === EVENTS.LEAVE) noteChange(parsed.event, parsed.id, parsed.data?.role, parsed.at);
 	}
 
 	async function ensureSubscriber(platform) {
@@ -853,10 +1036,11 @@ export function createGroup(client, name, options = {}) {
 	 * detect.
 	 * @param {string} event
 	 * @param {any} data
+	 * @param {{ id: string, at: number | undefined } | { gone: object }} [change] - the member and roster time of a join or leave, or seats that are gone
 	 * @returns {string} The encoded envelope.
 	 */
-	function encodeEvent(event, data) {
-		const msg = JSON.stringify({ instanceId, event, data });
+	function encodeEvent(event, data, change) {
+		const msg = JSON.stringify({ instanceId, event, data, ...change });
 		if (Buffer.byteLength(msg) > maxEnvelopeBytes) {
 			throw new Error(
 				`groups: "${event}" envelope exceeds maxEnvelopeBytes (${maxEnvelopeBytes} bytes); ` +
@@ -873,18 +1057,21 @@ export function createGroup(client, name, options = {}) {
 			: redis.sendCommand(new TopicPublish(eventChannel, raw, publishSlot)));
 	}
 
-	async function publishEvent(event, data) {
-		await publishRaw(encodeEvent(event, data));
+	async function publishEvent(event, data, change) {
+		await publishRaw(encodeEvent(event, data, change));
 	}
 
 	/**
 	 * Queue a roster field for the heartbeat to remove. Bounded like the local
 	 * roster; past the bound the oldest is dropped and left to the cleanup pass.
 	 * @param {string} memberId
+	 * @param {Seat | null} [seat] - the seat, if no join event named the member
 	 */
-	function queueRemoval(memberId) {
+	function queueRemoval(memberId, seat = null) {
+		forgetMember(memberId);
 		pendingRemovals.delete(memberId);
-		pendingRemovals.set(memberId, monotonicNow());
+		pendingRemovals.set(memberId, { queuedAt: monotonicNow(), seat });
+		if (seat !== null) noteSeatsGone(seatsGone([seat]));
 		while (pendingRemovals.size > MAX_GROUPS_LOCAL_MEMBERS) {
 			pendingRemovals.delete(pendingRemovals.keys().next().value);
 		}
@@ -896,6 +1083,7 @@ export function createGroup(client, name, options = {}) {
 	 * HDEL may have applied and only its reply been lost), and retrying an
 	 * HDEL is harmless either way.
 	 * @param {string} memberId
+	 * @returns {Promise<[count: number, at: number] | null>}
 	 */
 	async function removeMember(memberId) {
 		let release;
@@ -912,9 +1100,9 @@ export function createGroup(client, name, options = {}) {
 			}
 		}
 		try {
-			const count = await evalCached(redis, LEAVE_SCRIPT, 2, membersKey, expKey, memberId, memberTtlMs);
+			const removed = await evalCached(redis, LEAVE_SCRIPT, 2, membersKey, expKey, memberId, memberTtlMs);
 			admittedBreaker(b, release)?.success();
-			return count;
+			return removed;
 		} catch (err) {
 			admittedBreaker(b, release)?.failure(err);
 			queueRemoval(memberId);
@@ -934,17 +1122,19 @@ export function createGroup(client, name, options = {}) {
 		localMembers.delete(ws);
 		removeWsSubscription(ws, internalTopic);
 
-		const count = await removeMember(entry.memberId);
+		const removed = await removeMember(entry.memberId);
 
 		mGroupLeaves?.inc({ group: metricGroup });
-		await announceLeave(ws, entry.role, count, platform);
+		await announceLeave(ws, entry, removed, platform);
 	}
 
 	/** Tell this instance, its peers and onLeave that an announced member is gone. */
-	async function announceLeave(ws, role, count, platform) {
-		const leavePayload = { role, count: count ?? localMembers.size };
+	async function announceLeave(ws, { role, memberId }, removed, platform) {
+		const leavePayload = { role, count: removed?.[0] ?? localMembers.size };
+		const change = { id: memberId, at: removed?.[1] };
 		platform.publish(internalTopic, EVENTS.LEAVE, leavePayload, FRAME_OPTIONS);
-		await publishEvent(EVENTS.LEAVE, leavePayload).catch(() => {});
+		noteChange(EVENTS.LEAVE, change.id, role, change.at);
+		await publishEvent(EVENTS.LEAVE, leavePayload, change).catch(() => {});
 
 		if (onLeave) onLeave(ws, role);
 	}
@@ -953,9 +1143,11 @@ export function createGroup(client, name, options = {}) {
 	 * Undo the roster write of a join that did not complete. Skips the breaker:
 	 * destroy() may already have stopped the heartbeat that retries a refused
 	 * removal.
-	 * @returns {Promise<number | null>} members left in the roster, null if unknown
+	 * @param {Seat} seat
+	 * @param {boolean} [announced] - whether a join event named the member
+	 * @returns {Promise<[count: number, at: number] | null>} members left in the roster and its time, null if unknown
 	 */
-	async function rollbackMemberBestEffort(memberId, waitBeats = false) {
+	async function rollbackMemberBestEffort(seat, waitBeats = false, announced = false) {
 		let beatTimedOut = false;
 		if (waitBeats && beatsInFlight.size > 0) {
 			const remaining = beatIntervalMs - (monotonicNow() - Math.min(...beatsInFlight.values()));
@@ -963,12 +1155,21 @@ export function createGroup(client, name, options = {}) {
 				beatTimedOut = true;
 			}
 		}
-		let count = null;
+		let removed = null;
 		try {
-			count = await evalCached(redis, LEAVE_SCRIPT, 2, membersKey, expKey, memberId, memberTtlMs);
+			removed = await evalCached(redis, LEAVE_SCRIPT, 2, membersKey, expKey, seat.id, memberTtlMs);
 		} catch { /* queued below */ }
-		if ((count === null || beatTimedOut) && !destroyed) queueRemoval(memberId);
-		return count;
+		if (removed !== null && !announced) seatRemoved(seat);
+		// A beat still unanswered can write an announced member back as well.
+		if ((removed === null || beatTimedOut) && !destroyed) queueRemoval(seat.id, announced && !beatTimedOut ? null : seat);
+		return removed;
+	}
+
+	/** A seat no join event named was removed from the roster. */
+	function seatRemoved(seat) {
+		const gone = seatsGone([seat]);
+		noteSeatsGone(gone);
+		publishSeatsGone(gone);
 	}
 
 	async function runJoin(ws, platform, role, enterLeaveEpoch) {
@@ -1025,6 +1226,8 @@ export function createGroup(client, name, options = {}) {
 
 		const memberId = instanceId + ':' + (++memberCounter);
 		const memberData = JSON.stringify({ role, instanceId });
+		/** @type {Seat} */
+		const seat = { id: memberId, from: undefined, sentAt: monotonicNow() };
 
 		const effectiveMax = Number.isFinite(maxMembers) ? maxMembers : 999999999;
 		const result = await withBreaker(b, () => evalCached(redis,
@@ -1045,8 +1248,9 @@ export function createGroup(client, name, options = {}) {
 			if (onFull) onFull(ws, requestedRole);
 			return false;
 		}
+		seat.from = Number(result[2]);
 		if (cancelled()) {
-			await rollbackMemberBestEffort(memberId);
+			await rollbackMemberBestEffort(seat);
 			return false;
 		}
 
@@ -1061,20 +1265,20 @@ export function createGroup(client, name, options = {}) {
 			await ttlPipe.exec();
 		} catch { /* best-effort; the heartbeat re-applies the TTL */ }
 		if (cancelled()) {
-			await rollbackMemberBestEffort(memberId);
+			await rollbackMemberBestEffort(seat);
 			return false;
 		}
 
 		// Per-instance cap on local member count. Roll back the Redis entry
 		// BEFORE invoking onFull so a throwing callback cannot orphan Redis.
 		if (!localMembers.has(ws) && localMembers.size >= MAX_GROUPS_LOCAL_MEMBERS) {
-			await rollbackMemberBestEffort(memberId);
+			await rollbackMemberBestEffort(seat);
 			mRejected?.inc({ group: metricGroup });
 			if (onFull) onFull(ws, requestedRole);
 			return false;
 		}
 
-		const entry = { role, memberId, joining: true };
+		const entry = { ws, platform, role, memberId, joining: true, list: null };
 		localMembers.set(ws, entry);
 
 		try {
@@ -1086,13 +1290,14 @@ export function createGroup(client, name, options = {}) {
 			} catch (rollbackErr) {
 				throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
 			}
+			seatRemoved(seat);
 			try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
 			return false;
 		}
 
-		let freshAll, freshNow;
+		let read;
 		try {
-			[freshAll, freshNow] = await Promise.all([redis.hgetall(membersKey), evalCached(redis, READ_REDIS_NOW, 1, membersKey)]);
+			read = await readRoster();
 		} catch (err) {
 			localMembers.delete(ws);
 			removeWsSubscription(ws, internalTopic);
@@ -1101,6 +1306,7 @@ export function createGroup(client, name, options = {}) {
 			} catch (rollbackErr) {
 				throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
 			}
+			seatRemoved(seat);
 			try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
 			throw err;
 		}
@@ -1108,10 +1314,10 @@ export function createGroup(client, name, options = {}) {
 			// A leave() or close already ended the subscription. A second
 			// unsubscribe would cancel a subscribe the client has sent since.
 			if (localMembers.delete(ws)) removeWsSubscription(ws, internalTopic);
-			const count = await rollbackMemberBestEffort(memberId, true);
+			const removed = await rollbackMemberBestEffort(seat, true, announced);
 			// Clients add an entry to their member list on join and remove one on
 			// leave, so an announced join needs its leave. A close clears the list.
-			if (announced && !isClosed) await announceLeave(ws, role, count, platform);
+			if (announced && !isClosed) await announceLeave(ws, entry, removed, platform);
 			return false;
 		};
 		if (cancelled()) return undoJoin(false);
@@ -1120,29 +1326,18 @@ export function createGroup(client, name, options = {}) {
 		// even if a re-entrant leave or destroy landed during the local publish,
 		// so both sides see the same join and leave.
 		const joinPayload = { role, count: result[1] };
+		const change = { id: memberId, at: Number(result[2]) };
 		try {
 			platform.publish(internalTopic, EVENTS.JOIN, joinPayload, FRAME_OPTIONS);
 		} catch (err) {
 			await undoJoin(false);
 			throw err;
 		}
-		if (!isClosed) await publishEvent(EVENTS.JOIN, joinPayload).catch(() => {});
+		noteChange(EVENTS.JOIN, memberId, role, change.at);
+		if (!isClosed) await publishEvent(EVENTS.JOIN, joinPayload, change).catch(() => {});
 		if (cancelled()) return undoJoin(true);
 
-		const membersList = [];
-		for (const [, v] of Object.entries(freshAll)) {
-			try {
-				const parsed = JSON.parse(v);
-				if (parsed.ts && (freshNow - parsed.ts) <= memberTtlMs) {
-					membersList.push({ role: parsed.role });
-				}
-			} catch { /* skip corrupted */ }
-		}
-		try {
-			platform.send(ws, internalTopic, EVENTS.MEMBERS, membersList);
-		} catch {
-			// ws closed after subscribe
-		}
+		sendLists([entry], read);
 		if (cancelled()) return undoJoin(true);
 
 		entry.joining = false;
@@ -1381,6 +1576,7 @@ export function createGroup(client, name, options = {}) {
 			pendingCloseData = null;
 			clearIntervalTimer(heartbeatTimer);
 			turns.clear();
+			clearTimer(listTimer);
 			if (connectingSubscriber) {
 				const sub = connectingSubscriber;
 				connectingSubscriber = null;

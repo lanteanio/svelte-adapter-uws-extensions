@@ -7,8 +7,8 @@ import { createGroup as createLocalGroup } from 'svelte-adapter-uws/plugins/grou
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { installSteppedClock } from '../helpers/stepped-clock.js';
-import { CLEANUP_SCRIPT } from '../../src/shared/scripts.js';
-import { evalCached } from '../../src/shared/eval-cached.js';
+import { CLEANUP_SCRIPT, READ_REDIS_NOW } from '../../src/shared/scripts.js';
+import { evalCached, evalCachedName } from '../../src/shared/eval-cached.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
 
 function interceptNextGroupLeave(redis, handler) {
@@ -811,6 +811,229 @@ describe('redis groups', () => {
 			expect(platform1.published.filter((p) => p.event === 'chat')).toHaveLength(0);
 
 			g.destroy();
+		});
+	});
+
+	describe('member lists and overlapping events', () => {
+		const event = (kind, extra) => JSON.stringify({ instanceId: 'other-server', event: kind, data: { role: 'admin', count: 2 }, ...extra });
+		const listsFor = (ws) => platform.sent.filter((frame) => frame.ws === ws && frame.event === 'members').map((frame) => frame.data.map(({ role }) => role));
+		const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+		let group, ws;
+
+		beforeEach(async () => {
+			group = createGroup(client, 'lists');
+			ws = mockWs();
+			await group.join(ws, platform);
+		});
+		afterEach(() => group.destroy());
+		const deliver = (kind, extra) => client.redis.publish(client.key('group:{lists}:events'), event(kind, extra));
+
+		it.each([
+			['no newer than the list', () => ({ id: 'x:1', at: Date.now() - 60000 }), 2],
+			['newer than the list', () => ({ id: 'x:1', at: Date.now() + 60000 }), 1],
+			['from a release that sends no time', () => ({}), 2]
+		])('after an event %s', async (_label, extra, lists) => {
+			await deliver('join', extra());
+			await wait(250);
+			expect(listsFor(ws)).toHaveLength(lists);
+			expect(listsFor(ws).at(-1)).toEqual(['member']);
+		});
+
+		it('puts a change that arrives during the roster read into the list', async () => {
+			const late = mockWs();
+			const hgetall = client.redis.hgetall.bind(client.redis);
+			client.redis.hgetall = async (...args) => {
+				const entries = await hgetall(...args);
+				await deliver('join', { id: 'x:1', at: Date.now() + 60000 });
+				await deliver('join', { id: 'x:2', at: Date.now() + 60000 });
+				await deliver('leave', { id: 'x:2', at: Date.now() + 60000 });
+				await wait(5);
+				return entries;
+			};
+			await group.join(late, platform);
+			expect(listsFor(late)).toEqual([['member', 'member', 'admin']]);
+		});
+
+		it('sends nothing to a member who left, and nothing after destroy()', async () => {
+			const second = mockWs();
+			await group.join(second, platform);
+			await deliver('join', {});
+			await wait(5);
+			await group.leave(second, platform);
+			group.destroy();
+			await wait(250);
+			expect(listsFor(ws)).toHaveLength(1);
+			expect(listsFor(second)).toHaveLength(1);
+		});
+
+		it('checks lists that were sent in another order than they were read', async () => {
+			const [first, second] = [mockWs(), mockWs()];
+			const publish = client.redis.publish.bind(client.redis);
+			const gate = Promise.withResolvers();
+			client.redis.publish = async (...args) => { client.redis.publish = publish; await gate.promise; return publish(...args); };
+			const held = group.join(first, platform);
+			await expect.poll(() => client.redis.publish === publish).toBe(true);
+			await wait(20);
+			const between = Date.now();
+			await wait(20);
+			await group.join(second, platform);
+			gate.resolve();
+			await held;
+			await deliver('join', { id: 'x:1', at: between });
+			await expect.poll(() => listsFor(second).length).toBe(2);
+			expect(listsFor(second)[1]).toEqual(['member', 'member', 'member']);
+		});
+
+		it.each([
+			['here', async (gone) => { failNextGroupLeave(client.redis); await group.leave(gone.ws, platform); }],
+			['on another server', (gone) => deliver('leave', { id: gone.id })]
+		])('leaves out a member who left %s before Redis removed the entry', async (_label, leave) => {
+			const gone = { ws: mockWs(), id: 'x:1' }, reader = mockWs(), late = mockWs();
+			await group.join(gone.ws, platform, 'admin');
+			await client.redis.hset(client.key('group:{lists}:members'), gone.id, JSON.stringify({ role: 'admin', ts: Date.now() }));
+			await group.join(reader, platform);
+			expect(listsFor(reader)[0].toSorted()).toEqual(['admin', 'admin', 'member', 'member']);
+			await leave(gone);
+			await expect.poll(() => listsFor(reader).length).toBe(2);
+			expect(listsFor(reader)[1].toSorted()).toEqual(['admin', 'member', 'member']);
+			await group.join(late, platform);
+			expect(listsFor(late)[0].toSorted()).toEqual(['admin', 'member', 'member', 'member']);
+		});
+
+		it.each([
+			['destroy()', () => group.destroy()],
+			['close()', () => group.close(platform)]
+		])('sends no list read before %s', async (_label, stop) => {
+			const hgetall = client.redis.hgetall.bind(client.redis);
+			const gate = Promise.withResolvers();
+			let reading = false;
+			client.redis.hgetall = async (...args) => { reading = true; await gate.promise; return hgetall(...args); };
+			await deliver('join', {});
+			await expect.poll(() => reading).toBe(true);
+			await stop();
+			gate.resolve();
+			await wait(20);
+			expect(listsFor(ws)).toHaveLength(1);
+		});
+
+		describe('a seat that is given back before its join was announced', () => {
+			let far, farPlatform, early, late;
+			beforeEach(async () => {
+				farPlatform = mockPlatform();
+				far = createGroup(client, 'lists', { memberTtl: 1 });
+				early = mockWs();
+				// Not in the millisecond of the joins around it, which would send lists again.
+				await wait(5);
+				await far.join(early, farPlatform);
+				await wait(5);
+			});
+			afterEach(() => far.destroy());
+			const farLists = (ws) => farPlatform.sent.filter((frame) => frame.ws === ws && frame.event === 'members').map((frame) => frame.data.map(({ role }) => role).toSorted());
+
+			/** Someone joins on each server while this join reads the roster, then the socket leaves. */
+			async function cancelledJoin(target, targetPlatform, here) {
+				late = mockWs();
+				const socket = mockWs(), hgetall = client.redis.hgetall;
+				client.redis.hgetall = async (...args) => {
+					client.redis.hgetall = hgetall;
+					await far.join(late, farPlatform, 'viewer');
+					if (here) await group.join(here, platform, 'viewer');
+					void target.leave(socket, targetPlatform);
+					return hgetall(...args);
+				};
+				return target.join(socket, targetPlatform, 'admin');
+			}
+
+			it('is taken out of the lists read meanwhile, on both servers and without an event', async () => {
+				const here = mockWs();
+				expect(await cancelledJoin(group, platform, here)).toBe(false);
+				expect(farLists(late)[0]).toContain('admin');
+				const present = ['member', 'member', 'viewer', 'viewer'];
+				await expect.poll(() => farLists(late).at(-1)).toEqual(present);
+				await expect.poll(() => listsFor(here).at(-1).toSorted()).toEqual(present);
+				for (const { published } of [platform, farPlatform]) expect(published.filter(({ event }) => event === 'leave')).toEqual([]);
+				// Nobody who had a list from before the join gets another one for it.
+				expect(farLists(early)).toHaveLength(1);
+			});
+
+			it('is taken out of a list if Redis removed it between reading the roster and the clock', async () => {
+				const clock = evalCachedName(client.redis, READ_REDIS_NOW);
+				const { hgetall, publish, [clock]: now } = client.redis;
+				const socket = mockWs(), reading = Promise.withResolvers(), removed = Promise.withResolvers(), listed = Promise.withResolvers();
+				late = mockWs();
+				client.redis.hgetall = async (...args) => {
+					client.redis.hgetall = hgetall;
+					await null;
+					client.redis[clock] = async (...clockArgs) => {
+						client.redis[clock] = now;
+						reading.resolve();
+						await removed.promise;
+						await wait(5);
+						return now(...clockArgs);
+					};
+					void far.join(late, farPlatform, 'viewer').then(listed.resolve);
+					await reading.promise;
+					void group.leave(socket, platform);
+					return hgetall(...args);
+				};
+				client.redis.publish = async (channel, raw) => {
+					if (JSON.parse(raw).gone) { removed.resolve(); await listed.promise; }
+					return publish(channel, raw);
+				};
+				expect(await group.join(socket, platform, 'admin')).toBe(false);
+				await listed.promise;
+				expect(farLists(late)).toEqual([['admin', 'member', 'member', 'viewer']]);
+				await expect.poll(() => farLists(late).at(-1)).toEqual(['member', 'member', 'viewer']);
+			});
+
+			it('is taken out once the heartbeat freed it, after a rollback that failed', async () => {
+				const beating = createGroup(client, 'lists', { memberTtl: 1 });
+				const removed = vi.spyOn(client.redis, 'pipeline');
+				failNextGroupLeave(client.redis);
+				expect(await cancelledJoin(beating, platform)).toBe(false);
+				expect(farLists(late)[0]).toContain('admin');
+				await expect.poll(() => farLists(late).at(-1), { timeout: 3000 }).toEqual(['member', 'member', 'viewer']);
+				expect(removed).toHaveBeenCalled();
+				beating.destroy();
+			});
+
+			it.each([
+				['was read before the seat was taken', () => ({ from: Date.now() + 60000 }), 1],
+				['was read after the seat was taken', () => ({ from: 1 }), 2],
+				['was sent before the join, whose time is unknown', () => ({ age: -60000 }), 1],
+				['was sent after the join, whose time is unknown', () => ({ age: 60000 }), 2]
+			])('leaves alone a list unless it can hold the seat: one that %s', async (_label, gone, lists) => {
+				await deliver('__role_filtered', { data: { event: 'leave', role: '' }, gone: { id: 'x:1', age: 0, ...gone() } });
+				await wait(250);
+				expect(listsFor(ws)).toHaveLength(lists);
+				expect(platform.published.filter(({ event }) => event === 'leave')).toEqual([]);
+			});
+
+			it('is not mentioned after a leave that everybody was told about', async () => {
+				const publish = vi.spyOn(client.redis, 'publish');
+				const beating = createGroup(client, 'lists', { memberTtl: 1 }), member = mockWs();
+				await beating.join(member, platform);
+				failNextGroupLeave(client.redis);
+				await beating.leave(member, platform);
+				await wait(800);
+				expect(publish.mock.calls.map(([, raw]) => JSON.parse(raw).event)).toEqual(['join', 'leave']);
+				beating.destroy();
+			});
+		});
+
+		it('tries again after a heartbeat when the roster cannot be read', async () => {
+			const quick = createGroup(client, 'quick', { memberTtl: 1 });
+			const member = mockWs();
+			await quick.join(member, platform);
+			const hgetall = client.redis.hgetall.bind(client.redis);
+			let reads = 0;
+			client.redis.hgetall = async (...args) => { if (++reads < 3) throw new Error('LOADING'); return hgetall(...args); };
+			const started = performance.now();
+			await client.redis.publish(client.key('group:{quick}:events'), event('join', {}));
+			await expect.poll(() => listsFor(member).length, { timeout: 5000 }).toBe(2);
+			expect(reads).toBe(3);
+			expect(performance.now() - started).toBeGreaterThan(600);
+			quick.destroy();
 		});
 	});
 
