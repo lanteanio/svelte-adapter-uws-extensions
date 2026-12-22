@@ -29,7 +29,7 @@ const move = (cursor, ws, platform, x = 1, topic = 'board') =>
 	cursor.hooks.message(ws, { data: { type: 'cursor', topic, data: { x, y: 0 } }, platform });
 const report = (cursor, ws, platform, topic = 'board') =>
 	cursor.hooks.message(ws, { data: { type: 'cursor-viewport', topic, rect }, platform });
-const positions = (platform) => [...platform.published, ...platform.sent].filter((frame) => frame.event === 'update' || frame.event === 'bulk');
+const positions = (platform) => [...platform.published, ...platform.sent].filter((frame) => frame.event === 'update' || (frame.event === 'bulk' && frame.data.length > 0));
 const roster = (platform) => platform.sent.filter((frame) => frame.event === 'catalog' || frame.event === 'bulk');
 const relayed = (spy) => spy.mock.calls.map(([, value]) => JSON.parse(value).event);
 

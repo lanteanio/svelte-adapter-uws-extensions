@@ -10,6 +10,8 @@ After the relay reconnects, each instance restores its local mover snapshots and
 
 A first move is relayed at once and stored within `snapshotIntervalMs`. When the row is stored, the mover's instance names the mover and its position to the other instances again, in frames of up to 64 movers. An instance that began to listen in between, or was reconnecting, shows the mover then. The others pass nothing on to their viewers. This costs one extra `PUBLISH` per room and snapshot interval with new movers, and none for later moves or for `attach`. With immediate writes (`snapshotIntervalMs: 0`) it costs one per new mover. After a relay reconnect the movers are named again only if Redis lost their rows.
 
+A snapshot of an empty room carries an empty catalog and no positions. A client that lost its connection while the last mover left drops its old cursors when it reconnects.
+
 > **Authorization:** cursors broadcast whatever the caller publishes to whoever is subscribed. Gate topic-subscribe and topic-publish in your handler. See [Authorize every extension call](../operations/authorization.md).
 
 With no `select`, a cursor's identity is only its own `id` (a string or finite number), in both the catalog/join frame and the Redis cursor snapshot. An explicit `select` defines the identity your UI needs and is used as-is, as described in [Presence](presence.md).

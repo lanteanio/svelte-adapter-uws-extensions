@@ -128,7 +128,7 @@ describe('cursor relay recovery', () => {
 		await cursor.hooks.close(ws, { platform });
 		platform.reset();
 		await cursor.attach(mockWs({ id: 'next' }), 'board', platform);
-		expect(platform.sent.filter(frame => frame.event === 'catalog')).toEqual([]);
+		expect(platform.sent.filter(frame => frame.event === 'catalog').map(frame => frame.data)).toEqual([[]]);
 	});
 
 	it.each(['viewer', 'mover'])('still announces waiting members after the last local %s has left', async kind => {

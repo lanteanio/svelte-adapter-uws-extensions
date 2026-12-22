@@ -393,17 +393,15 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
-		it('sends only the time seed and the self key when no cursors exist', async () => {
+		it('sends an empty catalog and bulk when no cursors exist', async () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const receiver = mockWs({ id: 'new' });
 			await c.snapshot(receiver, 'empty-topic', platform);
 
-			// A fresh subscriber on an empty board still gets its clock seed
-			// and its own roster key; catalog/bulk stay suppressed.
-			expect(platform.sent).toHaveLength(2);
-			expect(platform.sent[0].event).toBe('time');
-			expect(platform.sent[1].event).toBe('you');
+			// The empty roster replaces whatever a reconnecting client kept.
+			expect(platform.sent.map((s) => s.event)).toEqual(['time', 'you', 'catalog', 'bulk']);
 			expect(typeof platform.sent[1].data.key).toBe('string');
+			expect(platform.sent.slice(2).map((s) => s.data)).toEqual([[], []]);
 			c.destroy();
 		});
 	});
@@ -475,7 +473,7 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
-		it('snapshot reply is ordered [time, you, catalog, bulk]; empty board is [time, you]', async () => {
+		it('snapshot reply is ordered [time, you, catalog, bulk], on an empty board too', async () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, select: (ud) => ({ id: ud.id }) });
 			c.update(mockWs({ id: 'mover' }), 'canvas', { x: 9 }, platform);
 			platform.reset();
@@ -486,7 +484,7 @@ describe('redis cursor', () => {
 
 			platform.reset();
 			await c.snapshot(mockWs({ id: 'other' }), 'empty-board', platform);
-			expect(platform.sent.map((s) => s.event)).toEqual(['time', 'you']);
+			expect(platform.sent.map((s) => s.event)).toEqual(['time', 'you', 'catalog', 'bulk']);
 			c.destroy();
 		});
 
@@ -591,13 +589,12 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
-		it('attach with no existing cursors sends only the time seed and the self key', async () => {
+		it('attach with no existing cursors sends an empty catalog and bulk', async () => {
 			const ws = mockWs({ id: '1' });
 			await cursors.attach(ws, 'empty-canvas', platform);
 
-			expect(platform.sent).toHaveLength(2);
-			expect(platform.sent[0].event).toBe('time');
-			expect(platform.sent[1].event).toBe('you');
+			expect(platform.sent.map((s) => s.event)).toEqual(['time', 'you', 'catalog', 'bulk']);
+			expect(platform.sent.slice(2).map((s) => s.data)).toEqual([[], []]);
 		});
 
 		it('attach + update on a remote ws delivers an update on the local subscriber set', async () => {

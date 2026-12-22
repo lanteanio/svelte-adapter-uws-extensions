@@ -305,7 +305,9 @@ export interface RedisCursorTracker {
 	 * `you` (`{key}`, the connection's own roster key - allocated here
 	 * without announcing a join, so a pure viewer is never broadcast to
 	 * others), then `catalog` (`[{key, user}, ...]`) followed by `bulk`
-	 * (`[{key, data}, ...]`). An empty board still receives `time` + `you`.
+	 * (`[{key, data}, ...]`). An empty board receives the same
+	 * four events with an empty `catalog` and `bulk`, which clears the cursors
+	 * a reconnecting client still shows.
 	 * Folded into `attach` for typical use; exposed for advanced callers
 	 * that want to resend a snapshot without re-subscribing.
 	 */

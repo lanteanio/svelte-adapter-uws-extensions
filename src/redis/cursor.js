@@ -1350,7 +1350,8 @@ export function createCursor(client, options = {}) {
 		} catch {
 			return;
 		}
-		if (cursors.length === 0) return;
+		// An empty roster is sent too: a client that reconnects to a room that
+		// emptied meanwhile keeps its old cursors until a catalog replaces them.
 		const catalog = cursors.map(catalogEntry);
 		const positions = cursors.filter(c => c.data !== undefined).map(({ key, data }) => ({ key, data }));
 		sendRoster(ws, topic, catalog, positions, platform, () => snapshotCurrent(ws, request));

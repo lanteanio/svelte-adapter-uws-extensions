@@ -233,8 +233,9 @@ describe('cursor recovery over Redis connections', () => {
 			mover.update(kept, 'room', { x: 42 }, platform);
 			gate.resolve();
 			await expect.poll(() => peer.published.some(f => f.event === 'update' && f.data.data.x === 42)).toBe(true);
-			await watcher.attach(mockWs({ id: 'late' }), 'room', peer);
-			expect(peer.sent.find(f => f.event === 'catalog').data).toMatchObject([{ user: { id: 'kept' }, renew: true }]);
+			const late = mockWs({ id: 'late' });
+			await watcher.attach(late, 'room', peer);
+			expect(peer.sent.find(f => f.ws === late && f.event === 'catalog').data).toMatchObject([{ user: { id: 'kept' }, renew: true }]);
 			const expected = rosters(platform).map(rows => rows.filter(row => row.user.id === 'kept')).filter(rows => rows.length);
 			expect(rosters(peer)).toEqual(expected);
 		} finally {
