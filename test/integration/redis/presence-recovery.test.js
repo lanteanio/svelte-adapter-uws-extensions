@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { createPresence } from '../../../src/redis/presence.js';
@@ -297,7 +297,10 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 	});
 
 	it.each(['update', 'heartbeat'])('keeps the replacement when a stale local %s discovers the erasure', async cause => {
-		const viewer = worker({ heartbeat: cause === 'heartbeat' ? 500 : 60000 }), peer = worker();
+		// The heartbeat runs only when the test asks for it, however long the outage takes.
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		onTestFinished(() => { vi.useRealTimers(); });
+		const viewer = worker({ heartbeat: 500 }), peer = worker();
 		const tab = await viewer.join('member');
 		await viewer.watch();
 		const read = holdRoster(viewer);
@@ -309,7 +312,10 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 		await read.wait();
 		expect(tab.isSubscribed('__presence:room')).toBe(true);
 		if (cause === 'update') await viewer.update(tab, { color: 'red', typing: true });
-		if (cause === 'heartbeat') await expect.poll(() => tab.isSubscribed('__presence:room')).toBe(false);
+		if (cause === 'heartbeat') {
+			vi.advanceTimersByTime(500);
+			await expect.poll(() => tab.isSubscribed('__presence:room')).toBe(false);
+		}
 		await expectRecovered(viewer, read, { member: { id: 'member', name: 'Fresh', color: 'blue' } });
 		expect(tab.isSubscribed('__presence:room')).toBe(false);
 	});
@@ -631,7 +637,9 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 			await last;
 			if (kind === 'late transient') await viewer.update(local, { typing: true });
 			read.release(pass);
-			await viewer.redis.ping();
+			// On the connection of the room's own node, behind any recheck of its rows.
+			await new Promise(resolve => setImmediate(resolve));
+			await viewer.redis.hlen(roomKey);
 			expect(viewer.frames('state')).toHaveLength(0);
 			expect(read.reads()).toBe(2);
 		}

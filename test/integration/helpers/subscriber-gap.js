@@ -1,6 +1,28 @@
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { SUBSCRIBER_RESTORED } from '../../../src/shared/redis-subscriber.js';
 import { isClusterBackend } from './backend.js';
+
+// A PUBLISH reaches the nodes of a Cluster at different times. A subscriber that
+// moves to another node could still receive messages from before its gap there.
+async function publishesDelivered(redis) {
+	if (!isClusterBackend()) return;
+	const channel = 'delivered:' + randomUUID(), masters = redis.nodes('master');
+	const readers = redis.nodes('all').map(node => node.duplicate());
+	try {
+		const seen = Promise.all(readers.map(reader => new Promise(resolve => {
+			const from = new Set();
+			reader.on('message', (_channel, id) => { if (from.add(id).size === masters.length) resolve(true); });
+		})));
+		await Promise.all(readers.map(reader => reader.subscribe(channel)));
+		// Redis loses a PUBLISH when the link between two nodes breaks.
+		do await Promise.all(masters.map((node, id) => node.publish(channel, id)));
+		while (!await Promise.race([seen, delay(250)]));
+	} finally {
+		for (const reader of readers) reader.disconnect();
+	}
+}
 
 // Cut the actual subscription socket. Delay the next SUBSCRIBE so the
 // caller can make changes while the worker has no broker deliveries.
@@ -44,6 +66,7 @@ export function subscriberGap(client) {
 			try {
 				await gate.waiting.promise;
 				await during?.();
+				await publishesDelivered(client.redis);
 			} finally {
 				gate.resume.resolve();
 				gate = null;
