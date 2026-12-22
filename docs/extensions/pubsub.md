@@ -56,6 +56,12 @@ export const { open } = bus.hooks;
 
 The platform returned by `bus.wrap()` on either bus also has `relayCoalesced(topic, event, data?, coalesceKey?)`, which sends a latest-value update to other instances and workers without delivering it on this worker. It returns `true` when the relay queue accepts the value and `false` when the envelope cap or the queue refuses it. Names are validated like `publish`, nullish data is sent as `null`, and data with no JSON form throws `TypeError`.
 
+A receiving instance sends each local subscriber the latest value per key. It
+also hands every received value once to `svelte-realtime`, with or without a
+local subscriber, so effects, derived streams, aggregates and outbound webhooks
+can see all of them. This needs a `svelte-realtime` version that watches
+coalesced relays. On the sharded bus the instance has to follow the topic.
+
 ### Local publish middleware
 
 Middleware on the platform passed to `bus.wrap(platform)` receives the

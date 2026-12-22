@@ -95,13 +95,18 @@ for (const mode of (shardedPubsub ? ['classic', 'sharded'] : ['classic'])) descr
 			await sender.follow(topic);
 			await receiver.follow(topic);
 		}
+		const wrapped = sender.wrap(source.platform);
+		// svelte-realtime's hook sees every value once, before anybody watches too.
+		const seen = [];
+		target.platform[Symbol.for('svelte-realtime.received-coalesced.v1')] = (...args) => { seen.push(args); };
+		expect(wrapped.relayCoalesced(topic, 'position', { index: -1 }, 'cursor')).toBe(true);
+		await waitFor(() => seen.length > 0, 'value without a subscriber');
 		const local = await connect(source);
 		const slow = await connect(target);
 		expect(target.wsConnections.size).toBe(1);
 		const nativeSlow = [...target.wsConnections][0];
 		const observer = await connect(target);
 		await Promise.all([subscribe(local, topic), subscribe(slow, topic), subscribe(observer, topic)]);
-		const wrapped = sender.wrap(source.platform);
 		wrapped.publish(topic, 'ready', { ready: true }, { seq: false });
 		const clients = [local, slow, observer];
 		await waitFor(() => clients.every(client => framesFor(client, topic, 'ready').length === 1), 'Redis round trip', clients);
@@ -146,5 +151,6 @@ for (const mode of (shardedPubsub ? ['classic', 'sharded'] : ['classic'])) descr
 		expect(slow.state.binaryBytes).toBeGreaterThanOrEqual(chunk.length);
 		expect(framesFor(slow, topic, 'position').map(frame => frame.data)).toEqual([{ index: count - 1 }]);
 		expect(framesFor(local, topic, 'position')).toEqual([]);
+		expect(seen).toEqual(Array.from({ length: count + 1 }, (_, index) => [topic, 'position', { index: index - 1 }]));
 	});
 });

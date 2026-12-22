@@ -5,7 +5,7 @@ import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';
-import { prepareCoalescedEnvelope, stringifyRelayEnvelope, appendRelayTrace } from '../shared/coalesced-envelope.js';
+import { RECEIVED_COALESCED, prepareCoalescedEnvelope, stringifyRelayEnvelope, appendRelayTrace } from '../shared/coalesced-envelope.js';
 /**
  * Redis pub/sub bus for svelte-adapter-uws.
  *
@@ -529,6 +529,8 @@ export function createPubSubBus(client, options = {}) {
 			platform.forEachSubscriber(parsed.topic, (ws) => {
 				platform.sendCoalesced(ws, { key: fullKey, topic: parsed.topic, event: parsed.event, data: parsed.data });
 			});
+			// Once per value: sendCoalesced runs per socket, or not at all.
+			platform[RECEIVED_COALESCED]?.(parsed.topic, parsed.event, parsed.data);
 			return;
 		}
 		// relay: false prevents the adapter from IPC-relaying to
@@ -1532,6 +1534,8 @@ export function createPubSubBus(client, options = {}) {
 				// There when a replay tracker or the platform can answer it.
 				topicEpoch: wrapTopicEpoch(platform),
 				get [WRAPPED_PLATFORM]() { return platform[WRAPPED_PLATFORM] ?? platform; },
+				get [RECEIVED_COALESCED]() { return platform[RECEIVED_COALESCED]; },
+				set [RECEIVED_COALESCED](notify) { platform[RECEIVED_COALESCED] = notify; },
 				// Framework conventions stashed on the source platform by
 				// app init code (e.g. `platform.replay = createReplay(...)`,
 				// `platform.redis = ioredisClient`) must survive the wrap so

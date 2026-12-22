@@ -2,6 +2,14 @@ import { receiptJson } from './receipt-data.js';
 import { assertEnvelopeName } from './frame-topic.js';
 
 /**
+ * Where svelte-realtime installs `(topic, event, data) => void` on a platform
+ * to run server-side consumers (effects, derived streams, aggregates,
+ * webhooks) for a coalesced value another instance relayed. The buses call it
+ * once per value, with or without a local subscriber.
+ */
+export const RECEIVED_COALESCED = Symbol.for('svelte-realtime.received-coalesced.v1');
+
+/**
  * Prepare a relay-only coalesced value with the platform's name and data rules.
  * @param {string} instanceId
  * @param {string} topic
