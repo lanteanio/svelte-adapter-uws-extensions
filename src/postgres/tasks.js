@@ -1768,12 +1768,8 @@ export function createTaskRunner(client, options = {}) {
 			await sql.ensureTable();
 			const expiredFence = await withBreaker(b, () => sql.expireFence(taskId));
 			if (!expiredFence) return false;
-			// Compose: when a Redis fence provider is configured, releasing
-			// the mirror key cuts abort latency from O(heartbeatInterval) to
-			// the next heartbeat tick (the heartbeat first checks the
-			// external store before the Postgres row). Best-effort - a
-			// failure here just means abort waits for the Postgres heartbeat
-			// to observe the expired fence_expires_at, which still happens.
+			// Best-effort: the row no longer carries this fence, so the next
+			// heartbeat of the old attempt fails with or without the mirror key.
 			if (fenceProvider) {
 				try { await fenceProvider.release(taskId, expiredFence); } catch { /* best-effort */ }
 			}

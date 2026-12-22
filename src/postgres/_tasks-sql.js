@@ -633,25 +633,30 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	}
 
 	/**
-	 * Force-takeover a running row by expiring its fence. The recovery
-	 * sweep on any live instance will reclaim the row on its next tick;
-	 * the in-flight handler's heartbeat will detect the loss and abort.
+	 * Take a running row away from its attempt: replace the fence, so that no
+	 * later write of that attempt matches, and expire it, so that the next
+	 * recovery sweep claims the row. Expiry alone is not enough, a heartbeat
+	 * would renew it.
 	 *
-	 * Returns the row's current fence UUID if a row was running and got
-	 * taken over, or `null` if the row is no longer running (already
-	 * terminal, never existed at this status, or somebody else expired it
-	 * first). Caller can pass the returned fence to the external fence
-	 * provider's release() to cut the abort latency from
-	 * `heartbeatInterval` to one tick.
+	 * Returns the replaced fence, or null when no running row matches. The row
+	 * lock makes it the fence that was current at that moment, even while the
+	 * attempt rearms itself for a retry.
 	 */
 	async function expireFence(taskId) {
 		const res = await client.query({
 			name: 'tasks_expire_fence_' + table,
-			text: `UPDATE ${table}
-			          SET fence_expires_at = now() - interval '1 second',
+			text: `WITH previous AS (
+			         SELECT svti_tasks_id, fence FROM ${table}
+			          WHERE svti_tasks_id = $1 AND status = 'running'
+			            FOR UPDATE
+			       )
+			       UPDATE ${table} AS t
+			          SET fence = gen_random_uuid(),
+			              fence_expires_at = now() - interval '1 second',
 			              updated_at = now()
-			        WHERE svti_tasks_id = $1 AND status = 'running'
-			    RETURNING fence`,
+			         FROM previous
+			        WHERE t.svti_tasks_id = previous.svti_tasks_id
+			    RETURNING previous.fence`,
 			values: [taskId]
 		});
 		return res.rows[0] ? res.rows[0].fence : null;

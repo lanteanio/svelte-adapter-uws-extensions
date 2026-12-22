@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockPgClient } from '../helpers/mock-pg.js';
-import { createTaskRunner, TaskInFlightError, UnknownTaskError } from '../../src/postgres/tasks.js';
+import { mockRedisClient } from '../helpers/mock-redis.js';
+import { createRedisFence } from '../../src/redis/fence.js';
+import { createTaskRunner, TaskFenceLostError, TaskInFlightError, UnknownTaskError } from '../../src/postgres/tasks.js';
 import { createIdempotencyStore } from '../../src/postgres/idempotency.js';
 import { createCircuitBreaker, withBreaker } from '../../src/shared/breaker.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
@@ -758,52 +760,61 @@ describe('postgres tasks', () => {
 			expect(await runner.takeover('does-not-exist')).toBe(false);
 		});
 
-		it('expires the fence on a running row and returns true', async () => {
-			let release;
-			runner.register('slow', async () => new Promise((r) => { release = r; }));
-			const promise = runner.run('slow', { input: null });
-
-			// Wait for the row to be inserted in 'running' state.
-			await new Promise((r) => setTimeout(r, 10));
-			const taskId = [...client._getTaskRows().keys()][0];
-
-			expect(await runner.takeover(taskId)).toBe(true);
+		it.each(['without', 'with'])('takes the row from the running attempt %s an external provider', async (mode) => {
+			const provider = mode === 'with' ? {
+				acquire: async () => true,
+				heartbeat: async () => true,
+				release: vi.fn(async () => {})
+			} : undefined;
+			const r = createTaskRunner(client, {
+				recoveryInterval: 0, cleanupInterval: 0, dispatchInterval: 0,
+				awaitTimeout: 50, awaitPollInterval: 5, fence: provider
+			});
+			const entered = Promise.withResolvers();
+			const finish = Promise.withResolvers();
+			r.register('slow', async ({ fence }) => {
+				entered.resolve(fence);
+				return finish.promise;
+			});
+			const outcome = r.run('slow').catch(error => error);
+			const oldFence = await entered.promise;
+			const [taskId] = client._getTaskRows().keys();
+			expect(await r.takeover(taskId)).toBe(true);
 			const row = client._getTaskRows().get(taskId);
 			expect(row.fence_expires_at).toBeLessThan(Date.now());
+			expect(row.fence).not.toBe(oldFence);
+			if (provider) expect(provider.release.mock.calls).toEqual([[taskId, oldFence]]);
 
-			// Let the handler finish so the test exits cleanly.
-			release();
-			await promise.catch(() => {});
+			finish.resolve('stale');
+			expect(await outcome).toBeInstanceOf(TaskFenceLostError);
+			expect(row.status).toBe('running');
+			r.destroy();
 		});
 
-		it('also releases the external fence when configured', async () => {
-			const released = [];
-			const fenceProvider = {
-				acquire: vi.fn(async () => true),
-				heartbeat: vi.fn(async () => true),
-				release: vi.fn(async (taskId, fence) => { released.push({ taskId, fence }); })
+		it.each([undefined, { maxAttempts: 3, backoff: () => 0 }])('does not fail the row when the handler throws its abort reason, retry %j', async (retry) => {
+			const options = {
+				cleanupInterval: 0, dispatchInterval: 0, heartbeatInterval: 10, awaitPollInterval: 5,
+				fence: createRedisFence(mockRedisClient())
 			};
-			const r = createTaskRunner(client, {
-				recoveryInterval: 0,
-				cleanupInterval: 0,
-				fence: fenceProvider
-			});
-			r.register('slow', async () => new Promise((res) => setTimeout(res, 1000)));
-			await r.ready();
-			const promise = r.run('slow', { input: null });
-
-			await new Promise((res) => setTimeout(res, 10));
-			const taskId = [...client._getTaskRows().keys()][0];
-			const fenceBefore = client._getTaskRows().get(taskId).fence;
-
-			expect(await r.takeover(taskId)).toBe(true);
-			expect(released).toHaveLength(1);
-			expect(released[0]).toEqual({ taskId, fence: fenceBefore });
-
-			// Don't await `promise` - the simulated long handler is just a setTimeout
-			// and will resolve cleanly; vi.restoreAllMocks() in beforeEach handles
-			// cleanup. r.destroy() stops the timers we created.
+			const r = createTaskRunner(client, { ...options, recoveryInterval: 0 });
+			const entered = Promise.withResolvers();
+			r.register('slow', ({ signal }) => new Promise((_, reject) => {
+				signal.addEventListener('abort', () => reject(signal.reason));
+				entered.resolve();
+			}), { retry });
+			const outcome = r.run('slow');
+			await entered.promise;
+			const [taskId] = client._getTaskRows().keys();
+			// The old attempt notices the loss well before this runner sweeps.
+			const other = createTaskRunner(client, { ...options, recoveryInterval: 200 });
+			const attempts = [];
+			other.register('slow', async ({ attempt }) => { attempts.push(attempt); return 'successor'; });
+			expect(await other.takeover(taskId)).toBe(true);
+			expect(await outcome).toBe('successor');
+			expect(attempts).toEqual([2]);
+			expect(client._getTaskRows().get(taskId)).toMatchObject({ status: 'committed', result: 'successor' });
 			r.destroy();
+			other.destroy();
 		});
 
 		it('rejects empty taskId', async () => {

@@ -304,7 +304,7 @@ const took = await tasks.takeover(taskId);
 // took === true if a row was running and got taken over.
 ```
 
-`takeover(taskId)` expires the Postgres fence AND (when a Redis fence provider is configured) releases the Redis mirror key, cutting abort latency from O(`heartbeatInterval`) to one tick. The recovery sweep then reclaims the row and re-drives the handler under the registered retry policy.
+`takeover(taskId)` replaces the fence in the task row and expires it. The old attempt can no longer renew, retry, commit or fail the task, and its next heartbeat aborts the handler's `signal` (within `heartbeatInterval`, 20 s by default). The next recovery sweep of a live instance runs the task again. That can happen before the old handler has stopped, so side effects need the same care as after any expired fence. A `run()` that still waits for the old attempt returns what the successor stores, or rejects with `TASK_FENCE_LOST` after `awaitTimeout`.
 
 ### Per-handler retry config
 
@@ -446,7 +446,7 @@ When this *is* the right tool: a single handler that synchronously consumes the 
 
 Pass an optional `fence` provider to add a second source of truth for "is this attempt's fence still alive". The Postgres row remains the canonical record of task state; the provider mirrors the fence value to an external store with a short TTL refreshed by heartbeat. On every heartbeat tick the runner consults both sources - either reporting "lost" aborts the handler.
 
-The primary value is force-takeover detection. If an operator manually deletes the fence key (or another instance forcibly releases it), the heartbeat sees the divergence and bails immediately, even if the Postgres `fence_expires_at` would still pass. Useful for ops scenarios like "drain this instance, kick its in-flight tasks off so the recovery sweep on a healthy instance picks them up faster than waiting for the Postgres deadline."
+This lets you stop an attempt from outside PostgreSQL: once the fence key is deleted, the next heartbeat aborts the handler even though the Postgres lease is still valid. The row keeps its lease, so recovery runs the task again only after `fenceTtl`. To move a task to another instance at once, call [`takeover()`](#operator-force-takeover), which works with and without a provider.
 
 <!-- doc-code: ambient names="idempotency,pg,redis" -->
 ```js

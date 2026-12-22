@@ -462,17 +462,13 @@ export interface TaskRunner extends PostgresStoreReadiness {
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 
 	/**
-	 * Force a running attempt to abort. Expires the Postgres fence AND
-	 * (when a Redis fence provider is configured) releases the Redis
-	 * mirror key, so the in-flight handler's heartbeat aborts via
-	 * `AbortSignal` on its very next tick instead of waiting for the
-	 * Postgres deadline. A live instance with that handler registered then
-	 * reclaims the row and re-drives the handler under the registered
-	 * retry policy.
+	 * Take a running task away from its worker. The current attempt loses
+	 * the row at once: it can no longer renew, retry, commit or fail it.
+	 * Its next heartbeat aborts the handler's `AbortSignal`. The next
+	 * recovery sweep of a live instance with that handler registered runs
+	 * the task again, possibly before the old handler has stopped.
 	 *
-	 * Returns `true` if a row was running and got taken over, `false`
-	 * if the row is no longer running (already terminal, never
-	 * existed at this status, or somebody else expired it first).
+	 * Returns `true` if the task was running, `false` otherwise.
 	 *
 	 * Use case: "drain this instance" - kick its in-flight tasks off
 	 * so the recovery sweep on a healthy instance picks them up faster

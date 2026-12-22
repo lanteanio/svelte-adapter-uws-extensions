@@ -1174,17 +1174,18 @@ export function mockPgClient(options = {}) {
 			return { rows: out, rowCount: out.length };
 		}
 
-		// Task takeover: expire fence_expires_at, RETURNING fence
+		// Task takeover: replace and expire the fence, return the replaced one
 		if (
-			sql.startsWith('UPDATE') &&
+			sql.startsWith('WITH previous AS') &&
 			sql.includes("fence_expires_at = now() - interval '1 second'") &&
 			sql.includes("status = 'running'") &&
-			sql.includes('RETURNING fence')
+			sql.includes('RETURNING previous.fence')
 		) {
 			const taskId = values[0];
 			const row = taskRows.get(taskId);
 			if (!row || row.status !== 'running') return { rows: [], rowCount: 0 };
 			const previousFence = row.fence;
+			row.fence = randomUuid();
 			row.fence_expires_at = now() - 1000;
 			row.updated_at = now();
 			return { rows: [{ fence: previousFence }], rowCount: 1 };

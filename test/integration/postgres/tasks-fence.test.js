@@ -16,7 +16,8 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createPgClient } from '../../../src/postgres/index.js';
-import { createTaskRunner } from '../../../src/postgres/tasks.js';
+import { createTaskRunner, TaskFenceLostError } from '../../../src/postgres/tasks.js';
+import { createTaskSql } from '../../../src/postgres/_tasks-sql.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
 
 function wait(ms) {
@@ -213,6 +214,74 @@ describe('postgres tasks fence semantics (integration)', () => {
 			// the stolen result, that wins.
 			const value = await promise;
 			expect(value).toBe('stolen-result');
+		});
+	});
+
+	describe('takeover()', () => {
+		const read = async id => (await client.query(
+			`SELECT status, result, attempts, fence_seq::int, fence, fence_expires_at < now() AS expired
+			   FROM ${TABLE} WHERE svti_tasks_id = $1`, [id]
+		)).rows[0];
+
+		it.each(['before', 'after'])('rejects a result that arrives %s the next heartbeat', async (when) => {
+			const runner = makeRunner({ heartbeatInterval: when === 'before' ? 20_000 : 200, awaitTimeout: 100, awaitPollInterval: 10 });
+			const finish = Promise.withResolvers();
+			let context;
+			runner.register('slow', async (ctx) => {
+				context = ctx;
+				await finish.promise;
+				return 'stale';
+			});
+			const outcome = runner.run('slow').catch(error => error);
+			await waitFor(() => context);
+			const [{ id }] = await runner.list();
+			expect(await makeRunner().takeover(id)).toBe(true);
+			if (when === 'after') await waitFor(() => context.signal.aborted);
+			expect(context.signal.aborted).toBe(when === 'after');
+			expect((await read(id)).expired).toBe(true);
+			finish.resolve();
+			expect(await outcome).toBeInstanceOf(TaskFenceLostError);
+			const row = await read(id);
+			expect(row.fence).not.toBe(context.fence);
+			expect(row).toMatchObject({ expired: true, status: 'running', attempts: 1, fence_seq: 1, result: null });
+		});
+
+		it('runs the task once more on a sweeping runner and keeps that result', async () => {
+			const runner = makeRunner({ heartbeatInterval: 200, awaitPollInterval: 20 });
+			const finish = Promise.withResolvers();
+			let started = false;
+			runner.register('slow', async () => { started = true; await finish.promise; return 'stale'; });
+			const outcome = runner.run('slow');
+			await waitFor(() => started);
+			const [{ id }] = await runner.list();
+			const sweeper = makeRunner({ recoveryInterval: 50 });
+			const attempts = [];
+			sweeper.register('slow', async ({ attempt }) => { attempts.push(attempt); return 'successor'; });
+			expect(await sweeper.takeover(id)).toBe(true);
+			expect(await sweeper.await(id, { timeout: 5000, pollInterval: 20 })).toBe('successor');
+			finish.resolve();
+			expect(await outcome).toBe('successor');
+			expect(attempts).toEqual([2]);
+			expect(await read(id)).toMatchObject({ status: 'committed', result: 'successor', attempts: 2, fence_seq: 2 });
+			expect(await sweeper.takeover(id)).toBe(false);
+			expect(await sweeper.takeover(randomUUID())).toBe(false);
+		});
+
+		it('returns the fence it replaced while the attempt rearms for a retry', async () => {
+			const sql = createTaskSql({ client, table: TABLE, fenceTtl: 30, rowTtl: 3600, autoMigrate: false });
+			const id = randomUUID(), first = randomUUID(), second = randomUUID();
+			await client.query(`INSERT INTO ${TABLE} (svti_tasks_id, name, status, fence, fence_expires_at, attempts) VALUES ($1, 'x', 'running', $2, now() + interval '30 seconds', 1)`, [id, first]);
+			const holder = await client.connect();
+			let replaced;
+			try {
+				await holder.query('BEGIN');
+				await holder.query(`UPDATE ${TABLE} SET fence = $2 WHERE svti_tasks_id = $1`, [id, second]);
+				replaced = sql.expireFence(id);
+				await waitFor(async () => (await client.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'WITH previous AS%'")).rowCount);
+				await holder.query('COMMIT');
+			} finally { holder.release(); }
+			expect(await replaced).toBe(second);
+			expect([first, second]).not.toContain((await read(id)).fence);
 		});
 	});
 
