@@ -60,12 +60,27 @@ it('does not retain observer interest after the last membership is detached and 
 	expect(state.wsState.size).toBe(1);
 });
 
+it('keeps no identity for a viewer whose socket the first snapshot frame closed', async () => {
+	const client = mockRedisClient(), platform = mockPlatform();
+	cursor = createCursor(client);
+	const ws = mockWs({ id: 'viewer' }), send = platform.send.bind(platform);
+	platform.send = (...args) => {
+		const result = send(...args);
+		if (args[2] === 'time') { ws.close(); cursor.hooks.close(ws, { platform }); }
+		return result;
+	};
+	await cursor.snapshot(ws, 'board', platform);
+	expect(platform.sent.map(frame => frame.event)).toEqual(['time']);
+	expect(schedulerStates.at(-1).wsState.size).toBe(0);
+});
+
 it('does not retain interest when snapshot user projection fails before state allocation', async () => {
 	const client = mockRedisClient(), platform = mockPlatform();
 	cursor = createCursor(client, { select: user => user.id === 'bad' ? 1n : user });
 	await cursor.attach(mockWs({ id: 'keeper' }), 'keeper', platform);
 	const ws = mockWs({ id: 'bad' });
 	await expect(cursor.snapshot(ws, 'other', platform)).rejects.toThrow('JSON-serializable');
+	ws.close();
 	await cursor.hooks.close(ws, { platform });
 	await client.redis.publish(client.key('cursor:events'), JSON.stringify({
 		instanceId: 'peer', topic: 'other', event: 'update', payload: { key: 'peer:1', data: { x: 1 } }

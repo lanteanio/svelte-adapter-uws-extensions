@@ -38,22 +38,67 @@ export const cursors = createCursor(redis, {
 
 ### Usage
 
-Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive those frames only if the extension has subscribed them server-side - the adapter's wire-level `__`-prefix gate intentionally denies client-sent `__cursor:` subscribe frames. Call `cursors.attach(ws, topic, platform)` from your "join room" RPC (mirroring `presence.join`); without it, every `update` fans out to an empty subscriber set.
+Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive those frames only if the extension has subscribed them server-side - the adapter's wire-level `__`-prefix gate intentionally denies client-sent `__cursor:` subscribe frames. Call `cursors.attach(ws, topic, platform)` from your "join room" RPC (mirroring `presence.join`), or let the page watch as described under [viewers who do not join](#viewers-who-do-not-join).
 
 `attach` validates the name first and throws a `TypeError` for one `update()` would reject (empty, longer than `maxTopicLength`, `__`-prefixed, or carrying a double quote, backslash or control character).
 
-`attach` runs the same `platform.checkSubscribe(ws, topic)` a wire subscribe would, and throws `SubscribeDeniedError` (`err.code === 'SUBSCRIBE_DENIED'`, `err.reason` carrying the platform's denial reason) without subscribing or emitting anything, also with `FORBIDDEN` when the socket held the room as authorization began and no longer holds it when it resolves. Only a `subscribe` hook of your own can deny here. Without one `attach` admits every valid name, also [behind an `upgrade` hook](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook), so check in `joinBoard` that the user may open the board.
+`attach` runs the same `platform.checkSubscribe(ws, topic)` a wire subscribe would, and throws `SubscribeDeniedError` (`err.code === 'SUBSCRIBE_DENIED'`, `err.reason` carrying the platform's denial reason) without subscribing or emitting anything, also with `FORBIDDEN` when the socket held the room as authorization began and no longer holds it when it resolves. Only a `subscribe` hook of your own can deny here. Without one `attach` admits every valid name, also [behind an `upgrade` hook](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook), so check in `joinBoard` that the user may open the board. With public topics that check does not protect the board, because every client can ask for its cursors directly.
 
 The check runs your `subscribe` hook. A hook that calls `attach` for the topic it is deciding therefore runs twice; the call in the second run returns at once and the first one attaches. Both runs have to give the same answer, so count against a one-time limit before you call `attach`. When the connection leaves the topic or is taken out of it while the hook runs, the subscribe is refused and its `attach` does nothing. An `attach` from other code stands for itself: take a player out of a room with `platform.unsubscribe`, attach the connection again, and it watches the room's cursors.
 
-Behind an `upgrade` hook, or with a `subscribe` hook of your own, a snapshot
-the client asks for itself is sent only while the socket also holds the room.
-`attach` always sends one, so run `joinBoard` again after a reconnect and when
-a board is opened again, or grant the room as well with
-`platform.subscribe(ws, topic)`. With public topics, every client that asks
-receives the current positions.
+#### Viewers who do not join
 
-The live `__cursor:` subscription that `attach` (or an authorized `hooks.subscribe`) installs is also what gates the high-frequency `cursor` / `cursor-viewport` frames, so a socket that never attached, or whose subscription `detach` or `platform.unsubscribe` of the room withdrew, cannot write into a room, and the roster reads and catch-up bound to that subscription stop. That gate lives in `cursors.hooks.message`, so route inbound frames through it rather than calling `cursors.update()` yourself - see the handler below.
+A page that only uses `cursor(topic)` from the client store asks for the room
+itself, on every open. `cursors.hooks.message` then subscribes the socket to
+the cursors and sends the snapshot, so the page sees every later join, move
+and departure from all instances, as with the in-memory plugin. The viewer
+appears to nobody until it sends a move of its own. The subscription allows
+that too: whoever may watch a room may also move a cursor in it. Where some
+users may only watch, drop their `cursor` frames in the `message` hook. The
+check has to answer at once, for example from the user data set in `upgrade`:
+
+```js
+// src/hooks.ws.js
+import { cursors } from '#lib/server/cursors.js';
+import { mayMoveOn } from '#lib/server/boards.js';
+
+export function message(ws, { msg, platform }) {
+  // `msg` is missing on frames the adapter did not parse. Passing those on
+  // would let a reader through who only changes the order of the fields.
+  if (!msg || (msg.type === 'cursor' && !mayMoveOn(ws.getUserData(), msg.topic))) return;
+  return cursors.hooks.message(ws, { msg, platform });
+}
+
+export const { close } = cursors.hooks;
+```
+
+If your app sends messages of its own that arrive without `msg`, such as binary
+ones, handle them before this check.
+
+Who may watch follows your room access. With public topics everybody may.
+Behind an `upgrade` hook, or with a `subscribe` hook of your own, the socket
+has to hold the room, for example through `platform.subscribe(ws, topic)`. A
+socket without it receives nothing, also when it loses the room while its
+request is being answered. `attach` does not need the room: run `joinBoard`
+again after a reconnect and when a board is opened again.
+
+The subscription ends when the socket gives up or loses the room, on `detach`,
+and on disconnect. Dropping the cursor store alone sends nothing to the server.
+On a page that people leave without closing the connection, also subscribe to
+the room with `on(topic)`, whose release ends both, or call `detach` when they
+leave.
+
+`detach` is for users who leave, not for users who may no longer watch. The
+client can ask again, and gets the cursors back while its socket holds the room
+or the topics are public. To take access away, call
+`platform.unsubscribe(ws, topic)` for the room and let your `subscribe` hook,
+if you have one, refuse it from then on. With public topics nobody can be kept
+from asking except in your `message` hook, by dropping their `cursor-snapshot`
+frames as well, followed by `detach`.
+
+#### Joining and moving
+
+The live `__cursor:` subscription that `attach` or a viewer's request installs is also what gates the high-frequency `cursor` / `cursor-viewport` frames, so a socket without one, or whose subscription `detach` or `platform.unsubscribe` of the room withdrew, cannot write into a room, and the roster reads and catch-up bound to that subscription stop. That gate lives in `cursors.hooks.message`, so route inbound frames through it rather than calling `cursors.update()` yourself - see the handler below.
 
 ```js
 // src/lib/server/rpc.js (or wherever you handle joinBoard / leaveBoard)
@@ -72,7 +117,7 @@ export async function joinBoard(ws, { topic, platform }) {
 
 export async function leaveBoard(ws, { topic, platform }) {
   if (typeof topic !== 'string') return { error: 'INVALID_TOPIC' };
-  cursors.detach(ws, topic, platform);          // stops delivery and further moves
+  cursors.detach(ws, topic, platform);          // stops delivery and moves until the user asks again
   await cursors.remove(ws, platform, topic);    // takes the user's own cursor off the board
 }
 ```
@@ -163,12 +208,13 @@ so that clients may join a room.
 
 | Method | Description |
 |---|---|
-| `attach(ws, topic, platform)` | Opt the connection into receiving cursor updates for `topic` (subscribes to `__cursor:{topic}` server-side and sends a snapshot). Required for any client to see cursor frames. |
-| `detach(ws, topic, platform)` | Stop delivery to the connection and further moves from it for `topic`. Follow with `remove` to take its cursor off the board. Not needed on disconnect. |
+| `attach(ws, topic, platform)` | Opt the connection into receiving cursor updates for `topic` (subscribes to `__cursor:{topic}` server-side and sends a snapshot). A client that asks for a snapshot itself is subscribed the same way if it [may watch the room](#viewers-who-do-not-join). |
+| `detach(ws, topic, platform)` | Stop delivery to the connection and moves from it for `topic`, until its client asks for the room again. To [take access away](#viewers-who-do-not-join), call `platform.unsubscribe(ws, topic)` for the room. Follow with `remove` to take its cursor off the board. Not needed on disconnect. |
 | `update(ws, topic, data, platform)` | Broadcast cursor position (throttled per user per topic). Throws `TypeError`, before retaining state, for a topic containing double quotes, backslashes or control characters; `snapshot()` ignores such a topic before authorization or reads. |
 | `viewport(ws, topic, rect)` | Record a subscriber's viewport rect `{ x, y, w, h, zoom }` so viewport culling delivers only the cursors inside it. Auto-handled when you route a `{ type: 'cursor-viewport', topic, rect }` frame through `cursor.hooks.message`, or call it directly. |
 | `viewportFor(ws, topic)` | The subscriber's last reported viewport rect for a topic, or `null`. |
 | `remove(ws, platform, topic?)` | Take the connection's cursor off one topic, or off all topics if omitted, which is meant for the `close` hook. |
+| `snapshot(ws, topic, platform)` | Subscribe a viewer that [may watch the room](#viewers-who-do-not-join) and send it the current state. Sends nothing when the room refuses it. |
 | `list(topic)` | Get current positions across all instances |
 | `clear()` | Reset all local and Redis state |
 | `destroy()` | Stop the Redis subscriber and clear timers |

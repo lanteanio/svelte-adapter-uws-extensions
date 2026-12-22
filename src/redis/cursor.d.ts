@@ -228,9 +228,9 @@ export interface RedisCursorTracker {
 	 * Authorization runs FIRST: nothing is subscribed, granted or emitted
 	 * when the platform refuses the topic. The live `__cursor:` subscription
 	 * `attach` installs is also what gates the inbound `cursor` /
-	 * `cursor-viewport` frames in `hooks.message`, so a socket that never
-	 * attached, or whose subscription `detach` or `platform.unsubscribe` of
-	 * the room withdrew, cannot write into the room.
+	 * `cursor-viewport` frames in `hooks.message`. A socket without one cannot
+	 * write into the room. A client that may observe the room gets one by
+	 * asking for a snapshot, so `attach` is no permission to move.
 	 *
 	 * @throws {TypeError} before authorizing, when `topic` is not a string,
 	 *   is empty or longer than `maxTopicLength`, starts with `__`, or
@@ -257,8 +257,12 @@ export interface RedisCursorTracker {
 	 * read still in flight for the room sends nothing more. Safe to call on a
 	 * closed connection. uWS releases subscriptions on disconnect
 	 * automatically, so `detach` is only needed when a still-connected user
-	 * leaves a room. May be called while attach awaits authorization. Omitting
-	 * the platform still withdraws the tracked subscription.
+	 * leaves a room. The client's next snapshot request subscribes it again
+	 * while it may observe the room. To take that away, withdraw the room with
+	 * `platform.unsubscribe(ws, topic)` and refuse it in a `subscribe` hook of
+	 * your own. With public topics only a `message` hook can. May be called
+	 * while attach awaits authorization. Omitting the platform still withdraws
+	 * the tracked subscription.
 	 */
 	detach(ws: WebSocket<any>, topic: string, platform?: Platform): void;
 
@@ -300,7 +304,7 @@ export interface RedisCursorTracker {
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 
 	/**
-	 * Send the current state for a topic to a single connection as ordered
+	 * Subscribe a viewer to a topic and send it the current state as ordered
 	 * events on `__cursor:{topic}`: `time` (`{t}`, the server clock seed),
 	 * `you` (`{key}`, the connection's own roster key - allocated here
 	 * without announcing a join, so a pure viewer is never broadcast to
@@ -308,8 +312,15 @@ export interface RedisCursorTracker {
 	 * (`[{key, data}, ...]`). An empty board receives the same
 	 * four events with an empty `catalog` and `bulk`, which clears the cursors
 	 * a reconnecting client still shows.
-	 * Folded into `attach` for typical use; exposed for advanced callers
-	 * that want to resend a snapshot without re-subscribing.
+	 *
+	 * The connection has to be allowed to observe the room, which
+	 * `platform.checkSubscribe(ws, topic, { requireGrant: true })` decides.
+	 * It then receives later joins, moves and departures like an attached
+	 * one, until it leaves or loses the room, is detached or closes, and may
+	 * send moves itself.
+	 * A refused connection receives nothing and the call resolves. Losing
+	 * the subscription while the state is read ends the read. `attach`
+	 * includes a snapshot.
 	 */
 	snapshot(ws: WebSocket<any>, topic: string, platform: Platform): Promise<void>;
 
@@ -380,14 +391,15 @@ export interface RedisCursorTracker {
 	 * `message` returns `true` for `cursor`, `cursor-snapshot` and
 	 * `cursor-viewport` frames, even when access is denied, and `undefined`
 	 * for other messages. Moves and viewport reports require a live cursor
-	 * subscription. A snapshot checks read access without granting membership.
+	 * subscription. A snapshot request subscribes the connection, as
+	 * `snapshot()` does, within `snapshotRateLimit`.
 	 * `close` removes the connection's cursors from all topics.
 	 *
 	 * `subscribe` fires for an inbound `__cursor:*` subscribe frame only where
 	 * the app opted into `allowSystemTopicSubscribe`; the adapter's wire-level
 	 * `__`-prefix gate denies it otherwise. When it does fire it authorizes
-	 * the topic exactly as `attach()` does, then grants membership and emits
-	 * the snapshot. Calling `tracker.attach(ws, topic, platform)` from the
+	 * the topic exactly as `snapshot()` does, subscribes the connection and
+	 * sends the snapshot. Calling `tracker.attach(ws, topic, platform)` from the
 	 * app's "join room" RPC remains the path that does not depend on that
 	 * opt-in.
 	 *
@@ -396,8 +408,8 @@ export interface RedisCursorTracker {
 	 * `undefined` otherwise. It is marked as a plugin side effect, so
 	 * exporting it as-is does not disarm an armed `authorizeWireSubscribe`
 	 * server-grant gate for application topics. With public topics it also
-	 * lets a connection request the current positions of a room it does not
-	 * hold. Such a check carries `authorizationOnly` and subscribes nothing.
+	 * lets a connection watch the cursors of a room it does not hold. That
+	 * check carries `authorizationOnly` and itself subscribes nothing.
 	 *
 	 * Wrapping it means RETURNING that value:
 	 * the adapter reads anything that is not `false` or a string as ALLOW, so

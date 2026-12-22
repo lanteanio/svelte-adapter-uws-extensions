@@ -548,12 +548,31 @@ export function createCursor(client, options = {}) {
 		}
 		let watcher = watchRefs.get(ws);
 		if (!watcher?.topics.size) {
-			watcher = { socket: new WeakRef(ws), topics: new Set() };
+			watcher = { socket: new WeakRef(ws), topics: new Set(), stop: null };
+			watcher.stop = observeSubscriptionRemovals(ws, releaseOnRemoval(watcher));
 			watchRefs.set(ws, watcher);
 			collectedWatchers.register(ws, watcher, watcher);
 		}
 		watcher.topics.add(topic);
 		members.add(watcher);
+	}
+
+	// A tap can go without a call into this tracker: a client that leaves the
+	// page unsubscribes it, or the application withdraws the room. The listener
+	// lives as long as the socket's registry, so it must not hold the socket.
+	function releaseOnRemoval(watcher) {
+		return removed => {
+			if (!removed?.startsWith('__cursor:')) return;
+			const topic = removed.slice('__cursor:'.length);
+			const ws = watcher.topics.has(topic) ? watcher.socket.deref() : undefined;
+			if (ws) withdrawMembership(ws, topic);
+		};
+	}
+
+	/** Forget a watcher that has no room left. */
+	function dropWatcher(watcher) {
+		collectedWatchers.unregister(watcher);
+		watcher.stop?.();
 	}
 
 	function hasLocalInterest(topic, platform) {
@@ -570,7 +589,7 @@ export function createCursor(client, options = {}) {
 
 	function clearWatchers() {
 		for (const members of topicMembers.values()) for (const watcher of members) {
-			if (watcher.topics.size) { watcher.topics.clear(); collectedWatchers.unregister(watcher); }
+			if (watcher.topics.size) { watcher.topics.clear(); dropWatcher(watcher); }
 		}
 		topicMembers.clear();
 		tapNames.clear();
@@ -584,7 +603,7 @@ export function createCursor(client, options = {}) {
 	}
 
 	function releaseWatchTopic(watcher, topic) {
-		if (watcher?.topics.delete(topic) && !watcher.topics.size) collectedWatchers.unregister(watcher);
+		if (watcher?.topics.delete(topic) && !watcher.topics.size) dropWatcher(watcher);
 		const members = topicMembers.get(topic);
 		if (members && members.delete(watcher) && members.size === 0) {
 			topicMembers.delete(topic);
@@ -1089,13 +1108,17 @@ export function createCursor(client, options = {}) {
 	 * @param {string} topic
 	 * @param {any} platform
 	 * @param {{ requireGrant?: boolean }} [options]
+	 * @param {Promise<boolean>} [wait] - the turn a rate-limited request waits
+	 *   for in the tap's pending lane, so leaving the room or the tap ends it.
+	 * @param {boolean} [inHook] - the call can come from the subscribe hook of the topic
 	 * @returns {Promise<string | typeof WITHDRAWN | null>}
 	 */
-	async function admitTap(ws, topic, platform, options) {
+	async function admitTap(ws, topic, platform, options, wait, inHook = options === undefined) {
 		if (!platform || typeof platform.checkSubscribe !== 'function') return 'FORBIDDEN';
 		const tap = '__cursor:' + topic;
 		if (isSubscriptionSettled(ws)) return 'WS_CLOSED';
 		const held = holdsRoom(ws, topic) === true;
+		const watching = hasNativeTap(ws, topic);
 		let reason = null;
 		let refusedInstall = false;
 
@@ -1121,7 +1144,14 @@ export function createCursor(client, options = {}) {
 		}
 
 		async function land({ cancelled, install }) {
-			if (!await authorizeBase() || cancelled()) return false;
+			if (wait && !await wait) {
+				reason = 'RATE_LIMITED';
+				return false;
+			}
+			if (cancelled() || !await authorizeBase() || cancelled()) return false;
+			// A tap that was released natively during the check cancels nothing,
+			// but it was withdrawn all the same.
+			if (watching && !hasNativeTap(ws, topic)) return false;
 			if (install()) return true;
 			refusedInstall = true;
 			return false;
@@ -1133,26 +1163,59 @@ export function createCursor(client, options = {}) {
 			if (reason !== null) return reason;
 			return isSubscriptionSettled(ws) ? 'WS_CLOSED' : 'FORBIDDEN';
 		}
-		const { allowed, live, withdrawn } = await pendingSubscribe(ws, tap, land, { inHook: options === undefined });
+		const { allowed, live, withdrawn } = await pendingSubscribe(ws, tap, land, { inHook });
 		if (withdrawn) return WITHDRAWN;
 		return allowed && live ? null : refusal();
 	}
 
 	/**
-	 * A client's snapshot request, subject to `snapshotRateLimit`. One that has
-	 * to wait does so in the adapter's pending lane for the tap, so leaving the
-	 * room or the tap gives it up. The lane never grants the tap.
+	 * The observer lane shared by `snapshot()`, a client's `cursor-snapshot`
+	 * request and a wire subscribe to the tap. Subscribes the connection to the
+	 * tap, as the adapter's in-memory plugin does, and sends the snapshot.
+	 * Resolves to null, or to the refusal, and a refused connection gets nothing.
+	 * @param {any} ws
+	 * @param {unknown} topic
+	 * @param {any} platform
+	 * @param {boolean} [limited] - a client's request, subject to `snapshotRateLimit`
+	 * @param {boolean} [inHook] - server code asks, possibly from the subscribe hook of the topic
+	 * @returns {Promise<string | null>}
 	 */
-	async function requestSnapshot(ws, topic, platform) {
-		if (invalidTopicReason(topic) !== null) return;
-		const wait = snapshots?.request(ws, topic);
-		if (wait === false) return;
-		let due = !wait;
-		if (wait) await pendingSubscribe(ws, '__cursor:' + topic, async lane => {
-			due = await wait && !lane.cancelled();
-			return hasWsSubscription(ws, '__cursor:' + topic);
-		});
-		if (due) await tracker.snapshot(ws, topic, platform);
+	async function observe(ws, topic, platform, limited = false, inHook = !limited) {
+		// Refuse a name attach() would reject before authorizing it.
+		if (invalidTopicReason(topic) !== null) return 'INVALID_TOPIC';
+		const room = /** @type {string} */ (topic);
+		const wait = limited ? snapshots?.request(ws, room) : undefined;
+		if (wait === false) return 'RATE_LIMITED';
+		const denial = await admitTap(ws, room, platform, OBSERVER_LANE, wait, inHook);
+		if (denial !== null) {
+			// Releases what an earlier grant left behind when its tap is gone.
+			isMember(ws, room);
+			return denial === 'WS_CLOSED' || denial === WITHDRAWN ? 'FORBIDDEN' : denial;
+		}
+		await watchRoom(ws, room, platform);
+		return null;
+	}
+
+	/**
+	 * Record the grant and send the snapshot, downstream of `admitTap` only.
+	 *
+	 * A connection that only watches still needs the other instances'
+	 * cursors, which arrive on the Redis relay: open it here, not only on
+	 * this instance's first move. The socket already has local frames;
+	 * the roster is read once the relay is open (see emitSnapshot).
+	 * emitSnapshot() itself swallows ws-closed during platform.send (the
+	 * state is already committed; clients recover via the next bulk
+	 * frame). Intentional asymmetry with subscribe failure in attach().
+	 * @param {any} ws
+	 * @param {string} topic
+	 * @param {any} platform
+	 */
+	async function watchRoom(ws, topic, platform) {
+		// The admission answered a moment ago. A tap withdrawn or a socket
+		// closed since then must leave no record behind.
+		if (!isMember(ws, topic)) return;
+		grantMembership(ws, topic);
+		await emitSnapshot(ws, topic, platform, ensureSubscriber(platform));
 	}
 
 	/**
@@ -1172,11 +1235,10 @@ export function createCursor(client, options = {}) {
 	 * read: the connection must hold the live native tap. Never allocates
 	 * per-ws state: an unknown socket is simply not a member.
 	 *
-	 * `attach` is not the only authorized way onto a cursor channel: a server
-	 * path can install the tap itself, and the shipped client's
-	 * `cursor-snapshot` is an observer lane that grants nothing. A socket
-	 * holding the tap without a grant from this tracker is a member all the
-	 * same, so it registers relay interest here.
+	 * This tracker is not the only authorized way onto a cursor channel: a
+	 * server path can install the tap itself. A socket holding the tap without
+	 * a grant from this tracker is a member all the same, so it registers relay
+	 * interest here.
 	 *
 	 * A cached grant never stands in for the tap. The tap can be withdrawn
 	 * without this tracker hearing of it (`platform.unsubscribe` of the room
@@ -1278,23 +1340,21 @@ export function createCursor(client, options = {}) {
 	 * Nothing after that wait allocates per-socket state, so a socket that
 	 * closes meanwhile leaves none behind.
 	 *
-	 * `holds`, when given, is the authority the read was started on: the live
-	 * tap, or the room for a socket without one. It is asked again after every
-	 * await and before every send, so a detach, an unsubscribe or a close that
-	 * lands while the roster is read sends nothing more. Detach and close also
-	 * mark the read stale directly.
+	 * The live tap is asked for again after every await and before every send,
+	 * so a detach, an unsubscribe or a close that lands while the roster is
+	 * read sends nothing more. Detach and close also mark the read stale
+	 * directly.
 	 * @param {any} ws
 	 * @param {string} topic
 	 * @param {any} platform
 	 * @param {Promise<void>} [relayReady]
-	 * @param {() => boolean} [holds]
 	 */
-	async function emitSnapshot(ws, topic, platform, relayReady, holds) {
+	async function emitSnapshot(ws, topic, platform, relayReady) {
 		let waiting = snapshotWaiters.get(ws);
 		if (!waiting) snapshotWaiters.set(ws, waiting = new Map());
 		let pending = waiting.get(topic);
 		if (!pending) waiting.set(topic, pending = new Set());
-		const request = { superseded: false, reading: false, holds };
+		const request = { topic, superseded: false, reading: false };
 		pending.add(request);
 		try { await emitSnapshotBody(ws, topic, platform, relayReady, request); } finally {
 			pending.delete(request);
@@ -1305,21 +1365,19 @@ export function createCursor(client, options = {}) {
 
 	/**
 	 * Whether a snapshot read may still send: not superseded, the socket still
-	 * open, and the authority it started on still held.
+	 * open, and the live tap still held.
 	 * @param {any} ws
-	 * @param {{ superseded: boolean, holds?: () => boolean }} request
+	 * @param {{ topic: string, superseded: boolean }} request
 	 * @returns {boolean}
 	 */
 	function snapshotCurrent(ws, request) {
 		if (request.superseded) return false;
 		try { ws.getBufferedAmount(); } catch { return false; }
-		return request.holds === undefined || request.holds();
+		return isMember(ws, request.topic);
 	}
 
 	async function emitSnapshotBody(ws, topic, platform, relayReady, request) {
 		if (!snapshotCurrent(ws, request)) return;
-		// Snapshot is a one-shot observer operation. Only actual membership
-		// registers lasting relay interest (grantMembership).
 		// Server time first - even for an empty board - so the requester's
 		// smoothing clock is seeded before the first stamped position frame
 		// and the request/reply round trip is measurable. Rides the codec's
@@ -1432,16 +1490,7 @@ export function createCursor(client, options = {}) {
 				throw new WsClosedError('cursor.attach', topic);
 			}
 			if (denial) throw new SubscribeDeniedError('cursor.attach', topic, denial);
-			grantMembership(ws, topic);
-			// A connection that only watches still needs the other instances'
-			// cursors, which arrive on the Redis relay: open it here, not only on
-			// this instance's first move. The socket already has local frames;
-			// the roster is read once the relay is open (see emitSnapshot).
-			// emitSnapshot() itself swallows ws-closed during platform.send (the
-			// state is already committed; clients recover via the next bulk
-			// frame). Intentional asymmetry with subscribe failure above.
-			// The roster read is bound to the tap this attach installed.
-			await emitSnapshot(ws, topic, platform, ensureSubscriber(platform), () => isMember(ws, topic));
+			await watchRoom(ws, topic, platform);
 		},
 
 		detach(ws, topic, platform) {
@@ -1742,43 +1791,19 @@ export function createCursor(client, options = {}) {
 		},
 
 		async snapshot(ws, topic, platform) {
-			if (typeof topic !== 'string' || topic.length === 0 || topic.length > maxTopicLength || topic.startsWith('__') || !isFramableTopic(topic)) return;
 			// OBSERVER lane: `{ requireGrant: true }`. Without it, a pure-grant
 			// deployment - wire-subscribe authorization armed and no app
 			// `subscribe` hook - has no hook for the gate to consult, so the
 			// check allows every topic name and this lane hands any connected
 			// socket any room's roster (member ids and names from `select()`,
-			// plus positions). The flag must NOT go on `attach`, which is the
-			// grant-ESTABLISHING lane: requiring the grant to exist there
-			// would deny every legitimate join.
+			// plus positions) and its later moves. The flag must NOT go on
+			// `attach`, which is the grant-ESTABLISHING lane: requiring the grant
+			// to exist there would deny every legitimate join.
 			//
-			// This lane is NOT the bundled cursor plugin's snapshot handshake.
-			// This one only reads: it emits the roster and returns without
-			// subscribing or granting, which is what makes the observer
-			// question the right one to ask. The peer floor models it - its
-			// own `cursor.snapshot()` asks the same question - so this gate is
-			// load-bearing across the supported adapter range.
-			//
-			// Authorize against the REAL topic before emitting the roster/positions
-			// to this socket. The cursor-snapshot message reaches this directly
-			// (hooks.message), so without this gate it is an un-authorized read of
-			// __cursor:{topic} state, around the wire-level `__`-subscribe block.
-			// The authorized subscribe path (attach -> emitSnapshot) has already
-			// checked and calls the emit half directly.
-			const held = hasNativeTap(ws, topic);
-			if (await authorizeTopic(ws, topic, platform, OBSERVER_LANE)) return;
-			try { ws.getBufferedAmount(); } catch { return; }
-			// A socket that held the tap when it asked is judged on that tap:
-			// one withdrawn during the authorization await does not turn into a
-			// one-shot reader, and a watcher's read stays bound to its tap.
-			const subscribed = hasNativeTap(ws, topic);
-			if (held && !subscribed) { isMember(ws, topic); return; }
-			if (subscribed) watchTopic(ws, topic);
-			// Without the tap, a member of the room is judged on the room.
-			let holds;
-			if (subscribed) holds = () => isMember(ws, topic);
-			else if (holdsRoom(ws, topic)) holds = () => holdsRoom(ws, topic) === true;
-			await emitSnapshot(ws, topic, platform, subscribed ? ensureSubscriber(platform) : undefined, holds);
+			// The cursor-snapshot message reaches this lane directly
+			// (hooks.message), around the wire-level `__`-subscribe block, so the
+			// REAL topic is authorized before anything is subscribed or sent.
+			await observe(ws, topic, platform);
 		},
 		/**
 		 * Record this subscriber's viewport rect for a topic, from the inbound
@@ -2068,23 +2093,15 @@ export function createCursor(client, options = {}) {
 		// decision and disarm the server-grant gate for every other topic.
 		hooks: markSideEffectHooks({
 			async subscribe(ws, topic, { platform, authorizationOnly }) {
-				if (topic.startsWith('__cursor:')) {
-					const realTopic = topic.slice('__cursor:'.length);
-					// Refuse a name attach() would reject before authorizing it.
-					if (invalidTopicReason(realTopic)) return 'INVALID_TOPIC';
-					if (authorizationOnly) return await authorizeTopic(ws, realTopic, platform, OBSERVER_LANE) ?? undefined;
-					// The adapter only routes a client wire-subscribe to a `__`
-					// topic when the app opted into `allowSystemTopicSubscribe`.
-					// A client asking for the tap channel observes the room, so
-					// it takes the observer lane as snapshot() does and as the
-					// adapter's in-memory plugin does: with the grant gate armed,
-					// the connection must already hold the room itself.
-					const denial = await admitTap(ws, realTopic, platform, OBSERVER_LANE);
-					if (denial) return denial === 'WS_CLOSED' ? 'FORBIDDEN' : denial;
-					grantMembership(ws, realTopic);
-					// As in attach(): a watcher needs the Redis relay open.
-					await emitSnapshot(ws, realTopic, platform, ensureSubscriber(platform), () => isMember(ws, realTopic));
-				}
+				if (!topic.startsWith('__cursor:')) return;
+				const realTopic = topic.slice('__cursor:'.length);
+				if (authorizationOnly) return invalidTopicReason(realTopic) ? 'INVALID_TOPIC' : await authorizeTopic(ws, realTopic, platform, OBSERVER_LANE) ?? undefined;
+				// The adapter only routes a client wire-subscribe to a `__`
+				// topic when the app opted into `allowSystemTopicSubscribe`.
+				// A client asking for the tap channel observes the room, so
+				// with the grant gate armed the connection must already hold
+				// the room itself.
+				return await observe(ws, realTopic, platform, false, false) ?? undefined;
 			},
 			message(ws, ctx) {
 				const data = cursorEnvelope(ctx);
@@ -2108,7 +2125,7 @@ export function createCursor(client, options = {}) {
 				if (data.type === 'cursor-snapshot') {
 					// Fire-and-forget, so the rejection needs an owner here: an
 					// unhandled one terminates the worker.
-					requestSnapshot(ws, data.topic, platform).catch(() => { /* snapshot is best-effort */ });
+					observe(ws, data.topic, platform, true).catch(() => { /* snapshot is best-effort */ });
 					return true;
 				}
 				// Client-reported viewport rect for culling. Routes ONLY to local

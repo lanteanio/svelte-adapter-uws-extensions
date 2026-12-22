@@ -61,7 +61,6 @@ it.runIf(nativeTestServer).each([
 	});
 	const { message, close } = cursors.hooks;
 	const results = [], getters = [];
-	const snapshot = vi.spyOn(cursors, 'snapshot');
 	const remove = vi.spyOn(cursors, 'remove');
 	function chained(ws, ctx) {
 		const { platform } = ctx;
@@ -105,15 +104,13 @@ it.runIf(nativeTestServer).each([
 		expect(cursors.viewportFor(member.native, topic)).toEqual({ ...viewport.rect, zoom: 1 });
 		await vi.waitFor(async () => expect(await cursors.list(topic)).toMatchObject([{ user: { id: 'member' }, data: expected }]), wait);
 
-		// A room grant permits a one-shot read. Neither the grant nor a
-		// successful read gives the socket a cursor subscription.
-		for (const id of ['reader', 'outsider']) {
+		// The room grant lets a request subscribe the socket, whose viewport
+		// and moves count from then on. Without it nothing does.
+		for (const id of ['outsider', 'reader']) {
 			const peer = await connect(server, id);
-			const before = snapshot.mock.calls.length;
 			results.length = 0;
 			peer.send(request);
-			await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(before + 1), wait);
-			await snapshot.mock.results[before].value;
+			if (id === 'reader') await peer.until(frame => frame.event === 'bulk');
 			await move(peer, { x: 99, y: 99 });
 			peer.send(viewport);
 			// A pong on this connection follows both writes.
@@ -121,14 +118,18 @@ it.runIf(nativeTestServer).each([
 			peer.socket.ping();
 			await pong;
 			if (!direct) expect(results).toEqual([true, true, true]);
+			const stored = async () => Object.fromEntries((await cursors.list(topic)).map(({ user, data }) => [user.id, data]));
 			if (id === 'reader') {
-				expect(peer.frames.find(frame => frame.event === 'bulk')?.data).toMatchObject([{ data: expected }]);
-			} else {
-				expect(peer.frames.filter(frame => frame.topic === tap)).toEqual([]);
+				expect(peer.frames.find(frame => frame.event === 'bulk').data).toMatchObject([{ data: expected }]);
+				expect(peer.native.isSubscribed(tap)).toBe(true);
+				expect(cursors.viewportFor(peer.native, topic)).toEqual({ ...viewport.rect, zoom: 1 });
+				await vi.waitFor(async () => expect(await stored()).toEqual({ member: expected, reader: { x: 99, y: 99 } }), wait);
+				continue;
 			}
+			expect(peer.frames.filter(frame => frame.topic === tap)).toEqual([]);
 			expect(peer.native.isSubscribed(tap)).toBe(false);
 			expect(cursors.viewportFor(peer.native, topic)).toBeNull();
-			expect(await cursors.list(topic)).toMatchObject([{ user: { id: 'member' }, data: expected }]);
+			expect(await stored()).toEqual({ member: expected });
 		}
 		if (shape === 'msg') {
 			expect(getters).toHaveLength(3);
@@ -138,7 +139,7 @@ it.runIf(nativeTestServer).each([
 			// Putting topic first skips the adapter's JSON fast path. The
 			// outside move reaches Redis but only the inside move comes back.
 			member.send({ topic, type: 'cursor', data: { x: 50, y: 50 } });
-			await vi.waitFor(async () => expect(await cursors.list(topic)).toMatchObject([{ data: { x: 50 } }]), wait);
+			await vi.waitFor(async () => expect((await cursors.list(topic)).find(({ user }) => user.id === 'member')).toMatchObject({ data: { x: 50 } }), wait);
 			member.send({ topic, type: 'cursor', data: { x: 3, y: 4 } });
 			await member.until(frame => frame.event === 'update' && frame.data.data.x === 3);
 			expect(member.frames.some(frame => frame.event === 'update' && frame.data.data.x === 50)).toBe(false);

@@ -227,7 +227,12 @@ stored is lost.
     with a user ID before, keep such an erasure incomplete until they expire,
     newer events push them out or you call `clearTopic`. See
     [Shared replay topics](docs/extensions/erasure.md#shared-replay-topics).
-22. **Changes you may notice without touching your code.**
+22. **Cursor moves from users who only watch.** If users may read a room
+    (through your `subscribe` hook, `platform.subscribe` or public topics) and
+    only editors get `attach`, the readers can now move a cursor too. Drop their
+    `cursor` frames in your `message` hook. See
+    [Cursor moves from users who only watch](#cursor-moves-from-users-who-only-watch).
+23. **Changes you may notice without touching your code.**
     - Presence heartbeats now reach the viewers on every server. A client gets
       one heartbeat frame per server and interval, and Redis carries them.
     - A connection registry rejects with `REGISTRY_DESTROYED` after `destroy()`,
@@ -1508,6 +1513,37 @@ that missed nothing need not reload.
 **Action.** Keep the numbers rising across restarts. An app that counts from 1
 again with each run calls `clearTopic(topic)` before its first event, or uses a
 new topic name. See [caller-numbered topics](docs/replay-topics.md#caller-numbered-topics).
+
+### Cursor moves from users who only watch
+
+**Symptom.** A user who may read a room, but for whom the app never called
+`cursors.attach()`, can move a cursor there. The frame used to be ignored.
+
+**Why.** A client that asks for the cursors of a room it may read is now
+subscribed to them, as with the in-memory cursor plugin of the adapter, and
+that subscription also accepts moves. Before, only `attach` created one, so
+calling it for editors only worked as a write permission.
+
+**Action.** If all your readers may show a cursor, nothing is to do. Otherwise
+drop the `cursor` frames of the others in your `message` hook:
+
+```js
+// src/hooks.ws.js
+import { cursors } from '#lib/server/cursors.js';
+import { mayMoveOn } from '#lib/server/boards.js';
+
+export function message(ws, { msg, platform }) {
+  // `msg` is missing on frames the adapter did not parse. Passing those on
+  // would let a reader through who only changes the order of the fields.
+  if (!msg || (msg.type === 'cursor' && !mayMoveOn(ws.getUserData(), msg.topic))) return;
+  return cursors.hooks.message(ws, { msg, platform });
+}
+
+export const { close } = cursors.hooks;
+```
+
+See [viewers who do not join](docs/extensions/cursor.md#viewers-who-do-not-join),
+also for taking access away from a connected user.
 
 ### Direct `purgeUser` tenant validation
 

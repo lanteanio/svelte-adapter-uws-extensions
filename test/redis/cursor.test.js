@@ -3119,13 +3119,21 @@ describe('redis cursor: wire cursor-snapshot rate limiting', () => {
 	let cursors;
 	let mono;
 
-	beforeEach(() => {
+	beforeEach(async () => {
 		mono = 10_000;
 		setRuntimeEnv({ clock: { monotonic: () => mono } });
 		client = mockRedisClient('cursor-snap-rl:');
 		platform = mockPlatform();
-		cursors = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+		cursors = await start();
 	});
+
+	// Opening the relay reads every watched room once more, so open it first.
+	async function start(options = {}) {
+		const cursor = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, ...options });
+		await cursor.attach(mockWs({ id: 'keeper' }), 'keeper', platform);
+		platform.reset();
+		return cursor;
+	}
 
 	afterEach(() => {
 		cursors.destroy();
@@ -3164,12 +3172,7 @@ describe('redis cursor: wire cursor-snapshot rate limiting', () => {
 	});
 
 	it('throttles distinct-topic floods beyond per-socket burst and recovers after refill', async () => {
-		const limited = createCursor(client, {
-			throttle: 0,
-			topicThrottle: 0,
-			snapshotIntervalMs: 0,
-			snapshotRateLimit: { cooldownMs: 250, burst: 5, refillPerSec: 10 }
-		});
+		const limited = await start({ snapshotRateLimit: { cooldownMs: 250, burst: 5, refillPerSec: 10 } });
 		try {
 			const ws = mockWs({ id: 'flooder' });
 			const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
@@ -3197,12 +3200,7 @@ describe('redis cursor: wire cursor-snapshot rate limiting', () => {
 		expect(() => createCursor(client, { snapshotRateLimit: { cooldownMs: -1 } })).toThrow(/cooldownMs/);
 		expect(() => createCursor(client, { snapshotRateLimit: { refillPerSec: 0 } })).toThrow(/refillPerSec/);
 
-		const unlimited = createCursor(client, {
-			throttle: 0,
-			topicThrottle: 0,
-			snapshotIntervalMs: 0,
-			snapshotRateLimit: false
-		});
+		const unlimited = await start({ snapshotRateLimit: false });
 		try {
 			const ws = mockWs({ id: 'viewer' });
 			const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
