@@ -416,13 +416,19 @@ export function createReplay(client, options = {}) {
 	// events go in one statement. The sequence row is deleted with the events:
 	// its epoch is never handed out again, so the topic's next publish starts a
 	// seq space no client can mistake for this one.
+	//
+	// The events go by the snapshot the statement began with. A publish that
+	// commits after that snapshot and before the row lock leaves the lock with
+	// a newer row and the snapshot without its event, and a slow one still looks
+	// unused by its last_used_at. A topic whose row moved on is therefore kept.
+	const unmoved = `(s.seq, s.epoch) = (SELECT o.seq, o.epoch FROM ${seqTable} o WHERE o.topic = s.topic)`;
 	const evictSql = `WITH cutoff AS (
 			SELECT last_used_at, topic FROM ${seqTable} WHERE vacant_until IS NULL
 			 ORDER BY last_used_at DESC, topic DESC
 			OFFSET $1 LIMIT 1
 		), victims AS (
 			SELECT s.topic FROM ${seqTable} s, cutoff c
-			 WHERE s.vacant_until IS NULL AND (s.last_used_at, s.topic) <= (c.last_used_at, c.topic)
+			 WHERE s.vacant_until IS NULL AND (s.last_used_at, s.topic) <= (c.last_used_at, c.topic) AND ${unmoved}
 			 LIMIT $2
 			   FOR UPDATE OF s SKIP LOCKED
 		), purged AS (
@@ -437,10 +443,10 @@ export function createReplay(client, options = {}) {
 		 ORDER BY last_used_at DESC, topic DESC
 		OFFSET $1 LIMIT 1`;
 	const evictBelowSql = `WITH victims AS (
-			SELECT topic FROM ${seqTable}
-			 WHERE vacant_until IS NULL AND (last_used_at, topic) <= ($1::timestamptz, $2::text)
+			SELECT s.topic FROM ${seqTable} s
+			 WHERE s.vacant_until IS NULL AND (s.last_used_at, s.topic) <= ($1::timestamptz, $2::text) AND ${unmoved}
 			 LIMIT $3
-			   FOR UPDATE SKIP LOCKED
+			   FOR UPDATE OF s SKIP LOCKED
 		), purged AS (
 			DELETE FROM ${table} r USING victims v WHERE r.topic = v.topic
 		)
@@ -449,10 +455,10 @@ export function createReplay(client, options = {}) {
 	// With a ttl, a topic not used for longer than it has no events left to
 	// resume from, so its row goes too.
 	const idleSql = `WITH idle AS (
-			SELECT topic FROM ${seqTable}
-			 WHERE vacant_until IS NULL AND last_used_at < now() - interval '1 second' * $1
+			SELECT s.topic FROM ${seqTable} s
+			 WHERE s.vacant_until IS NULL AND s.last_used_at < now() - interval '1 second' * $1 AND ${unmoved}
 			 LIMIT $2
-			   FOR UPDATE SKIP LOCKED
+			   FOR UPDATE OF s SKIP LOCKED
 		), purged AS (
 			DELETE FROM ${table} r USING idle i WHERE r.topic = i.topic
 		)
@@ -603,7 +609,7 @@ export function createReplay(client, options = {}) {
 					LEFT JOIN LATERAL (
 						SELECT seq, topic, event, data FROM ${table}
 						 WHERE topic = $1 AND c.vacant_until IS NULL
-						   AND seq > $2 AND seq > CASE WHEN c.caller_floor IS NULL THEN c.current_seq - $6::bigint ELSE 0 END
+						   AND seq > $2 AND seq <= c.current_seq AND seq > CASE WHEN c.caller_floor IS NULL THEN c.current_seq - $6::bigint ELSE 0 END
 						   AND ($3::bigint IS NULL OR c.epoch = $3 OR ($4::boolean AND c.caller_floor IS NOT NULL)) ORDER BY seq LIMIT $5
 					) r ON true`),
 				values: [topic, Number.isSafeInteger(sinceSeq) ? sinceSeq : Number.MAX_SAFE_INTEGER, presented, callerCursor, firstOnly ? 1 : null, maxSize]
@@ -713,9 +719,23 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
+	// No event is numbered above its topic's counter. One that is, or that has
+	// no counter, was left behind when its topic was removed. Reads pass over it,
+	// and the publish that reaches its number removes it. The counters are locked
+	// first and can only be ahead of the events this statement sees.
+	async function removeLeftovers(topics, slot) {
+		await client.query({
+			text: `WITH counters AS MATERIALIZED (
+				SELECT topic, seq FROM ${seqTable} WHERE topic = ANY($1::text[]) ORDER BY topic FOR UPDATE
+			) DELETE FROM ${table} r USING unnest($1::text[]) AS t(topic) LEFT JOIN counters c ON c.topic = t.topic
+			   WHERE r.topic = t.topic AND r.seq > COALESCE(c.seq, 0)`,
+			values: [topics]
+		}, undefined, slot && { slot });
+	}
+
 	// Only the two SQLSTATEs emitted by migration 5 are caller refusals.
 	// Their detail is the decimal sequence of the tuple locked by the upsert.
-	async function publishQuery(statement, slot) {
+	async function publishQuery(statement, topics, slot) {
 		// Avoid cloning a lazy bind list before pool checkout.
 		if (client.preparedStatements === false) delete statement.name;
 		try {
@@ -724,7 +744,10 @@ export function createReplay(client, options = {}) {
 			if ((error?.code === 'P0RS1' || error?.code === 'P0RS2') && /^[0-9]+$/.test(error.detail)) {
 				return { rows: [{ refusal: error.code === 'P0RS1' ? 'mode' : 'order', seq: error.detail }] };
 			}
-			throw error;
+			if (error?.code !== '23505' || error.constraint !== `idx_${table}_identity`) throw error;
+			try { await removeLeftovers(topics, slot); }
+			catch { throw error; }
+			return client.query(statement, undefined, slot && { slot });
 		}
 	}
 
@@ -879,7 +902,7 @@ export function createReplay(client, options = {}) {
 				binding.bound = true;
 				return values;
 			}
-		}, first.slot);
+		}, first.topics, first.slot);
 	}
 
 	function committed(entries, res) {
@@ -1160,6 +1183,7 @@ export function createReplay(client, options = {}) {
 					  WHERE topic = $1
 					    AND seq > GREATEST($2, (SELECT seq - $3::bigint FROM ${seqTable}
 					                             WHERE topic = $1 AND caller_floor IS NULL))
+					    AND seq <= (SELECT seq FROM ${seqTable} WHERE topic = $1)
 					  ORDER BY seq ASC`),
 					values: [topic, since, maxSize]
 				});

@@ -46,8 +46,13 @@ removes topics idle for longer than this interval. It reads the cutoff once per 
 removes topics in autocommit statements of about 2,000 event rows each (2,000 /
 `size` topics, between 8 and 256, at most 63 per pass) beside the pass
 transaction, so each removed row stays locked only for its own statement and
-rows other sessions hold are skipped. While a topic backlog remains, the next
-pass follows after 100 ms.
+rows other sessions hold are skipped. A topic that gets an event while the
+statement runs is kept with all its events. While a topic backlog remains, the
+next pass follows after 100 ms.
+
+Earlier versions could remove a topic and leave the event a slow publish had just
+stored. Such an event has a number above its topic's counter, or no counter at
+all. Reads pass over it, and the publish that reaches its number removes it.
 
 TTL, size and topic cleanup take turns
 going first. Larger backlogs drain over several passes; cleanup

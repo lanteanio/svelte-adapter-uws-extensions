@@ -89,6 +89,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- PostgreSQL replay no longer loses the counter of a topic when `maxTopics` or `ttlSeconds` removes the topic while an event is being stored on it. The event stayed behind, and once the topic had restarted and reached its number, every publish on the topic was refused with `23505`. Topics in that state work again [without manual cleanup](docs/postgres-retention.md).
 - The [Redis presence guide](docs/extensions/presence.md#options) uses `grace: 5000`, which keeps people on the list through a reload, a short loss of the network or a restart of the proxy. It used to promise this of `selfPreservation`, which only sees sockets that die without a close.
 - The [capability cookie guide](docs/extensions/upgrade-admission.md#pages-that-stay-open) shows how a page that stays open longer than `ttlSeconds` can reconnect under pressure, and [rotates the secret in three steps](docs/extensions/upgrade-admission.md#secret-rotation). With the single step it showed before, a rolling deploy refused visitors.
 - `redis_function_calls_total` counts every `call()` of a function library, also one that fails or that an open circuit breaker refuses. Failed calls were missing, so 2 errors in 5 calls looked like 67 percent. The [metrics reference](docs/reference/metrics.md#metrics-reference) now also lists the counters of tasks, idempotency stores, alarm stores, topic broadcasts, composite limiters and documents, and links every page with metrics.
