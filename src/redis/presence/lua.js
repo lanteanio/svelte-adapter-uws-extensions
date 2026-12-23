@@ -237,7 +237,8 @@ return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.e
  * that changes public identity remains authoritative. Returns {entry, created, authority, incarnation, revision, changed};
  * the created token makes a lost-reply retry report the same first promotion.
  * `changed` is 1 when this write replaced another identity, which can be a
- * different one than the join found. A retry cannot tell and reports 1.
+ * different one than the join found. It compares the stored text, so another
+ * order of the same names counts. A retry cannot tell and reports 1.
  * KEYS: membership, topic, pending hashes. ARGV: instance, user, token,
  * incarnation, generation, selected JSON, timestamp, field TTL,
  * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
@@ -259,7 +260,7 @@ if not sameIdentity(metadata.identity, value and value.data) then return raw and
 local fallback = version == 0 and not value
 local changed = metadata.committedToken == token
 if fallback or version > (tonumber(metadata.committedVersion) or 0) then
-  changed = not value or not sameIdentity(value.data, ARGV[6])
+  changed = not value or value.data ~= ARGV[6]
   metadata.revision = nextRevision(metadata.revision, ts)
   if not value then metadata.createdToken = token end
   metadata.identity, metadata.committedVersion, metadata.committedToken = ARGV[6], version, token
