@@ -102,9 +102,8 @@ describe('postgres notify bridge (integration)', () => {
 			await bridge.activate(server.platform);
 			// A stream can register after the listener started.
 			const project = Symbol.for('svelte-realtime.project-notify.v1');
-			const send = id => client.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({
-				topic: 'orders', event: 'changed', data: { id, email: 'test@example.com' }
-			})]);
+			const notify = (event, data) => client.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({ topic: 'orders', event, data })]);
+			const send = id => notify('changed', { id, email: 'test@example.com' });
 			server.platform[project] = { call: () => ({ data: 'invalid' }) };
 			await send(0);
 			await waitFor(() => metrics.serialize().includes(`notify_received_total{channel="${channel}"} 1`));
@@ -123,6 +122,17 @@ describe('postgres notify bridge (integration)', () => {
 			expect(rows()).toEqual([{ order: 5, email: '***' }]);
 			expect(seen).toEqual([1, 2, 3, 4, 5].map(id => ['orders', id]));
 			expect(metrics.serialize()).toContain(`notify_projection_dropped_total{channel="${channel}"} 5`);
+
+			// Only the event tells a page from a row with columns of these names.
+			const mask = ({ email, ...row }) => row;
+			server.platform[project] = (_topic, row, event) => ({ data: event === 'refreshed' ? { ...row, data: row.data.map(mask) } : mask(row) });
+			const body = { data: [{ id: 1, email: 'a@example.com' }], hasMore: false, total: 1, email: 'b@example.com' };
+			await notify('updated', body);
+			await notify('refreshed', body);
+			const { email, ...kept } = body;
+			await waitFor(() => frames.some(frame => frame.event === 'refreshed'));
+			expect(frames.find(frame => frame.event === 'updated').data).toEqual(kept);
+			expect(frames.find(frame => frame.event === 'refreshed').data).toEqual({ ...body, data: [{ id: 1 }] });
 		} finally {
 			await bridge?.deactivate();
 			socket.terminate();

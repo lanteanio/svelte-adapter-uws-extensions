@@ -209,8 +209,8 @@ describe('postgres notify bridge', () => {
 		const project = Symbol.for('svelte-realtime.project-notify.v1');
 		const topic = '@t/a/items';
 		const calls = [];
-		platform[project] = (name, data) => {
-			calls.push([name, data.id]);
+		platform[project] = (name, data, event) => {
+			calls.push([name, data.id, event]);
 			return data.id === 1 ? Promise.reject(new Error('async policy')) : { data: { item: data.id } };
 		};
 		remote[project] = () => { throw new Error('already projected'); };
@@ -234,7 +234,7 @@ describe('postgres notify bridge', () => {
 			await vi.waitFor(() => expect(remote.published).toHaveLength(1));
 			expect(remote.published[0]).toMatchObject({ topic, event: 'changed' });
 			expect(remote.published[0].data).toEqual({ item: 2 });
-			expect(calls).toEqual([[topic, 1], [topic, 2]]);
+			expect(calls).toEqual([[topic, 1, 'changed'], [topic, 2, 'changed']]);
 		} finally {
 			await bridge?.deactivate();
 			await Promise.all([sender.deactivate(), receiver.deactivate()]);

@@ -18,8 +18,10 @@ Uses a dedicated session outside the pool. Await initialization and shutdown; us
 
 When the active platform supplies the `svelte-realtime.project-notify.v1`
 hook, the bridge applies the stream's transform and redaction once after
-`parse`. In `all` mode this happens on each listener before local delivery.
-In `advisory` mode it happens on the leader before Redis sees the row.
+`parse`. The hook receives the topic, the row and the event name, so it can tell
+a new page (`refreshed`) from one row. In `all` mode this happens on each
+listener before local delivery. In `advisory` mode it happens on the leader
+before Redis sees the row.
 Effects, derived streams and aggregates receive the projected value too.
 Load the stream declaration on each listener, including potential leaders.
 A policy failure drops the notification and increments

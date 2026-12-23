@@ -46,13 +46,13 @@ function asynchronous(value) {
 	return true;
 }
 
-function projectRow(platform, topic, data) {
+function projectRow(platform, topic, event, data) {
 	let owner = platform;
 	let project = owner[PROJECT_NOTIFY];
 	if (project === undefined && (owner = platform[WRAPPED_PLATFORM])) project = owner[PROJECT_NOTIFY];
 	if (project === undefined) return { data };
 	if (typeof project !== 'function') return null;
-	const row = Reflect.apply(project, owner, [topic, data]);
+	const row = Reflect.apply(project, owner, [topic, data, event]);
 	if (!row || asynchronous(row) || !Object.hasOwn(row, 'data')) return null;
 	const value = row.data;
 	return asynchronous(value) ? null : { data: value };
@@ -321,7 +321,7 @@ export function createNotifyBridge(client, options) {
 				const platform = activePlatform;
 				let row;
 				try {
-					row = projectRow(platform, topic, result.data);
+					row = projectRow(platform, topic, event, result.data);
 				} catch {
 					// A transform error can include the original row.
 				}
