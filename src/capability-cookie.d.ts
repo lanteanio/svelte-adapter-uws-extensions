@@ -7,7 +7,13 @@ export interface CapabilityCookieOptions {
 	ttlSeconds?: number;
 	/** Maximum tolerated future `issuedAt` clock skew during verification, in milliseconds. @default 30000 */
 	maxClockSkewMs?: number;
-	/** Immediately-previous secret, accepted during a rotation window; the same strength checks as secret apply. */
+	/**
+	 * A second secret that is accepted but never signs; the same strength checks
+	 * as secret apply. Rotate in three steps, each on every server before the
+	 * next one starts: `{ secret: old, previousSecret: new }`, then
+	 * `{ secret: new, previousSecret: old }`, then `{ secret: new }` after
+	 * `ttlSeconds` plus `maxClockSkewMs`.
+	 */
 	previousSecret?: string;
 	/**
 	 * Defaults to `__Host-svti-capability` when secure at path `/`, otherwise `svti-capability`.

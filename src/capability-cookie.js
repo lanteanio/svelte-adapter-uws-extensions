@@ -153,7 +153,7 @@ function appendSetCookie(response, value) {
  * @property {string} secret - HMAC secret. Required, non-empty.
  * @property {number} [ttlSeconds=300] - Cookie lifetime in seconds, at least one.
  * @property {number} [maxClockSkewMs=30000] - Maximum tolerated future `issuedAt` clock skew during verification, in milliseconds.
- * @property {string} [previousSecret] - Immediately-previous secret, accepted during a rotation window.
+ * @property {string} [previousSecret] - A second secret that is accepted but never signs, for a rotation (see `capabilityCookie`).
  * @property {string} [cookieName] - Defaults to `__Host-svti-capability` when secure at path `/`, otherwise `svti-capability`.
  * @property {boolean} [secure=true] - Set the `Secure` attribute.
  * @property {'Strict' | 'Lax' | 'None'} [sameSite='Lax'] - SameSite policy.
@@ -170,6 +170,12 @@ function appendSetCookie(response, value) {
 
 /**
  * Build the capability-cookie issuer/verifier.
+ *
+ * Rotate the secret in three steps, each on every server before the next one
+ * starts, because a cookie that does not verify is always refused:
+ * 1. `{ secret: old, previousSecret: new }`
+ * 2. `{ secret: new, previousSecret: old }`
+ * 3. `{ secret: new }`, after `ttlSeconds` plus `maxClockSkewMs`
  *
  * @param {CapabilityCookieOptions} options
  * @returns {CapabilityCookie}
@@ -199,6 +205,14 @@ function appendSetCookie(response, value) {
  *   const required = (platform?.protection ?? 'normal') !== 'normal';
  *   if (!cap.verify(headers.cookie, { required })) return false;
  *   return {};
+ * }
+ *
+ * // For pages that stay open longer than `ttlSeconds`: a fresh cookie before
+ * // every connect of a client with `connect({ auth: true })`.
+ * export function authenticate(event) {
+ *   const response = new Response(null, { status: 204 });
+ *   cap.issue(event, response);
+ *   return response;
  * }
  * ```
  */
@@ -241,7 +255,8 @@ function assertSecretStrength(value, label) {
 	}
 	// Length is not entropy: 'xxxx...' carries as much key material as 'x'
 	// however long it runs, and that is the shape a padded placeholder takes.
-	// A generated key of any common encoding clears this comfortably.
+	// A generated key almost never falls below it: 12 bytes in hex once in
+	// 42,554 keys, 16 bytes once in 28 million.
 	if (new Set(value).size < MIN_SECRET_DISTINCT) {
 		throw new Error(
 			`capability-cookie: ${label} has too few distinct characters to be generated key ` +

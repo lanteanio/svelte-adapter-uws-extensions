@@ -88,6 +88,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The [capability cookie guide](docs/extensions/upgrade-admission.md#pages-that-stay-open) shows how a page that stays open longer than `ttlSeconds` can reconnect under pressure, and [rotates the secret in three steps](docs/extensions/upgrade-admission.md#secret-rotation). With the single step it showed before, a rolling deploy refused visitors.
 - `redis_function_calls_total` counts every `call()` of a function library, also one that fails or that an open circuit breaker refuses. Failed calls were missing, so 2 errors in 5 calls looked like 67 percent. The [metrics reference](docs/reference/metrics.md#metrics-reference) now also lists the counters of tasks, idempotency stores, alarm stores, topic broadcasts, composite limiters and documents, and links every page with metrics.
 - `end()` and `close()` of [`mockWs`](docs/extensions/testing.md) do nothing on a closed socket, as in the adapter. `end()` now throws for a close code or reason that the adapter refuses.
 - The docs now explain how `PUBLISH` can fill the memory of [Redis Cluster nodes](docs/redis-outages.md#memory-of-the-cluster-links), which Redis setting limits it, what to watch and what subscribers lose at the limit.

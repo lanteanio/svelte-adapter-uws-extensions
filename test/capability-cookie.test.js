@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { capabilityCookie } from '../src/capability-cookie.js';
 import { setRuntimeEnv } from '../src/shared/runtime.js';
 import { installFakeRuntimeClock, releaseRuntimeClock } from './helpers/runtime-clock.js';
@@ -93,13 +93,15 @@ describe('capabilityCookie', () => {
 			// 32-char floor would refuse the base64 form - a correctly
 			// provisioned deployment that then cannot boot, since
 			// capabilityCookie() runs at module scope in the documented setup.
+			// A fixed key: a random one of 12 bytes can have too few distinct digits.
+			const key = Buffer.from('9c6a2e5f8b3d10474edb92c05af6138b71d4e08a35cf6b29f0a7135e8c42db96', 'hex');
 			const generated = [
-				randomBytes(16).toString('hex'),
-				randomBytes(32).toString('hex'),
-				randomBytes(16).toString('base64'),
-				randomBytes(20).toString('base64url'),
-				randomBytes(12).toString('hex'),
-				randomUUID()
+				key.toString('hex'),
+				key.toString('hex', 0, 16),
+				key.toString('hex', 0, 12),
+				key.toString('base64', 0, 16),
+				key.toString('base64url', 0, 20),
+				'1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed'
 			];
 			for (const s of generated) {
 				expect(() => capabilityCookie({ secret: s }), s).not.toThrow();

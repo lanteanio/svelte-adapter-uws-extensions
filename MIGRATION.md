@@ -458,8 +458,8 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
 The same strength checks apply to `previousSecret`: accepting a forged old-key
-cookie would bypass the new signing key. Rotate between strong keys using
-`previousSecret`; when replacing a weak key, omit it and require clients to
+cookie would bypass the new signing key. Rotate between strong keys in
+[three steps](docs/extensions/upgrade-admission.md#secret-rotation); when replacing a weak key, omit it and require clients to
 obtain a new cookie. Both keys need at least 16 characters, at least eight
 distinct characters, and must not be recognized placeholders.
 

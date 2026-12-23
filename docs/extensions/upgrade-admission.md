@@ -128,7 +128,8 @@ export const handle = async ({ event, resolve }) => {
 ```
 
 The data requests of client-side navigation keep the cookie of an open tab
-fresh. Leave other responses alone: `cap.issue()` appends a header, which throws
+fresh. [Pages that stay open](#pages-that-stay-open) without a navigation need
+one more hook. Leave other responses alone: `cap.issue()` appends a header, which throws
 on the immutable headers of `Response.redirect()` or of a `fetch()` response. An
 endpoint that proxies HTML has to copy it first:
 `new Response(upstream.body, upstream)`.
@@ -157,21 +158,58 @@ export function upgrade({ headers }) {
 
 `required` keys off the live posture you pass: optional in `normal` so the zero-config first-visit case never breaks, required only when the server is actually under pressure. With the adapter's own posture that is `elevated`; the [notes on the bucket](#per-ip-token-bucket) say when it moves.
 
+### Pages that stay open
+
+A chat, a game or a dashboard can stay open for hours without a navigation. Its cookie runs out after `ttlSeconds`. If the connection then drops while the server is under pressure, the page cannot come back: every reconnect gets a `401`, although somebody who opens the page now gets in.
+
+For such pages, issue a cookie before every connect as well. Add this hook to the same file:
+
+<!-- doc-code: ambient names="cap" -->
+```js
+// src/hooks.ws.js
+export function authenticate(event) {
+  const response = new Response(null, { status: 204 });
+  cap.issue(event, response);
+  return response;
+}
+```
+
+Then turn it on in the page:
+
+```js
+import { connect } from 'svelte-adapter-uws/client';
+
+connect({ auth: true });
+```
+
+With svelte-realtime, call `configure({ auth: true })` instead. If you already have an `authenticate` hook, let it return this response where it accepts the user. Cookies set with `cookies.set()` are added to it.
+
+This costs one small HTTP request before every connect, also without pressure. These requests have their own limit per address, 30 in 10 seconds by default (`websocket.authPathRateLimit`). The limit for upgrades is 10. The cookie proves no less than before: whoever can send this request can also load a page.
+
 ### Secret rotation
 
-To keep reconnects working across key rotation and expiry, refresh on page responses and allow a short overlap between keys.
-
-- `cap.refresh(event, response)` issues a fresh nonce under the current secret. Existing cookies remain verifiable until expiry, but their payload is never copied into a refreshed cookie.
-- The verifier accepts cookies signed by either the current **or** the immediately-previous secret during a rotation window. Configure the old secret as `previousSecret` for the duration of the window, then drop it.
+A cookie that does not verify is refused even without pressure. So every server has to know the new secret before the first one signs with it. Read both secrets from the environment:
 
 <!-- doc-code: ambient names="capabilityCookie" -->
 ```js
-const cap = capabilityCookie({
-  secret: process.env.CAP_SECRET,          // current
-  previousSecret: process.env.CAP_SECRET_PREV, // accepted during the window
+export const cap = capabilityCookie({
+  secret: process.env.CAP_SECRET,              // signs and verifies
+  previousSecret: process.env.CAP_SECRET_PREV, // only verifies
   ttlSeconds: 300
 });
 ```
+
+Then rotate in three steps. Each step has to be on **every** server before the next one starts:
+
+| Step | `CAP_SECRET` | `CAP_SECRET_PREV` | |
+|---|---|---|---|
+| 1 | old | new | Every server learns the new secret. |
+| 2 | new | old | Servers sign with the new secret. The cookies that are out still work. |
+| 3 | new | remove the variable | The old secret is gone. An empty variable stops the server from starting. Wait `ttlSeconds` plus `maxClockSkewMs` after step 2 (330 seconds by default), so that no cookie signed with it is left. |
+
+If you start with step 2, visitors who got their cookie from an updated server are refused by the others until the deploy is through.
+
+`cap.refresh(event, response)` does the same as `issue()`: a fresh nonce under the current secret. A cookie that is already out stays valid until it expires.
 
 ### Options
 
@@ -180,7 +218,7 @@ const cap = capabilityCookie({
 | `secret` | *required* | HMAC secret. At least 16 characters with at least 8 distinct ones - length is not entropy, and a padded placeholder is the shape a weak secret takes. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. |
 | `ttlSeconds` | `300` | Cookie lifetime in seconds, at least 1. Server-side expiry retains fractions. The cookie's `Max-Age` rounds down. An expired cookie is invalid even under the current secret. |
 | `maxClockSkewMs` | `30000` | Maximum future `issuedAt` clock skew tolerated during verification, in milliseconds. Non-negative finite number; `0` rejects any future-dated cookie. |
-| `previousSecret` | - | Immediately-previous secret, accepted during a rotation window. The same strength checks as `secret` apply. When replacing a weak old key, omit it: existing capability cookies are reissued on the next page response; application sessions are independent. |
+| `previousSecret` | - | A second secret that is only accepted, never used to sign: the next one in step 1 of a [rotation](#secret-rotation), the old one in step 2. The same strength checks as `secret` apply. When replacing a weak old key, omit it: existing capability cookies are reissued on the next page response; application sessions are independent. |
 | `cookieName` | `'__Host-svti-capability'` when secure at `/`, otherwise `'svti-capability'` | Use an RFC 6265 token. Both `__Secure-` and `__Host-` require `secure: true`. The latter also requires `path: '/'`. |
 | `secure` | `true` | Set the `Secure` attribute. |
 | `sameSite` | `'Lax'` | SameSite policy (`'Strict'` / `'Lax'` / `'None'`). Matched case-insensitively and normalized. `'None'` requires `secure: true`. |
@@ -193,7 +231,7 @@ const cap = capabilityCookie({
 |---|---|
 | `issue(event, response)` | Set the capability cookie on a fresh page response. |
 | `refresh(event, response)` | Issue a new nonce under the current secret, independent of the presented cookie. |
-| `verify(cookieHeader, { required })` | Validate a presented `Cookie` header. Accepts the current or previous secret. Returns `true` to admit. |
+| `verify(cookieHeader, { required })` | Validate a presented `Cookie` header. Accepts both secrets. Returns `true` to admit. |
 
 Verification checks up to eight well-formed candidates against every configured
 key using constant-time signature comparison until one succeeds. Malformed or
