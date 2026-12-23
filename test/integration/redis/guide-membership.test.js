@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { afterEach, beforeAll, expect, it, onTestFinished } from 'vitest';
+import { afterEach, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { inventoryMarkdown } from '../../../scripts/check-doc-code.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
@@ -11,10 +11,11 @@ import { hashFieldTtl, nativeTestServer } from '../helpers/capabilities.js';
 import { pubsubServers } from '../helpers/named-pubsub.js';
 
 // Loading the plugins selects an adapter. Keep that out of Bun's test collection.
-let createTestServer, trackedSubscribe, createCursor, createGroup, createPresence;
+let createTestServer, trackedSubscribe, knowsPageJoins, createCursor, createGroup, createPresence;
 beforeAll(async () => {
 	({ createTestServer } = await import('svelte-adapter-uws/testing'));
 	({ trackedSubscribe } = await import('svelte-adapter-uws/subscriptions'));
+	({ knowsPageJoins } = await import('../../../src/shared/ws-subscriptions.js'));
 	({ createCursor } = await import('../../../src/redis/cursor.js'));
 	({ createGroup } = await import('../../../src/redis/groups.js'));
 	({ createPresence } = await import('../../../src/redis/presence.js'));
@@ -85,14 +86,115 @@ async function start(name, plugin, sections = ['Usage'], keyPrefix = 'guide:' + 
 		}
 		return { ws, socket, frames, send, subscribe };
 	}
-	return { ...app, client, connect, platform: server.platform };
+	return { ...app, client, connect, platform: server.platform, wsUrl: server.wsUrl };
 }
 
-function lobbyServer(overrides = {}) {
+function lobbyServer(overrides = {}, section = 'Joining from your own code') {
 	return start('groups', {
 		createGroup: (client, name, options) => createGroup(client, name, { ...options, maxMembers: 2, memberTtl: 3, ...overrides })
-	});
+	}, [section]);
 }
+
+it.runIf(nativeTestServer)('joins and leaves through the topic of the group and refuses every other one', async () => {
+	const { lobby, connect } = await lobbyServer({ maxMembers: 1 }, 'Usage');
+	const first = await connect('first'), next = await connect('next');
+	await first.subscribe('lobby', 'FORBIDDEN');
+	await first.subscribe('__group:other', 'FORBIDDEN');
+	await first.subscribe('__group:lobby');
+	await next.subscribe('__group:lobby', 'FORBIDDEN');
+	expect([lobby.has(first.ws), await lobby.count()]).toEqual([true, 1]);
+	first.send('unsubscribe', '__group:lobby');
+	await poll(() => lobby.count()).toBe(0);
+	await next.subscribe('__group:lobby');
+	next.socket.close();
+	await poll(() => lobby.count()).toBe(0);
+});
+
+/** The adapter's client in a page that mounts and unmounts a component which reads the lobby. */
+async function openPage(wsUrl) {
+	vi.stubGlobal('window', globalThis);
+	const { connect, denials, on } = await import('svelte-adapter-uws/client');
+	const { group } = await import('svelte-adapter-uws/plugins/groups/client');
+	const connection = connect({ url: wsUrl }), refused = [], stops = [];
+	onTestFinished(() => { for (const stop of stops) stop(); connection.close(); vi.unstubAllGlobals(); });
+	stops.push(denials.subscribe(denial => { if (denial) refused.push(denial.topic); }));
+	return {
+		refused,
+		read: topic => stops.push(on(topic).subscribe(() => {})),
+		mount() {
+			const component = { members: [], message: null };
+			const ends = [group('lobby').subscribe(event => { component.message = event; }), group('lobby').members.subscribe(members => { component.members = members; })];
+			component.unmount = () => { for (const end of ends.splice(0)) end(); };
+			stops.push(component.unmount);
+			return component;
+		}
+	};
+}
+const roles = component => component.members.map(({ role }) => role);
+
+it.runIf(nativeTestServer)('makes a page that reads only group() a member while the component is mounted', async ({ skip }) => {
+	if (!knowsPageJoins) skip('the client of this adapter does not subscribe to a group');
+	const { lobby, platform, wsUrl } = await lobbyServer({}, 'Usage');
+	const page = await openPage(wsUrl);
+	for (const round of ['first', 'second']) {
+		const component = page.mount();
+		await poll(() => roles(component)).toEqual(['member']);
+		expect(await lobby.count()).toBe(1);
+		await lobby.publish(platform, 'chat', round);
+		await poll(() => component.message?.data).toBe(round);
+		component.unmount();
+		await poll(() => lobby.count()).toBe(0);
+	}
+	expect(page.refused).toEqual([]);
+});
+
+it.runIf(nativeTestServer)('leaves a member your code joined in the group when the component goes away', async ({ skip }) => {
+	if (!knowsPageJoins) skip('this adapter does not tell who joined');
+	const { lobby, platform, wsUrl } = await lobbyServer();
+	const page = await openPage(wsUrl);
+	page.read('lobby');
+	await poll(() => lobby.count()).toBe(1);
+	for (const round of ['first', 'second']) {
+		const component = page.mount();
+		await poll(() => roles(component)).toEqual(['member']);
+		await lobby.publish(platform, 'chat', round);
+		await poll(() => component.message?.data).toBe(round);
+		component.unmount();
+		// Another reader of the page shows that the server handled the unsubscribe.
+		page.read('probe:' + round);
+		await poll(() => page.refused).toContain('probe:' + round);
+		expect(await lobby.count()).toBe(1);
+	}
+	const component = page.mount();
+	await poll(() => roles(component)).toEqual(['member']);
+	const [{ ws }] = lobby.localMembers();
+	expect(await lobby.join(ws, platform, 'admin')).toBe(true);
+	await poll(() => roles(component)).toEqual(['admin']);
+	expect(await lobby.count()).toBe(1);
+	expect(page.refused).toEqual(['probe:first', 'probe:second']);
+});
+
+it.runIf(nativeTestServer)('keeps a join of your code that a component comes and goes during', async ({ skip }) => {
+	if (!knowsPageJoins) skip('this adapter does not tell who joined');
+	const { lobby, client, platform, wsUrl } = await lobbyServer({ onJoin: () => {} });
+	const page = await openPage(wsUrl);
+	// A capped group with onJoin counts its members before the join takes a seat.
+	const { hlen } = client.redis, held = Promise.withResolvers();
+	let counting = false;
+	client.redis.hlen = async (...args) => { client.redis.hlen = hlen; counting = true; await held.promise; return hlen.apply(client.redis, args); };
+	page.read('lobby');
+	await poll(() => counting).toBe(true);
+	page.mount().unmount();
+	page.read('probe');
+	await poll(() => page.refused).toEqual(['probe']);
+	held.resolve();
+	await poll(() => lobby.count()).toBe(1);
+	const component = page.mount();
+	await poll(() => roles(component)).toEqual(['member']);
+	await lobby.publish(platform, 'chat', 'later');
+	await poll(() => component.message?.data).toBe('later');
+	expect(await lobby.count()).toBe(1);
+});
 
 it.runIf(nativeTestServer)('denies a full lobby and admits the same socket when a seat opens', async () => {
 	let refused;

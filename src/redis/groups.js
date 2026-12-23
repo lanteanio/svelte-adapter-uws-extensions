@@ -26,7 +26,7 @@ import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_GROUPS_LOCAL_MEMBERS } from '../shared/caps.js';
-import { addWsSubscription, removeWsSubscription, takeTurn, markSideEffectHooks, registerPluginOwnedPrefix } from '../shared/ws-subscriptions.js';
+import { addWsSubscription, removeWsSubscription, takeTurn, joinsForPage, knowsPageJoins, pagePlatform, markSideEffectHooks, registerPluginOwnedPrefix } from '../shared/ws-subscriptions.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { needsClusterTag, clusterTag, firstCommandError, followSlotOwners, keySlot } from '../shared/cluster.js';
 import { TopicPublish } from '../shared/topic-publish.js';
@@ -177,6 +177,7 @@ end
  * ARGV[2] = memberId
  * ARGV[3] = member data JSON
  * ARGV[4] = memberTtl (ms)
+ * ARGV[5] = member ID this one replaces, if any
  *
  * Returns {-1} if closed, {0} if full, {1, count, now} on success.
  */
@@ -200,6 +201,10 @@ if redis.call('get', closedFlag) == '1' then
 end
 ` + EVICT_EXPIRED_LUA + `
 evictExpired(key, expKey, now, memberTtl)
+if ARGV[5] then
+  redis.call('hdel', key, ARGV[5])
+  redis.call('zrem', expKey, ARGV[5])
+end
 
 local liveCount = redis.call('zcard', expKey)
 if liveCount >= maxMembers then
@@ -450,8 +455,10 @@ export function createGroup(client, name, options = {}) {
 	// Local member tracking (ws objects on this instance). The heartbeat
 	// writes every entry here back into the roster, so leave() removes the
 	// entry before anything else and no later beat can name the member.
-	// `joining` stays true until join() resolves true for the entry.
-	/** @typedef {{ ws: any, platform: any, role: GroupRole, memberId: string, joining: boolean, list: SentList | null }} LocalMember */
+	// `joining` stays true until join() resolves true for the entry. `forPage`
+	// is true while only the page asked for the membership, so that it ends with
+	// the page's subscription.
+	/** @typedef {{ ws: any, platform: any, role: GroupRole, memberId: string, joining: boolean, forPage: boolean, list: SentList | null }} LocalMember */
 	/** @typedef {{ entry: LocalMember, readAt: number, sentAt: number }} SentList */
 	/** @type {Map<any, LocalMember>} */
 	const localMembers = new Map();
@@ -469,20 +476,20 @@ export function createGroup(client, name, options = {}) {
 	const leavesInFlight = new Map();
 	// join() calls still running, by ws. Concurrent joins for the same socket
 	// wait on the active attempt, and leave() bumps leaveEpochs to cancel an
-	// in-flight join and wait for its rollback before returning.
+	// in-flight join and wait for its rollback before returning. The end of the
+	// page's subscription bumps pageEpochs, which cancels only joins for the page.
 	/** @type {Map<any, Promise<void>>} */
 	const joinsInFlight = new Map();
 	const isWeakKey = (ws) => ws !== null && (typeof ws === 'object' || typeof ws === 'function');
 	/** @type {WeakMap<object, number>} */
 	const leaveEpochs = new WeakMap();
-	function getLeaveEpoch(ws) {
-		return isWeakKey(ws) ? (leaveEpochs.get(ws) ?? 0) : 0;
+	/** @type {WeakMap<object, number>} */
+	const pageEpochs = new WeakMap();
+	function joinEpoch(ws, forPage) {
+		return (leaveEpochs.get(ws) ?? 0) + (forPage ? pageEpochs.get(ws) ?? 0 : 0);
 	}
-	function bumpLeaveEpoch(ws) {
-		if (!isWeakKey(ws)) return 0;
-		const next = (leaveEpochs.get(ws) ?? 0) + 1;
-		leaveEpochs.set(ws, next);
-		return next;
+	function bumpEpoch(epochs, ws) {
+		if (isWeakKey(ws)) epochs.set(ws, (epochs.get(ws) ?? 0) + 1);
 	}
 	// Roster fields whose HDEL could not be sent or failed, and those of joins
 	// that failed after they were sent, with the time each was queued. The
@@ -669,6 +676,26 @@ export function createGroup(client, name, options = {}) {
 	}
 	let isClosed = false;
 
+	// Members who asked for the list although they have one: a store that is
+	// mounted again starts empty. One roster read serves all who ask meanwhile.
+	/** @type {Set<LocalMember>} */
+	const listRequests = new Set();
+	async function sendListAgain(entry) {
+		const reading = listRequests.size > 0;
+		listRequests.add(entry);
+		if (reading) return;
+		let read = null;
+		if (!b || b.isHealthy) {
+			try { read = await readRoster(); } catch { /* the heartbeat reports a Redis failure */ }
+		}
+		const members = [...listRequests].filter((member) => localMembers.get(member.ws) === member);
+		listRequests.clear();
+		if (destroyed || isClosed) return;
+		if (read !== null) { sendLists(members, read); return; }
+		for (const member of members) staleLists.add(member);
+		scheduleLists(monotonicNow(), beatIntervalMs);
+	}
+
 	/**
 	 * Resolve true once `promise` settles, or false after `ms`, whichever is
 	 * first. Never rejects.
@@ -774,8 +801,7 @@ export function createGroup(client, name, options = {}) {
 					if (seat) seats.push(seat);
 					pendingRemovals.delete(memberId);
 				}
-				// This instance leaves them out since they were queued.
-				if (seats.length > 0) publishSeatsGone(seatsGone(seats));
+				if (seats.length > 0) seatsRemoved(seats);
 			}
 		}, beatFailed);
 		beatsInFlight.set(sent, beatAt);
@@ -1071,10 +1097,19 @@ export function createGroup(client, name, options = {}) {
 		forgetMember(memberId);
 		pendingRemovals.delete(memberId);
 		pendingRemovals.set(memberId, { queuedAt: monotonicNow(), seat });
-		if (seat !== null) noteSeatsGone(seatsGone([seat]));
 		while (pendingRemovals.size > MAX_GROUPS_LOCAL_MEMBERS) {
 			pendingRemovals.delete(pendingRemovals.keys().next().value);
 		}
+	}
+
+	/**
+	 * Wait for the heartbeats already sent, so none of them can write back an
+	 * entry that is removed next. Resolves false if one is still unanswered one
+	 * interval after it was sent.
+	 */
+	async function beatsAnswered() {
+		const remaining = beatIntervalMs - (monotonicNow() - Math.min(...beatsInFlight.values()));
+		return remaining > 0 && settlesWithin(Promise.allSettled([...beatsInFlight.keys()]), remaining);
 	}
 
 	/**
@@ -1091,13 +1126,10 @@ export function createGroup(client, name, options = {}) {
 			queueRemoval(memberId);
 			return null;
 		}
-		if (beatsInFlight.size > 0) {
-			const remaining = beatIntervalMs - (monotonicNow() - Math.min(...beatsInFlight.values()));
-			if (remaining <= 0 || !(await settlesWithin(Promise.allSettled([...beatsInFlight.keys()]), remaining))) {
-				release();
-				queueRemoval(memberId);
-				return null;
-			}
+		if (beatsInFlight.size > 0 && !(await beatsAnswered())) {
+			release();
+			queueRemoval(memberId);
+			return null;
 		}
 		try {
 			const removed = await evalCached(redis, LEAVE_SCRIPT, 2, membersKey, expKey, memberId, memberTtlMs);
@@ -1119,8 +1151,11 @@ export function createGroup(client, name, options = {}) {
 	 * @param {import('#adapter').Platform} platform
 	 */
 	async function runLeave(ws, entry, platform) {
-		localMembers.delete(ws);
-		removeWsSubscription(ws, internalTopic);
+		// During a role change it already ended here, and a newer join can be the member.
+		if (localMembers.get(ws) === entry) {
+			localMembers.delete(ws);
+			removeWsSubscription(ws, internalTopic);
+		}
 
 		const removed = await removeMember(entry.memberId);
 
@@ -1148,34 +1183,115 @@ export function createGroup(client, name, options = {}) {
 	 * @returns {Promise<[count: number, at: number] | null>} members left in the roster and its time, null if unknown
 	 */
 	async function rollbackMemberBestEffort(seat, waitBeats = false, announced = false) {
-		let beatTimedOut = false;
-		if (waitBeats && beatsInFlight.size > 0) {
-			const remaining = beatIntervalMs - (monotonicNow() - Math.min(...beatsInFlight.values()));
-			if (remaining <= 0 || !(await settlesWithin(Promise.allSettled([...beatsInFlight.keys()]), remaining))) {
-				beatTimedOut = true;
-			}
-		}
+		const beatTimedOut = waitBeats && beatsInFlight.size > 0 && !(await beatsAnswered());
 		let removed = null;
 		try {
 			removed = await evalCached(redis, LEAVE_SCRIPT, 2, membersKey, expKey, seat.id, memberTtlMs);
 		} catch { /* queued below */ }
-		if (removed !== null && !announced) seatRemoved(seat);
+		if (removed !== null && !announced) seatsRemoved([seat]);
 		// A beat still unanswered can write an announced member back as well.
 		if ((removed === null || beatTimedOut) && !destroyed) queueRemoval(seat.id, announced && !beatTimedOut ? null : seat);
 		return removed;
 	}
 
-	/** A seat no join event named was removed from the roster. */
-	function seatRemoved(seat) {
-		const gone = seatsGone([seat]);
+	/** Seats no join event named were removed from the roster. */
+	function seatsRemoved(seats) {
+		const gone = seatsGone(seats);
 		noteSeatsGone(gone);
 		publishSeatsGone(gone);
 	}
 
-	async function runJoin(ws, platform, role, enterLeaveEpoch) {
-		const cancelled = () => destroyed || isClosed || getLeaveEpoch(ws) !== enterLeaveEpoch;
+	/** @returns {Seat} */
+	function newSeat() {
+		return { id: instanceId + ':' + (++memberCounter), from: undefined, sentAt: monotonicNow() };
+	}
+
+	/**
+	 * Write a member into the roster, in the place of `replaced` if given.
+	 * @param {Seat} seat
+	 * @param {GroupRole} role
+	 * @param {number} max
+	 * @param {string[]} replaced - at most one member id
+	 */
+	async function takeSeat(seat, role, max, ...replaced) {
+		let sent = false;
+		try {
+			return await withBreaker(b, () => {
+				sent = true;
+				return evalCached(redis,
+					JOIN_SCRIPT, 3, membersKey, closedKey, expKey,
+					max, seat.id, JSON.stringify({ role, instanceId }), memberTtlMs, ...replaced
+				);
+			});
+		} catch (err) {
+			// Redis may have run the script and only its reply been lost, or it
+			// may run the script once it answers again. Free the seat.
+			if (sent) {
+				if (destroyed) await rollbackMemberBestEffort(seat);
+				else queueRemoval(seat.id, seat);
+			}
+			throw err;
+		}
+	}
+
+	/**
+	 * Give a member another role. The roster entry is replaced by one with a new
+	 * id, so a failure is undone like that of a join: the next heartbeat writes
+	 * the old entry back and frees the new one.
+	 * @param {LocalMember} entry
+	 * @param {GroupRole} role
+	 * @param {import('#adapter').Platform} platform
+	 * @param {() => boolean} cancelled
+	 */
+	async function changeRole(entry, role, platform, cancelled) {
+		if (beatsInFlight.size > 0) await beatsAnswered();
 		if (cancelled()) return false;
-		if (localMembers.has(ws)) return true;
+		// One still unanswered can write the old entry back. The next one then frees
+		// it like a seat, because a server can join in too late for the leave event.
+		const answered = beatsInFlight.size === 0;
+		const { role: was, memberId } = entry;
+		const seat = newSeat();
+		// From here on a heartbeat names the new entry.
+		entry.role = role;
+		entry.memberId = seat.id;
+		let result = null;
+		try {
+			result = await takeSeat(seat, role, 999999999, memberId);
+		} finally {
+			if (result === null || result[0] !== 1) {
+				entry.role = was;
+				entry.memberId = memberId;
+			}
+		}
+		// The close event ends the membership.
+		if (result[0] !== 1) return false;
+		if (!answered) queueRemoval(memberId, { ...seat, id: memberId });
+		if (isClosed) return false;
+		const at = Number(result[2]);
+		await Promise.all([
+			{ event: EVENTS.LEAVE, role: was, change: { id: memberId, at: answered ? at : undefined } },
+			{ event: EVENTS.JOIN, role, change: { id: seat.id, at } }
+		].map(({ event, role, change }) => {
+			const payload = { role, count: result[1] };
+			platform.publish(internalTopic, event, payload, FRAME_OPTIONS);
+			noteChange(event, change.id, role, change.at);
+			return publishEvent(event, payload, change).catch(() => {});
+		}));
+		return !cancelled();
+	}
+
+	/** Make a membership server code's: the page's subscription no longer ends it. */
+	function claimForServer(entry, platform) {
+		entry.forPage = false;
+		addWsSubscription(entry.ws, internalTopic, platform);
+	}
+
+	/**
+	 * @param {LocalMember | undefined} held - the membership whose role changes
+	 */
+	async function runJoin(ws, platform, role, forPage, enterEpoch, held) {
+		const cancelled = () => destroyed || isClosed || joinEpoch(ws, forPage) !== enterEpoch;
+		if (cancelled()) return false;
 
 		// As in the in-memory groups plugin, a full group refuses before
 		// onJoin runs, and onFull receives the role the caller asked for.
@@ -1189,14 +1305,13 @@ export function createGroup(client, name, options = {}) {
 		// falling back to a hash scan when the index cannot be trusted)
 		// decide. Joins only, never messages.
 		const requestedRole = role;
-		if (onJoin && Number.isFinite(maxMembers)) {
+		if (!held && onJoin && Number.isFinite(maxMembers)) {
 			const stored = await withBreaker(b, () => redis.hlen(membersKey));
 			if (cancelled()) return false;
 			const live = Number(stored) < maxMembers
 				? Number(stored)
 				: await withBreaker(b, () => evalCached(redis, GROUP_COUNT_SCRIPT, 2, membersKey, expKey, memberTtlMs));
 			if (cancelled()) return false;
-			if (localMembers.has(ws)) return true;
 			if (Number(live) >= maxMembers) {
 				mRejected?.inc({ group: metricGroup });
 				if (onFull) onFull(ws, requestedRole);
@@ -1218,36 +1333,17 @@ export function createGroup(client, name, options = {}) {
 				throw new Error('group: onJoin must be synchronous');
 			}
 			if (cancelled()) return false;
-			if (localMembers.has(ws)) return true;
+		}
+		if (held) {
+			claimForServer(held, platform);
+			return held.role === role || changeRole(held, role, platform, cancelled);
 		}
 
 		await ensureSubscriber(platform);
 		if (cancelled()) return false;
 
-		const memberId = instanceId + ':' + (++memberCounter);
-		const memberData = JSON.stringify({ role, instanceId });
-		/** @type {Seat} */
-		const seat = { id: memberId, from: undefined, sentAt: monotonicNow() };
-
-		const effectiveMax = Number.isFinite(maxMembers) ? maxMembers : 999999999;
-		let result, sent = false;
-		try {
-			result = await withBreaker(b, () => {
-				sent = true;
-				return evalCached(redis,
-					JOIN_SCRIPT, 3, membersKey, closedKey, expKey,
-					effectiveMax, memberId, memberData, memberTtlMs
-				);
-			});
-		} catch (err) {
-			// Redis may have run the script and only its reply been lost, or it
-			// may run the script once it answers again. Free the seat.
-			if (sent) {
-				if (destroyed) await rollbackMemberBestEffort(seat);
-				else queueRemoval(memberId, seat);
-			}
-			throw err;
-		}
+		const seat = newSeat(), memberId = seat.id;
+		const result = await takeSeat(seat, role, Number.isFinite(maxMembers) ? maxMembers : 999999999);
 		if (result[0] === -1) {
 			isClosed = true;
 			return false;
@@ -1292,11 +1388,11 @@ export function createGroup(client, name, options = {}) {
 			return false;
 		}
 
-		const entry = { ws, platform, role, memberId, joining: true, list: null };
+		const entry = { ws, platform, role, memberId, joining: true, forPage, list: null };
 		localMembers.set(ws, entry);
 
 		try {
-			if (!addWsSubscription(ws, internalTopic)) throw operationError('SUBSCRIBE_DENIED', 'group subscription refused');
+			if (!addWsSubscription(ws, internalTopic, platform)) throw operationError('SUBSCRIBE_DENIED', 'group subscription refused');
 		} catch {
 			localMembers.delete(ws);
 			try {
@@ -1305,7 +1401,7 @@ export function createGroup(client, name, options = {}) {
 				queueRemoval(memberId, seat);
 				throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
 			}
-			seatRemoved(seat);
+			seatsRemoved([seat]);
 			try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
 			return false;
 		}
@@ -1322,7 +1418,7 @@ export function createGroup(client, name, options = {}) {
 				queueRemoval(memberId, seat);
 				throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
 			}
-			seatRemoved(seat);
+			seatsRemoved([seat]);
 			try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
 			throw err;
 		}
@@ -1361,6 +1457,41 @@ export function createGroup(client, name, options = {}) {
 		return true;
 	}
 
+	/**
+	 * End the membership of this socket. With `forPage` a join of server code
+	 * that is still running stays: the adapter calls the unsubscribe hook unless
+	 * server code has joined, and cannot know of such a join yet.
+	 */
+	async function endMembership(ws, platform, forPage) {
+		// Invalidate any in-flight or waiting join for this socket and wait
+		// for it to settle or roll back before reading localMembers.
+		bumpEpoch(forPage ? pageEpochs : leaveEpochs, ws);
+		turns.cancel(ws, name);
+		// A join undoes its own roster entry and a role change is followed by the
+		// leave below, but the socket stops receiving group frames now, not once
+		// Redis has answered.
+		const held = localMembers.get(ws), joining = held?.joining === true;
+		const ends = held !== undefined && (held.forPage || !forPage) && joinsInFlight.has(ws);
+		if (ends) {
+			localMembers.delete(ws);
+			removeWsSubscription(ws, internalTopic);
+		}
+		while (joinsInFlight.has(ws)) {
+			await joinsInFlight.get(ws);
+		}
+		const inFlight = leavesInFlight.get(ws);
+		if (inFlight) return inFlight;
+		const entry = ends && !joining ? held : localMembers.get(ws);
+		if (!entry || (forPage && !entry.forPage && (joining || entry !== held))) return;
+		const done = runLeave(ws, entry, platform);
+		leavesInFlight.set(ws, done);
+		try {
+			await done;
+		} finally {
+			if (leavesInFlight.get(ws) === done) leavesInFlight.delete(ws);
+		}
+	}
+
 	/** @type {RedisGroup} */
 	const group = {
 		get name() { return name; },
@@ -1397,13 +1528,14 @@ export function createGroup(client, name, options = {}) {
 			metaInitError = null;
 		},
 
-		async join(ws, platform, role = 'member') {
+		async join(ws, platform, role) {
+			const forPage = joinsForPage(ws, platform, internalTopic);
 			// Capture the leave epoch on entry so a leave() arriving while this
 			// join waits behind an earlier join/leave cancels this join too.
-			const enterLeaveEpoch = getLeaveEpoch(ws);
+			const enterEpoch = joinEpoch(ws, forPage);
 			let waitedLeave = null;
 			while (true) {
-				if (destroyed || isClosed || getLeaveEpoch(ws) !== enterLeaveEpoch) return false;
+				if (destroyed || isClosed || joinEpoch(ws, forPage) !== enterEpoch) return false;
 				const inFlightJoin = joinsInFlight.get(ws);
 				if (inFlightJoin) {
 					await inFlightJoin;
@@ -1417,11 +1549,17 @@ export function createGroup(client, name, options = {}) {
 				}
 				break;
 			}
-			if (destroyed || isClosed || getLeaveEpoch(ws) !== enterLeaveEpoch) return false;
+			if (destroyed || isClosed || joinEpoch(ws, forPage) !== enterEpoch) return false;
 
-			// Idempotent
-			if (localMembers.has(ws)) return true;
-
+			// A repeated join changes nothing for the page. For server code it makes
+			// the membership the server's, and another role replaces the old one.
+			const held = localMembers.get(ws);
+			if (held && (forPage || !knowsPageJoins)) return true;
+			if (held && (role === undefined || role === held.role)) {
+				claimForServer(held, platform);
+				return true;
+			}
+			if (role === undefined) role = 'member';
 			if (!VALID_ROLES.has(role)) {
 				throw new Error(`redis group "${name}": invalid role "${role}"`);
 			}
@@ -1433,39 +1571,14 @@ export function createGroup(client, name, options = {}) {
 			const op = new Promise((resolve) => { settleOp = resolve; });
 			joinsInFlight.set(ws, op);
 			try {
-				return await runJoin(ws, platform, role, enterLeaveEpoch);
+				return await runJoin(ws, platform, role, forPage, enterEpoch, held);
 			} finally {
 				if (joinsInFlight.get(ws) === op) joinsInFlight.delete(ws);
 				settleOp();
 			}
 		},
 
-		async leave(ws, platform) {
-			// Invalidate any in-flight or waiting join for this socket and wait
-			// for it to settle or roll back before reading localMembers.
-			bumpLeaveEpoch(ws);
-			turns.cancel(ws, name);
-			// The join undoes its own roster entry, but the socket stops receiving
-			// group frames now, not once Redis has answered.
-			if (localMembers.get(ws)?.joining) {
-				localMembers.delete(ws);
-				removeWsSubscription(ws, internalTopic);
-			}
-			while (joinsInFlight.has(ws)) {
-				await joinsInFlight.get(ws);
-			}
-			const inFlight = leavesInFlight.get(ws);
-			if (inFlight) return inFlight;
-			const entry = localMembers.get(ws);
-			if (!entry) return;
-			const done = runLeave(ws, entry, platform);
-			leavesInFlight.set(ws, done);
-			try {
-				await done;
-			} finally {
-				if (leavesInFlight.get(ws) === done) leavesInFlight.delete(ws);
-			}
-		},
+		leave: (ws, platform) => endMembership(ws, platform, false),
 
 		async publish(platform, event, data, role) {
 			if (isClosed || destroyed) return;
@@ -1615,21 +1728,26 @@ export function createGroup(client, name, options = {}) {
 				if (topic !== internalTopic) return;
 				// Each join sends the whole member list, and the join and the
 				// leave go to every member and instance, so a client that leaves
-				// and joins in turn waits its cooldown out. A member is sent
-				// nothing, so its repeated subscribe costs nothing.
-				const back = givenBack.get(ws), epoch = getLeaveEpoch(ws);
-				const turn = localMembers.has(ws) || takeTurn(turns, ws, name, internalTopic);
-				if ((turn === true || await turn) && await group.join(ws, platform)) return;
+				// and joins in turn waits its cooldown out. So does a member that
+				// asks for the list again. A join still running sends it itself.
+				const back = givenBack.get(ws), epoch = joinEpoch(ws, true);
+				const held = localMembers.get(ws);
+				const turn = held?.joining || (held && !knowsPageJoins) || takeTurn(turns, ws, name, internalTopic);
+				if (held && !held.joining && knowsPageJoins) {
+					if (turn === true) void sendListAgain(held);
+					else if (turn) void turn.then((admitted) => admitted && localMembers.get(ws) === held && sendListAgain(held));
+				}
+				if ((held || turn === true || await turn) && await group.join(ws, pagePlatform(ws, platform, internalTopic))) return;
 				// The topic can belong to an older subscribe that is undone now.
 				if (givenBack.get(ws) !== back) return 'RATE_LIMITED';
 				// The others may have heard of a join that a leave cancelled.
-				if (getLeaveEpoch(ws) === epoch) turns.unserved(ws, name);
+				if (joinEpoch(ws, true) === epoch) turns.unserved(ws, name);
 				return false;
 			},
 			async unsubscribe(ws, topic, { platform }) {
 				if (topic === internalTopic) {
 					givenBack.set(ws, (givenBack.get(ws) ?? 0) + 1);
-					await group.leave(ws, platform);
+					await endMembership(ws, platform, knowsPageJoins);
 				}
 			},
 			async close(ws, { platform }) {

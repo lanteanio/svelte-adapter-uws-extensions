@@ -62,7 +62,20 @@ export interface RedisGroup {
 	/** Set group metadata in Redis. */
 	setMeta(meta: Record<string, any>): Promise<void>;
 
-	/** Add a member. Returns true on success, false if refused, full, closed or cancelled by `leave()` or `destroy()`. */
+	/**
+	 * Add a member. Returns true on success, false if refused, full, closed or cancelled by `leave()` or `destroy()`.
+	 *
+	 * Joining again without a role, or with the one the member has, changes
+	 * nothing. With another role `onJoin` decides, and the member changes role
+	 * without losing its place; when `onJoin` refuses, it keeps the old one.
+	 *
+	 * A join with the `platform` of the hook that decides this group's own topic
+	 * belongs to the page and ends with its subscription. Any other join belongs
+	 * to your code and lasts until `leave()` or the connection closes.
+	 *
+	 * With svelte-adapter-uws 0.6.0-next.98 and older, joining again changes
+	 * nothing, and the page's unsubscribe ends every membership.
+	 */
 	join(ws: WebSocket<any>, platform: Platform, role?: GroupRole): Promise<boolean>;
 
 	/** Remove a member. */
@@ -110,7 +123,9 @@ export interface RedisGroup {
 	 * plugin: the client subscribe reaches this hook without
 	 * `allowSystemTopicSubscribe` and under an armed `authorizeWireSubscribe`
 	 * gate, and it lands only when `join()` subscribed the socket.
+	 * A member who subscribes again gets the member list again.
 	 * `unsubscribe` auto-leaves when the client unsubscribes (requires core v0.4.0+).
+	 * A membership of your own code stays.
 	 * `close` leaves the group on disconnect.
 	 *
 	 * `subscribe` is marked as a plugin side effect, so exporting it as-is does

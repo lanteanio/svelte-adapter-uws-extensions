@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 import { createGroup } from '../../../src/redis/groups.js';
+import { knowsPageJoins } from '../../../src/shared/ws-subscriptions.js';
 
 const ROLES = ['member', 'admin', 'viewer'];
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -128,6 +129,19 @@ describe('group member lists across servers', () => {
 			await settled(...servers);
 		}));
 	}, 30000);
+
+	it.runIf(knowsPageJoins)('150 pairs of a role change against a join on the other server', async () => {
+		await Promise.all(Array.from({ length: 150 }, async (_, i) => {
+			const a = server('role:' + i), b = server('role:' + i);
+			const member = await a.join('viewer');
+			await b.join('viewer');
+			const changing = a.group.join(member.ws, a.platform, 'admin');
+			member.role = 'admin';
+			await Promise.all([changing, b.join('member')]);
+			await settled(a, b);
+			expect(await a.group.count()).toBe(3);
+		}));
+	}, 60000);
 
 	it('reads the roster once for a join that nothing overlaps and never for publish()', async () => {
 		const a = server('quiet'), b = server('quiet');

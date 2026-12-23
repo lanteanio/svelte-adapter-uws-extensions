@@ -27,19 +27,54 @@ Note: the API signature is `createGroup(client, name, options)` instead of `crea
 // src/hooks.ws.js
 import { lobby } from '#lib/server/lobby.js';
 
-export async function subscribe(ws, topic, { platform, authorizationOnly }) {
+export function subscribe(ws, topic, ctx) {
   // This hook decides about every topic, so refuse the ones it does not know.
+  if (topic !== '__group:lobby') return 'FORBIDDEN';
+  return lobby.hooks.subscribe(ws, topic, ctx);
+}
+
+export const { unsubscribe, close } = lobby.hooks;
+```
+
+A page joins with the adapter's group client. The first reader of `group('lobby')` subscribes to `__group:lobby`, and the hook above joins the group. When the last reader goes away, the page leaves it. A component that mounts again gets the member list again.
+
+```svelte
+<script>
+  import { group } from 'svelte-adapter-uws/plugins/groups/client';
+
+  const lobby = group('lobby');
+  const members = lobby.members;
+</script>
+
+<p>{$members.length} members</p>
+```
+
+A page is refused with `FORBIDDEN` when the group is full or closed, or when `onJoin` refuses.
+
+To choose the role in the hook, call `lobby.join(ws, ctx.platform, role)` there and return `false` when it resolves to `false`. Pass `ctx.platform` as it is: it tells the group that the join belongs to the page. The list for a component that mounts again comes from `lobby.hooks.subscribe`.
+
+The group client subscribes by itself in `svelte-adapter-uws` releases after `0.6.0-next.98`. With an older one, join from your own code.
+
+### Joining from your own code
+
+Your server can join a connection itself, in `open` or in the hook for an ordinary topic:
+
+```js
+// src/hooks.ws.js
+import { lobby } from '#lib/server/lobby.js';
+
+export async function subscribe(ws, topic, ctx) {
+  if (topic === '__group:lobby') return lobby.hooks.subscribe(ws, topic, ctx);
   if (topic !== 'lobby') return 'FORBIDDEN';
-  if (!authorizationOnly && !(await lobby.join(ws, platform))) return 'LOBBY_UNAVAILABLE';
+  if (!ctx.authorizationOnly && !(await lobby.join(ws, ctx.platform))) return 'LOBBY_UNAVAILABLE';
 }
 
-export async function unsubscribe(ws, topic, { platform }) {
-  if (topic === 'lobby') await lobby.leave(ws, platform);
+export async function unsubscribe(ws, topic, ctx) {
+  if (topic === 'lobby') await lobby.leave(ws, ctx.platform);
+  else await lobby.hooks.unsubscribe(ws, topic, ctx);
 }
 
-export async function close(ws, { platform }) {
-  await lobby.leave(ws, platform);
-}
+export const { close } = lobby.hooks;
 ```
 
 `join` returns `false` when the group is full or closed, or when `onJoin`
@@ -49,11 +84,15 @@ whether the socket may see the room, so it must not take a seat. Leaving in
 `unsubscribe` frees the seat while the socket stays connected; a second
 `leave` on close does nothing.
 
-A client joins by listening to the `lobby` topic. See [who may subscribe](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook).
+A connection your code joined stays in the group until your code calls `leave()` or the connection closes. Components can mount and unmount `group('lobby')` freely. This also holds when the page was in the group first: your join takes the membership over.
+
+Joining a member again without a role, or with the role it has, changes nothing for the others. With another role `onJoin` decides. The member then changes role without giving up its seat, and everybody sees a `leave` and a `join`. If `onJoin` refuses, or Redis cannot be reached, the member keeps the old role. When `join` rejects because of Redis, a membership of the page has still become yours, so call `leave()` if you do not want it. As with the group client, this needs a `svelte-adapter-uws` release after `0.6.0-next.98`; with an older one, a repeated `join` changes nothing.
+
+See [who may subscribe](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook).
 
 ### Ready-made hooks
 
-When clients subscribe to the group's own topic `__group:lobby`, export its hooks instead:
+An app without topics of its own can export the hooks as they are:
 
 ```js
 // src/hooks.ws.js
@@ -61,7 +100,9 @@ import { lobby } from '#lib/server/lobby.js';
 export const { subscribe, unsubscribe, close } = lobby.hooks;
 ```
 
-Every join sends the whole member list to the client, and the join and the leave go to every member and instance. A client that leaves the group and subscribes to it again within 250 ms therefore joins when that time is over, and nobody hears of the join when it leaves before that. Such a subscribe is refused with `RATE_LIMITED`, which the bundled client answers by asking again. When your server code ends the join with `lobby.leave()`, the subscribe is refused for good and the client stays out. A first subscribe is never held back, a refused one starts no wait, and a member that subscribes again is sent nothing. A direct `join()` is not paced, so prefer `onJoin` and the ready-made hooks to a join in a hook of your own.
+### How often a page can join
+
+Every join sends the whole member list to the client, and the join and the leave go to every member and instance. A client that leaves the group and subscribes to it again within 250 ms therefore joins when that time is over, and nobody hears of the join when it leaves before that. Such a subscribe is refused with `RATE_LIMITED`, which the bundled client answers by asking again. When your server code ends the join with `lobby.leave()`, the subscribe is refused for good and the client stays out. A first subscribe is never held back, a refused one starts no wait, and a member that subscribes again gets the list again, at most once in 250 ms. A direct `join()` is not paced, so prefer `onJoin` and the ready-made hooks to a join in a hook of your own.
 
 ### Options
 
@@ -81,7 +122,7 @@ Every join sends the whole member list to the client, and the join and the leave
 
 | Method | Description |
 |---|---|
-| `join(ws, platform, role?)` | Add a member. Returns false if refused, full, closed or cancelled by `leave()` or `destroy()`. The join event is `{ role, count }`, where `count` is the cluster-wide live roster size returned by the atomic join script |
+| `join(ws, platform, role?)` | Add a member, or [change its role](#joining-from-your-own-code). Returns false if refused, full, closed or cancelled by `leave()` or `destroy()`. The join event is `{ role, count }`, where `count` is the cluster-wide live roster size returned by the atomic join script |
 | `leave(ws, platform)` | Remove a member. The leave event is `{ role, count }`; after a successful atomic removal, `count` is the cluster-wide roster size. See [leaving and destroying](#leaving-and-destroying) |
 | `publish(platform, event, data, role?)` | Broadcast to all or filter by role |
 | `send(platform, ws, event, data)` | Send to a single member |
@@ -95,7 +136,7 @@ Every join sends the whole member list to the client, and the join and the leave
 
 ### Member lists
 
-A joining client receives the `members` list once, then a `join` or `leave` event for every change. When members join or leave on several servers at the same moment, a client can count one of them twice. The server notices and sends that client the complete list again, 100 ms after the last change or within 5 seconds while members keep coming and going. If Redis cannot be read then, it tries again until Redis answers. Treat every `members` frame as the new complete list, as the adapter's group client does.
+A joining client receives the `members` list once, then a `join` or `leave` event for every change. When members join or leave on several servers at the same moment, a client can count one of them twice. The server notices and sends that client the complete list again, within about 200 ms after the last change, or within 5 seconds while members keep coming and going. If Redis cannot be read then, it tries again until Redis answers, and with an open [circuit breaker](breaker.md) once another call has closed it. Treat every `members` frame as the new complete list, as the adapter's group client does.
 
 A list read while a join is still running already names that member. If the join is then cancelled or fails, there is no event, and the servers send the clients who got such a list a new one.
 

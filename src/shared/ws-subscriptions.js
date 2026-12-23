@@ -23,10 +23,53 @@ export const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
  * subscription counter together.
  * @param {any} ws
  * @param {string} topic
+ * @param {any} [platform] - the one a join under a plugin-owned prefix was given, see joinsForPage
  * @returns {boolean} false when the socket is closed or the cap is reached
  */
-export function addWsSubscription(ws, topic) {
-	return trackedSubscribe(ws, topic);
+export function addWsSubscription(ws, topic, platform) {
+	return trackedSubscribe(ws, topic, platform);
+}
+
+/**
+ * Whether the adapter tells a membership the page asked for from one of server
+ * code. One that does takes the platform of the join as a third argument, and
+ * neither the page's unsubscribe nor a refusal ends a membership of server code.
+ */
+export const knowsPageJoins = trackedSubscribe.length > 2;
+
+// The adapter's mark on the platform of a subscribe hook that decides a
+// plugin-owned topic. Registered symbol, so it is the key the adapter reads.
+const PAGE_JOINS = Symbol.for('adapter-uws.platform.page-joins');
+
+/**
+ * The platform for a join that a plugin's own subscribe hook makes for the page.
+ * An application can pass that hook a platform which lost the adapter's mark,
+ * such as the one a bus wraps.
+ * @param {any} ws
+ * @param {any} platform
+ * @param {string} topic
+ */
+export function pagePlatform(ws, platform, topic) {
+	if (!knowsPageJoins || joinsForPage(ws, platform, topic)) return platform;
+	let subs;
+	try { subs = ws.getUserData()[WS_SUBSCRIPTIONS]; } catch { return platform; }
+	const marked = Object.create(platform);
+	marked[PAGE_JOINS] = { subs, topics: [topic] };
+	return marked;
+}
+
+/**
+ * Whether a join of `topic` with this platform is the page's. Any other join is
+ * server code's.
+ * @param {any} ws
+ * @param {any} platform
+ * @param {string} topic
+ * @returns {boolean}
+ */
+export function joinsForPage(ws, platform, topic) {
+	const mark = platform?.[PAGE_JOINS];
+	if (!knowsPageJoins || mark === undefined || !mark.topics.includes(topic)) return false;
+	try { return mark.subs === ws.getUserData()[WS_SUBSCRIPTIONS]; } catch { return true; }
 }
 
 /**
