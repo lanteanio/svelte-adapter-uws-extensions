@@ -1622,7 +1622,7 @@ export function createPresence(client, options = {}) {
 				const current = localData.get(topic)?.get(key);
 				// A later relay or local join owns any cache it changed while the
 				// compensation was in flight. Never replace that newer identity.
-				if (restored && current && current === cached && current.data === cachedIdentity && current.legacyData === cachedLegacy && !deepEqual(current.data, restored.data)) {
+				if (restored && result[1] !== 1 && current && current === cached && current.data === cachedIdentity && current.legacyData === cachedLegacy && !deepEqual(current.data, restored.data)) {
 					setLocalData(localData.get(topic), key, restored.data);
 					const entry = localData.get(topic).get(key);
 					entry.remoteIdentity = true;
@@ -1640,12 +1640,26 @@ export function createPresence(client, options = {}) {
 					snapshotClock(restored, result[3], result[4]);
 					restored.joined = joined;
 					restored.authorityToken = result[6];
-					if (acceptMembership(topic, key, joined, false, false, reservation.fenceId)) bufferDiff(topic, 'join', key, publicData(restored), platform);
-					await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
+					if (applyOwnWrite(topic, key, restored)) await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
 				}
 			}
 		}
 		if (!channelHeld(topic)) await unsubscribeFromTopic(topic);
+	}
+
+	/**
+	 * Take a row this worker wrote for a tab that has closed since. Another tab
+	 * or worker can have written after it, so its number places it as if a peer
+	 * had announced it.
+	 * @returns {boolean} false once the member has left or was erased
+	 */
+	function applyOwnWrite(topic, key, entry) {
+		if (!acceptMembership(topic, key, entry.joined)) return false;
+		const held = heldMembers.get(topic)?.get(key), carried = held?.entry;
+		subscriberCtx.receive(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, entry));
+		// Nobody else presents a member whose hold this heartbeat still carries.
+		if (carried) held.entry = entry;
+		return true;
 	}
 
 	async function restoreIdentity(topic, key, newest, cached, platform) {
@@ -1661,22 +1675,25 @@ export function createPresence(client, options = {}) {
 				userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
 				owner, key, JSON.stringify(expected), JSON.stringify(newest), wallEpoch(), presenceTtlMs, authority || '', instanceId + ':' + (++joinSequence), preserveLease
 			);
-			const topicData = localData.get(topic);
-			const current = topicData?.get(key);
-			if (!result?.[0] || current !== cached || current.data !== expected || current.legacyData !== legacy || current.authorityToken !== authority) return;
+			if (destroyed || !result?.[0]) return;
 			const restored = parseEntries({ [key]: result[0] }, fieldNames.fromServer).get(key);
 			if (!restored) return;
-			setLocalData(topicData, key, restored.data);
-			const entry = topicData.get(key);
-			entry.authorityToken = result[1];
-			snapshotClock(entry, result[2], result[3]);
-			if (mergeSnapshotFields(entry, restored.fields, result[3], revisions)) subscriberCtx.reconcileFields(topic, key, entry);
-			bufferDiff(topic, 'join', key, publicData(entry), platform);
 			// Only the atomic Redis result belongs to this outgoing revision.
 			// A local field may still be reconciling or belong to a newer write.
 			restored.authorityToken = result[1];
 			snapshotClock(restored, result[2], result[3]);
-			restored.joined = entry.joined;
+			restored.joined = cached.joined;
+			const topicData = localData.get(topic);
+			const current = topicData?.get(key);
+			if (current === cached && current.data === expected && current.legacyData === legacy && current.authorityToken === authority) {
+				setLocalData(topicData, key, restored.data);
+				const entry = topicData.get(key);
+				entry.authorityToken = result[1];
+				snapshotClock(entry, result[2], result[3]);
+				acceptIdentity(entry.fenceId ??= fingerprint(topic, key), result[2], result[3]);
+				if (mergeSnapshotFields(entry, restored.fields, result[3], revisions)) subscriberCtx.reconcileFields(topic, key, entry);
+				bufferDiff(topic, 'join', key, publicData(entry), platform);
+			} else if (!applyOwnWrite(topic, key, restored)) return;
 			await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
 		} catch { /* leave remains local if Redis is unavailable */ }
 	}
@@ -2559,6 +2576,11 @@ export function createPresence(client, options = {}) {
 				try {
 					const resumed = await evalCached(redis, RESUME_MEMBERSHIP_SCRIPT, 4, ...leaseKeys(topic, key), owner, key, priorOwner);
 					expired = resumed !== 1;
+					// Redis has ended the hold, also when this join is given up below.
+					if (!expired && priorOwner && heldMembers.get(topic)?.get(key)?.owner === priorOwner) {
+						releaseHeld(topic, key);
+						settleActiveTopic(topic);
+					}
 				} catch (err) {
 					admittedBreaker(b, cancelAdmission)?.failure(err);
 					await undoJoin(ws, topic, key, reservation, joinWrite, platform);
@@ -2569,9 +2591,6 @@ export function createPresence(client, options = {}) {
 					throwWsClosed(topic, cancelAdmission);
 				}
 				if (expired) return joinAgain();
-				if (priorOwner && heldMembers.get(topic)?.get(key)?.owner === priorOwner) {
-					releaseHeld(topic, key);
-				}
 				try { ws.getBufferedAmount(); } catch {
 					await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 					throwWsClosed(topic, cancelAdmission);
@@ -2801,7 +2820,7 @@ export function createPresence(client, options = {}) {
 				}
 			} catch { return; }
 			if (!any || (snapshot && exceedsDepth(snapshot, MAX_PROJECTION_DEPTH))) return;
-			const changed = changedDurable && changedTransient ? { ...changedDurable, ...changedTransient } : (changedDurable || changedTransient);
+			let changed = changedDurable && changedTransient ? { ...changedDurable, ...changedTransient } : (changedDurable || changedTransient);
 
 			if (totalBytes > maxTotalFieldsBytes) return;
 			for (const k of Object.keys(changed)) {
@@ -2849,16 +2868,17 @@ export function createPresence(client, options = {}) {
 							if (clock && result > 0) {
 								revision = result;
 								const current = localData.get(topic)?.get(key);
-								if (current?.relayClock !== clock) return;
-								for (const name of Object.keys(changedDurable)) {
+								if (current?.relayClock === clock) for (const name of Object.keys(changedDurable)) {
 									if (!acceptsDurable(clock, name, revision)) {
 										if (waitForWrite) {
 											delete changedDurable[name];
 											delete changed[name];
 										}
 									} else if (!deepEqual(current.fields[name], changedDurable[name])) {
+										// An earlier write of another worker overtook this reply.
 										current.fields[name] = changedDurable[name];
 										current.fieldsBytes = undefined;
+										if (!waitForWrite) bufferUpdate(topic, key, { [name]: changedDurable[name] }, platform);
 									}
 								}
 							}
@@ -2873,7 +2893,13 @@ export function createPresence(client, options = {}) {
 			// subscribers see the same field-level update. The receiving instance
 			// buffers it as an `updates` diff entry and, if it also presents the
 			// user, merges the durable value into its own field view.
-			if (wsTopics.get(ws)?.get(topic) !== connEntry) return;
+			// A stored change is told also when its tab closed meanwhile, unless
+			// the member has left or was erased. Transient fields end with the tab.
+			if (wsTopics.get(ws)?.get(topic) !== connEntry) {
+				if (!revision || !acceptMembership(topic, key, entry.joined)) return;
+				changed = changedDurable;
+				changedTransient = null;
+			}
 			if (waitForWrite) {
 				if (!Object.keys(changed).length) return;
 				bufferUpdate(topic, key, changed, platform);

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it } from 'vitest';
-import { CONFIRM_MEMBER_SCRIPT, FINALIZE_JOIN_SCRIPT, JOIN_SCRIPT } from '../../../src/redis/presence/lua.js';
+import { CONFIRM_MEMBER_SCRIPT, FINALIZE_JOIN_SCRIPT, JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, ROLLBACK_JOIN_SCRIPT, UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
+import { RESUME_MEMBERSHIP_SCRIPT } from '../../../src/redis/presence/lease.js';
 import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
@@ -397,6 +398,24 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		expect([a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
 	});
 
+	it.each(['another server keeps the member', 'its hold outlives them'])('goes back to the name of an earlier tab when both tabs close at once and %s', async keeper => {
+		const held = keeper === 'its hold outlives them';
+		const { servers: [a, b, c] } = start(3, held ? { grace: 60000, heartbeat: 40 } : {});
+		for (const server of [a, b, c]) await server.watch();
+		if (!held) await b.join('Old');
+		const first = await a.join('Old'), second = await a.join('New');
+		await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
+		const reply = hold(a, RESTORE_IDENTITY_SCRIPT, 'reply');
+		const close = ws => held ? a.tracker.hooks.close(ws, { platform: a.platform, code: 1006 }) : a.leave(ws);
+		const closing = [close(second), close(first)];
+		await reply.arrived;
+		reply.release();
+		await Promise.all(closing);
+		expect(await a.stored()).toBe('Old');
+		await poll(() => [a, b, c].map(server => server.name())).toEqual(['Old', 'Old', 'Old']);
+		if (held) expect(await a.beat()).toEqual({ id: 'alice', name: 'Old' });
+	});
+
 	it('reaches a server whose own join of the user is overtaken while its roster recovers', async () => {
 		const { servers: [b, a], gaps, held } = start(2, { gap: true, holds: frame => frame.payload?.data?.name === 'New' });
 		await a.watch();
@@ -462,6 +481,117 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await restoring.arrived;
 		restoring.release();
 		await poll(async () => (await c.tracker.list('room'))[0]).toEqual({ id: 'alice', name: 'Alice', color: 'blue' });
+	});
+
+	it('follows Redis when a tab closes before its join is answered and another tab of the server stays', async () => {
+		const { servers: [a, b, c] } = start(3);
+		for (const server of [a, c]) await server.watch();
+		await b.join('Alice');
+		const reply = hold(a, FINALIZE_JOIN_SCRIPT, 'reply');
+		const stays = a.join('One');
+		await reply.arrived;
+		const second = hold(a, FINALIZE_JOIN_SCRIPT, 'reply');
+		const closed = mockWs({ id: 'alice', name: 'Two' });
+		const joining = a.tracker.join(closed, 'room', a.platform);
+		await second.arrived;
+		await a.leave(closed);
+		const rollback = hold(a, ROLLBACK_JOIN_SCRIPT, 'reply');
+		second.release();
+		await rollback.arrived;
+		reply.release();
+		await stays;
+		rollback.release();
+		await expect(joining).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		const stored = await a.stored();
+		await poll(() => [a, b, c].map(server => server.name())).toEqual([stored, stored, stored]);
+	});
+
+	it('follows Redis when a join is given up on a server whose subscription was interrupted before', async () => {
+		const { servers: [a, b, c], gaps } = start(3, { gap: true });
+		for (const server of [a, c]) await server.watch();
+		await b.join('Alice');
+		await a.join('One');
+		await gaps[0].reconnect(async () => {});
+		await poll(() => a.platform.published.some(frame => frame.event === 'state')).toBe(true);
+		const reply = hold(a, FINALIZE_JOIN_SCRIPT, 'reply');
+		const closed = mockWs({ id: 'alice', name: 'Two' });
+		const joining = a.tracker.join(closed, 'room', a.platform);
+		await reply.arrived;
+		await a.leave(closed);
+		reply.release();
+		await expect(joining).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		expect(await a.stored()).toBe('Two');
+		await poll(() => [a, b, c].map(server => server.name())).toEqual(['Two', 'Two', 'Two']);
+	});
+
+	it('has the field value Redis holds when two servers change it at once', async () => {
+		const { servers: [a, b, c] } = start(3);
+		for (const server of [a, c]) await server.watch();
+		const one = await a.join('Alice'), two = await b.join('Alice');
+		const write = hold(a, UPDATE_SCRIPT, 'call');
+		const updating = a.update(one, { color: 'red' });
+		await write.arrived;
+		await b.update(two, { color: 'blue' });
+		const seen = server => clientRoster(server.platform.published).alice?.color;
+		await poll(() => [a, c].map(seen)).toEqual(['blue', 'blue']);
+		write.release();
+		await updating;
+		await poll(() => [a, c].map(seen)).toEqual(['red', 'red']);
+	});
+
+	it('is gone everywhere when the tab that took a held member back closes before Redis answers', async () => {
+		const { servers: [a, b] } = start(2, { grace: 60000, heartbeat: 40 });
+		for (const server of [a, b]) await server.watch();
+		const close = ws => a.tracker.hooks.close(ws, { platform: a.platform, code: 1006 });
+		await close(await a.join('Alice'));
+		expect(await a.beat()).toBeDefined();
+		const reply = hold(a, RESUME_MEMBERSHIP_SCRIPT, 'reply');
+		const second = mockWs({ id: 'alice', name: 'Alice' });
+		const joining = a.tracker.join(second, 'room', a.platform);
+		await reply.arrived;
+		const closing = close(second);
+		reply.release();
+		await expect(joining).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		await closing;
+		expect(await a.tracker.list('room')).toEqual([]);
+		await poll(() => [a, b].map(server => server.name())).toEqual([undefined, undefined]);
+	});
+
+	describe('with a field change whose tab closes before Redis answers', () => {
+		it.each([true, false])('has the stored field, and the other changes end with the tab (user still on another server: %s)', async stays => {
+			const { servers: [a, b, c] } = start(3, { transient: ['typing'] });
+			for (const server of [a, c]) await server.watch();
+			if (stays) await b.join('Alice');
+			const tab = await a.join('Alice');
+			await poll(() => c.name()).toBe('Alice');
+			const reply = hold(a, UPDATE_SCRIPT, 'reply');
+			const updating = a.update(tab, { color: 'red', typing: true });
+			await reply.arrived;
+			await a.leave(tab);
+			reply.release();
+			await updating;
+			await c.join('Bob', 'bob');
+			for (const server of [a, c]) await poll(() => server.name('bob')).toBe('Bob');
+			expect(clientRoster(c.platform.published).alice).toEqual(stays ? { id: 'alice', name: 'Alice', color: 'red' } : undefined);
+		});
+
+		it('keeps it to itself when the member was erased meanwhile', async () => {
+			const { servers: [a, b, c], held } = start(3, { holds: frame => frame.event === 'fields' });
+			for (const server of [b, c]) await server.watch();
+			const tab = await a.join('Alice');
+			await a.watch();
+			await poll(() => c.name()).toBe('Alice');
+			const reply = hold(a, UPDATE_SCRIPT, 'reply');
+			const updating = a.update(tab, { note: 'erased' });
+			await reply.arrived;
+			expect(await b.tracker.purgeUser(null, 'alice')).toBe(1);
+			await poll(() => [a, c].map(server => server.name())).toEqual([undefined, undefined]);
+			reply.release();
+			await updating;
+			await a.join('Bob', 'bob');
+			await poll(() => c.name('bob')).toBe('Bob');
+			expect(held.frames).toEqual([]);
+		});
 	});
 
 	it('is the same everywhere after concurrent joins', async () => {
