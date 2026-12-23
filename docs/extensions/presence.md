@@ -310,9 +310,10 @@ membership instead, and a leave ends whichever one is active, so members who
 join or leave there appear and disappear here at once. A late join or update
 of a membership that has ended is still dropped. An unstamped heartbeat after
 a departure or replacement refreshes only an existing client key, without
-replacing its data or adding a member that is absent. After `purgeUser`, a
-user who joins again on such a worker shows up here only when the erasure
-memory runs out, after one roster TTL. Frames of older versions, without a
+replacing its data or adding a member that is absent. In two cases a user who
+joins on such a worker shows up here only after one roster TTL: after
+`purgeUser`, and when the user's last join before that was given up before
+Redis had confirmed it to the worker. Frames of older versions, without a
 stamp or a name, are ignored after a known departure for the same time.
 
 **Lost rows.** Missing rows without a receipt are not a departure. After a
