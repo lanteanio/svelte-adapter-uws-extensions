@@ -295,7 +295,9 @@ async function applyMigrations(client, options, slot, wait) {
 		const deadline = monotonicNow() + lockTimeoutMs;
 		while (!lockAcquired) {
 			const remaining = Math.max(1, Math.ceil(deadline - monotonicNow()));
-			const lock = await query(`SELECT pg_try_advisory_lock(${LOCK}) AS acquired`, undefined, Math.min(remaining, statementTimeoutMs + 1000));
+			// The query answers at once. With only the rest of the time, the last one
+			// could end as a query timeout and hide that the lock is held.
+			const lock = await query(`SELECT pg_try_advisory_lock(${LOCK}) AS acquired`, undefined, Math.min(Math.max(1000, remaining), statementTimeoutMs + 1000));
 			if (lock.rows[0]?.acquired) {
 				lockAcquired = true;
 				break;

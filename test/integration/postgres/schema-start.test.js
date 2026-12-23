@@ -157,6 +157,15 @@ it('does not wait a minute without a current schema', async () => {
 	expect(performance.now() - from).toBeLessThan(9000);
 });
 
+it('names the lock whenever its limit runs out', async () => {
+	await hold();
+	const client = connect(), codes = new Set();
+	try {
+		for (let i = 0; i < 100; i++) await migrate(client, { store: 'jobs', lockTimeoutMs: 20 }).catch(error => codes.add(error.code));
+	} finally { await release(); }
+	expect([...codes]).toEqual(['55P03']);
+}, 30000);
+
 it('is not ready on a read-only server', async () => {
 	await migrate(connect(), { store: 'jobs' });
 	const jobs = createJobQueue(connect({ session: `-c search_path=${schema} -c default_transaction_read_only=on` }));

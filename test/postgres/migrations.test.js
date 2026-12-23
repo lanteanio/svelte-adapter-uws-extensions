@@ -503,20 +503,22 @@ describe('PostgreSQL migration contracts', () => {
 	});
 
 	it('does not call pg_advisory_unlock when the advisory lock was never acquired (55P03)', async () => {
-		const queries = [];
+		const queries = [], limits = [];
 		const release = vi.fn();
 		const client = {
 			connect: async () => ({
 				query: async (input) => {
 					const text = typeof input === 'string' ? input : input.text;
 					queries.push(text);
-					if (text.includes('pg_try_advisory_lock')) return { rows: [{ acquired: false }] };
+					if (text.includes('pg_try_advisory_lock')) { limits.push(input.query_timeout); return { rows: [{ acquired: false }] }; }
 					return { rows: [] };
 				},
 				release
 			})
 		};
 		await expect(migrate(client, { store: 'jobs', lockTimeoutMs: 15 })).rejects.toMatchObject({ code: '55P03' });
+		// An answer that takes longer than the rest of the 15 ms still counts.
+		expect(Math.min(...limits)).toBe(1000);
 		expect(queries.some((sql) => sql.includes('pg_advisory_unlock'))).toBe(false);
 		expect(release).toHaveBeenCalledExactlyOnceWith(true);
 	});
