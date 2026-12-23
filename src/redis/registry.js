@@ -87,7 +87,7 @@ if current == ours then
   end
   return 1
 end
-return 0
+return current and 0 or 1
 `;
 
 // Reserved hash field stored inside the same `conns:<userId>` key when a user
@@ -148,10 +148,12 @@ redis.pcall('publish', ARGV[6], event)
 return after
 `;
 
-// Restore only an absent registration. A surviving older socket must never
+// Restore an absent registration, or one of this instance for another
+// transport: an open or close whose write failed leaves it behind, and only
+// the newest socket here is refreshed. A surviving older socket must never
 // replace a newer owner or keep that owner's abandoned row alive forever.
-// Replies 2 when it restored the row, 1 when it renewed this instance's row,
-// 0 when another owner or transport holds it, and {-1, stamp} when a
+// Replies 2 when it wrote the row, 1 when it renewed this instance's row,
+// 0 when another owner holds it, and {-1, stamp} when a
 // later erasure blocks restoration. The stamp lets the caller distinguish
 // a stale index entry from a fresh login. The restore announces the open
 // on ARGV[6] (empty when the registry keeps no attribute index) from inside
@@ -164,12 +166,13 @@ return after
 // ARGV[9] is the maximum envelope size. ARGV[10] = '1' announces a renewal
 // to re-index the user on peers that applied the close which triggered
 // the restore. A refused restore returns the foreign owner's id.
-// The heartbeat leaves ARGV[10] unset.
+// The heartbeat sets ARGV[10] only to repeat a restore that failed.
 // First three command entries are the script name, key count and key.
 const OPEN_STAMP = 10;
 const OPEN_CHANNEL = 8;
 const OPEN_ATTRS = 6;
 const OPEN_SESSION = 4;
+const OPEN_ANNOUNCE = 12;
 const OPEN_PENDING = '?';
 const REGISTRATION_RESTORED = 2;
 const REGISTRATION_ERASED = -1;
@@ -183,29 +186,28 @@ local function announce()
   if #event <= tonumber(ARGV[9]) then redis.call('publish', ARGV[6], event) end
 end
 local current = redis.call('hget', KEYS[1], 'instanceId')
-if not current then
-  local erased = redis.call('hget', KEYS[1], '__erased__')
-  if erased and erased ~= ARGV[8] then return {-1, erased} end
-  if ARGV[8] == '?' then return 0 end
-  if ARGV[8] ~= '' then
-    redis.call('hset', KEYS[1], '__after__', ARGV[8])
-    redis.call('hdel', KEYS[1], '__erased__')
+if current == ARGV[1] and redis.call('hget', KEYS[1], 'sessionId') == ARGV[2] then
+  local renewed = redis.call('expire', KEYS[1], ARGV[5])
+  if ARGV[10] == '1' then
+    if ARGV[8] == '?' then return 0 end
+    announce()
   end
-  redis.call('hset', KEYS[1], 'instanceId', ARGV[1], 'sessionId', ARGV[2], 'ts', ARGV[3])
-  if ARGV[4] ~= '' then redis.call('hset', KEYS[1], 'attrs', ARGV[4])
-  else redis.call('hdel', KEYS[1], 'attrs') end
-  redis.call('expire', KEYS[1], ARGV[5])
-  announce()
-  return 2
-elseif current ~= ARGV[1] or redis.call('hget', KEYS[1], 'sessionId') ~= ARGV[2] then
-  local after = redis.call('hget', KEYS[1], '__after__')
-  if after and after ~= ARGV[8] then return {-1, after} end
-  if ARGV[10] == '1' and current ~= ARGV[1] then return current end
-  return 0
+  return renewed
 end
-local renewed = redis.call('expire', KEYS[1], ARGV[5])
-if ARGV[10] == '1' then announce() end
-return renewed
+local erased = redis.call('hget', KEYS[1], current and '__after__' or '__erased__')
+if erased and erased ~= ARGV[8] then return {-1, erased} end
+if current and current ~= ARGV[1] then return ARGV[10] == '1' and current or 0 end
+if ARGV[8] == '?' then return 0 end
+if ARGV[8] ~= '' then
+  redis.call('hset', KEYS[1], '__after__', ARGV[8])
+  redis.call('hdel', KEYS[1], '__erased__')
+end
+redis.call('hset', KEYS[1], 'instanceId', ARGV[1], 'sessionId', ARGV[2], 'ts', ARGV[3])
+if ARGV[4] ~= '' then redis.call('hset', KEYS[1], 'attrs', ARGV[4])
+else redis.call('hdel', KEYS[1], 'attrs') end
+redis.call('expire', KEYS[1], ARGV[5])
+announce()
+return 2
 `;
 
 // App-session registrations have no transport id or attribute announcement.
@@ -648,8 +650,12 @@ export function createConnectionRegistry(client, options) {
 	let nextIndexCheck = Infinity;
 	let indexRefresh = null;
 	let bootstrapPromise = null;
-	/** @type {Set<string> | null} live user mutations observed during a reconcile scan */
+	/** @type {Set<string> | null} users opened or erased during a reconcile scan */
 	let reconcileTouched = null;
+	// Instances that closed a user during that scan. Only a row that names one of
+	// them can be older than the close.
+	/** @type {Map<string, Set<string>> | null} */
+	let reconcileClosed = null;
 	let needsReconcile = false;
 	let reconcileQueued = false;
 
@@ -659,6 +665,17 @@ export function createConnectionRegistry(client, options) {
 		userIdAttrs.delete(userId);
 		userToInstance.delete(userId);
 		remoteIndex.delete(userId);
+	}
+
+	/**
+	 * An open or close here emptied the index entry, but another instance can
+	 * hold the row and has no reason to announce it again. Read it with the next
+	 * index check. An open event that arrives first replaces the record.
+	 */
+	function recheckIndex(userId) {
+		if (!attributes || destroyed || userToInstance.has(userId)) return;
+		remoteIndex.set(userId, { owner: null, expiresAt: 0, after: 0 });
+		nextIndexCheck = 0;
 	}
 
 	function indexUser(userId, attrs) {
@@ -720,10 +737,14 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	function applyCloseEvent(userId, ownerInstanceId) {
-		reconcileTouched?.add(userId);
+		if (reconcileClosed) {
+			const closers = reconcileClosed.get(userId);
+			if (closers) closers.add(ownerInstanceId);
+			else reconcileClosed.set(userId, new Set([ownerInstanceId]));
+		}
 		// Also invalidate a read whose expired entry was already removed.
-		const pendingOwner = indexChecks.get(userId)?.owner;
-		if (pendingOwner === null || pendingOwner === ownerInstanceId) indexChecks.delete(userId);
+		const check = indexChecks.get(userId);
+		if (check) (check.closed ??= new Set()).add(ownerInstanceId);
 		if (userToInstance.get(userId) !== ownerInstanceId) return;
 		// Our close hook already applied this close. An echo can arrive after
 		// we restored another tab, even one whose open was too large to publish.
@@ -742,6 +763,8 @@ export function createConnectionRegistry(client, options) {
 	 * If the close removed the indexed owner, reserve the index entry
 	 * under a pending lease. Withdraw only that lease if the restore fails.
 	 * Otherwise leave the index untouched until Redis confirms the restore.
+	 * After a failure the next heartbeat repeats the restore and announces it,
+	 * because the row can still be in place while the index entry is gone.
 	 * @param {string} userId
 	 * @param {{ localClose?: boolean, claim?: boolean }} [options]
 	 */
@@ -761,7 +784,7 @@ export function createConnectionRegistry(client, options) {
 		// like the delete. A repair triggered by a peer can wait for a tick.
 		const gate = localClose ? undefined : breaker;
 		let release;
-		try { release = guardBreaker(gate); } catch { return; }
+		try { release = guardBreaker(gate); } catch { command[OPEN_ANNOUNCE] = '1'; return; }
 		const lease = attributes && claim ? { owner: instanceId, expiresAt: Infinity } : null;
 		const observed = attributes && !claim ? userIdAttrs.get(userId) : undefined;
 		if (lease) {
@@ -780,6 +803,7 @@ export function createConnectionRegistry(client, options) {
 			result = await redis[command[0]](...args, '1');
 		} catch (err) {
 			admittedBreaker(gate, release)?.failure(err);
+			command[OPEN_ANNOUNCE] = '1';
 			withdraw();
 			return;
 		} finally {
@@ -795,6 +819,7 @@ export function createConnectionRegistry(client, options) {
 				confirmedPeers.set(command, result);
 			}
 			withdraw();
+			recheckIndex(userId);
 		} else if (!localRefresh.has(userId)) dropOwnRow(userId);
 		else if (attributes && current && localUsers.has(userId)) {
 			confirmedPeers.delete(command);
@@ -1027,11 +1052,14 @@ export function createConnectionRegistry(client, options) {
 
 	async function deleteIfOurs(userId) {
 		const key = userKey(userId);
+		let deleted = 0;
 		try {
-			await evalCached(redis, COMPARE_AND_DELETE, 1, key, instanceId);
+			deleted = await evalCached(redis, COMPARE_AND_DELETE, 1, key, instanceId);
 		} catch {
 			// Best-effort; sliding TTL backstops a missed delete.
 		}
+		// Not deleted: another instance holds the row, or Redis did not answer.
+		if (deleted !== 1) recheckIndex(userId);
 	}
 
 	/**
@@ -1420,7 +1448,7 @@ export function createConnectionRegistry(client, options) {
 		const due = [];
 		nextIndexCheck = Infinity;
 		for (const [userId, record] of remoteIndex) {
-			if (localUsers.has(userId)) {
+			if (record.owner !== null && localUsers.has(userId)) {
 				nextIndexCheck = Math.min(nextIndexCheck, now + heartbeatInterval);
 				continue;
 			}
@@ -1448,9 +1476,13 @@ export function createConnectionRegistry(client, options) {
 							retryDue = true;
 							continue;
 						}
-						if (entry?.instanceId && !localUsers.has(userId)) {
-							applyOpenEvent(userId, entry.instanceId, parseAttrsField(entry.attrs), false, Number(entry.__after__));
-						} else if (!localUsers.has(userId)) {
+						const local = localUsers.has(userId);
+						const owner = entry?.instanceId;
+						const own = owner === instanceId;
+						// Not a row this instance left behind, nor one closed meanwhile.
+						if (owner && !record.closed?.has(owner) && (local ? record.owner === null : !own)) {
+							applyOpenEvent(userId, owner, parseAttrsField(own ? localRefresh.get(userId)?.[OPEN_ATTRS] : entry.attrs), false, Number(entry.__after__));
+						} else if (!local) {
 							removeIndex(userId);
 						} else {
 							retryDue = true;
@@ -1490,7 +1522,7 @@ export function createConnectionRegistry(client, options) {
 		}
 	}
 
-	async function bootstrapIndex(reconcile = false) {
+	async function bootstrapIndex(reconcile) {
 		const pattern = userKeyPattern();
 		// Every master of a Cluster, also when this is the client's first command.
 		const targets = await initialTargets(redis);
@@ -1511,14 +1543,16 @@ export function createConnectionRegistry(client, options) {
 		const touched = new Set();
 		const scanned = new Map();
 		const state = { scanned, hadError: false };
+		const closed = new Map();
 		reconcileTouched = touched;
+		reconcileClosed = closed;
 		try {
 			for (const node of targets) {
 				await bootstrapFromNode(node, pattern, seen, state);
 			}
 			if (destroyed) return;
 			for (const [userId, entry] of scanned) {
-				if (touched.has(userId)) continue;
+				if (touched.has(userId) || closed.get(userId)?.has(entry.instanceId)) continue;
 				applyOpenEvent(userId, entry.instanceId, entry.attrs, true, entry.after);
 			}
 			if (!state.hadError) {
@@ -1531,7 +1565,7 @@ export function createConnectionRegistry(client, options) {
 				needsReconcile = true;
 			}
 		} finally {
-			if (reconcileTouched === touched) reconcileTouched = null;
+			if (reconcileTouched === touched) reconcileTouched = reconcileClosed = null;
 		}
 	}
 
@@ -1552,7 +1586,7 @@ export function createConnectionRegistry(client, options) {
 			const checks = reconcileState ? null : keys.map((key) => {
 				const userId = userIdFromKey(key);
 				if (!userId || indexChecks.has(userId)) return null;
-				const record = { owner: userToInstance.get(userId) || null };
+				const record = {};
 				indexChecks.set(userId, record);
 				return { userId, record };
 			});
@@ -1590,6 +1624,7 @@ export function createConnectionRegistry(client, options) {
 				if (!check || indexChecks.get(check.userId) !== check.record) continue;
 				indexChecks.delete(check.userId);
 				if (err || !entry || !entry.instanceId) continue;
+				if (check.record.closed?.has(entry.instanceId)) continue;
 				// Strip the prefix back off to recover the userId. Both
 				// keyPrefix (registry-level) and the client's own keyPrefix
 				// stack on the front of the key.
@@ -1687,11 +1722,13 @@ export function createConnectionRegistry(client, options) {
 				const tuple = results[i];
 				if (!tuple || tuple[0] !== null) continue;
 				const command = commands[i];
+				const repeated = command[OPEN_ANNOUNCE] === '1' && tuple[1] !== 0;
+				if (repeated) command.length = OPEN_ANNOUNCE;
 				// An oversized open has no announcement channel. Even a renewal
 				// can repair the index after a delayed event from a former owner.
 				const unannounced = attributes && command[OPEN_CHANNEL] === '';
 				const erased = tuple[1]?.[0] === REGISTRATION_ERASED;
-				if (!erased && tuple[1] !== REGISTRATION_RESTORED &&
+				if (!erased && !repeated && tuple[1] !== REGISTRATION_RESTORED &&
 					!(unannounced && tuple[1] === 1)) continue;
 				const key = refreshKey(command);
 				if (!key.startsWith(userKeyPrefix)) continue;
@@ -1699,12 +1736,19 @@ export function createConnectionRegistry(client, options) {
 				if (localRefresh.get(userId) !== command) continue;
 				if (erased) retireErased(userId, Number(tuple[1][1]));
 				else if (attributes && localUsers.has(userId)) {
-					if (unannounced && userToInstance.get(userId) !== instanceId) {
+					if (typeof tuple[1] === 'string') {
+						confirmedPeers.set(command, tuple[1]);
+						recheckIndex(userId);
+						continue;
+					}
+					const indexed = userToInstance.get(userId);
+					if (unannounced ? indexed !== instanceId : repeated && indexed === undefined) {
 						applyOpenEvent(userId, instanceId, parseAttrsField(command[OPEN_ATTRS]));
 					}
 					confirmedPeers.delete(command);
 				}
 			}
+			if (nextIndexCheck === 0) reconcileIndex();
 		},
 		onComplete(cycle) {
 			if (!cycle.context) return;

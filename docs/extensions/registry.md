@@ -62,6 +62,14 @@ Wire envelopes (internal):
 
 Mid-flight migration (user reconnects to a different instance between lookup and reply) surfaces as a timeout on the origin; the owning instance's late reply lands on a missing pending entry and is dropped with a `push_late_replies_total` increment. See [Edge cases](#registry-edge-cases) below.
 
+<a id="registry-after-an-outage"></a>
+
+### Connections during a Redis outage
+
+A user who connects, reloads the page, or opens or closes a second tab while Redis is down can be reported as offline until the next heartbeat of that server after Redis is back. Until then the server that holds the socket does not use it either, because the same user can have a newer tab on another server. The heartbeat writes the open tab into the entry, also over a closed tab the same server could not remove, and puts the user back into the index of `sendTo`.
+
+If the page reconnects to another server while neither of the two reaches Redis, the entry of the closed tab stays until `ttlSeconds` have passed. The next heartbeat of the new server then writes its own.
+
 ### Storage shape
 
 | Key | Shape | Notes |
@@ -76,13 +84,13 @@ Each retained tab counts against the [registration limit](../reference/capacity.
 
 When several instances still have live tabs, the first one to restore a missing row wins. That tab can be older than a tab on another instance. A broken connection can also win before its idle timeout, in which case a request may time out.
 
-Compare-and-delete on `close` removes a routing row only when its stored `instanceId` still matches this instance, preserving a connection that migrated to a peer. Each heartbeat refreshes only the matching instance and transport session. If the row is absent, a still-connected local user restores its captured registration, including attributes. This restores `request`, `send` and `sendCoalesced` routing within one heartbeat after a newer owner disconnects or expires, including registries without `attributes`. An older connection does not overwrite or renew a newer owner's row. A queued refresh is discarded if its local connection closes, is replaced, or is erased before Redis dispatch.
+Compare-and-delete on `close` removes a routing row only when its stored `instanceId` still matches this instance, preserving a connection that migrated to a peer. Each heartbeat refreshes the row of the newest tab on this instance. If the row is absent, a still-connected local user restores its captured registration, including attributes. This restores `request`, `send` and `sendCoalesced` routing within one heartbeat after a newer owner disconnects or expires, including registries without `attributes`. A connection never overwrites or renews the row of another instance. A queued refresh is discarded if its local connection closes, is replaced, or is erased before Redis dispatch.
 
 `purgeUser()` removes the registration and leaves a numeric `__erased__` stamp in the same Redis hash with a `ttlSeconds` expiry. Lookups ignore this marker. A fresh login can register immediately, even in the same millisecond. Each new owner records which erasure it followed in `__after__`. When the owner closes, the hash keeps the stamp and its remaining expiry. Losing the entire hash also loses the stamp.
 
 A worker that missed `forget` checks the stamp when restoring a tab, on heartbeat and on subscriber reconnect. A fresh login also discards saved tabs from before the erasure. A delayed `forget` leaves newer tabs in their original opening order. If a tab is still waiting for its Redis transaction reply when the worker learns of an erasure, delivery to that tab stops until the reply proves it opened after the erasure. A closed tab cannot regain the route through a late reply.
 
-After resubscribing, a registry with `attributes` keeps routing through the current index while it scans Redis. It applies the scan results after the scan finishes, preserving live changes received in the meantime. Erasure checks compare the local socket and the indexed route separately, so a newer remote login stays reachable when an older local socket retires.
+After resubscribing, a registry with `attributes` keeps routing through the current index while it scans Redis. It applies the scan results after the scan finishes, preserving live changes received in the meantime. A `close` that arrives during a scan discards only a row of the instance that sent it. Erasure checks compare the local socket and the indexed route separately, so a newer remote login stays reachable when an older local socket retires.
 
 ### Options
 

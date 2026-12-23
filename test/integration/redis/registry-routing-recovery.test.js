@@ -107,18 +107,19 @@ it('preserves a foreign owner that arrives immediately before the repair reaches
 	finally { client.redis.pipeline = pipeline; }
 	await reached(a, pb, wb);
 });
-it('restores captured attributes from an absent row without replacing an existing newer transport', async () => {
+it('restores captured attributes from an absent row and takes over a row this instance left behind', async () => {
 	const a = registry({ attributes: () => ({ role: 'reader' }) }), wa = socket('a');
 	await a.hooks.open(wa, { platform: mockPlatform() });
 	await client.redis.del(client.key('conns:user'));
 	intervals[0].cb();
 	await restored(a, 'a');
 	expect(await client.redis.hget(client.key('conns:user'), 'attrs')).toBe('{"role":"reader"}');
-	await client.redis.hset(client.key('conns:user'), 'sessionId', 'newer');
-	await client.redis.pexpire(client.key('conns:user'), 100);
+	await client.redis.hset(client.key('conns:user'), 'sessionId', 'left behind', 'attrs', '{"role":"old"}');
+	await client.redis.pexpire(client.key('conns:user'), 1000);
 	intervals[0].cb();
-	await waitRedisMs(client, 200);
-	expect(await a.lookup('user')).toBeNull();
+	await restored(a, 'a');
+	expect(await client.redis.hget(client.key('conns:user'), 'attrs')).toBe('{"role":"reader"}');
+	expect(await client.redis.ttl(client.key('conns:user'))).toBeGreaterThan(1);
 });
 
 it('reports a refused repair command and retries after the backend row becomes usable', async () => {
