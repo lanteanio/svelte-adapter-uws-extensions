@@ -2,8 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPresence } from '../../src/redis/presence.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
+import { onRelay, relayedEvents } from '../helpers/presence-relay.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
+
+/** Lose the field changes and send everything else. */
+const withoutFields = (_channel, raw, send) => JSON.parse(raw).event === 'fields' ? Promise.resolve(0) : send();
 
 describe('presence relayed joins', () => {
 	it.each([false, true])('restores a surviving tab identity after its original TTL (closeAll=%s)', async closeAll => {
@@ -168,12 +172,12 @@ describe('presence relayed joins', () => {
 			await a.update(old1, 'room', { color: 'blue' }, pa);
 			await b.join(mockWs({ id: 'alice', name: 'New' }), 'room', pb);
 			a.flushDiffs(); b.flushDiffs(); pa.reset(); pb.reset();
-			const publish = vi.spyOn(client.redis, 'publish');
+			const relayed = relayedEvents(client);
 			await a.leave(old1, pa, closeAll ? undefined : 'room');
 			a.flushDiffs(); b.flushDiffs();
 			expect(await a.list('room')).toEqual([{ id: 'alice', name: 'New', color: 'blue' }]);
 			expect(await b.list('room')).toEqual([{ id: 'alice', name: 'New', color: 'blue' }]);
-			expect(publish.mock.calls.filter(([, raw]) => JSON.parse(raw).event === 'updated')).toHaveLength(0);
+			expect(relayed.filter(({ event }) => event === 'updated')).toHaveLength(0);
 			expect(pa.published).toEqual([]); expect(pb.published).toEqual([]);
 		} finally { a.destroy(); b.destroy(); }
 	});
@@ -185,16 +189,15 @@ describe('presence relayed joins', () => {
 		const a = createPresence(client, options), b = createPresence(client, options);
 		const pa = mockPlatform(), pb = mockPlatform();
 		const old1 = mockWs({ id: 'alice', name: 'Old' }), old2 = mockWs({ id: 'alice', name: 'Old' });
-		const publish = client.redis.publish.bind(client.redis);
 		const sent = [];
-		client.redis.publish = (channel, raw) => {
+		onRelay(client, (_channel, raw, send) => {
 			const payload = JSON.parse(raw);
 			if (legacy && ['join', 'updated'].includes(payload.event)) {
 				delete payload.payload.identity; delete payload.payload.fields;
 			}
 			sent.push(payload);
-			return publish(channel, JSON.stringify(payload));
-		};
+			return send(JSON.stringify(payload));
+		});
 		try {
 			await a.join(old1, 'room', pa); await a.join(old2, 'room', pa);
 			await a.update(old1, 'room', { name: 'Badge' }, pa);
@@ -227,17 +230,16 @@ describe('presence relayed joins', () => {
 		try {
 			await a.join(mockWs({ id: 'alice', name: 'Old' }), 'room', pa);
 			await b.join(first, 'room', pb);
-			const publish = client.redis.publish.bind(client.redis);
-			client.redis.publish = (channel, raw) => JSON.parse(raw).event === 'fields' ? Promise.resolve(0) : publish(channel, raw);
+			const restore = onRelay(client, withoutFields);
 			await b.update(first, 'room', { name: 'Badge', color: 'blue' }, pb);
-			client.redis.publish = publish;
+			restore();
 			await b.join(mockWs({ id: 'alice', name: 'New' }), 'room', pb);
 			pa.reset();
 			await vi.advanceTimersByTimeAsync(100);
 			expect(pa.published.find(frame => frame.event === 'heartbeat').data.alice).toEqual({ id: 'alice', name: 'Badge', color: 'blue' });
-			const spy = vi.spyOn(client.redis, 'publish');
+			const relayed = relayedEvents(client);
 			await a.join(mockWs({ id: 'alice', name: 'New' }), 'room', pa);
-			expect(spy.mock.calls.filter(([, raw]) => JSON.parse(raw).event === 'updated')).toEqual([]);
+			expect(relayed.filter(({ event }) => event === 'updated')).toEqual([]);
 		} finally { a.destroy(); b.destroy(); vi.useRealTimers(); }
 	});
 
@@ -255,10 +257,10 @@ describe('presence relayed joins', () => {
 				payload: { key: 'alice', data: { id: 'alice' }, identity: true }
 			}));
 			a.flushDiffs(); pa.reset();
-			const publish = vi.spyOn(client.redis, 'publish');
+			const relayed = relayedEvents(client);
 			await a.update(ws, 'room', { typing: true }, pa);
 			await a.join(mockWs({ id: 'alice' }), 'room', pa);
-			expect(publish).not.toHaveBeenCalled();
+			expect(relayed).toEqual([]);
 			await vi.advanceTimersByTimeAsync(100);
 			expect(pa.published.find(frame => frame.event === 'heartbeat').data.alice).toEqual({ id: 'alice', color: 'blue' });
 		} finally { a.destroy(); vi.useRealTimers(); }
@@ -274,10 +276,9 @@ describe('presence relayed joins', () => {
 			await a.join(wa, 'room', pa);
 			await b.join(wb, 'room', pb);
 			await a.update(wa, 'room', { color: 'blue' }, pa);
-			const publish = client.redis.publish.bind(client.redis);
-			client.redis.publish = (channel, raw) => JSON.parse(raw).event === 'fields' ? Promise.resolve(0) : publish(channel, raw);
+			const restore = onRelay(client, withoutFields);
 			await b.update(wb, 'room', { color: 'x'.repeat(40) }, pb);
-			client.redis.publish = publish;
+			restore();
 			await a.join(mockWs({ id: 'alice' }), 'room', pa);
 			await a.update(wa, 'room', { shape: 'circle' }, pa);
 			expect(await a.list('room')).toEqual([{ id: 'alice', color: 'x'.repeat(40) }]);
@@ -356,26 +357,25 @@ it('retains durable updates made while a peer identity relay is in flight', asyn
 	const a = createPresence(client, options), b = createPresence(client, options);
 	const pa = mockPlatform(), pb = mockPlatform();
 	const first = mockWs({ id: 'alice', name: 'Old' });
-	const publish = client.redis.publish.bind(client.redis);
 	try {
 		await a.join(mockWs({ id: 'alice', name: 'Old' }), 'room', pa);
 		await b.join(first, 'room', pb);
 		await b.update(first, 'room', { color: 'blue' }, pb);
 		let held;
-		client.redis.publish = (channel, raw) => {
-			if (JSON.parse(raw).event === 'updated') { held = [channel, raw]; return Promise.resolve(0); }
-			return publish(channel, raw);
-		};
+		onRelay(client, (_channel, raw, send) => {
+			if (JSON.parse(raw).event === 'updated') { held = send; return Promise.resolve(0); }
+			return send();
+		});
 		await a.join(mockWs({ id: 'alice', name: 'New' }), 'room', pa);
 		await b.update(first, 'room', { color: 'red' }, pb);
-		await publish(...held);
+		await held();
 		b.flushDiffs();
 		expect(pb.published.findLast(frame => frame.event === 'diff').data.joins.alice).toEqual({ id: 'alice', name: 'New', color: 'red' });
 		pa.reset(); pb.reset();
 		await vi.advanceTimersByTimeAsync(100);
 		for (const p of [pa, pb]) expect(p.published.find(frame => frame.event === 'heartbeat').data.alice).toEqual({ id: 'alice', name: 'New', color: 'red' });
 		expect(await a.list('room')).toEqual([{ id: 'alice', name: 'New', color: 'red' }]);
-	} finally { client.redis.publish = publish; a.destroy(); b.destroy(); vi.useRealTimers(); }
+	} finally { a.destroy(); b.destroy(); vi.useRealTimers(); }
 });
 
 it('keeps local durable updates newer than a partial-leave reply', async () => {
@@ -410,14 +410,13 @@ it('does not restore over a newer peer generation with equal selected data', asy
 	const options = { binary: false, select: u => ({ id: u.id, name: u.name }) };
 	const a = createPresence(client, options), b = createPresence(client, options), pa = mockPlatform(), pb = mockPlatform();
 	const old = mockWs({ id: 'alice', name: 'Old' }), recent = mockWs({ id: 'alice', name: 'Recent' });
-	const publish = client.redis.publish.bind(client.redis);
 	try {
 		await a.join(old, 'room', pa); await a.join(recent, 'room', pa);
-		client.redis.publish = () => Promise.resolve(0);
+		onRelay(client, () => Promise.resolve(0));
 		await b.join(mockWs({ id: 'alice', name: 'Recent' }), 'room', pb);
 		await a.leave(recent, pa, 'room');
 		expect(await a.list('room')).toEqual([{ id: 'alice', name: 'Recent' }]);
-	} finally { client.redis.publish = publish; a.destroy(); b.destroy(); }
+	} finally { a.destroy(); b.destroy(); }
 });
 
 for (const scenario of ['repair', 'local-update', 'peer-update', 'leave', 'destroy', 'failure', 'coalesce']) it('reconciles conflicting identity fields against Redis: ' + scenario, async () => {
@@ -425,14 +424,14 @@ for (const scenario of ['repair', 'local-update', 'peer-update', 'leave', 'destr
 	const client = mockRedisClient(), options = { binary: false, heartbeat: 100, select: u => ({ id: u.id, name: u.name }) };
 	const a = createPresence(client, options), b = createPresence(client, options), pa = mockPlatform(), pb = mockPlatform();
 	const wa = mockWs({ id: 'alice', name: 'Old' }), wb = mockWs({ id: 'alice', name: 'Old' });
-	const read = client.redis.hget.bind(client.redis), publish = client.redis.publish.bind(client.redis);
+	const read = client.redis.hget.bind(client.redis);
 	let release, rawRead, calls = 0;
 	try {
 		await a.join(wa, 'room', pa); await b.join(wb, 'room', pb);
 		await a.update(wa, 'room', { color: 'blue' }, pa);
-		client.redis.publish = (channel, raw) => JSON.parse(raw).event === 'fields' ? Promise.resolve(0) : publish(channel, raw);
+		const restore = onRelay(client, withoutFields);
 		await b.update(wb, 'room', { color: 'red' }, pb);
-		client.redis.publish = publish;
+		restore();
 		let sawRead;
 		const reading = new Promise(resolve => { sawRead = resolve; });
 		client.redis.hget = async (...args) => {
@@ -442,7 +441,11 @@ for (const scenario of ['repair', 'local-update', 'peer-update', 'leave', 'destr
 			}
 			return read(...args);
 		};
-		const sent = vi.spyOn(client.redis, 'publish');
+		let renamed;
+		onRelay(client, (_channel, raw, send) => {
+			if (JSON.parse(raw).event === 'updated') renamed = send;
+			return send();
+		});
 		await b.join(mockWs({ id: 'alice', name: 'New' }), 'room', pb);
 		await reading;
 		if (scenario === 'local-update' || scenario === 'peer-update') {
@@ -453,8 +456,7 @@ for (const scenario of ['repair', 'local-update', 'peer-update', 'leave', 'destr
 		if (scenario === 'leave') await a.leave(wa, pa, 'room');
 		if (scenario === 'destroy') a.destroy();
 		if (scenario === 'coalesce') {
-			const envelope = sent.mock.calls.findLast(([, raw]) => JSON.parse(raw).event === 'updated');
-			for (let i = 0; i < 20; i++) await publish(...envelope);
+			for (let i = 0; i < 20; i++) await renamed();
 			expect(calls).toBe(1);
 		}
 		a.flushDiffs(); pa.reset();
@@ -463,5 +465,5 @@ for (const scenario of ['repair', 'local-update', 'peer-update', 'leave', 'destr
 		if (scenario === 'leave' || scenario === 'destroy') expect(pa.published).toEqual([]);
 		else expect(pa.published.findLast(frame => frame.event === 'heartbeat').data.alice.color).toBe(['repair', 'coalesce'].includes(scenario) ? 'red' : 'blue');
 		if (scenario === 'coalesce') expect(calls).toBe(1);
-	} finally { release?.(); client.redis.hget = read; client.redis.publish = publish; a.destroy(); b.destroy(); vi.useRealTimers(); }
+	} finally { release?.(); client.redis.hget = read; a.destroy(); b.destroy(); vi.useRealTimers(); }
 });

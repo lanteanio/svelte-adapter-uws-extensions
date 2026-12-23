@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
+import { relayedEvents } from '../helpers/presence-relay.js';
 import { createPresence } from '../../src/redis/presence.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { registeredRecord } from '../helpers/diagnostic-line.js';
@@ -216,7 +217,7 @@ describe('presence cross-instance bus ingress', () => {
 	it('warns and drops an outbound envelope that every peer would reject', async () => {
 		const client = mockRedisClient('p-outbound:');
 		const platform = mockPlatform();
-		const publish = vi.spyOn(client.redis, 'publish');
+		const relayed = relayedEvents(client);
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		const presence = createPresence(client, {
 			maxEnvelopeBytes: 256,
@@ -224,7 +225,7 @@ describe('presence cross-instance bus ingress', () => {
 		});
 		try {
 			await presence.join(mockWs({ id: 'large' }), 'room', platform);
-			expect(publish.mock.calls.some(([channel]) => channel === 'p-outbound:presence:events:room')).toBe(false);
+			expect(relayed).toEqual([]);
 			expect(warn).toHaveBeenCalledOnce();
 			const record = registeredRecord(warn.mock.calls[0][0], EXTENSIONS_ERROR_IDS.PRESENCE_ENVELOPE_OVERSIZED);
 			expect(record.attributes).toEqual({ event: expect.any(String), bytes: expect.any(Number), maxEnvelopeBytes: 256 });
@@ -234,7 +235,6 @@ describe('presence cross-instance bus ingress', () => {
 		} finally {
 			await presence.destroy?.();
 			warn.mockRestore();
-			publish.mockRestore();
 		}
 	});
 
@@ -244,22 +244,22 @@ describe('presence cross-instance bus ingress', () => {
 		const bytes = Buffer.byteLength(JSON.stringify(envelope));
 		const maxEnvelopeBytes = bytes - shortBy;
 		const client = mockRedisClient();
-		const publish = vi.spyOn(client.redis, 'publish');
+		const relayed = relayedEvents(client);
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		const tracker = createPresence(client, { maxEnvelopeBytes, select: () => data });
 		try {
 			await tracker.join(mockWs({}), 'room', mockPlatform());
 			if (shortBy) {
-				expect(publish).not.toHaveBeenCalled();
+				expect(relayed).toEqual([]);
 				const record = registeredRecord(warn.mock.calls[0][0], EXTENSIONS_ERROR_IDS.PRESENCE_ENVELOPE_OVERSIZED);
 				expect(record.attributes).toEqual({ event: 'join', bytes, maxEnvelopeBytes });
 			} else {
-				expect(publish).toHaveBeenCalledOnce();
-				expect(Buffer.byteLength(publish.mock.calls[0][1])).toBe(bytes);
+				expect(relayed).toHaveLength(1);
+				expect(Buffer.byteLength(JSON.stringify(relayed[0]))).toBe(bytes);
 				expect(warn).not.toHaveBeenCalled();
 			}
 			expect(await tracker.list('room')).toEqual([data]);
-		} finally { await tracker.destroy(); warn.mockRestore(); publish.mockRestore(); }
+		} finally { await tracker.destroy(); warn.mockRestore(); }
 	});
 
 	it('rejects invalid maxEnvelopeBytes at construction', () => {

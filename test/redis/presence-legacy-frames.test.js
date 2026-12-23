@@ -3,6 +3,7 @@ import { createPresence } from '../../src/redis/presence.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
+import { onRelay } from '../helpers/presence-relay.js';
 import { clientRoster } from '../helpers/park-frame.js';
 
 let client;
@@ -156,10 +157,9 @@ describe('with a 0.6.0-next.66 worker', () => {
 	it('shows a member who joins here and there at once when only the other worker announces it', async () => {
 		const { viewer, host } = await departed();
 		// The other worker has written the row, and its announcement is on its way.
-		const { publish } = client.redis;
-		client.redis.publish = async () => 1;
+		const restore = onRelay(client, async () => 1);
 		await host.join('alice', 'There');
-		client.redis.publish = publish;
+		restore();
 		const { epoch, revision } = JSON.parse(await client.redis.hget(client.key('presence:pending:{room}'), 'alice'));
 		await viewer.join('alice', 'There');
 		expect(viewer.roster()).not.toHaveProperty('alice');

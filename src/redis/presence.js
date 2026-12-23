@@ -78,7 +78,7 @@ import { addWsSubscription, hasWsSubscription, removeWsSubscription, WS_SUBSCRIP
 import { adapterModule } from '../shared/adapter.js';
 const { createPresenceWireCodec } = await adapterModule('plugins/presence', () => import('svelte-adapter-uws/plugins/presence'));
 const { pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
-import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, ERASE_MEMBER_SCRIPT, CONFIRM_MEMBER_SCRIPT, CHECK_ERASED_HOLD_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
+import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, ERASE_MEMBER_SCRIPT, CONFIRM_MEMBER_SCRIPT, CHECK_ERASED_HOLD_SCRIPT, PUBLISH_MEMBER_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
 import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, acceptsDurable, knownRevision } from './presence/data.js';
@@ -618,7 +618,8 @@ export function createPresence(client, options = {}) {
 	const stopOnlineMetric = mTotalOnline ? collectOnlineMetric(mTotalOnline, mt, localCounts) : null;
 
 	// Entries whose missing rows are being confirmed.
-	const confirming = new WeakSet();
+	/** @type {WeakMap<any, Promise<void>>} */
+	const confirming = new WeakMap();
 
 	/**
 	 * A refresh answered for rows Redis no longer has. Find the members behind
@@ -637,11 +638,33 @@ export function createPresence(client, options = {}) {
 				const owner = ownerFor(counts, key);
 				if (!owner || !counts.has(key) || confirming.has(entry)) continue;
 				if (!missing.has(userHashKey(topic, key)) && !missing.has(roster + key) && !missing.has(pending + key)) continue;
-				confirming.add(entry);
 				members.push({ topic, key, entry, owner });
 			}
 		}
-		if (members.length === 0) return;
+		if (members.length > 0) await settleMissing(members);
+	}
+
+	/** Never rejects. The next heartbeat finds rows missing that stayed so. */
+	function settleMissing(members) {
+		const settled = readMissing(members).finally(() => { for (const { entry } of members) confirming.delete(entry); });
+		for (const { entry } of members) confirming.set(entry, settled);
+		return settled;
+	}
+
+	/**
+	 * Redis has no row for this membership although a tab is still here: the
+	 * member was erased, or Redis lost the row and gets it back.
+	 * @returns {Promise<boolean>} whether the same membership goes on
+	 */
+	async function confirmMember(topic, key, { incarnation, joined }) {
+		const entry = localData.get(topic)?.get(key), counts = localCounts.get(topic);
+		const lasts = () => !destroyed && localData.get(topic)?.get(key) === entry && entry.joined === joined && entry.relayClock?.incarnation === incarnation;
+		if (!entry || !counts?.has(key) || !lasts()) return false;
+		await (confirming.get(entry) ?? settleMissing([{ topic, key, entry, owner: ownerFor(counts, key) }]));
+		return lasts();
+	}
+
+	async function readMissing(members) {
 		try {
 			const script = evalCachedName(redis, CONFIRM_MEMBER_SCRIPT);
 			const replies = await withBreaker(b, async () => {
@@ -671,7 +694,6 @@ export function createPresence(client, options = {}) {
 			if (destroyed) return;
 			for (let i = 0; i < members.length; i++) settleMember(members[i], replies[i][1]);
 		} catch { /* The next heartbeat finds the rows missing again. */ }
-		finally { for (const { entry } of members) confirming.delete(entry); }
 	}
 
 	function settleMember({ topic, key, entry, owner }, reply) {
@@ -752,15 +774,6 @@ export function createPresence(client, options = {}) {
 			if (fields.length === 256) renewTopicFields();
 		}
 		renewTopicFields();
-	}
-	async function checkMissedErasure(topic, key, entry) {
-		try {
-			const result = await withBreaker(b, () => evalCached(redis, CHECK_ERASED_HOLD_SCRIPT, 2,
-				pendingHashKey(topic), topicHashKey(topic), receiptField(key), key));
-			if (!destroyed && result && Number(result[0]) >= entry.joined) {
-				applyErasure(topic, key, Number(result[0]), Number(result[1]) === 1);
-			}
-		} catch { /* The heartbeat checks missing memberships again. */ }
 	}
 
 	function endErasedHold(pending, receipt, stamp, visible) {
@@ -1472,9 +1485,18 @@ export function createPresence(client, options = {}) {
 			: redis.publish(channel, msg);
 	}
 
+	// The membership can have ended since Redis answered the write that this event
+	// tells of. A worker that subscribed later does not know that it ended.
 	async function publishEvent(topic, event, payload) {
 		const msg = encodeEvent(topic, event, payload);
-		if (msg) await publishOnTopicSlot(topic, msg).catch(() => {});
+		if (!msg) return;
+		const { key, incarnation } = payload;
+		try {
+			if (!incarnation || event === INTERNAL_EVENTS.LEAVE) return void await publishOnTopicSlot(topic, msg);
+			const send = () => evalCached(redis, PUBLISH_MEMBER_SCRIPT, 1, pendingHashKey(topic), key,
+				'"epoch":' + JSON.stringify(incarnation), eventChannel(topic), msg);
+			if (await send() === -1 && await confirmMember(topic, key, payload)) await send();
+		} catch { /* best effort: the next heartbeat carries the data and durable fields */ }
 	}
 
 	// A stateful codec cannot be shared through the general publish bus.
@@ -2864,16 +2886,15 @@ export function createPresence(client, options = {}) {
 						try {
 							const ts = wallEpoch();
 							const keys = clock ? [topicHashKey(topic), pendingHashKey(topic)] : [topicHashKey(topic)];
-							const result = await evalCached(redis,
+							const write = () => evalCached(redis,
 								UPDATE_SCRIPT, keys.length, ...keys,
 								key, patch, ts, presenceTtlMs, preserveLease, clock?.incarnation ?? ''
 							);
+							let result = await write();
 							admittedBreaker(b, release)?.success();
 							if (result === -1) {
-								// Missing rows can also mean eviction. Only an erasure
-								// receipt authorizes retiring the old local tabs.
-								if (waitForWrite) await checkMissedErasure(topic, key, entry);
-								return;
+								if (await confirmMember(topic, key, { incarnation: clock.incarnation, joined: entry.joined })) result = await write();
+								if (result === -1) return;
 							}
 							durableConfirmed = result > 0;
 							if (clock && result > 0) {

@@ -350,6 +350,18 @@ return {raw, ARGV[8], metadata.epoch, metadata.revision}
 `;
 
 /**
+ * Publish an event of a member only while the membership it tells of lasts.
+ * KEYS: pending hash. ARGV: user, the text that names the incarnation in the
+ * private row, event channel, event. Returns -1 when the row does not name it.
+ */
+export const PUBLISH_MEMBER_SCRIPT = `
+-- PRESENCE_PUBLISH
+local row = redis.call('HGET', KEYS[1], ARGV[1])
+if not row or not string.find(row, ARGV[2], 1, true) then return -1 end
+return redis.call('PUBLISH', ARGV[3], ARGV[4])
+`;
+
+/**
  * Lua script for atomic LEAVE. Removes this instance's field from the
  * per-user hash and broadcasts only when no other instance still has the
  * user (no live field left after our HDEL).

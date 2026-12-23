@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createPresence } from '../../src/redis/presence.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
+import { relayedEvents } from '../helpers/presence-relay.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 
@@ -362,9 +363,8 @@ it('publishes the first committed user when an earlier reservation is still pend
 		await ready;
 		expect(await a.count('room')).toBe(0);
 		expect(await a.list('room')).toEqual([]);
-		const publish = vi.spyOn(client.redis, 'publish');
+		const events = relayedEvents(client);
 		await b.join(mockWs({ id: 'alice', name: 'B' }), 'room', pb);
-		const events = publish.mock.calls.map(([, raw]) => JSON.parse(raw));
 		expect(events.filter(event => event.event === 'join')).toHaveLength(1);
 		expect(events.find(event => event.event === 'join').payload.data.name).toBe('B');
 		release(); await pending;

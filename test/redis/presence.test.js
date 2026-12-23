@@ -10,6 +10,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
+import { relayedEvents } from '../helpers/presence-relay.js';
 import { createLocalIndex } from '../../src/redis/presence/local-index.js';
 import { createPresence, WsClosedError } from '../../src/redis/presence.js';
 import { createPresence as createMemoryPresence } from 'svelte-adapter-uws/plugins/presence';
@@ -789,7 +790,7 @@ describe('redis presence', () => {
 
 		it('copies only the key into the state, the diff, the relay, Redis and list()', async () => {
 			const local = createPresence(client, { key: 'id' });
-			const relayed = vi.spyOn(client.redis, 'publish');
+			const relayed = relayedEvents(client);
 			await local.join(mockWs(privateUser()), 'room', platform);
 			local.flushDiffs();
 			const hash = client._hashes.get(client.key('presence:topic:{room}'));
@@ -800,8 +801,8 @@ describe('redis presence', () => {
 			expect(diffsOf(platform)[0].data.joins['1']).toEqual({ id: '1' });
 			expect(JSON.parse(hash.get('1')).data).toEqual({ id: '1' });
 			expect(listed).toEqual([{ id: '1' }]);
-			expect(relayed).toHaveBeenCalled();
-			const everything = JSON.stringify([platform.sent, platform.published, [...hash.values()], relayed.mock.calls]);
+			expect(relayed.map(({ event }) => event)).toEqual(['join']);
+			const everything = JSON.stringify([platform.sent, platform.published, [...hash.values()], relayed]);
 			for (const value of ['Alice', 'private-diagnosis', 'Bearer secret', 'sid=secret', '203.0.113.10', 'a.png', 'inner-secret', 'ordinary-identifier']) {
 				expect(everything).not.toContain(value);
 			}
@@ -871,7 +872,7 @@ describe('redis presence', () => {
 				key: 'id',
 				select: () => JSON.parse('{"id":"1","name":"Ada","__proto__":{"admin":true},"constructor":"forged","__internal":"x"}')
 			});
-			const relayed = vi.spyOn(client.redis, 'publish');
+			const relayed = relayedEvents(client);
 			await local.join(mockWs({ id: '1' }), 'room', platform);
 			local.flushDiffs();
 			const stored = client._hashes.get(client.key('presence:topic:{room}')).get('1');
@@ -883,7 +884,7 @@ describe('redis presence', () => {
 				expect(Object.keys(entry)).toEqual(['id', 'name']);
 				expect(entry.admin).toBeUndefined();
 			}
-			const relay = JSON.stringify(relayed.mock.calls);
+			const relay = JSON.stringify(relayed);
 			for (const name of ['__proto__', 'constructor', '__internal', 'forged']) {
 				expect(stored).not.toContain(name);
 				expect(relay).not.toContain(name);

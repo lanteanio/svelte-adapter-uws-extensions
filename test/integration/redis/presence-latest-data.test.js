@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it } from 'vitest';
-import { CONFIRM_MEMBER_SCRIPT, FINALIZE_JOIN_SCRIPT, JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, ROLLBACK_JOIN_SCRIPT, UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
+import { CONFIRM_MEMBER_SCRIPT, FINALIZE_JOIN_SCRIPT, JOIN_SCRIPT, PUBLISH_MEMBER_SCRIPT, RESTORE_IDENTITY_SCRIPT, ROLLBACK_JOIN_SCRIPT, UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { RESUME_MEMBERSHIP_SCRIPT } from '../../../src/redis/presence/lease.js';
 import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { createPresence } from '../../../src/redis/presence.js';
@@ -571,6 +571,58 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		expect(await b.stored()).toBe('New');
 		await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
 		expect(await a.tracker.list('room')).toContainEqual({ id: 'alice', name: 'New' });
+	});
+
+	it('is not announced once the member is gone', async () => {
+		const { servers: [a, b] } = start(2);
+		const announcing = hold(a, PUBLISH_MEMBER_SCRIPT, 'call');
+		const alice = mockWs({ id: 'alice', name: 'Alice' });
+		const joining = a.tracker.join(alice, 'room', a.platform);
+		await announcing.arrived;
+		await a.leave(alice);
+		await b.watch();
+		announcing.release();
+		await joining;
+		// This server hears later events, so the late one has passed.
+		await a.join('Carol', 'carol');
+		await poll(() => b.name('carol')).toBe('Carol');
+		expect(b.name()).toBeUndefined();
+	});
+
+
+	it.each(['typing', 'color'])('reaches the other servers after Redis lost its data, before the next heartbeat (%s)', async name => {
+		const { servers: [a, b] } = start(2, { transient: ['typing'] });
+		await b.watch();
+		const alice = await a.join('Alice');
+		await poll(() => b.name()).toBe('Alice');
+		await resetBackendKeys(a.client);
+		await a.join('Bob', 'bob');
+		const seen = () => clientRoster(b.platform.published).alice;
+		// The second change waits for the same rows and keeps its place.
+		await Promise.all([a.update(alice, { [name]: 'first' }), a.update(alice, { [name]: 'second' })]);
+		await poll(() => seen()[name]).toBe('second');
+		const users = await a.tracker.list('room');
+		expect(users.sort((x, y) => x.id < y.id ? -1 : 1)).toEqual([{ id: 'alice', name: 'Alice', ...(name === 'color' ? { color: 'second' } : {}) }, { id: 'bob', name: 'Bob' }]);
+	});
+
+	it('is not announced for an erased member whose server missed the erasure', async () => {
+		const { servers: [b, c, a], gaps } = start(3, { gap: true, transient: ['typing'] });
+		const alice = await a.join('Alice');
+		await b.join('Bob', 'bob');
+		const announcing = hold(a, PUBLISH_MEMBER_SCRIPT, 'call');
+		const updating = a.update(alice, { typing: true });
+		await announcing.arrived;
+		await gaps[2].reconnect(async () => {
+			await b.tracker.purgeUser(null, 'alice');
+			await c.watch();
+			announcing.release();
+			await updating;
+			expect(a.tracker.metrics().totalOnline).toBe(0);
+		});
+		await b.join('Carol', 'carol');
+		await poll(() => c.name('carol')).toBe('Carol');
+		expect(JSON.stringify(c.platform.published)).not.toContain('Alice');
+		expect(JSON.stringify(c.platform.published)).not.toContain('typing');
 	});
 
 	it('has the field value Redis holds when two servers change it at once', async () => {

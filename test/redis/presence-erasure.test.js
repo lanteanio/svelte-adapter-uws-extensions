@@ -235,10 +235,10 @@ it('orders cluster announcements with the leave script on the roster slot', asyn
 	const ws = await host.join('alice');
 	const other = await host.join('alice', 'Renamed');
 	await host.tracker.update(ws, 'room', { color: 'red' }, host.platform);
-	const relays = evaluated.mock.calls.filter(([, count, , channel]) =>
-		count === 1 && channel === client.key('presence:events:room'));
-	expect(relays.map(([, , key, , message]) => [key, JSON.parse(message).event])).toEqual(
-		['join', 'updated', 'fields'].map(event => [client.key('presence:topic:{room}'), event])
+	const relays = evaluated.mock.calls.filter(([, count, ...args]) =>
+		count === 1 && args.at(-2) === client.key('presence:events:room'));
+	expect(relays.map(([, , key, ...args]) => [key, JSON.parse(args.at(-1)).event])).toEqual(
+		['join', 'updated', 'fields'].map(event => [client.key('presence:pending:{room}'), event])
 	);
 	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Renamed', color: 'red' });
 	await host.tracker.leave(ws, host.platform);
@@ -924,17 +924,15 @@ it('omits erased PII from an in-flight sync when a local rejoin overtakes the er
 });
 
 it.each(['erased', 'joined again elsewhere'])('keeps the old data of a member who was %s out of a roster when an old tab updates before the erasure arrives', async state => {
-	const { peer: host, parked, ready } = delayed(frame => announcesErasure(frame) || frame.payload?.data?.name === 'New', { topicThrottle: 0 });
+	const duplicate = client.duplicate;
+	const held = holdFrames(client, frame => announcesErasure(frame) || frame.payload?.data?.name === 'New');
+	const host = worker({ topicThrottle: 0 });
 	const oldTab = await host.join('alice', 'Old');
 	await host.join('bob');
-	ready();
+	client.duplicate = duplicate;
 	const eraser = worker();
 	expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(1);
-	const release = await parked;
-	if (state !== 'erased') {
-		client.redis.publish = async () => 1;
-		await eraser.join('alice', 'New');
-	}
+	if (state !== 'erased') await eraser.join('alice', 'New');
 	const read = Promise.withResolvers(), hgetall = client.redis.hgetall.bind(client.redis);
 	vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async key => {
 		const rows = await hgetall(key);
@@ -948,6 +946,8 @@ it.each(['erased', 'joined again elsewhere'])('keeps the old data of a member wh
 	read.resolve();
 	await syncing;
 	const { data } = host.platform.sent.find(f => f.ws === viewer && f.event === 'state');
-	expect(data).toEqual({ bob: { id: 'bob', name: 'bob' }, ...(state === 'erased' ? {} : { alice: { id: 'alice', name: 'New', color: 'red' } }) });
-	release();
+	expect(data).toEqual({ bob: { id: 'bob', name: 'bob' } });
+	expect(host.tracker.metrics().totalOnline).toBe(1);
+	held.releaseAll();
+	expect(host.roster().alice).toEqual(state === 'erased' ? undefined : { id: 'alice', name: 'New' });
 });
