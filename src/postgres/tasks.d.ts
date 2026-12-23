@@ -421,7 +421,9 @@ export interface TaskRunner extends PostgresStoreReadiness {
 	 * committed result, throws the stored error, or rejects with a
 	 * timeout error if the task is still pending/running past the
 	 * configured awaitTimeout (`TASK_AWAIT_TIMEOUT`). A missing row throws
-	 * `TASK_NOT_FOUND`; both errors retain the name `Error`.
+	 * `TASK_NOT_FOUND`; both errors retain the name `Error`. While the client
+	 * is at its `maxInFlight` limit the wait goes on; a timeout then has the
+	 * refusal as its `cause`.
 	 */
 	await<TResult = unknown>(taskId: string, options?: TaskAwaitOptions): Promise<TResult>;
 

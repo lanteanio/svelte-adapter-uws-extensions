@@ -138,3 +138,59 @@ it('refuses new tasks and queries at the limit, with at most two extra operation
 	expect(peak).toBeGreaterThan(LIMIT);
 	expect(peak).toBeLessThanOrEqual(LIMIT + 2);
 });
+
+it.each([
+	['the result', '"done"', null],
+	['the stored failure, also one with the code of a full client', null, { name: 'Error', message: 'declined', code: 'PG_CAPACITY_EXCEEDED' }]
+])('await() keeps waiting while the client is full and then ends with %s', async (_label, result, error) => {
+	start();
+	runner.register('charge', async () => {});
+	const id = await runner.enqueue('charge');
+	let refused = 0;
+	const query = client.query;
+	client.query = (...args) => query(...args).catch(reason => { if (reason.code === 'PG_CAPACITY_EXCEEDED') refused++; throw reason; });
+	occupy();
+	const waiting = Array.from({ length: 30 }, () => runner.await(id).then(value => ({ value }), reason => ({ reason })));
+	await expect.poll(() => refused).toBeGreaterThan(300);
+	await observer.query('UPDATE svti_tasks SET status = $1, result = $2::jsonb, error = $3', [error ? 'failed' : 'committed', result, error]);
+	busy = false;
+	for (const outcome of await Promise.all(waiting)) {
+		if (error) expect(outcome.reason).toMatchObject({ message: 'declined', code: 'PG_CAPACITY_EXCEEDED' });
+		else expect(outcome).toEqual({ value: 'done' });
+	}
+});
+
+it('await() keeps waiting on a runner whose first query meets a full client', async () => {
+	start();
+	runner.register('charge', async () => {});
+	const id = await runner.enqueue('charge');
+	await observer.query(`UPDATE svti_tasks SET status = 'committed', result = '"done"'`);
+	const waiting = createTaskRunner(client, { recoveryInterval: 0, dispatchInterval: 0, cleanupInterval: 0 });
+	try {
+		const held = Array.from({ length: LIMIT }, () => client.query('SELECT pg_sleep(0.8)'));
+		await expect(waiting.await(id, { timeout: 200 })).rejects.toMatchObject({ code: 'TASK_AWAIT_TIMEOUT', cause: { code: 'PG_CAPACITY_EXCEEDED' } });
+		expect(await waiting.await(id)).toBe('done');
+		await Promise.all(held);
+	} finally { await waiting.destroy(); }
+});
+
+it('await() ends with its own timeout when the client stays full, and adds no operation to it', async () => {
+	start();
+	runner.register('charge', async () => {});
+	const id = await runner.enqueue('charge');
+	let open = 0, peak = 0;
+	const pool = client.pool.query.bind(client.pool);
+	client.pool.query = (...args) => { peak = Math.max(peak, ++open); return pool(...args).finally(() => open--); };
+	// Every slot stays taken, so not one read gets through.
+	const held = Array.from({ length: LIMIT }, () => client.query('SELECT pg_sleep(1.2)'));
+	const began = performance.now();
+	const outcomes = await Promise.all(Array.from({ length: 20 }, () => runner.await(id, { timeout: 500 }).catch(reason => reason)));
+	expect(performance.now() - began).toBeGreaterThan(490);
+	for (const reason of outcomes) {
+		expect(reason).toMatchObject({ code: 'TASK_AWAIT_TIMEOUT', cause: { code: 'PG_CAPACITY_EXCEEDED' } });
+		expect(reason.message).toContain('status=unknown');
+	}
+	expect(peak).toBe(LIMIT);
+	await Promise.all(held);
+	await expect(runner.await('00000000-0000-4000-8000-000000000000')).rejects.toMatchObject({ code: 'TASK_NOT_FOUND' });
+});

@@ -73,7 +73,7 @@ import { DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
 import { decodeErrorJsonb, decodeJsonb } from './_jsonb.js';
 import { createTaskSql, encodeTaskError, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES, receiptInput } from './_tasks-sql.js';
 import { withBreaker, pgFailure } from './_breaker.js';
-import { pastLimit, rejectedStatement } from './_pool-operations.js';
+import { pastLimit, refusedBeforeAdmission, rejectedStatement } from './_pool-operations.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { MAX_TASK_HANDLERS, MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
@@ -1669,21 +1669,33 @@ export function createTaskRunner(client, options = {}) {
 				throw new Error('postgres tasks: awaitTimeout must be a non-negative integer');
 			}
 
-			await sql.ensureTable();
 			const start = monotonicNow();
-
+			let status = 'unknown';
 			while (true) {
-				const row = await withBreaker(b, () => sql.readRow(taskId));
-				if (!row) {
-					const error = new Error(`postgres tasks: task "${taskId}" not found`);
-					error.code = 'TASK_NOT_FOUND';
-					throw error;
+				/** @type {any} */
+				let row, refused;
+				try {
+					await sql.ensureTable();
+					row = await withBreaker(b, () => sql.readRow(taskId));
+				} catch (error) {
+					// A query the full client refused says nothing about the task. Any
+					// number of callers can wait here, so none passes the limit.
+					if (!refusedBeforeAdmission(error)) throw error;
+					refused = error;
 				}
-				if (row.status === 'committed') return decodeJsonb(row.result);
-				if (row.status === 'failed') throw deserialiseError(decodeErrorJsonb(row.error));
+				if (!refused) {
+					if (!row) {
+						const error = new Error(`postgres tasks: task "${taskId}" not found`);
+						error.code = 'TASK_NOT_FOUND';
+						throw error;
+					}
+					if (row.status === 'committed') return decodeJsonb(row.result);
+					if (row.status === 'failed') throw deserialiseError(decodeErrorJsonb(row.error));
+					status = row.status;
+				}
 
 				if (timeout > 0 && monotonicNow() - start >= timeout) {
-					const error = new Error(`postgres tasks: await timeout for task "${taskId}" (waited ${timeout}ms, status=${row.status})`);
+					const error = new Error(`postgres tasks: await timeout for task "${taskId}" (waited ${timeout}ms, status=${status})`, refused && { cause: refused });
 					error.code = 'TASK_AWAIT_TIMEOUT';
 					throw error;
 				}

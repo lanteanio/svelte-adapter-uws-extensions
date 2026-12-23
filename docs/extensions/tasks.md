@@ -360,7 +360,7 @@ The `signal` fires when the heartbeat detects another worker has reclaimed the r
 - **`enqueueOnce(name, { tenantId, idempotencyKey, input?, dedupTtlMs?, ... })`** - inserts at most one pending task per tenant, task name and key while its receipt is live, and resolves `{ taskId, dedupExpiresAt }`.
 - **Retries.** A retry with the same input bytes returns the original receipt; different input rejects with `TaskEnqueueConflictError` (`TASK_ENQUEUE_CONFLICT`); a lost reply the primary cannot settle rejects with `TaskEnqueueOutcomeUnknownError` (`TASK_ENQUEUE_OUTCOME_UNKNOWN`), after which you retry the same submission. Both errors carry `tenantId`, `taskName` and `idempotencyKey`, never a task id.
 - **Receipts.** `dedupTtlMs` defaults to 24 hours, at most 30 days, fixed at first insertion. `lookupEnqueueReceipt(name, { tenantId, idempotencyKey })` reads the live receipt or null. Pass `tenantId` from trusted server context, never from the request ([durable enqueue receipts](../durable-enqueue-receipts.md)).
-- **`await(taskId, opts?)`** - block until the task reaches a terminal status. Returns the committed result, throws the stored error, or rejects with a timeout if the task is still pending/running past `awaitTimeout`.
+- **`await(taskId, opts?)`** - block until the task reaches a terminal status. Returns the committed result, throws the stored error, or rejects with a timeout if the task is still pending/running past `awaitTimeout`. A read that a full client refuses (`PG_CAPACITY_EXCEEDED`) does not end the wait; if the client stays full, the timeout error carries that refusal as its `cause`.
 
 ```js
 import { tasks } from '#lib/server/tasks.js';
