@@ -89,6 +89,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Redis and PostgreSQL `replay()` and `resumeHook()` hand the missed messages and their end marker to the socket together when the adapter can group them. Every message used to be a socket write of its own, because the stores read before they send.
 - Redis and PostgreSQL `replay()` answer `truncated` when the last message a client saw came from `platform.publish()`, which numbers apart from the buffer. A client that sent the epoch of the buffer, or none, missed the messages below that number without a sign. Pass [`msg.event`](docs/extensions/redis-replay.md) as the last argument in your `message` hook, as for the replay plugin of the adapter.
 - PostgreSQL replay no longer loses the counter of a topic when `maxTopics` or `ttlSeconds` removes the topic while an event is being stored on it. The event stayed behind, and once the topic had restarted and reached its number, every publish on the topic was refused with `23505`. Topics in that state work again [without manual cleanup](docs/postgres-retention.md).
 - The [Redis presence guide](docs/extensions/presence.md#options) uses `grace: 5000`, which keeps people on the list through a reload, a short loss of the network or a restart of the proxy. It used to promise this of `selfPreservation`, which only sees sockets that die without a close.

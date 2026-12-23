@@ -67,6 +67,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { replayHasHole, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
+import { sendReplay } from '../shared/send-burst.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 export { ReplayStorageError, ReplaySerializationError };
 
@@ -753,7 +754,7 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
-	async function replayGranted(topic, sinceSeq, send, reqId, epoch, event, platform, preAuthorized) {
+	async function replayGranted(ws, topic, sinceSeq, send, reqId, epoch, event, platform, preAuthorized) {
 		// Same input gate as since() and the Redis backends: a malformed
 		// sinceSeq would return the entire buffer via `seq > $2` with a
 		// negative bound. Emit a bare `end` marker so the wire protocol
@@ -782,24 +783,9 @@ export function createReplay(client, options = {}) {
 			? sinceSeq < read.floor || sinceSeq > currentSeq
 			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq));
 		if (truncated) mTruncations?.inc({ topic: mt(topic) });
-		if (truncated && !send('truncated', null)) return undefined;
-
-		// `send` refuses once the connection has lost the topic since admission:
-		// the rest of the history and the end frame stay with the store.
-		let sent = 0;
-		while (sent < missed.length) {
-			const msg = missed[sent];
-			if (!send('msg', {
-				...(reqId == null ? {} : { reqId }),
-				seq: msg.seq,
-				event: msg.event,
-				data: msg.data
-			})) break;
-			sent++;
-		}
+		const sent = sendReplay(platform, ws, send, reqId, missed, truncated);
 		if (sent > 0) mReplayed?.inc({ topic: mt(topic) }, sent);
 		if (sent < missed.length) return undefined;
-		send('end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
 		// Covered watermark for the adapter's recovery barrier: the highest seq
 		// this gap-fill actually delivered (ORDER BY seq ASC, so the last row is
 		// the highest). Everything at or below it is already on the wire, so
@@ -1228,7 +1214,7 @@ export function createReplay(client, options = {}) {
 
 		replay(ws, topic, sinceSeq, platform, reqId, epoch, event, preAuthorized) {
 			return serveReplay(ws, topic, platform, reqId, preAuthorized,
-				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch, event, platform, preAuthorized));
+				(safeReqId, send) => replayGranted(ws, topic, sinceSeq, send, safeReqId, epoch, event, platform, preAuthorized));
 		},
 
 		/**

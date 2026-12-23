@@ -1,5 +1,7 @@
+import { trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { subscribedWs } from './mock-ws.js';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { SEND_BURST } from '../../src/shared/send-burst.js';
 
 /** Interpose at exactly one atomic read, whether it runs directly or in a pipeline. */
 export function interceptReplayRead(client, around) {
@@ -216,6 +218,61 @@ export function replayGenerationCases(fixture) {
 		if (step) expect(await answer(25, 'said')).toMatchObject({ got: [3, 4], truncated: true });
 		await replay.clearTopic(topic);
 		expect(await answer(3, 'typing', null)).toMatchObject({ got: [], truncated: false });
+	});
+
+	it('sends the frames of one answer in one burst, and the same frames without the slot', async () => {
+		const { replay, platform } = fixture();
+		const topic = 'burst';
+		for (let i = 1; i <= 4; i++) await replay.publish(platform, topic, 'said', i);
+		const { epoch } = platform.published.find(message => message.topic === topic).options;
+		let inside = false, grouped = [];
+		const burst = vi.fn((_ws, frames) => {
+			inside = true;
+			try { frames(); } finally { inside = false; }
+		});
+		const send = platform.send.bind(platform);
+		let onSend = () => {};
+		const sending = vi.spyOn(platform, 'send').mockImplementation((ws, to, event, data) => {
+			grouped.push(inside);
+			onSend(ws, data);
+			return send(ws, to, event, data);
+		});
+		/** The answer with the slot and without it: equal, and in one burst unless it is a single frame. */
+		async function answers(run) {
+			const seen = [];
+			for (const slot of [burst, undefined]) {
+				if (slot) platform[SEND_BURST] = slot;
+				else delete platform[SEND_BURST];
+				platform.reset();
+				burst.mockClear();
+				grouped = [];
+				const ws = subscribedWs(topic);
+				const covered = await run(ws).catch(error => error.message);
+				const frames = platform.sent.map(({ event, data }) => [event, data?.data ?? data?.code ?? data?.truncated]);
+				if (slot && frames.length > 1) expect(burst).toHaveBeenCalledExactlyOnceWith(ws, expect.any(Function));
+				else expect(burst).not.toHaveBeenCalled();
+				expect(new Set(grouped)).toEqual(new Set([Boolean(slot && frames.length > 1)]));
+				seen.push({ frames, covered });
+			}
+			expect(seen[0]).toEqual(seen[1]);
+			return seen[0];
+		}
+		const messages = [1, 2, 3, 4].map(n => ['msg', n]), end = ['end', undefined];
+		try {
+			expect(await answers(ws => replay.replay(ws, topic, 0, platform, 'r'))).toEqual({ frames: [...messages, end], covered: 4 });
+			expect(await answers(ws => replay.replay(ws, topic, 4, platform, 'r'))).toEqual({ frames: [end], covered: 4 });
+			expect(await answers(ws => replay.replay(ws, topic, 9, platform, 'r', epoch))).toEqual({ frames: [['truncated', undefined], ['end', true]], covered: undefined });
+			expect(await answers(ws => replay.resumeHook()(ws, { lastSeenSeqs: { [topic]: 1 }, platform }).then(() => undefined)))
+				.toMatchObject({ frames: [...messages.slice(1), end] });
+			// The topic is gone after the second message: a refusal, and nothing after it.
+			onSend = (ws, data) => { if (data?.data === 2) trackedUnsubscribe(ws, topic); };
+			expect(await answers(ws => replay.replay(ws, topic, 0, platform, 'r'))).toEqual({ frames: [...messages.slice(0, 2), ['denied', 'FORBIDDEN']], covered: undefined });
+			onSend = (_ws, data) => { if (data?.data === 3) throw new Error('from the socket'); };
+			expect(await answers(ws => replay.replay(ws, topic, 0, platform, 'r'))).toMatchObject({ frames: messages.slice(0, 2), covered: 'from the socket' });
+		} finally {
+			sending.mockRestore();
+			delete platform[SEND_BURST];
+		}
 	});
 
 	it('stores omitted data as null and refuses unrepresentable payloads before claiming their sequence', async () => {
