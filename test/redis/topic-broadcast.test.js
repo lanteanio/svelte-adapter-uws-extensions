@@ -919,18 +919,18 @@ describe('redis topic-broadcast coordinator', () => {
 		expect(after).not.toContain(other.instanceId);
 	});
 
-	it('a stale presence stamp is evicted on the next heartbeat refresh', async () => {
-		const origin = make({ presenceTtlMs: 20 });
-		origin.onRequest(serve([]));
-		await flush();
-
+	it('does not wait for stale members and removes only those that crashed long ago', async () => {
 		const presenceKey = client.key('{topic-broadcast}:instances');
-		// Plant a stale member far outside the TTL window.
-		await client.redis.zadd(presenceKey, Date.now() - 10000, 'stale-instance');
-		// A broadcast reads only within-window members, so the stale one is not
-		// awaited; and the next refresh evicts it from the set entirely.
-		const out = await origin.broadcast('room', 'ping', null, { timeoutMs: 40 });
-		expect(out).toEqual([]);
+		// A worker with a longer lifetime may still beat after a minute.
+		await client.redis.zadd(presenceKey, Date.now() - 60_000, 'other-lifetime');
+		await client.redis.zadd(presenceKey, Date.now() - 601_000, 'crashed');
+		const origin = make({ presenceTtlMs: 100 });
+		origin.onRequest(serve(['local']));
+		await origin.ready();
+		expect((await client.redis.zrange(presenceKey, 0, -1)).sort()).toEqual([origin.instanceId, 'other-lifetime'].sort());
+		const started = performance.now();
+		expect(await origin.broadcast('room', 'ping', null, { timeoutMs: 5000 })).toEqual(['local']);
+		expect(performance.now() - started).toBeLessThan(2500);
 	});
 
 	it('exposes a stable instanceId per coordinator', () => {
@@ -947,7 +947,7 @@ describe('redis topic-broadcast coordinator', () => {
 		afterEach(() => resetRuntimeEnv());
 		const beat = async (h) => { h.cb(); await flush(); await flush(); };
 
-		it('keeps a live peer in the presence set and expires it one TTL after its last stamp', async () => {
+		it('keeps a live peer in the presence set', async () => {
 			const origin = make({ heartbeat: 300 });
 			const peer = make({ heartbeat: 300 });
 			origin.onRequest(serve([]));
@@ -963,15 +963,25 @@ describe('redis topic-broadcast coordinator', () => {
 			clock.advance(30);
 			await beat(originBeat);
 			expect(await client.redis.zrange(presenceKey, 0, -1)).toContain(peer.instanceId);
+		});
 
-			// presenceTtlMs defaults to 900 ms and the eviction cutoff is
-			// inclusive; the peer stops beating.
-			clock.advance(869);
+		it('removes a crashed peer once a lifetime of more than ten minutes is over', async () => {
+			const origin = make({ heartbeat: 300_000 });
+			const peer = make({ heartbeat: 300_000 });
+			origin.onRequest(serve([]));
+			peer.onRequest(serve([]));
+			await flush();
+			const [originBeat, peerBeat] = clock.intervals;
+			const presenceKey = client.key('{topic-broadcast}:instances');
+			await beat(peerBeat);
+
+			// presenceTtlMs defaults to 900 s and the cutoff is inclusive.
+			clock.advance(899_999);
 			await beat(originBeat);
 			expect(await client.redis.zrange(presenceKey, 0, -1)).toContain(peer.instanceId);
 			clock.advance(1);
 			await beat(originBeat);
-			expect(await client.redis.zrange(presenceKey, 0, -1)).not.toContain(peer.instanceId);
+			expect(await client.redis.zrange(presenceKey, 0, -1)).toEqual([origin.instanceId]);
 		});
 		it('does not wait on a peer whose last stamp is older than the TTL', async () => {
 			const origin = make({ heartbeat: 300 });

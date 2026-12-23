@@ -84,9 +84,18 @@ export interface RedisPresenceOptions {
 	 * @default 5000
 	 */
 	consistencyAuditIntervalMs?: number;
-	/** Heartbeat interval in ms (refresh TTL). @default 30000 */
+	/**
+	 * Heartbeat interval in ms (refresh TTL). Must be shorter than `ttlSeconds`.
+	 * If only `ttlSeconds` is set and 30 s does not fit, it is a third of it.
+	 * @default 30000
+	 */
 	heartbeat?: number;
-	/** TTL in seconds for presence hash entries. @default 90 */
+	/**
+	 * TTL in seconds for presence hash entries. If you set `heartbeat` too, allow
+	 * three heartbeats. If only `heartbeat` is set and 90 s does not fit, it is
+	 * three heartbeats.
+	 * @default 90
+	 */
 	ttlSeconds?: number;
 	/**
 	 * Subscribe to `__keyevent@*__:del` so a topic's local subscribers

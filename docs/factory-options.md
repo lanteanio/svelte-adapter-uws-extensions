@@ -26,6 +26,25 @@ Every factory checks its options when it is called, on the same terms as the ada
 
 TypeScript declarations list each factory's accepted keys; the checks give a JavaScript caller the same answer at startup.
 
+## A lifetime and its heartbeat
+
+Some entries live for a limited time in Redis and are renewed by a heartbeat. If the heartbeat is not shorter than the lifetime, they expire between two beats, and people who are connected disappear for part of the time.
+
+| Factory | Lifetime | Renewed every |
+|---|---|---|
+| [`createPresence`](./extensions/presence.md#options) | `ttlSeconds` (90 s) | `heartbeat` (30 s) |
+| [`createConnectionRegistry`](./extensions/registry.md#options) | `ttlSeconds` (90 s) | `heartbeat` (30 s) |
+| [`createTopicBroadcast`](./extensions/topic-broadcast.md) | `presenceTtlMs` (three heartbeats) | `heartbeat` (10 s) |
+| [`createPublishRateAggregator`](./extensions/publish-rate.md#options) | `staleAfter` (12 s) | `publishInterval` (5 s) |
+| [`createClusterClock`](./extensions/clock.md#options) with a `leader` | `leaderTtlMs` (three intervals) | `intervalMs` (30 s) |
+
+- **Set only one of the two.** The other keeps its default if that fits. If not, a heartbeat becomes a third of the lifetime, or a lifetime becomes three heartbeats. The clock is the exception: `leaderTtlMs` does not change `intervalMs`, which also sets how often the clock measures.
+- **Two values that contradict each other throw at construction**, for example `redis presence: heartbeat (30000 ms) must be shorter than ttlSeconds (20 s)`.
+- **If you set both, make the lifetime three heartbeats long.** Then one lost beat does no harm.
+- **To shorten a lifetime on running servers, deploy twice.** In a rolling deploy, a server with the short lifetime misses the others between their long heartbeats, and somebody connected to both can disappear for everybody. So first deploy the shorter heartbeat with the lifetime you have now, for example `{ heartbeat: 6000, ttlSeconds: 90 }`. Once every server has it, deploy `{ ttlSeconds: 20 }`. With a single deploy, these gaps end when every server has the new value.
+
+A short lifetime means more heartbeats, and each presence heartbeat sends the list of every room to its viewers. A long heartbeat keeps the people of a crashed server on the list for longer.
+
 ## Callbacks
 
 A callback that tells the application about an event, such as `onError`, `onTrip`, `onStateChange` or `onDegraded`, may be async. It is called at once and nobody waits for it. A failure in it does not stop the server, so handle it inside the callback. These are also logged: [group hooks](./errors.md#extensions-err-groups-event-hook), [`onCommit` of a publish through a Redis bus](./errors.md#extensions-err-publish-on-commit), [publish-rate listeners](./errors.md#extensions-err-publish-rate-listener), [methods of a custom circuit breaker](./errors.md#extensions-err-breaker-callback), [task state listeners](./errors.md#extensions-err-postgres-tasks-state-listener) and [relay handlers](./extensions/crdt.md#relay-handlers).

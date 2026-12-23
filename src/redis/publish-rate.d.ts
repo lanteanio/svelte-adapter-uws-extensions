@@ -20,15 +20,18 @@ export interface PublishRateAggregatorOptions<B extends BreakerObserver = Circui
 	channel?: string;
 
 	/**
-	 * How often this instance broadcasts its slice (ms).
+	 * How often this instance broadcasts its slice (ms). Must be shorter than
+	 * `staleAfter`. If only `staleAfter` is set and 5 s does not fit, it is a
+	 * third of it.
 	 * @default 5000
 	 */
 	publishInterval?: number;
 
 	/**
 	 * Drop a remote instance's slice from the merge if no fresher one
-	 * arrives within this window (ms). Should be at least `2 *
-	 * publishInterval` to tolerate a missed beat.
+	 * arrives within this window (ms). If you set `publishInterval` too,
+	 * allow three intervals. If only `publishInterval` is set and 12 s does not
+	 * fit, it is three intervals.
 	 * @default 12000
 	 */
 	staleAfter?: number;

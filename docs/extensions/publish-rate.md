@@ -49,8 +49,8 @@ Receivers merge into a per-`instanceId` map keyed on the broadcasting instance; 
 | Option | Default | Description |
 |---|---|---|
 | `channel` | `'uws:pressure:rates'` | Redis channel for slice broadcasts. |
-| `publishInterval` | `5000` | How often this instance broadcasts its slice (ms). |
-| `staleAfter` | `12000` | Drop a remote instance's slice if no fresher one arrives within this window (ms). Should be at least `2 * publishInterval`. |
+| `publishInterval` | `5000` | How often this instance broadcasts its slice (ms), [shorter than `staleAfter`](../factory-options.md#a-lifetime-and-its-heartbeat). Alone it raises `staleAfter` to three intervals if 12 s would not be longer. |
+| `staleAfter` | `12000` | Drop a remote instance's slice if no fresher one arrives within this window (ms). Alone it lowers `publishInterval` to a third if 5 s would not be shorter. If you set both, allow three intervals. |
 | `topN` | `20` | Cap on per-instance slice and merged result. Bounds storage cost. Also caps the `subs` slice (sorted descending by `count`). |
 | `topicPublishRatePerSec` | `5000` | Cluster-wide per-topic messages/sec threshold for `onPublishRate` crossings (the cluster-wide SUM across instances, mirroring the adapter's `pressure.topicPublishRatePerSec`). Set `false` to disable crossing callbacks. Does not affect `topPublishers` / `rateOf`. |
 | `subjects` | - | Optional `() => Array<{topic, count}>` contributor for cluster-wide subscriber counts. Called fresh on every broadcast tick. When wired, the envelope grows a `subs` field and `subscribersOf(topic)` returns the merged sum. Pair with the sharded bus via `subjects: () => bus.localSubjects(platform)`. |

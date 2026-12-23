@@ -58,15 +58,17 @@ export interface RegistryOptions {
 	keyPrefix?: string;
 
 	/**
-	 * Expiry in seconds. Allow at least `3 * heartbeat / 1000`.
-	 * The default covers three intervals with no margin for a delayed
-	 * third refresh.
+	 * Expiry in seconds. If you set `heartbeat` too, allow at least three
+	 * heartbeats. If only `heartbeat` is set and 90 s does not fit, it is three
+	 * heartbeats. The default covers three intervals with no margin for a
+	 * delayed third refresh.
 	 * @default 90
 	 */
 	ttlSeconds?: number;
 
 	/**
-	 * Refresh interval in ms. Each tick `EXPIRE`s every locally-owned
+	 * Refresh interval in ms, shorter than `ttlSeconds`. If only `ttlSeconds` is
+	 * set and 30 s does not fit, it is a third of it. Each tick `EXPIRE`s every locally-owned
 	 * entry back to `ttlSeconds` and rechecks remote attribute-cache entries last
 	 * confirmed more than `ttlSeconds` seconds ago. `sendTo` keeps using an entry
 	 * during that check and while Redis reads fail. Once a read finds the user's

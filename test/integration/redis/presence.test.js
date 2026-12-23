@@ -437,7 +437,7 @@ ${LEAVE_SCRIPT}`;
 
 	describe('per-field HPEXPIRE staleness (real Redis 7.4 field expiry)', () => {
 		it('a field whose owning instance stops heartbeating disappears from list() and count()', async () => {
-			const presence = makeTracker({ ttlSeconds: 5 });
+			const presence = makeTracker({ ttlSeconds: 5, heartbeat: 1000 });
 			await presence.join(mockWs({ id: 'alice', name: 'Alice' }), 'room', platform);
 
 			// Plant a stale instance entry directly with a 500ms TTL.
@@ -2130,7 +2130,7 @@ ${LEAVE_SCRIPT}`;
 		it('preserves a grace period longer than ttlSeconds across durable updates', async () => {
 			const room = 'grace-long-' + randomUUID();
 			// Leave room for a slow observer after the active field has expired.
-			const settings = { grace: 10000, ttlSeconds: 1, heartbeat: 60000, binary: false };
+			const settings = { grace: 10000, ttlSeconds: 1, heartbeat: 300, binary: false };
 			const presenceA = makeTracker(settings);
 			const presenceB = makeTracker(settings);
 			const wsA = mockWs({ id: 'alice', name: 'Alice' });

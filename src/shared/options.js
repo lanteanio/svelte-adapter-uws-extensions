@@ -838,6 +838,36 @@ export function wholeExpiry({ scale = 1, unit = 'milliseconds', also } = {}) {
 }
 
 /**
+ * Pair a lifetime with the interval that renews it, both already checked on
+ * their own. What a heartbeat keeps alive expires between two beats unless the
+ * interval is shorter than the lifetime.
+ *
+ * Two given values that break this are refused, and so is a lifetime of 1 ms. When only one is given and the
+ * default of the other does not fit, the other becomes a third of the lifetime
+ * or three intervals. A default that fits stays.
+ *
+ * @param {string} label prefix of the message
+ * @param {{ name: string, given: number | null | undefined, fallback: number, scale?: number }} lifetime
+ *   `scale` is its unit in milliseconds
+ * @param {{ name: string, given: number | null | undefined, fallback: number }} renewal in milliseconds
+ * @returns {[lifetime: number, renewal: number]}
+ */
+export function renewedLifetime(label, lifetime, renewal) {
+	const scale = lifetime.scale ?? 1;
+	const lives = lifetime.given ?? lifetime.fallback;
+	const renews = renewal.given ?? renewal.fallback;
+	if (renews < lives * scale) return [lives, renews];
+	if (lifetime.given == null) return [Math.ceil(renews * 3 / scale), renews];
+	// A timer needs 1 ms, so a lifetime of 1 ms cannot be renewed in time.
+	const third = Math.max(1, Math.floor(lives * scale / 3));
+	if (renewal.given == null && third < lives * scale) return [lives, third];
+	throw new Error(
+		`${label}: ${renewal.name} (${renews} ms) must be shorter than ${lifetime.name} (${lives}${scale === 1000 ? ' s' : ' ms'}), ` +
+		`otherwise entries expire between two renewals. Set only one of them, or make ${lifetime.name} three times as long as ${renewal.name}`
+	);
+}
+
+/**
  * Several rules in order; the first that refuses throws.
  *
  * @param {...((surface: string, value: unknown) => void)} checks

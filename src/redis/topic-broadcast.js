@@ -64,7 +64,7 @@ import {
 import { isCluster } from '../shared/cluster.js';
 import { ConnectionError, TimeoutError, operationError } from '../shared/errors.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
-import { defineOptions, interval, MAX_TIMER_INTERVAL_MS, option } from '../shared/options.js';
+import { defineOptions, interval, MAX_TIMER_INTERVAL_MS, option, renewedLifetime } from '../shared/options.js';
 
 /** Relay message kinds (the `k` field on every envelope). */
 const KIND_REQUEST = 'treq';
@@ -92,12 +92,16 @@ local function superseded(absent)
   return absent
 end
 `;
+// Readers leave out members that are older than their own window. Removing
+// one only cleans up after a crash, and a worker with a longer lifetime may
+// still be alive, so it waits far longer than this worker's window.
+const REMOVE_CRASHED_AFTER_MS = 600_000;
 const REFRESH_PRESENCE = `
 pcall(redis.replicate_commands)
 ${SERVER_NOW}${SUPERSEDED}
 if superseded(false) then return 0 end
 redis.call('ZADD', KEYS[1], now - tonumber(ARGV[2]) / ${GENERATIONS}, ARGV[1])
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - tonumber(ARGV[3]))
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - tonumber(ARGV[4]))
 if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[3]) then
   redis.call('PEXPIRE', KEYS[1], ARGV[3])
 end
@@ -154,7 +158,7 @@ function positive(v, fallback) {
  * @typedef {Object} TopicBroadcastOptions
  * @property {string} [keyPrefix=''] - Prefix prepended to the coordinator's channel and presence key (stacks with the client's own `keyPrefix`). Lets two logical coordinators on one ioredis client stay separate.
  * @property {number} [requestTimeoutMs=5000] - Default reply budget for `broadcast(...)`. Local socket timers can settle later by up to one extra budget.
- * @property {number} [heartbeat=10000] - Presence refresh interval in ms. Each tick re-stamps this instance's score and evicts instances stale beyond the TTL.
+ * @property {number} [heartbeat=10000] - Presence refresh interval in ms. Each tick re-stamps this instance's score and removes instances that crashed long ago. Shorter than `presenceTtlMs`; a third of it when only `presenceTtlMs` is set and the default does not fit.
  * @property {number} [presenceTtlMs] - How long (ms) an instance counts as live after its last heartbeat. Default `heartbeat * 3` so a GC pause inside one missed beat does not drop a live instance from the early-completion set.
  * @property {number} [maxEnvelopeBytes=1048576] - Bound inbound envelopes before JSON.parse and outbound encoded bytes. Oversized requests reject with RangeError before serving local subscribers; oversized replies are withheld and reported, so the requester may wait until its timeout.
  * @property {import('../shared/breaker.js').CircuitBreaker} [breaker] - Optional circuit breaker; when open, outbound publishes and presence writes are skipped.
@@ -222,8 +226,12 @@ export function createTopicBroadcast(client, options = {}) {
 	// Hash-tagged so ZADD / ZRANGEBYSCORE stay on one slot on a Cluster client.
 	const presenceKey = client.key(keyPrefix + '{topic-broadcast}:instances');
 	let presenceGeneration = 0;
-	const heartbeatMs = positive(options.heartbeat, DEFAULT_HEARTBEAT_MS);
-	const presenceTtlMs = Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(positive(options.presenceTtlMs, heartbeatMs * PRESENCE_TTL_MULT)));
+	const [lifetimeMs, heartbeatMs] = renewedLifetime(
+		'topic-broadcast',
+		{ name: 'presenceTtlMs', given: options.presenceTtlMs, fallback: (options.heartbeat ?? DEFAULT_HEARTBEAT_MS) * PRESENCE_TTL_MULT },
+		{ name: 'heartbeat', given: options.heartbeat, fallback: DEFAULT_HEARTBEAT_MS }
+	);
+	const presenceTtlMs = Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(lifetimeMs));
 	const defaultTimeoutMs = positive(options.requestTimeoutMs, DEFAULT_TIMEOUT_MS);
 	// `allowSystemTopics` is deliberate here, unlike the data-plane buses.
 	// requestTopic is a SERVER-initiated fan-out and the framework's own
@@ -405,7 +413,8 @@ export function createTopicBroadcast(client, options = {}) {
 		const freshUntil = monotonicNow() + presenceTtlMs * 2 / 3;
 		let commandsReady;
 		try {
-			const written = await evalCached(redis, REFRESH_PRESENCE, 1, presenceKey, instanceId, generation, presenceTtlMs);
+			const written = await evalCached(redis, REFRESH_PRESENCE, 1, presenceKey, instanceId, generation,
+				presenceTtlMs, Math.max(presenceTtlMs, REMOVE_CRASHED_AFTER_MS));
 			if (written === 0) throw new ConnectionError('redis', 'topic-broadcast registration superseded');
 			// A dead socket can still look ready until its close event runs.
 			// An idempotent SUBSCRIBE confirms this channel on the subscriber

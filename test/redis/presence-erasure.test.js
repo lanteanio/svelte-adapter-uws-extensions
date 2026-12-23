@@ -546,19 +546,19 @@ it('keeps members that joined again in the heartbeats of a large room', async ()
 it('erases its own members of topics that have no trace left in Redis', async () => {
 	const duplicate = client.duplicate;
 	const held = holdFrames(client, announcesErasure);
-	const host = worker({ heartbeat: 60000, ttlSeconds: 2, grace: 60000 });
+	const host = worker({ heartbeat: 60000, grace: 60000 });
 	const live = await host.join('alice');
 	const dropped = mockWs({ id: 'alice', name: 'alice' });
 	await host.tracker.join(dropped, 'other', host.platform);
 	await host.tracker.hooks.close(dropped, { platform: host.platform, code: 1006 });
 	await host.join('bob');
 	client.duplicate = duplicate;
-	const eraser = worker({ ttlSeconds: 2 });
+	const eraser = worker();
 	expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(2);
 	expect(held.frames).toHaveLength(2);
-	// The receipts expire as well, and this worker's next heartbeat is far off.
-	await vi.advanceTimersByTimeAsync(4001);
-	for (const key of (await client.redis.scan('0'))[1]) expect(await client.redis.hgetall(key)).toEqual({});
+	// Redis loses everything, the receipts too, long before this worker's next heartbeat.
+	await client.redis.del(...(await client.redis.scan('0'))[1]);
+	expect((await client.redis.scan('0'))[1]).toEqual([]);
 	// Even if this worker's wall clock stepped backwards below joined, local purge still retires alice.
 	vi.setSystemTime(Date.now() - 120_000);
 	expect(host.tracker.metrics().totalOnline).toBe(2);

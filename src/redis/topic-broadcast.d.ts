@@ -27,7 +27,9 @@ export interface TopicBroadcastOptions {
 
 	/**
 	 * Presence refresh interval in ms. Each tick re-stamps this instance's
-	 * score in the presence set and evicts instances stale beyond the TTL.
+	 * score in the presence set and removes instances that crashed long ago.
+	 * Must be shorter than `presenceTtlMs`. If only `presenceTtlMs` is set and
+	 * 10 s does not fit, it is a third of it.
 	 * @default 10000
 	 */
 	heartbeat?: number;

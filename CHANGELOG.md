@@ -57,6 +57,7 @@ links to individual options and examples.
 - The public entry reference covers validation, simulation and error helpers. Tests using the removed `_resetCountersForTesting` export from `/assert` can load a fresh module as shown in the migration guide.
 - Socket arguments use the adapter WebSocket type throughout. The testing socket implements the native interface, including fragments, pings and graceful close.
 - Apps with an `upgrade` hook must [allow the topics clients subscribe to](docs/operations/authorization.md#client-subscriptions-behind-an-upgrade-hook). Newer adapters refuse them when the app only exports the hooks of presence, cursors or the sharded bus. See the [migration steps](MIGRATION.md#client-topics-behind-an-upgrade-hook).
+- Redis presence, the connection registry, topic broadcasts, publish rates and the cluster clock with a leader refuse to start with a heartbeat that is not shorter than the lifetime it renews. See the [migration guide](MIGRATION.md#a-heartbeat-must-be-shorter-than-the-lifetime-it-renews).
 
 ### Added
 
@@ -89,6 +90,8 @@ links to individual options and examples.
 
 ### Fixed
 
+- A short lifetime no longer makes connected people disappear between two heartbeats. With only `ttlSeconds: 20`, Redis presence and the connection registry lost everybody for 10 of every 30 seconds. Topic broadcasts with a short `presenceTtlMs` and publish rates with a short `staleAfter` had the same gap. The [heartbeat now follows the lifetime](docs/factory-options.md#a-lifetime-and-its-heartbeat), and the lifetime follows a long heartbeat.
+- A server whose [topic broadcast](docs/extensions/topic-broadcast.md) has a short `presenceTtlMs` no longer takes servers with a longer one off the shared list. During a rolling deploy, their answers were missing from broadcasts of every server.
 - The [cluster clock](docs/extensions/clock.md#when-the-server-clock-is-set) keeps the right time when the clock of a server is set. `now()`, `consistent()` and `stamp()` used to jump with it for up to 30 seconds and then stood still for as long as the jump was. `now()` and the stamp of a leader need the `ntp` source for this.
 - An event on a topic that Redis or PostgreSQL replay had dropped past `maxTopics` no longer makes every page showing that topic load its whole list again. The topic [keeps its number and epoch for 24 hours](docs/replay-topics.md#the-topic-limit) and goes on from there. The same holds when `ttlSeconds` removed the events. The store warns once when dropped topics keep getting events, because `maxTopics` is then too small. A topic numbered by the caller [refuses lower numbers](MIGRATION.md#lower-replay-numbers-after-the-events-are-gone) for these 24 hours. Where a Redis ACL lists replay keys one by one, add `replay:dropped:{replay-topics}`. PostgreSQL replay gets schema version 6, an index; with `autoMigrate: false`, [apply it first](MIGRATION.md#from-060-next66).
 - Redis and PostgreSQL `replay()` and `resumeHook()` hand the missed messages and their end marker to the socket together when the adapter can group them. Every message used to be a socket write of its own, because the stores read before they send.

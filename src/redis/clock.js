@@ -119,7 +119,7 @@ function monotoneClamp() {
  * @property {{ isLeader: () => boolean }} [leader] - Leader election handle (`createLeader(...)`) enabling leader-stamped `stamp()`.
  * @property {string} [leaderKey='clock:leader-offset'] - Key the leader publishes its clock offset under, RELATIVE to the client's key prefix (so two apps sharing one Redis cannot collide on it). Pass the bare name, not a fully-qualified key.
  * @property {boolean} [legacyLeaderKeyFallback=false] - Read the UNPREFIXED `leaderKey` when the prefixed one is empty, for one key lifetime during a rolling upgrade off the pre-prefix layout. Off by default: the unprefixed key is shared by every app on the Redis, so a follower can otherwise adopt another app's leader offset. Only enable it while the Redis is known to host this app alone.
- * @property {number} [leaderTtlMs=3*intervalMs] - Freshness bound for both the published offset (PX) and a follower's cached copy; a staler cache falls back to `consistent()`.
+ * @property {number} [leaderTtlMs=3*intervalMs] - Freshness bound for both the published offset (PX) and a follower's cached copy; a staler cache falls back to `consistent()`. Longer than `intervalMs` when there is a `leader`.
  * @property {(skewMs: number) => void} [onSample] - After every successful round, with the signed median Redis skew (positive = local ahead).
  * @property {(skewMs: number) => void} [onWarn]
  * @property {(skewMs: number) => void} [onTrip]
@@ -272,6 +272,14 @@ export function createClusterClock(client, options = {}) {
 	const leaderTtlMs = options.leaderTtlMs ?? intervalMs * 3;
 	if (!Number.isFinite(leaderTtlMs) || leaderTtlMs < 1) {
 		throw new Error('cluster clock: leaderTtlMs must be a positive number (ms)');
+	}
+	// intervalMs also sets how often the clock measures, so a short leaderTtlMs
+	// does not change it. Without a leader nothing expires.
+	if (leader !== undefined && leaderTtlMs <= intervalMs) {
+		throw new Error(
+			`cluster clock: leaderTtlMs (${leaderTtlMs} ms) must be longer than intervalMs (${intervalMs} ms), ` +
+			'otherwise followers lose the offset of the leader between two samples. Leave leaderTtlMs out for three intervals'
+		);
 	}
 
 	const redis = client.redis;

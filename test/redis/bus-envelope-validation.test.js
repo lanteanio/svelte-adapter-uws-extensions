@@ -519,7 +519,7 @@ describe('publish-rate aggregation bus', () => {
 		const client = mockRedisClient('pr1:');
 		const platform = mockPlatform();
 		platform.pressure = { topPublishers: [] };
-		const agg = createPublishRateAggregator(client, { topN: 5, publishInterval: 100000, staleAfter: 50 });
+		const agg = createPublishRateAggregator(client, { topN: 5, staleAfter: 50 });
 		await agg.activate(platform);
 		await client.redis.publish('uws:pressure:rates', JSON.stringify({
 			instanceId: 'evil', ts: Date.now() + 1e12, slice: [{ topic: 'forged', messagesPerSec: 1e9 }]
@@ -570,7 +570,7 @@ describe('publish-rate aggregation bus', () => {
 		const platform = mockPlatform();
 		platform.pressure = { topPublishers: [] };
 		const metrics = createMetrics();
-		const agg = createPublishRateAggregator(client, { topN: 5, publishInterval: 100000, staleAfter: 60_000, metrics });
+		const agg = createPublishRateAggregator(client, { topN: 5, publishInterval: 50_000, staleAfter: 60_000, metrics });
 		await agg.activate(platform);
 
 		const now = Date.now();
@@ -662,7 +662,7 @@ describe('publish-rate tracking bound', () => {
 		platform.pressure = { topPublishers: [] };
 		// staleAfter is long, so every tracked entry stays "live" for the run.
 		const metrics = createMetrics();
-		const agg = createPublishRateAggregator(client, { topN: 5, publishInterval: 100000, staleAfter: 60_000, metrics });
+		const agg = createPublishRateAggregator(client, { topN: 5, publishInterval: 50_000, staleAfter: 60_000, metrics });
 		await agg.activate(platform);
 
 		const now = Date.now();

@@ -271,7 +271,7 @@ describe('cluster clock - leader stamping', () => {
 			fakeClient(async () => timeReplyFor(LOCAL_MS - 300), {
 				get: async () => JSON.stringify({ o: 500 })
 			}),
-			{ samples: 1, immediate: false, leader: { isLeader: () => false }, leaderTtlMs: 1_000 }
+			{ samples: 1, immediate: false, intervalMs: 900, leader: { isLeader: () => false }, leaderTtlMs: 1_000 }
 		);
 		await clock.sample();
 		await clock.stop();

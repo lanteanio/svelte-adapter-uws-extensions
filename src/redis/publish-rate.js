@@ -38,7 +38,7 @@ import { openSubscriber, closeConnection } from '../shared/redis-subscriber.js';
 import { resolvePlatformContract } from '../shared/platform-contract.js';
 import { operationError } from '../shared/errors.js';
 import { registerAdmissionRate } from '../shared/_publish-rate-admission.js';
-import { defineOptions, option, timerCeiling } from '../shared/options.js';
+import { defineOptions, option, renewedLifetime, timerCeiling } from '../shared/options.js';
 import { handleRejection, synchronous } from '../shared/callbacks.js';
 
 /**
@@ -51,8 +51,8 @@ import { handleRejection, synchronous } from '../shared/callbacks.js';
  * @typedef {Object} PublishRateAggregatorOptions
  * @property {import('#adapter/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the active adapter's production contract.
  * @property {string} [channel='uws:pressure:rates'] - Redis pub/sub channel for slice broadcasts.
- * @property {number} [publishInterval=5000] - How often this instance broadcasts its slice (ms).
- * @property {number} [staleAfter=12000] - Drop a remote instance's slice from the merge if no fresher one arrives within this window (ms). Should be at least 2x `publishInterval` to tolerate a missed beat.
+ * @property {number} [publishInterval=5000] - How often this instance broadcasts its slice (ms). Shorter than `staleAfter`; a third of it when only `staleAfter` is set and the default does not fit.
+ * @property {number} [staleAfter=12000] - Drop a remote instance's slice from the merge if no fresher one arrives within this window (ms). Three intervals when only `publishInterval` is set and the default does not fit.
  * @property {number} [topN=20] - Cap on the per-instance slice and on the merged result. Bounds storage cost.
  * @property {() => ClusterSubject[]} [subjects] - Optional contributor for cluster-wide subscriber counts. Called fresh on every broadcast tick to gather this instance's per-topic subscriber list. Sorted descending by count and capped at `topN`. When wired, the broadcast envelope grows a `subs` field; `subscribersOf(topic)` returns the merged sum.
  * @property {import('../shared/breaker.js').BreakerObserver} [breaker]
@@ -98,14 +98,19 @@ export function createPublishRateAggregator(client, options = {}) {
 		throw new Error('publish-rate: client (from createRedisClient) is required');
 	}
 	const channel = options.channel || DEFAULT_CHANNEL;
-	const publishInterval = options.publishInterval ?? DEFAULT_PUBLISH_INTERVAL_MS;
-	if (typeof publishInterval !== 'number' || !Number.isFinite(publishInterval) || publishInterval < 1) {
+	const givenInterval = options.publishInterval ?? DEFAULT_PUBLISH_INTERVAL_MS;
+	if (typeof givenInterval !== 'number' || !Number.isFinite(givenInterval) || givenInterval < 1) {
 		throw new Error('publish-rate: publishInterval must be a positive number (ms)');
 	}
-	const staleAfter = options.staleAfter ?? DEFAULT_STALE_AFTER_MS;
-	if (typeof staleAfter !== 'number' || !Number.isFinite(staleAfter) || staleAfter < 1) {
+	const givenStaleAfter = options.staleAfter ?? DEFAULT_STALE_AFTER_MS;
+	if (typeof givenStaleAfter !== 'number' || !Number.isFinite(givenStaleAfter) || givenStaleAfter < 1) {
 		throw new Error('publish-rate: staleAfter must be a positive number (ms)');
 	}
+	const [staleAfter, publishInterval] = renewedLifetime(
+		'publish-rate',
+		{ name: 'staleAfter', given: options.staleAfter, fallback: DEFAULT_STALE_AFTER_MS },
+		{ name: 'publishInterval', given: options.publishInterval, fallback: DEFAULT_PUBLISH_INTERVAL_MS }
+	);
 	const topN = options.topN ?? DEFAULT_TOP_N;
 	if (!Number.isInteger(topN) || topN < 1) {
 		throw new Error('publish-rate: topN must be a positive integer');

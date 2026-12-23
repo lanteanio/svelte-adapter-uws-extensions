@@ -24,7 +24,10 @@ import { makeKeys } from './keys.js';
 import { parseEntries, makePublicData, makeDefaultPresenceSelect } from './data.js';
 import { createFieldNameRule, createReservedFieldWarner } from './field-policy.js';
 import { synchronous } from '../../shared/callbacks.js';
+import { renewedLifetime } from '../../shared/options.js';
 
+const DEFAULT_HEARTBEAT_MS = 30000;
+const DEFAULT_TTL_SECONDS = 90;
 const EMIT_OPTIONS = Object.freeze({ compress: true, seq: false });
 
 /**
@@ -69,8 +72,6 @@ export function createPresenceState(client, options = {}) {
 	if (typeof graceMs !== 'number' || !Number.isFinite(graceMs) || graceMs < 0) {
 		throw new Error('presence: grace must be a non-negative number');
 	}
-	const heartbeatInterval = options.heartbeat ?? 30000;
-	const presenceTtl = options.ttlSeconds ?? 90;
 
 	// Fields tagged transient are broadcast live (in `update` diffs to whoever
 	// is subscribed the moment they change) but are NEVER persisted to Redis and
@@ -140,18 +141,25 @@ export function createPresenceState(client, options = {}) {
 	}
 	// Any finite delay above 0 is accepted, as the in-memory plugin accepts it
 	// (Node runs a sub-millisecond interval every millisecond).
-	if (typeof heartbeatInterval !== 'number' || !Number.isFinite(heartbeatInterval) || !(heartbeatInterval > 0)) {
+	const givenHeartbeat = options.heartbeat ?? DEFAULT_HEARTBEAT_MS;
+	if (typeof givenHeartbeat !== 'number' || !Number.isFinite(givenHeartbeat) || !(givenHeartbeat > 0)) {
 		const message = 'redis presence: heartbeat must be a number > 0 (ms).';
-		if (heartbeatInterval !== 0) throw new Error(message);
+		if (givenHeartbeat !== 0) throw new Error(message);
 		throw new Error(
 			message + ' Unlike the in-memory plugin, 0 cannot turn it ' +
 			'off here: each heartbeat also renews the Redis TTL of every local entry, so without it every present ' +
 			'user would expire from the shared roster after `ttlSeconds` seconds.'
 		);
 	}
-	if (typeof presenceTtl !== 'number' || !Number.isFinite(presenceTtl) || presenceTtl < 1) {
+	const givenTtl = options.ttlSeconds ?? DEFAULT_TTL_SECONDS;
+	if (typeof givenTtl !== 'number' || !Number.isFinite(givenTtl) || givenTtl < 1) {
 		throw new Error('redis presence: ttlSeconds must be a positive number (seconds)');
 	}
+	const [presenceTtl, heartbeatInterval] = renewedLifetime(
+		'redis presence',
+		{ name: 'ttlSeconds', given: options.ttlSeconds, fallback: DEFAULT_TTL_SECONDS, scale: 1000 },
+		{ name: 'heartbeat', given: options.heartbeat, fallback: DEFAULT_HEARTBEAT_MS }
+	);
 	const presenceTtlMs = presenceTtl * 1000;
 
 	// Self-preservation guard (on by default) for sockets that died without

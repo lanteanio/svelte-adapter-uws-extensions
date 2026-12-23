@@ -67,6 +67,7 @@ export interface ClusterClockOptions<B extends BreakerObserver = CircuitBreaker>
 	/**
 	 * Freshness bound (ms) for both the published offset (PX) and a
 	 * follower's cached copy; a staler cache falls back to `consistent()`.
+	 * With a `leader` it must be longer than `intervalMs`.
 	 * @default intervalMs * 3
 	 */
 	leaderTtlMs?: number;

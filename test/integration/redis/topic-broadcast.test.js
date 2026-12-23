@@ -204,7 +204,7 @@ describe('first broadcast after readiness', () => {
 		await origin.ready();
 		const cleanup = delayPresence(second.redis, "'ZREM'");
 		await peer.destroy();
-		peer = createTopicBroadcast(second, { heartbeat: 10000, presenceTtlMs: 180 });
+		peer = createTopicBroadcast(second, { presenceTtlMs: 180 });
 		await start();
 		cleanup.block();
 		const closing = peer.destroy();
@@ -718,8 +718,8 @@ it('keeps both broadcasters live when their wall clocks differ by more than the 
 	const options = { keyPrefix: 'int-topic-broadcast:' };
 	const first = createBackendClient(options), second = createBackendClient(options);
 	const key = first.key('{topic-broadcast}:instances');
-	const peer = createTopicBroadcast(first, { heartbeat: 60000, presenceTtlMs: 30000 });
-	const origin = createTopicBroadcast(second, { heartbeat: 60000, presenceTtlMs: 30000 });
+	const peer = createTopicBroadcast(first, { heartbeat: 20000, presenceTtlMs: 30000 });
+	const origin = createTopicBroadcast(second, { heartbeat: 20000, presenceTtlMs: 30000 });
 	try {
 		await resetBackendKeys(first);
 		// Stamp each replica under its own clock before either heartbeat repeats.

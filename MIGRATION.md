@@ -141,6 +141,10 @@ stored is lost.
       [byte limits](docs/extensions/idempotency.md). `commit()` can store one
       result per acquisition. A second call rejects with
       `IdempotencyLeaseLostError`, and `abort()` after a commit keeps the result.
+
+    - Redis presence, the connection registry, topic broadcasts, publish rates
+      and the cluster clock refuse
+      [a heartbeat that is not shorter than the lifetime](#a-heartbeat-must-be-shorter-than-the-lifetime-it-renews).
     - Test helpers: `_resetCountersForTesting` was removed from `/assert`, and
       calling `mockWs.close()` twice now throws like a real socket. See
       [Test-only](#5-test-only).
@@ -614,8 +618,7 @@ a plain object. The one exception is presence
 `heartbeat: 0`, which the in-memory plugin reads as "no heartbeat" and the Redis
 presence refuses: its heartbeat also renews every local entry's Redis TTL, so
 without it every present user would expire after `ttlSeconds` seconds. Keep a
-positive `heartbeat` in milliseconds and allow at least three intervals
-(`ttlSeconds >= 3 * heartbeat / 1000`) when moving to Redis.
+positive `heartbeat` in milliseconds when moving to Redis.
 
 **Action.** Pass the type the message names. Convert environment values
 explicitly (`process.env.AUTO_MIGRATE !== 'false'`, `Number(process.env.TTL_MS)`),
@@ -625,6 +628,27 @@ rather than a negative number. For the warning, fix the spelling it suggests or
 drop the key; it never stops startup. Removed webhook-control options
 (`intervalMs` on `createRetryBudget` and `probeConcurrency` on
 `createWebhookBreaker`) throw instead of warning (see below).
+
+### A heartbeat must be shorter than the lifetime it renews
+
+**Symptom.** A factory throws, for example, `redis presence: heartbeat (30000 ms)
+must be shorter than ttlSeconds (20 s), otherwise entries expire between two
+renewals`. This affects `heartbeat` with `ttlSeconds` on `createPresence` and
+`createConnectionRegistry`, `heartbeat` with `presenceTtlMs` on
+`createTopicBroadcast`, `publishInterval` with `staleAfter` on
+`createPublishRateAggregator`, and `intervalMs` with `leaderTtlMs` on
+`createClusterClock` with a `leader`. For the clock, the default `intervalMs`
+of 30000 counts as well.
+
+**Why.** Such a pair used to start, and then connected people disappeared from
+the other servers for part of the time.
+
+**Action.** Set only one of the two, and the other follows. For the clock, leave
+`leaderTtlMs` out. If you need both, make the lifetime three times as long as
+the heartbeat. An option given alone that contradicted the default of the other
+no longer has gaps: `ttlSeconds: 20` now sends a heartbeat every 6.7 seconds,
+and `heartbeat: 120000` keeps entries for 360 seconds. See
+[a lifetime and its heartbeat](docs/factory-options.md#a-lifetime-and-its-heartbeat).
 
 ### `redis/ratelimit` no longer exports its in-process floor helpers
 
