@@ -329,7 +329,7 @@ export function createReplay(client, options = {}) {
 	// key-share lock lets the ordinary counter update proceed beside retention.
 	function retentionLocks(where) {
 		return `caller_topics AS MATERIALIZED (
-			SELECT s.topic FROM ${seqTable} s
+			SELECT s.topic, s.seq FROM ${seqTable} s
 			 WHERE ${where} AND s.caller_floor IS NOT NULL
 			 ORDER BY s.topic FOR UPDATE SKIP LOCKED
 		), counter_topics AS MATERIALIZED (
@@ -362,7 +362,7 @@ export function createReplay(client, options = {}) {
 			), raised AS (
 				UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
 				  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
-				        JOIN caller_topics l ON l.topic = r.topic GROUP BY r.topic) gone
+				        JOIN caller_topics l ON l.topic = r.topic AND r.seq <= l.seq GROUP BY r.topic) gone
 				 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
 			) SELECT 1 FROM removed_replay`, [ttl, limit]);
 			if (count < limit) break;
@@ -381,7 +381,7 @@ export function createReplay(client, options = {}) {
 		for (const { topic } of result.rows) {
 			if (!budget.available) break;
 			const cutoff = await budget.query(`SELECT s.epoch, r.seq FROM ${seqTable} s
-				JOIN LATERAL (SELECT seq FROM ${table} WHERE topic = s.topic ORDER BY seq DESC OFFSET $2 LIMIT 1) r ON TRUE
+				JOIN LATERAL (SELECT seq FROM ${table} WHERE topic = s.topic AND seq <= s.seq ORDER BY seq DESC OFFSET $2 LIMIT 1) r ON TRUE
 				WHERE s.topic = $1`, [topic, maxSize]);
 			if (!cutoff.rows.length) { cleanupTopic = topic; continue; }
 			let complete = false;
@@ -397,7 +397,7 @@ export function createReplay(client, options = {}) {
 				), raised AS (
 					UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
 					  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
-					        JOIN caller_topics l ON l.topic = r.topic GROUP BY r.topic) gone
+					        JOIN caller_topics l ON l.topic = r.topic AND r.seq <= l.seq GROUP BY r.topic) gone
 					 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
 				) SELECT 1 FROM removed_replay`, [topic, cutoff.rows[0].seq, limit, cutoff.rows[0].epoch]);
 				if (count < limit) { complete = true; break; }
@@ -421,6 +421,7 @@ export function createReplay(client, options = {}) {
 	// commits after that snapshot and before the row lock leaves the lock with
 	// a newer row and the snapshot without its event, and a slow one still looks
 	// unused by its last_used_at. A topic whose row moved on is therefore kept.
+	// CASE keeps the second look to the rows below the cutoff.
 	const unmoved = `(s.seq, s.epoch) = (SELECT o.seq, o.epoch FROM ${seqTable} o WHERE o.topic = s.topic)`;
 	const evictSql = `WITH cutoff AS (
 			SELECT last_used_at, topic FROM ${seqTable} WHERE vacant_until IS NULL
@@ -428,7 +429,7 @@ export function createReplay(client, options = {}) {
 			OFFSET $1 LIMIT 1
 		), victims AS (
 			SELECT s.topic FROM ${seqTable} s, cutoff c
-			 WHERE s.vacant_until IS NULL AND (s.last_used_at, s.topic) <= (c.last_used_at, c.topic) AND ${unmoved}
+			 WHERE s.vacant_until IS NULL AND CASE WHEN (s.last_used_at, s.topic) <= (c.last_used_at, c.topic) THEN ${unmoved} END
 			 LIMIT $2
 			   FOR UPDATE OF s SKIP LOCKED
 		), purged AS (
@@ -720,9 +721,10 @@ export function createReplay(client, options = {}) {
 	}
 
 	// No event is numbered above its topic's counter. One that is, or that has
-	// no counter, was left behind when its topic was removed. Reads pass over it,
-	// and the publish that reaches its number removes it. The counters are locked
-	// first and can only be ahead of the events this statement sees.
+	// no counter, was left behind when its topic was removed. Reads pass over it
+	// once the topic has a counter again, and the publish that reaches its number
+	// removes it. The counters are locked first, as every other writer does, and
+	// can only be ahead of the events this statement sees.
 	async function removeLeftovers(topics, slot) {
 		await client.query({
 			text: `WITH counters AS MATERIALIZED (
@@ -735,7 +737,7 @@ export function createReplay(client, options = {}) {
 
 	// Only the two SQLSTATEs emitted by migration 5 are caller refusals.
 	// Their detail is the decimal sequence of the tuple locked by the upsert.
-	async function publishQuery(statement, topics, slot) {
+	async function publishQuery(statement, topics, slot, again = false) {
 		// Avoid cloning a lazy bind list before pool checkout.
 		if (client.preparedStatements === false) delete statement.name;
 		try {
@@ -744,10 +746,10 @@ export function createReplay(client, options = {}) {
 			if ((error?.code === 'P0RS1' || error?.code === 'P0RS2') && /^[0-9]+$/.test(error.detail)) {
 				return { rows: [{ refusal: error.code === 'P0RS1' ? 'mode' : 'order', seq: error.detail }] };
 			}
-			if (error?.code !== '23505' || error.constraint !== `idx_${table}_identity`) throw error;
+			if (again || error?.code !== '23505' || error.constraint !== `idx_${table}_identity`) throw error;
 			try { await removeLeftovers(topics, slot); }
 			catch { throw error; }
-			return client.query(statement, undefined, slot && { slot });
+			return publishQuery(statement, topics, slot, true);
 		}
 	}
 
@@ -820,7 +822,7 @@ export function createReplay(client, options = {}) {
 	// Keep the statement text and prepared names independent of group size.
 	// An existing topic takes the UPDATE branch. Only a new sequence
 	// space uses the drawn epoch.
-	const singleSql = `WITH bumped AS (
+	const singleSql = (last = '') => `WITH bumped AS (
 							UPDATE ${seqTable} SET seq = ${table}_next_seq(seq, caller_floor, $6, 1),
 							       caller_floor = CASE WHEN seq = 0 THEN $6::bigint - 1 ELSE caller_floor END, last_used_at = now(),
 							       epoch = CASE WHEN vacant_until <= now() THEN CASE WHEN epoch = $5 THEN $5 % 4294967295 + 1 ELSE $5 END ELSE epoch END,
@@ -840,11 +842,23 @@ export function createReplay(client, options = {}) {
 							SELECT seq, epoch, created FROM bumped
 							UNION ALL
 							SELECT seq, epoch, created FROM fresh
-						)
+						)${last}
 						INSERT INTO ${table} (topic, seq, event, data, user_id)
 						SELECT $1, new_seq.seq, $2, $3, $4
 						  FROM new_seq
 						RETURNING seq, (SELECT epoch FROM new_seq) AS epoch, (SELECT created FROM new_seq) AS created`;
+	const publishSql = singleSql();
+	// A caller can step over the number of an event left behind by a removal.
+	// That event goes before the counter passes it and reads would return it.
+	// This store leaves none behind, so it looks until a publish has found the
+	// topic in place. An earlier version beside it can still remove a topic and
+	// leave an event: the publish that creates the topic again does not look, and
+	// an event below its number stays in the history.
+	const callerTopics = createLruMap(MAX_REPLAY_EPOCH_CACHE_TOPICS);
+	const callerSql = singleSql(`, passed AS (
+							DELETE FROM ${table} WHERE topic = $1 AND seq <> $6
+							   AND seq > COALESCE((SELECT seq FROM ${seqTable} WHERE topic = $1), 0)
+						)`);
 
 	// UNNEST with ordinality assigns each topic a contiguous run in input
 	// order. Lock the topics in SQL order across concurrent stores.
@@ -891,9 +905,10 @@ export function createReplay(client, options = {}) {
 		const multiple = first.batch || entries.length > 1;
 		const values = first.batch ? first.values : multiple ? groupValues(entries) :
 			[first.topic, first.event, first.payload, first.userId, drawEpoch(), first.given ?? null];
+		const look = first.given !== undefined && !callerTopics.get(first.topic);
 		return publishQuery({
-			name: (multiple ? 'replay_publishbatch_' : 'replay_publish_') + table,
-			text: multiple ? batchSql : singleSql,
+			name: (multiple ? 'replay_publishbatch_' : look ? 'replay_publishgiven_' : 'replay_publish_') + table,
+			text: multiple ? batchSql : look ? callerSql : publishSql,
 			// pg reads the parameters after checkout. A late checkout must
 			// never send an expired statement behind its successor.
 			query_timeout: Math.min(client.pool?.options?.query_timeout || ms, ms),
@@ -921,6 +936,7 @@ export function createReplay(client, options = {}) {
 			return;
 		}
 		if (row.epoch != null) epochCacheSet(first.topic, parseInt(row.epoch, 10));
+		if (first.given !== undefined) callerTopics.set(first.topic, row.created !== true);
 		let trim;
 		const trimRun = needsTrim(high, entries.length)
 			? () => trim ??= trimTopicsTo([first.topic], [high - maxSize], [row.epoch])
@@ -1183,7 +1199,7 @@ export function createReplay(client, options = {}) {
 					  WHERE topic = $1
 					    AND seq > GREATEST($2, (SELECT seq - $3::bigint FROM ${seqTable}
 					                             WHERE topic = $1 AND caller_floor IS NULL))
-					    AND seq <= (SELECT seq FROM ${seqTable} WHERE topic = $1)
+					    AND seq <= COALESCE((SELECT seq FROM ${seqTable} WHERE topic = $1), 9223372036854775807)
 					  ORDER BY seq ASC`),
 					values: [topic, since, maxSize]
 				});
@@ -1259,7 +1275,7 @@ export function createReplay(client, options = {}) {
 				// concurrent caller-numbered publishes and erasures cannot deadlock.
 				const res = await client.query(
 					`WITH locked AS MATERIALIZED (
-						SELECT s.topic, s.caller_floor FROM ${seqTable} s
+						SELECT s.topic, s.seq, s.caller_floor FROM ${seqTable} s
 						 WHERE s.topic IN (SELECT DISTINCT topic FROM ${table} WHERE ${owned})
 						 ORDER BY s.topic FOR UPDATE
 					), removed_replay AS (
@@ -1270,7 +1286,7 @@ export function createReplay(client, options = {}) {
 					), raised AS (
 						UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
 						  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
-						        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
+						        JOIN locked l ON l.topic = r.topic AND r.seq <= l.seq AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
 						 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
 					) SELECT count(*)::bigint AS removed, ${unscoped} AS unscoped FROM removed_replay`,
 					forgetUserId ? [named, stamps[0], scope.value, stamps[1], stamps[2], entries] : [named], slot && { slot }

@@ -52,7 +52,12 @@ next pass follows after 100 ms.
 
 Earlier versions could remove a topic and leave the event a slow publish had just
 stored. Such an event has a number above its topic's counter, or no counter at
-all. Reads pass over it, and the publish that reaches its number removes it.
+all. Once the topic has a counter again, reads pass over it and it does not
+count towards `size`. The publish that reaches its number, or steps over it with a
+`seq` of its own, removes it. While an earlier version still runs on the same
+tables, such an event can stay: when that version removes a topic this one has
+already published on, and the next publish has a higher `seq` of its own, reads
+return the event. Update all instances to rule this out.
 
 TTL, size and topic cleanup take turns
 going first. Larger backlogs drain over several passes; cleanup

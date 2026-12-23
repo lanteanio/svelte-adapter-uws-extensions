@@ -179,7 +179,8 @@ describe('a topic with an event left over from an earlier removal', () => {
 		try {
 			const store = make(client, { localFanoutOnStorageFailure: true });
 			await leave('old', 3); await leave('old', 5); await leave('other', 9);
-			expect(await store.since('old', 0)).toEqual([]);
+			// Without a counter these are all the store has of the topic.
+			expect((await store.since('old', 0)).map(event => event.seq)).toEqual([3, 5]);
 			expect(await store.publish(platform, 'old', 'e', 1)).toMatchObject({ persisted: true, seq: 1 });
 			const epoch = await store.currentEpoch('old');
 			expect((await store.since('old', 0)).map(event => event.data)).toEqual([1]);
@@ -209,6 +210,66 @@ describe('a topic with an event left over from an earlier removal', () => {
 		expect(await store.publish(platform, 'source', 'e', 'x', { seq: 25 })).toMatchObject({ persisted: true, seq: 25 });
 		expect(await store.publish(platform, 'source', 'e', 'y', { seq: 40 })).toMatchObject({ persisted: true, seq: 40 });
 		expect((await store.read('source', 25)).events.map(event => event.data)).toEqual(['y']);
+	});
+
+	it.each(['no counter', 'a counter', 'a counter removed since'])('removes the event when a number given by the caller steps over it with %s', async state => {
+		const store = make(publisher), other = state === 'a counter' ? make(publisher) : store;
+		if (state === 'a counter removed since') {
+			await store.publish(platform, 'source', 'e', 'w', { seq: 70 }); await store.publish(platform, 'source', 'e', 'w', { seq: 71 });
+			await admin.query(`DELETE FROM ${TABLE}`); await admin.query(`DELETE FROM ${TABLE}_seq`);
+		}
+		if (state === 'a counter') await other.publish(platform, 'source', 'e', 'x', { seq: 25 });
+		await leave('source', 40); await leave('source', 60); await leave('other', 41);
+		if (state !== 'a counter') await store.publish(platform, 'source', 'e', 'x', { seq: 25 });
+		await store.publish(platform, 'source', 'e', 'y', { seq: 50 });
+		await store.publish(platform, 'source', 'e', 'z', { seq: 80 });
+		expect(await store.read('source', 25)).toMatchObject({ complete: true, seq: 80, events: [{ seq: 50, data: 'y' }, { seq: 80, data: 'z' }] });
+		expect(await events('source')).toEqual([{ seq: 25, data: 'x' }, { seq: 50, data: 'y' }, { seq: 80, data: 'z' }]);
+		expect(await events('other')).toHaveLength(1);
+	});
+
+	it('refuses a number given by the caller that another publish passed meanwhile', async () => {
+		const store = make(publisher), client = connect(), query = client.query, late = make(client);
+		try {
+			await store.publish(platform, 'source', 'e', 'x', { seq: 25 });
+			await leave('source', 40);
+			client.query = async (config, ...rest) => {
+				const result = await query(config, ...rest);
+				if (/counters AS/.test(config.text)) await store.publish(platform, 'source', 'e', 'y', { seq: 41 });
+				return result;
+			};
+			await expect(late.publish(platform, 'source', 'e', 'z', { seq: 40 })).rejects.toThrow('seq 40 is not above');
+			expect((await events('source')).map(row => row.seq)).toEqual([25, 41]);
+		} finally { await client.end(); }
+	});
+
+	it('counts size from the last event', async () => {
+		const store = make(publisher, { size: 1 });
+		make(remover, { size: 1, cleanupInterval: INTERVAL });
+		await leave('old', 9);
+		for (let i = 1; i <= 3; i++) await store.publish(platform, 'old', 'e', i);
+		await cleanup();
+		expect(await events('old')).toEqual([{ seq: 3, data: 3 }, { seq: 9, data: 'left over' }]);
+		expect((await store.read('old', 2, await store.currentEpoch('old')))).toMatchObject({ complete: true, events: [{ seq: 3 }] });
+	});
+
+	it('counts size without the event when the caller gives the numbers', async () => {
+		const store = make(publisher, { size: 1 });
+		await leave('source', 90);
+		for (const seq of [5, 6]) await store.publish(platform, 'source', 'e', seq, { seq });
+		expect(await events('source')).toEqual([{ seq: 6, data: 6 }]);
+		expect(await store.read('source', 5)).toMatchObject({ complete: true, events: [{ seq: 6 }] });
+	});
+
+	it.each(['the ttl', 'an erasure'])('keeps the history complete when %s removes the event', async by => {
+		const store = make(publisher, { forgetUserId: () => 'ann' });
+		if (by === 'the ttl') make(remover, { ttlSeconds: 60, cleanupInterval: INTERVAL });
+		await store.publish(platform, 'source', 'e', 'x', { seq: 25 });
+		await store.publish(platform, 'source', 'e', 'y', { seq: 26 });
+		await admin.query(`INSERT INTO ${TABLE} (topic, seq, event, data, user_id, created_at) VALUES ('source', 40, 'e', '1', 'bob', now() - interval '1 hour')`);
+		if (by === 'the ttl') await cleanup(); else expect(await store.purgeUser(null, 'bob')).toBe(1);
+		expect((await events('source')).map(row => row.seq)).toEqual([25, 26]);
+		expect(await store.read('source', 25)).toMatchObject({ complete: true, events: [{ seq: 26 }] });
 	});
 
 	it('leaves the events alone when another unique value is taken', async () => {

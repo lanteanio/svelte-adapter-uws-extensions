@@ -13,6 +13,8 @@ import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 
 const table = 'svti_replay_order';
 const single = 'replay_publish_' + table;
+// The first publishes of a store with a number the caller gives.
+const given = 'replay_publishgiven_' + table;
 const batch = 'replay_publishbatch_' + table;
 const options = { table, size: 1000, maxTopics: 100, cleanupInterval: 0 };
 // A text parameter cannot hold NUL. PostgreSQL refuses the write of this event only.
@@ -47,7 +49,7 @@ function intercept(db, run) {
 	const query = db.pool.query.bind(db.pool);
 	vi.spyOn(db.pool, 'query').mockImplementation((statement, values) => {
 		const send = () => query(statement, values);
-		return statement?.name === single || statement?.name === batch ? run(statement, send) : send();
+		return [single, given, batch].includes(statement?.name) ? run(statement, send) : send();
 	});
 }
 
@@ -265,7 +267,7 @@ it('runs caller sequences alone and resumes after order and mode refusals', asyn
 	expect(results.map(r => r.value?.seq ?? r.reason.code)).toEqual([
 		10, 'REPLAY_SEQ_NOT_INCREASING', 15, 'REPLAY_SEQ_MODE', 'REPLAY_SEQ_MODE', 17
 	]);
-	expect(writes.map(r => r.name)).toEqual([single, single, single, batch, single]);
+	expect(writes.map(r => r.name)).toEqual([given, given, given, batch, single]);
 	expect(platform.published.map(r => r.data)).toEqual([10, 15, 17]);
 	expect((await store.since('room', 0)).map(r => r.seq)).toEqual([10, 15, 17]);
 });
