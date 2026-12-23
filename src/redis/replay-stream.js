@@ -40,7 +40,7 @@ import { SHARED_TOPIC_NS } from '../shared/tenant-topic.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
-import { decodeStreamFields, replayHasHole, replayGap } from '../shared/replay-envelope.js';
+import { decodeStreamFields, replayHasHole, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
@@ -470,7 +470,7 @@ export function createStreamReplay(client, options = {}) {
 	// omitted (it can embed user ids - the metric carries the sanitized label).
 	let warnedStorageFallback = false;
 
-	async function replayGranted(topic, sinceSeq, send, reqId, epoch, platform, preAuthorized) {
+	async function replayGranted(topic, sinceSeq, send, reqId, epoch, event, platform, preAuthorized) {
 		// Same input gate as since(): malformed sinceSeq would fall
 		// through to `'-'` (entire stream) via the prior ternary.
 		// Emit a bare `end` marker so the wire protocol shape is
@@ -480,7 +480,7 @@ export function createStreamReplay(client, options = {}) {
 			return;
 		}
 		clusterTag(topic, tagRequired);
-		const read = await withBreaker(b, () => readGeneration(topic, sinceSeq, epoch, false));
+		const read = await withBreaker(b, () => readGeneration(topic, replayFrom(sinceSeq, event), epoch, false));
 		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
 		if (read.stale) {
 			// The cursor belongs to a sequence that restarted since it was
@@ -493,9 +493,11 @@ export function createStreamReplay(client, options = {}) {
 
 		const missed = decodeMembers(topic, read.raw);
 		const currentSeq = read.seq;
-		const truncated = read.floor !== null
-			? sinceSeq < read.floor || sinceSeq > currentSeq || missed.length !== read.raw.length
-			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq);
+		const corrupt = missed.length !== read.raw.length;
+		const foreign = replayForeign(missed, sinceSeq, currentSeq, event);
+		const truncated = foreign || (read.floor !== null
+			? sinceSeq < read.floor || sinceSeq > currentSeq || corrupt
+			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq));
 		if (truncated) {
 			mTruncations?.inc({ topic: mt(topic) });
 			if (!send('truncated', null)) return undefined;
@@ -530,7 +532,7 @@ export function createStreamReplay(client, options = {}) {
 		// skipped. Not clamped to the counter: an in-window publish can bump
 		// the counter to the held frame's own seq before this read, so a
 		// clamped watermark could still swallow that frame.
-		return currentSeq >= sinceSeq ? sinceSeq : undefined;
+		return currentSeq >= sinceSeq && !foreign ? sinceSeq : undefined;
 	}
 
 	const tracker = {
@@ -799,9 +801,9 @@ export function createStreamReplay(client, options = {}) {
 			return answer;
 		},
 
-		replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
+		replay(ws, topic, sinceSeq, platform, reqId, epoch, event, preAuthorized) {
 			return serveReplay(ws, topic, platform, reqId, preAuthorized,
-				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch, platform, preAuthorized));
+				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch, event, platform, preAuthorized));
 		},
 
 		async clear() {
@@ -872,7 +874,7 @@ export function createStreamReplay(client, options = {}) {
 				// topic, and from inside Promise.all, so with no concurrency
 				// bound at all.
 				replay: (ws, topic, seq, platform, reqId, epoch, preAuthorized) =>
-					tracker.replay(ws, topic, seq, platform, reqId, epoch, preAuthorized),
+					tracker.replay(ws, topic, seq, platform, reqId, epoch, undefined, preAuthorized),
 				onTruncate: () => mResumeTopicOverflows?.inc()
 			});
 		}

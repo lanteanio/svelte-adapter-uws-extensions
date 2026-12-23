@@ -85,11 +85,13 @@ export async function load() {
 export async function message(ws, { data, platform }) {
   const msg = JSON.parse(Buffer.from(data).toString());
   if (msg.type === 'replay') {
-    await replay.replay(ws, msg.topic, msg.since, platform, msg.reqId, msg.epoch);
+    await replay.replay(ws, msg.topic, msg.since, platform, msg.reqId, msg.epoch, msg.event);
     return;
   }
 }
 ```
+
+`msg.event` is the name of the last message the client saw. `platform.publish()` numbers its messages apart from the buffer, so a client that saw one last names a number the buffer does not know. `replay()` then answers `truncated` instead of skipping what lies below that number. It answers the same when that last message has been trimmed or erased. Send typing notices and other messages the buffer should not keep on a topic of their own.
 
 ### Session resumption (`resumeHook`)
 

@@ -244,6 +244,11 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * vacant generation at sequence 0) and `sinceSeq` exceeds the stored
 	 * sequence counter, the replay reports truncation (`truncated` and an
 	 * `end` frame with `truncated: true`) and resolves `undefined`.
+	 * Pass the client's `msg.event` as the last argument, the name of the last
+	 * message it saw. The replay also reports truncation when the buffer holds
+	 * no message of that name at `sinceSeq`: the client then took its number
+	 * from a `platform.publish()` on the same topic, or that message has been
+	 * trimmed or erased.
 	 * Every message and the end marker echo a supplied `reqId`, so concurrent
 	 * requests can filter both history and truncation by their correlation ID.
 	 *
@@ -256,7 +261,7 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 *
 	 * @param reqId - Optional correlation ID for disambiguating concurrent replays.
 	 */
-	replay(ws: WebSocket<any>, topic: string, sinceSeq: number, platform: Platform, reqId?: string | number, epoch?: number | null): Promise<number | undefined>;
+	replay(ws: WebSocket<any>, topic: string, sinceSeq: number, platform: Platform, reqId?: string | number, epoch?: number | null, event?: string): Promise<number | undefined>;
 
 	/** Clear all replay data. */
 	clear(): Promise<void>;

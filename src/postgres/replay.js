@@ -66,7 +66,7 @@ import { identityTuple, isTenantId, userIdExtractor } from '../shared/forget-ide
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
-import { replayHasHole, replayGap } from '../shared/replay-envelope.js';
+import { replayHasHole, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 export { ReplayStorageError, ReplaySerializationError };
 
@@ -753,7 +753,7 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
-	async function replayGranted(topic, sinceSeq, send, reqId, epoch, platform, preAuthorized) {
+	async function replayGranted(topic, sinceSeq, send, reqId, epoch, event, platform, preAuthorized) {
 		// Same input gate as since() and the Redis backends: a malformed
 		// sinceSeq would return the entire buffer via `seq > $2` with a
 		// negative bound. Emit a bare `end` marker so the wire protocol
@@ -764,7 +764,7 @@ export function createReplay(client, options = {}) {
 		}
 		const read = await withBreaker(b, async () => {
 			await ensureTable();
-			return readGeneration(topic, sinceSeq, epoch, false);
+			return readGeneration(topic, replayFrom(sinceSeq, event), epoch, false);
 		});
 		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
 		if (read.stale) {
@@ -773,13 +773,14 @@ export function createReplay(client, options = {}) {
 			return undefined;
 		}
 		const { events: missed, seq: currentSeq } = read;
+		const foreign = replayForeign(missed, sinceSeq, currentSeq, event);
 
 		// Every seq from sinceSeq + 1 through the counter must be in the read:
 		// a trimmed head, a row removed in the middle (purgeUser, a manual
 		// delete) or a missing tail truncates. Position 0 is owed seq 1.
-		const truncated = read.floor !== null
+		const truncated = foreign || (read.floor !== null
 			? sinceSeq < read.floor || sinceSeq > currentSeq
-			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq);
+			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq));
 		if (truncated) mTruncations?.inc({ topic: mt(topic) });
 		if (truncated && !send('truncated', null)) return undefined;
 
@@ -816,7 +817,7 @@ export function createReplay(client, options = {}) {
 		// skipped. Not clamped to the counter: an in-window publish can bump
 		// the counter to the held frame's own seq before this read, so a
 		// clamped watermark could still swallow that frame.
-		return currentSeq >= sinceSeq ? sinceSeq : undefined;
+		return currentSeq >= sinceSeq && !foreign ? sinceSeq : undefined;
 	}
 
 	// Keep the statement text and prepared names independent of group size.
@@ -1225,9 +1226,9 @@ export function createReplay(client, options = {}) {
 			return { events, seq, epoch: current, complete };
 		},
 
-		replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
+		replay(ws, topic, sinceSeq, platform, reqId, epoch, event, preAuthorized) {
 			return serveReplay(ws, topic, platform, reqId, preAuthorized,
-				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch, platform, preAuthorized));
+				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch, event, platform, preAuthorized));
 		},
 
 		/**
@@ -1397,7 +1398,7 @@ export function createReplay(client, options = {}) {
 				// topic, and from inside Promise.all, so with no concurrency
 				// bound at all.
 				replay: (ws, topic, seq, platform, reqId, epoch, preAuthorized) =>
-					tracker.replay(ws, topic, seq, platform, reqId, epoch, preAuthorized),
+					tracker.replay(ws, topic, seq, platform, reqId, epoch, undefined, preAuthorized),
 				onTruncate: () => mResumeTopicOverflows?.inc()
 			});
 		}

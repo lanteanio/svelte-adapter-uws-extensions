@@ -78,9 +78,8 @@ export function decodeStreamFields(fields, seq, topic) {
  * `sinceSeq + 1`). Every seq through the counter was issued with its entry,
  * so a seq absent from that run was trimmed away, expired or stored corrupt:
  * a hole before the first entry, between two entries, or after the last one.
- * A vacant topic has no current run and therefore no holes. Wire replay ends
- * plainly when no epoch was supplied; the caller checks an explicit epoch
- * separately before using this helper.
+ * A vacant topic has no current run and therefore no holes; the caller checks
+ * an explicit epoch separately.
  *
  * @param {ReadonlyArray<{ seq: number }>} entries
  * @param {number} sinceSeq
@@ -97,6 +96,35 @@ export function replayHasHole(entries, sinceSeq, currentSeq) {
 		if (seq === expected) expected = seq + 1;
 	}
 	return currentSeq >= expected;
+}
+
+/**
+ * Where a replay reads from. `platform.publish()` numbers its messages apart
+ * from the buffer, so a client that names its last message is checked against
+ * the entry at `sinceSeq`, which the same read brings.
+ *
+ * @param {number} sinceSeq
+ * @param {unknown} event
+ */
+export function replayFrom(sinceSeq, event) {
+	return typeof event === 'string' && sinceSeq > 0 ? sinceSeq - 1 : sinceSeq;
+}
+
+/**
+ * Take the entry `replayFrom` added off `entries`. Returns true when the client
+ * names a message the buffer does not hold at `sinceSeq`: its number then came
+ * from elsewhere and says nothing about what it missed. A topic without a run
+ * holds nothing to compare with.
+ *
+ * @param {Array<{ seq: number, event: string }>} entries
+ * @param {number} sinceSeq
+ * @param {number} currentSeq
+ * @param {unknown} event
+ */
+export function replayForeign(entries, sinceSeq, currentSeq, event) {
+	if (typeof event !== 'string') return false;
+	const seen = sinceSeq > 0 && entries[0]?.seq === sinceSeq ? entries.shift() : undefined;
+	return currentSeq > 0 && seen?.event !== event;
 }
 
 /** The gap probe checks the next retained position. A vacant topic cannot

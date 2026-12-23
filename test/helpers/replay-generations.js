@@ -190,6 +190,34 @@ export function replayGenerationCases(fixture) {
 		await expect(replay.publish(platform, name, 'msg', 1, { seq: 9 })).rejects.toMatchObject({ code: 'REPLAY_SEQ_MODE' });
 	});
 
+	it.each([['its own numbers', undefined], ['the caller\'s numbers', 10]])('checks the name of the last seen message on a topic with %s', async (_, step) => {
+		const { replay, platform } = fixture();
+		const topic = 'last-seen-' + (step ?? 'own'), at = n => n * (step ?? 1);
+		for (const n of [1, 2, 3, 4]) await replay.publish(platform, topic, n === 2 ? 'moved' : 'said', n, step && { seq: at(n) });
+		const { epoch } = platform.published.at(-1).options;
+		async function answer(since, event, given = epoch) {
+			platform.reset();
+			const covered = await replay.replay(subscribedWs(topic), topic, since, platform, 'r', given, event);
+			const end = platform.sent.at(-1);
+			expect(end.event).toBe('end');
+			return { got: platform.sent.filter(m => m.event === 'msg').map(m => m.data.data), truncated: end.data.truncated ?? false, covered };
+		}
+		for (const given of [epoch, null]) {
+			expect(await answer(at(2), 'moved', given)).toEqual({ got: [3, 4], truncated: false, covered: at(4) });
+			expect(await answer(at(4), 'said', given)).toEqual({ got: [], truncated: false, covered: at(4) });
+			// Numbers of platform.publish(): inside the buffer's range, at its end and past it.
+			expect(await answer(at(2), 'typing', given)).toEqual({ got: [3, 4], truncated: true, covered: at(4) });
+			expect(await answer(at(4), 'typing', given)).toEqual({ got: [], truncated: true, covered: undefined });
+			expect(await answer(at(4) + 7, 'typing', given)).toEqual({ got: [], truncated: true, covered: undefined });
+			expect(await answer(at(4) + 7, undefined, given)).toEqual({ got: [], truncated: true, covered: undefined });
+			// Without a name the answer is the one of a client that cannot give it.
+			expect(await answer(at(2), undefined, given)).toEqual({ got: [3, 4], truncated: false, covered: at(4) });
+		}
+		if (step) expect(await answer(25, 'said')).toMatchObject({ got: [3, 4], truncated: true });
+		await replay.clearTopic(topic);
+		expect(await answer(3, 'typing', null)).toMatchObject({ got: [], truncated: false });
+	});
+
 	it('stores omitted data as null and refuses unrepresentable payloads before claiming their sequence', async () => {
 		const { replay, platform } = fixture();
 		const topic = 'caller-null';

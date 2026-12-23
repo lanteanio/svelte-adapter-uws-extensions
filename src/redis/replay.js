@@ -43,7 +43,7 @@ import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
-import { decodeSortedSetMember, replayHasHole, replayGap } from '../shared/replay-envelope.js';
+import { decodeSortedSetMember, replayHasHole, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
 import { eraseReplayUser } from './_replay-maintenance.js';
 import { userIdExtractor } from '../shared/forget-identity.js';
 import { SHARED_TOPIC_NS } from '../shared/tenant-topic.js';
@@ -344,7 +344,7 @@ export function createReplay(client, options = {}) {
 	// metric carries the sanitized topic label).
 	let warnedStorageFallback = false;
 
-	async function replayGranted(topic, sinceSeq, send, reqId, epoch, platform, preAuthorized) {
+	async function replayGranted(topic, sinceSeq, send, reqId, epoch, event, platform, preAuthorized) {
 		// Same input gate as `since()`: malformed sinceSeq would
 		// return the entire buffer via `sinceSeq + 1 <= 0`. Emit a
 		// bare `end` marker so the wire protocol shape is preserved.
@@ -353,7 +353,7 @@ export function createReplay(client, options = {}) {
 			return;
 		}
 		clusterTag(topic, tagRequired);
-		const read = await withBreaker(b, () => readGeneration(topic, sinceSeq, epoch, false));
+		const read = await withBreaker(b, () => readGeneration(topic, replayFrom(sinceSeq, event), epoch, false));
 		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
 		if (read.stale) {
 			// The cursor belongs to a sequence that restarted since it was
@@ -366,9 +366,11 @@ export function createReplay(client, options = {}) {
 
 		const missed = decodeMembers(topic, read.raw);
 		const currentSeq = read.seq;
-		const truncated = read.floor !== null
-			? sinceSeq < read.floor || sinceSeq > currentSeq || missed.length !== read.raw.length
-			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq);
+		const corrupt = missed.length !== read.raw.length;
+		const foreign = replayForeign(missed, sinceSeq, currentSeq, event);
+		const truncated = foreign || (read.floor !== null
+			? sinceSeq < read.floor || sinceSeq > currentSeq || corrupt
+			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq));
 		if (truncated) {
 			mTruncations?.inc({ topic: mt(topic) });
 			if (!send('truncated', null)) return undefined;
@@ -410,7 +412,7 @@ export function createReplay(client, options = {}) {
 		// skipped. Not clamped to the counter: an in-window publish can bump
 		// the counter to the held frame's own seq before this read, so a
 		// clamped watermark could still swallow that frame.
-		return currentSeq >= sinceSeq ? sinceSeq : undefined;
+		return currentSeq >= sinceSeq && !foreign ? sinceSeq : undefined;
 	}
 
 	const tracker = {
@@ -566,9 +568,9 @@ export function createReplay(client, options = {}) {
 			return answer;
 		},
 
-		replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
+		replay(ws, topic, sinceSeq, platform, reqId, epoch, event, preAuthorized) {
 			return serveReplay(ws, topic, platform, reqId, preAuthorized,
-				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch, platform, preAuthorized));
+				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch, event, platform, preAuthorized));
 		},
 
 		async clear() {
@@ -643,7 +645,7 @@ export function createReplay(client, options = {}) {
 				// topic, and from inside Promise.all, so with no concurrency
 				// bound at all.
 				replay: (ws, topic, seq, platform, reqId, epoch, preAuthorized) =>
-					tracker.replay(ws, topic, seq, platform, reqId, epoch, preAuthorized),
+					tracker.replay(ws, topic, seq, platform, reqId, epoch, undefined, preAuthorized),
 				onTruncate: () => mResumeTopicOverflows?.inc()
 			});
 		}

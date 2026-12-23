@@ -82,6 +82,50 @@ export function replayReconnectIntegrationCases(fixture) {
 		}
 	});
 
+	// platform.publish() numbers its messages apart from the buffer: the last of
+	// two takes the number of a stored message, the last of twenty is ahead of all.
+	it.runIf(nativeTestServer).each([[0, [3, 4, 5], undefined], [2, [3, 4, 5], true], [20, [], true]])('answers a client whose last %i messages came from platform.publish()', async (count, expected, truncated) => {
+		const { replay, peer } = fixture();
+		const topic = 'int-typing-' + count;
+		const server = await createTestServer({ handler: {
+			message(ws, { data, msg, platform }) {
+				const frame = msg ?? JSON.parse(Buffer.from(data).toString());
+				if (frame.type === 'replay') return replay.replay(ws, frame.topic, frame.since, platform, frame.reqId, frame.epoch, frame.event);
+			}
+		} });
+		const sockets = [];
+		async function dial() {
+			const socket = new WebSocket(server.wsUrl), frames = [];
+			sockets.push(socket);
+			socket.on('message', (raw, binary) => { if (!binary) frames.push(JSON.parse(raw.toString())); });
+			await once(socket, 'open');
+			socket.send(JSON.stringify({ type: 'subscribe', topic, ref: 1 }));
+			await expect.poll(() => frames.some(frame => frame.type === 'subscribed'), WAIT).toBe(true);
+			return { socket, frames };
+		}
+		try {
+			const before = await dial();
+			for (const n of [1, 2]) await replay.publish(server.platform, topic, 'said', n);
+			const { epoch } = await replay.read(topic, 0);
+			for (let i = 0; i < count; i++) server.platform.publish(topic, 'typing', {});
+			const live = () => before.frames.filter(frame => frame.topic === topic && frame.event);
+			await expect.poll(() => live().length, WAIT).toBe(2 + count);
+			const last = live().at(-1);
+			before.socket.terminate();
+			for (const n of [3, 4, 5]) await replay.publish(server.platform, topic, 'said', n);
+			const after = await dial();
+			after.socket.send(JSON.stringify({ type: 'replay', topic, since: last.seq, reqId: 'r', epoch, event: last.event }));
+			const answer = () => after.frames.filter(frame => frame.topic === REPLAY + topic);
+			await expect.poll(() => answer().at(-1)?.event, WAIT).toBe('end');
+			expect(answer().at(-1).data.truncated).toBe(truncated);
+			expect(answer().filter(frame => frame.event === 'msg').map(frame => frame.data.data)).toEqual(expected);
+		} finally {
+			for (const socket of sockets) socket.terminate();
+			await server.close();
+			peer.destroy?.();
+		}
+	});
+
 	describe.runIf(nativeTestServer).each(busNames)('real-client reconnect (%s bus)', { timeout: 30000 }, (busName) => {
 		const createBus = busName === 'sharded' ? createShardedBus : createPubSubBus;
 
