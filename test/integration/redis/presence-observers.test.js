@@ -128,6 +128,57 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence observers over 
 		expect(viewer.ws.isSubscribed('a')).toBe(true);
 	});
 
+	it.each(['the server takes the tap', 'the server takes the room', 'the client gives the tap back', 'the client leaves the room'])('forgets an observer when %s, without the unsubscribe hook', async how => {
+		const { connect, platform, presence, subscriptions } = await start({ hooks: ({ message, close }) => ({ message, close }) });
+		const viewer = await connect('viewer');
+		for (const topic of ['a', 'b']) {
+			await viewer.subscribe(topic);
+			viewer.send('presence-snapshot', topic);
+			await poll(() => viewer.ws.isSubscribed('__presence:' + topic)).toBe(true);
+		}
+		const topic = how.endsWith('room') ? 'a' : tap;
+		if (how.startsWith('the server')) platform.unsubscribe(viewer.ws, topic);
+		else viewer.send('unsubscribe', topic);
+		await poll(subscriptions).toBe(0);
+		expect(await subscriptions('b')).toBe(1);
+		expect(viewer.ws.isSubscribed('__presence:b')).toBe(true);
+
+		// The same connection can be a member afterwards, and its leave gives the tap back.
+		await presence.join(viewer.ws, 'a', platform);
+		expect(viewer.ws.isSubscribed(tap)).toBe(true);
+		await presence.leave(viewer.ws, platform, 'a');
+		expect(viewer.ws.isSubscribed(tap)).toBe(false);
+		await poll(subscriptions).toBe(0);
+		viewer.frames.length = 0;
+		const other = await connect('other');
+		await presence.join(other.ws, 'a', platform);
+		presence.flushDiffs();
+		await viewer.flush();
+		expect(viewer.frames.filter(frame => frame.topic === tap)).toEqual([]);
+		// And it can ask for the list again.
+		await viewer.subscribe('a');
+		viewer.send('presence-snapshot', 'a');
+		await poll(viewer.states).toEqual([{ other: { id: 'other' } }]);
+	});
+
+	it('keeps a member whose tap the server took, and the list of a page whose member left', async () => {
+		const { connect, platform, presence, subscriptions } = await start({ hooks: ({ message, close }) => ({ message, close }) });
+		const viewer = await connect('viewer');
+		await viewer.subscribe('a');
+		viewer.send('presence-snapshot', 'a');
+		await poll(() => viewer.states().length).toBe(1);
+		await presence.join(viewer.ws, 'a', platform);
+		await presence.leave(viewer.ws, platform, 'a');
+		expect(viewer.ws.isSubscribed(tap)).toBe(true);
+		await presence.join(viewer.ws, 'a', platform);
+		platform.unsubscribe(viewer.ws, tap);
+		await viewer.flush();
+		expect(await presence.count('a')).toBe(1);
+		expect(await subscriptions()).toBe(1);
+		await presence.leave(viewer.ws, platform, 'a');
+		await poll(subscriptions).toBe(0);
+	});
+
 	it('drops an unfinished reconnect snapshot when leaving one of two rooms', async () => {
 		const { connect, platform, presence, subscriptions } = await start();
 		const member = await connect('member');

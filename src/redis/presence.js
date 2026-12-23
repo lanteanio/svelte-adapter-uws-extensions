@@ -78,7 +78,7 @@ import { addWsSubscription, hasWsSubscription, removeWsSubscription, WS_SUBSCRIP
 import { adapterModule } from '../shared/adapter.js';
 const { createPresenceWireCodec } = await adapterModule('plugins/presence', () => import('svelte-adapter-uws/plugins/presence'));
 const {
-	pendingSubscribe, releaseSubscription,
+	observeSubscriptionRemovals, pendingSubscribe, releaseSubscription,
 	// An adapter without this export cannot say that a grant is running.
 	afterServerGrant = (_ws, _topic, serve) => serve()
 } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
@@ -1860,7 +1860,10 @@ export function createPresence(client, options = {}) {
 	function removeObserver(ws, topic) {
 		const topics = syncObservers.get(ws);
 		if (!topics?.delete(topic)) return;
-		if (!topics.size) syncObservers.delete(ws);
+		if (!topics.size) {
+			syncObservers.delete(ws);
+			topics.stop?.();
+		}
 		if (!wsTopics.get(ws)?.has(topic)) removeWsSubscription(ws, '__presence:' + topic);
 		observerMemberships--;
 		const left = syncCounts.get(topic) - 1;
@@ -1994,6 +1997,7 @@ export function createPresence(client, options = {}) {
 
 		const syncTopics = syncObservers.get(ws);
 		syncObservers.delete(ws);
+		syncTopics?.stop?.();
 
 		if (connTopics) {
 			for (const topic of connTopics.keys()) {
@@ -2368,7 +2372,16 @@ export function createPresence(client, options = {}) {
 			if (!addWsSubscription(ws, presenceTopic)) return 'RATE_LIMITED';
 			if (!observing) {
 				let topics = syncObservers.get(ws);
-				if (!topics) syncObservers.set(ws, topics = new Set());
+				if (!topics) {
+					syncObservers.set(ws, topics = new Set());
+					// The role ends with the tap, also when the server takes it away
+					// or the app exports no unsubscribe hook. A record left behind
+					// would keep the channel open and a later leave from releasing
+					// the tap.
+					topics.stop = observeSubscriptionRemovals(ws, removed => {
+						if (removed?.startsWith('__presence:')) void removeObserver(ws, removed.slice('__presence:'.length))?.catch(() => {});
+					});
+				}
 				topics.add(topic);
 				observerMemberships++;
 				syncCounts.set(topic, (syncCounts.get(topic) || 0) + 1);
@@ -3327,6 +3340,7 @@ export function createPresence(client, options = {}) {
 					}
 				}
 				for (const [ws, topics] of syncObservers) {
+					topics.stop?.();
 					for (const topic of topics) {
 						removeWsSubscription(ws, '__presence:' + topic);
 					}
@@ -3358,6 +3372,7 @@ export function createPresence(client, options = {}) {
 			destroyed = true;
 			snapshots?.clear();
 			for (const ws of syncing.keys()) cancelSyncs(ws);
+			for (const topics of syncObservers.values()) topics.stop?.();
 			hgetallInflight.clear();
 			restoring.clear();
 			erasures.clear();

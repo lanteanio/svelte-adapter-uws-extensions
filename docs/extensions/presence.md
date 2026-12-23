@@ -218,9 +218,11 @@ context through custom wrappers so they preserve `authorizationOnly`.
 - `leave(ws, platform, topic)` ends the participant role. A connection that
   also observes keeps receiving the roster.
 - Unsubscribing or revoking the room ends both roles on that connection.
-- Unsubscribing `__presence:<topic>` stops the roster on that connection, also
-  while `join()` is still waiting for Redis. A participant stays listed, and
-  its next `presence-snapshot` opens the tap again.
+- Losing `__presence:<topic>` stops the roster on that connection, whether the
+  client unsubscribes or the server calls `platform.unsubscribe`, also while
+  `join()` is still waiting for Redis. The observer role ends with it. A
+  participant stays listed, and its next `presence-snapshot` opens the tap
+  again.
 - Closing the connection and `clear()` end every role.
 
 Ending the observer role also cancels its pending snapshots, even while the
@@ -228,7 +230,8 @@ grant check or the roster read is outstanding, and so does `destroy()`. A
 cancelled request sends no `state` frame and opens no tap. This also works in
 an app that does not export the `unsubscribe` hook or runs it late. Export
 the hook all the same: only it removes a participant who leaves the room from
-the roster and closes the room's Redis channel when nothing else needs it.
+the roster. The room's Redis channel closes when no participant and no
+observer needs it.
 
 #### Changes during a roster read
 
