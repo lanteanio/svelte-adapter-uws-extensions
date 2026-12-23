@@ -95,7 +95,9 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-REDIS-REPLAY-STREAM-RETENTION-UNBOUNDED](#extensions-err-redis-replay-stream-retention-unbounded) | `redis.replay-stream.retention-unbounded` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.replay-stream event=redis.replay-stream.retention-unbounded severity=warn] A Redis stream replay buffer was created with no ttlSeconds and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.` |
 | [EXTENSIONS-ERR-POSTGRES-REPLAY-RETENTION-UNBOUNDED](#extensions-err-postgres-replay-retention-unbounded) | `postgres.replay.retention-unbounded` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.replay event=postgres.replay.retention-unbounded severity=warn] A Postgres replay buffer was created with no ttlSeconds and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.` |
 | [EXTENSIONS-ERR-REDIS-REPLAY-TOPICS-OVER-CAP](#extensions-err-redis-replay-topics-over-cap) | `redis.replay.topics-over-cap` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.replay event=redis.replay.topics-over-cap severity=warn] The Redis replay store holds more topics than maxTopics, so the least recently used ones are being evicted with their history.` |
+| [EXTENSIONS-ERR-REDIS-REPLAY-DROPPED-TOPICS-IN-USE](#extensions-err-redis-replay-dropped-topics-in-use) | `redis.replay.dropped-topics-in-use` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.replay event=redis.replay.dropped-topics-in-use severity=warn] Topics that the Redis replay store dropped past maxTopics keep getting events.` |
 | [EXTENSIONS-ERR-POSTGRES-REPLAY-TOPICS-OVER-CAP](#extensions-err-postgres-replay-topics-over-cap) | `postgres.replay.topics-over-cap` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.replay event=postgres.replay.topics-over-cap severity=warn] The Postgres replay table holds more topics than maxTopics, so the least recently used ones are being evicted with their history.` |
+| [EXTENSIONS-ERR-POSTGRES-REPLAY-DROPPED-TOPICS-IN-USE](#extensions-err-postgres-replay-dropped-topics-in-use) | `postgres.replay.dropped-topics-in-use` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.replay event=postgres.replay.dropped-topics-in-use severity=warn] Topics that the Postgres replay store dropped past maxTopics keep getting events.` |
 | [EXTENSIONS-ERR-REDIS-DEAD-LETTER-RETENTION-UNBOUNDED](#extensions-err-redis-dead-letter-retention-unbounded) | `redis.dead-letter.retention-unbounded` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.dead-letter event=redis.dead-letter.retention-unbounded severity=warn] A Redis dead-letter store was created with no ttlMs and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.` |
 | [EXTENSIONS-ERR-POSTGRES-DEAD-LETTER-RETENTION-UNBOUNDED](#extensions-err-postgres-dead-letter-retention-unbounded) | `postgres.dead-letter.retention-unbounded` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.dead-letter event=postgres.dead-letter.retention-unbounded severity=warn] A Postgres dead-letter store was created with no ttlMs and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.` |
 | [EXTENSIONS-ERR-RATELIMIT-STORE-FLOOR](#extensions-err-ratelimit-store-floor) | `redis.ratelimit.store-unreachable` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.ratelimit event=redis.ratelimit.store-unreachable severity=warn] The rate-limit store is unreachable; verdicts are decided on the in-process floor.` |
@@ -1033,11 +1035,23 @@ The adapter ships its own reference for its runtime at
 - **Code/event:** `redis.replay.topics-over-cap`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.replay event=redis.replay.topics-over-cap severity=warn] The Redis replay store holds more topics than maxTopics, so the least recently used ones are being evicted with their history.`
 - **Cause:** The one-time scan of the replay keys found more existing topics than the maxTopics option allows. The topics attribute is the number found and maxTopics the configured cap; the cap covers every instance sharing the key prefix.
-- **Consequence:** Each topic created from now on evicts the least recently used topic past the cap: its buffer, sequence counter and epoch are deleted, and a client resuming it rehydrates. Reported once per process.
+- **Consequence:** Each topic created from now on evicts the least recently used topic past the cap: its events are deleted, and a client that missed one loads the full data. Reported once per process.
 - **Automatic recovery:** None; this is configuration.
 - **Next action:** Set maxTopics to at least the number of topics the deployment keeps replay history for, on every instance. replay_topic_evictions_total shows the eviction rate.
 - **Runtime help:** `docs/errors.md#extensions-err-redis-replay-topics-over-cap`
 - **Runtime sources:** [src/redis/replay.js](../src/redis/replay.js), [src/redis/replay-stream.js](../src/redis/replay-stream.js)
+
+<a id="extensions-err-redis-replay-dropped-topics-in-use"></a>
+## `EXTENSIONS-ERR-REDIS-REPLAY-DROPPED-TOPICS-IN-USE`
+
+- **Code/event:** `redis.replay.dropped-topics-in-use`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.replay event=redis.replay.dropped-topics-in-use severity=warn] Topics that the Redis replay store dropped past maxTopics keep getting events.`
+- **Cause:** More topics are in use than maxTopics allows. The store drops the one idle longest whenever another gets an event, and the dropped ones get events again: as many as maxTopics, but at least 10 and at most 100, within an hour in this process. The maxTopics attribute is the configured cap, which covers every instance sharing the store.
+- **Consequence:** A dropped topic has lost its events, so a client that missed one loads the full data instead of a replay. Live delivery goes on under the same numbers. Reported once per process.
+- **Automatic recovery:** None; this is configuration.
+- **Next action:** Set maxTopics above the number of topics in use at the same time, on every instance. replay_topic_evictions_total shows how often topics are dropped.
+- **Runtime help:** `docs/errors.md#extensions-err-redis-replay-dropped-topics-in-use`
+- **Runtime sources:** [src/redis/_replay-topics.js](../src/redis/_replay-topics.js)
 
 <a id="extensions-err-postgres-replay-topics-over-cap"></a>
 ## `EXTENSIONS-ERR-POSTGRES-REPLAY-TOPICS-OVER-CAP`
@@ -1045,10 +1059,22 @@ The adapter ships its own reference for its runtime at
 - **Code/event:** `postgres.replay.topics-over-cap`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.replay event=postgres.replay.topics-over-cap severity=warn] The Postgres replay table holds more topics than maxTopics, so the least recently used ones are being evicted with their history.`
 - **Cause:** The first topic count after the store became ready found more sequence rows than the maxTopics option allows. The topics attribute is the number found and maxTopics the configured cap; the cap covers every instance sharing the table.
-- **Consequence:** The bounded cleanup and each topic creation evict the least recently used topics past the cap: their events and sequence rows are deleted, and a client resuming one rehydrates. Reported once per process.
+- **Consequence:** The bounded cleanup and each topic creation evict the least recently used topics past the cap: their events are deleted, and a client that missed one loads the full data. Reported once per process.
 - **Automatic recovery:** None; this is configuration.
 - **Next action:** Set maxTopics to at least the number of topics the deployment keeps replay history for, on every instance. replay_topic_evictions_total shows the eviction rate.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-replay-topics-over-cap`
+- **Runtime sources:** [src/postgres/replay.js](../src/postgres/replay.js)
+
+<a id="extensions-err-postgres-replay-dropped-topics-in-use"></a>
+## `EXTENSIONS-ERR-POSTGRES-REPLAY-DROPPED-TOPICS-IN-USE`
+
+- **Code/event:** `postgres.replay.dropped-topics-in-use`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.replay event=postgres.replay.dropped-topics-in-use severity=warn] Topics that the Postgres replay store dropped past maxTopics keep getting events.`
+- **Cause:** More topics are in use than maxTopics allows. The store drops the one idle longest whenever another gets an event, and the dropped ones get events again: as many as maxTopics, but at least 10 and at most 100, within an hour in this process. The maxTopics attribute is the configured cap, which covers every instance sharing the store.
+- **Consequence:** A dropped topic has lost its events, so a client that missed one loads the full data instead of a replay. Live delivery goes on under the same numbers. Reported once per process.
+- **Automatic recovery:** None; this is configuration.
+- **Next action:** Set maxTopics above the number of topics in use at the same time, on every instance. replay_topic_evictions_total shows how often topics are dropped.
+- **Runtime help:** `docs/errors.md#extensions-err-postgres-replay-dropped-topics-in-use`
 - **Runtime sources:** [src/postgres/replay.js](../src/postgres/replay.js)
 
 <a id="extensions-err-redis-dead-letter-retention-unbounded"></a>

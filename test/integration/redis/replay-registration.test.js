@@ -189,7 +189,7 @@ it('retains the newer topic while an idempotent delivery is pending', async () =
 		expect(await store.publish(platform, 'b', 'msg', 2)).toMatchObject({ persisted: true, seq: 1 });
 	} finally { release.resolve(true); await first; }
 	expect(await admin.redis.zrange(registry, 0, -1)).toEqual(['b']);
-	expect(await store.seq('a')).toBe(0);
+	expect(await admin.redis.exists(admin.key('replay:seq:{a}'))).toBe(0);
 	expect(await store.seq('b')).toBe(1);
 });
 

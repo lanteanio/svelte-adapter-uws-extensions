@@ -109,11 +109,11 @@ describeIntegration('replay migration (sorted-set -> stream, integration)', () =
 			expect(await st.currentEpoch('chat')).toBe(epoch);
 		});
 
-		it('expires the migrated stream with its sequence without writing during a dry run', async () => {
+		it('expires the migrated stream with the original events, without writing during a dry run', async () => {
 			const sorted = createReplay(client, { ttlSeconds: 60 });
 			for (let i = 1; i <= 3; i++) await sorted.publish(platform, 'chat', 'created', { id: i });
-			const sequence = client.key('replay:seq:{chat}'), target = client.key('replay:streambuf:{chat}');
-			const remaining = await client.redis.pttl(sequence);
+			const target = client.key('replay:streambuf:{chat}');
+			const remaining = await client.redis.pttl(client.key('replay:buf:{chat}'));
 			expect(remaining).toBeGreaterThan(0);
 			await migrateReplayToStream(client, { topics: ['chat'], dryRun: true });
 			expect(await client.redis.exists(target)).toBe(0);

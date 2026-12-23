@@ -68,6 +68,7 @@ import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnosti
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { replayHasHole, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
 import { sendReplay } from '../shared/send-burst.js';
+import { DROPPED_TOPIC_SECONDS, MAX_DROPPED_TOPICS, countReturns } from '../shared/replay-dropped.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 export { ReplayStorageError, ReplaySerializationError };
 
@@ -109,6 +110,9 @@ const EPOCH_QUERY_CHUNK_TOPICS = 1_000;
 
 /** Topics one creating publish evicts at most; cleanup drains any rest. */
 const CREATE_EVICTION_TOPICS = 4;
+
+/** Topics publishes drop before they look for records to forget. */
+const DROPPED_CHECK = 256;
 
 /**
  * Event rows one cleanup statement aims to remove with its topics; the topics
@@ -295,6 +299,11 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
+	const returned = countReturns(maxTopics, () => {
+		if (firstReportInProcess(EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_DROPPED_TOPICS_IN_USE)) {
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_DROPPED_TOPICS_IN_USE, { attributes: { maxTopics } });
+		}
+	});
 	let topicCountReported = false;
 	function reportTopicCount(slot) {
 		topicCountReported = true;
@@ -313,7 +322,7 @@ export function createReplay(client, options = {}) {
 	const readStamps = createLruMap(MAX_REPLAY_EPOCH_CACHE_TOPICS);
 	const stampPrefix = `WITH stamp AS (
 			UPDATE ${seqTable} SET last_used_at = now()
-			 WHERE topic = $1 AND last_used_at < now() - interval '1 millisecond' * ${REPLAY_READ_USE_INTERVAL_MS}
+			 WHERE topic = $1 AND vacant_until IS NULL AND last_used_at < now() - interval '1 millisecond' * ${REPLAY_READ_USE_INTERVAL_MS}
 			RETURNING 1
 		) `;
 	function readStatement(topic, name, text) {
@@ -374,10 +383,10 @@ export function createReplay(client, options = {}) {
 		// The sequence table has one indexed row per topic. Walk at most 32
 		// topics per pass, retaining the cursor instead of DISTINCT-scanning data.
 		let result = await budget.query(`SELECT topic FROM ${seqTable}
-			WHERE topic > $1 ORDER BY topic LIMIT 32`, [cleanupTopic]);
+			WHERE topic > $1 AND vacant_until IS NULL ORDER BY topic LIMIT 32`, [cleanupTopic]);
 		if (result.rows.length === 0 && cleanupTopic && budget.available) {
 			cleanupTopic = '';
-			result = await budget.query(`SELECT topic FROM ${seqTable} WHERE topic > $1 ORDER BY topic LIMIT 32`, [cleanupTopic]);
+			result = await budget.query(`SELECT topic FROM ${seqTable} WHERE topic > $1 AND vacant_until IS NULL ORDER BY topic LIMIT 32`, [cleanupTopic]);
 		}
 		for (const { topic } of result.rows) {
 			if (!budget.available) break;
@@ -414,9 +423,9 @@ export function createReplay(client, options = {}) {
 	// below it are locked, SKIP LOCKED, and the lock re-checks the condition,
 	// so a topic published since the cutoff was read (its last_used_at moved
 	// past it) or being published right now is never touched. A topic and its
-	// events go in one statement. The sequence row is deleted with the events:
-	// its epoch is never handed out again, so the topic's next publish starts a
-	// seq space no client can mistake for this one.
+	// events go in one statement. The sequence row stays for a day as the row of
+	// a vacant topic, outside the cap, and the next event goes on with its number
+	// and epoch. A caller-numbered topic has lost everything up to its number.
 	//
 	// The events go by the snapshot the statement began with. A publish that
 	// commits after that snapshot and before the row lock leaves the lock with
@@ -424,6 +433,16 @@ export function createReplay(client, options = {}) {
 	// unused by its last_used_at. A topic whose row moved on is therefore kept.
 	// CASE keeps the second look to the rows below the cutoff.
 	const unmoved = `(s.seq, s.epoch) = (SELECT o.seq, o.epoch FROM ${seqTable} o WHERE o.topic = s.topic)`;
+	//
+	// vacant_until of a dropped topic is the time it was dropped, so a server of an
+	// earlier version sees an expired vacancy and starts a new epoch. Of a topic
+	// without a number, new or cleared, it is the time its epoch expires. A cleanup
+	// pass then removes it. Until that happens the epoch is still good, so that
+	// one comparison is enough for both: each publish prepares this expression.
+	const dropRow = `UPDATE ${seqTable} s SET vacant_until = CASE WHEN s.seq > 0 THEN now() ELSE now() + interval '1 day' END,
+		       caller_floor = CASE WHEN s.caller_floor IS NOT NULL THEN s.seq END`;
+	const expired = (row) => `${row}.vacant_until <= now() - interval '${DROPPED_TOPIC_SECONDS} seconds'`;
+	const held = (row) => `(${row}.vacant_until IS NULL OR ${row}.vacant_until > now() - interval '${DROPPED_TOPIC_SECONDS} seconds')`;
 	const evictSql = `WITH cutoff AS (
 			SELECT last_used_at, topic FROM ${seqTable} WHERE vacant_until IS NULL
 			 ORDER BY last_used_at DESC, topic DESC
@@ -436,7 +455,7 @@ export function createReplay(client, options = {}) {
 		), purged AS (
 			DELETE FROM ${table} r USING victims v WHERE r.topic = v.topic
 		)
-		DELETE FROM ${seqTable} s USING victims v WHERE s.topic = v.topic
+		${dropRow} FROM victims v WHERE s.topic = v.topic
 		RETURNING s.topic`;
 	// Cleanup reads the cutoff once per pass and then removes the rows at or
 	// below it in batches. Each batch is a plain scan that stops at its LIMIT,
@@ -452,10 +471,11 @@ export function createReplay(client, options = {}) {
 		), purged AS (
 			DELETE FROM ${table} r USING victims v WHERE r.topic = v.topic
 		)
-		DELETE FROM ${seqTable} s USING victims v WHERE s.topic = v.topic
+		${dropRow} FROM victims v WHERE s.topic = v.topic
 		RETURNING s.topic`;
 	// With a ttl, a topic not used for longer than it has no events left to
-	// resume from, so its row goes too.
+	// resume from, so it is dropped too. Its last use then tells it from a topic
+	// that maxTopics dropped.
 	const idleSql = `WITH idle AS (
 			SELECT s.topic FROM ${seqTable} s
 			 WHERE s.vacant_until IS NULL AND s.last_used_at < now() - interval '1 second' * $1 AND ${unmoved}
@@ -464,7 +484,7 @@ export function createReplay(client, options = {}) {
 		), purged AS (
 			DELETE FROM ${table} r USING idle i WHERE r.topic = i.topic
 		)
-		DELETE FROM ${seqTable} s USING idle i WHERE s.topic = i.topic
+		${dropRow}, last_used_at = '-infinity' FROM idle i WHERE s.topic = i.topic
 		RETURNING s.topic`;
 	// Topic retention runs as short autocommit statements beside the pass, not
 	// inside its transaction: a removed topic's row lock is released when its
@@ -475,7 +495,6 @@ export function createReplay(client, options = {}) {
 		const removeTopics = async (text, values) => {
 			statements++;
 			const res = await client.query({ text, values });
-			for (const row of res.rows) epochCache.delete(row.topic);
 			if (res.rows.length > 0) mEvictions?.inc(res.rows.length);
 			return res.rows.length;
 		};
@@ -494,15 +513,22 @@ export function createReplay(client, options = {}) {
 		if (!cutoff) return;
 		await remove(evictBelowSql, [cutoff.at, cutoff.topic, topicBatch]);
 	}
+	const expiredSql = `WITH expired_vacancies AS (
+			SELECT s.topic FROM ${seqTable} s WHERE s.vacant_until <= now() AND (s.seq = 0 OR ${expired('s')})
+			 ORDER BY s.vacant_until LIMIT $1 FOR UPDATE SKIP LOCKED
+		) DELETE FROM ${seqTable} s USING expired_vacancies v WHERE s.topic = v.topic`;
 	async function trimVacancies(budget) {
 		if (!budget.available) return;
 		const limit = budget.limit;
-		const count = await budget.remove(`WITH expired_vacancies AS (
-			SELECT topic FROM ${seqTable} WHERE vacant_until <= now()
-			 ORDER BY vacant_until LIMIT $1 FOR UPDATE SKIP LOCKED
-		) DELETE FROM ${seqTable} s USING expired_vacancies v WHERE s.topic = v.topic`, [limit]);
+		const count = await budget.remove(expiredSql, [limit]);
 		if (count === limit) budget.more?.();
+		if (budget.available) await budget.remove(forgetSql, [budget.limit]);
 	}
+	// Dropped topics past the limit are forgotten, the ones dropped first go first.
+	const forgetSql = `DELETE FROM ${seqTable} s USING (
+			SELECT topic FROM ${seqTable} WHERE vacant_until IS NOT NULL AND seq > 0
+			 ORDER BY vacant_until DESC OFFSET ${MAX_DROPPED_TOPICS} LIMIT $1 FOR UPDATE SKIP LOCKED
+		) v WHERE s.topic = v.topic`;
 	const policies = [trimExpired, trimSizes, trimTopics, trimVacancies];
 	let turn = 0;
 	const cleanup = scheduleCleanup({
@@ -540,9 +566,11 @@ export function createReplay(client, options = {}) {
 			text: `INSERT INTO ${seqTable} AS s (topic, epoch, vacant_until)
 				VALUES ($1, $2, now() + interval '1 second' * $3)
 				ON CONFLICT (topic) DO UPDATE SET
-					epoch = CASE WHEN s.vacant_until > now() THEN s.epoch
+					epoch = CASE WHEN ${held('s')} THEN s.epoch
 					             WHEN s.epoch = EXCLUDED.epoch THEN EXCLUDED.epoch % 4294967295 + 1
 					             ELSE EXCLUDED.epoch END,
+					seq = CASE WHEN ${held('s')} THEN s.seq ELSE 0 END,
+					caller_floor = CASE WHEN ${held('s')} THEN s.caller_floor END,
 					vacant_until = EXCLUDED.vacant_until
 				WHERE s.vacant_until IS NOT NULL RETURNING epoch`,
 			values: [topic, drawEpoch(), vacantSeconds]
@@ -556,8 +584,8 @@ export function createReplay(client, options = {}) {
 			for (;;) {
 				const res = await client.query({
 					name: 'replay_epoch_' + table,
-					text: `SELECT COALESCE(epoch, 0)::bigint AS epoch FROM ${seqTable}
-					        WHERE topic = $1 AND vacant_until IS NULL`,
+					text: `SELECT COALESCE(epoch, 0)::bigint AS epoch FROM ${seqTable} s
+					        WHERE topic = $1 AND (vacant_until IS NULL OR seq > 0) AND ${held('s')}`,
 					values: [topic]
 				});
 				const epoch = res.rows.length ? Number(res.rows[0].epoch) : await vacantEpoch(topic);
@@ -581,8 +609,8 @@ export function createReplay(client, options = {}) {
 				return client.query({
 					name: 'replay_epochs_' + table,
 					text: `SELECT topic, COALESCE(epoch, 0)::bigint AS epoch
-					         FROM ${seqTable}
-					        WHERE topic = ANY($1) AND (vacant_until IS NULL OR vacant_until > now())`,
+					         FROM ${seqTable} s
+					        WHERE topic = ANY($1) AND ${held('s')}`,
 					values: [chunk]
 				});
 			});
@@ -606,8 +634,8 @@ export function createReplay(client, options = {}) {
 		for (;;) {
 			const res = await client.query({
 				...readStatement(topic, 'replay_fill_' + table, `SELECT c.current_seq, c.epoch, c.vacant_until, c.caller_floor, r.seq, r.topic, r.event, r.data
-					FROM (SELECT seq AS current_seq, epoch, vacant_until, caller_floor FROM ${seqTable}
-					       WHERE topic = $1 AND (vacant_until IS NULL OR vacant_until > now())) c
+					FROM (SELECT seq AS current_seq, epoch, vacant_until, caller_floor FROM ${seqTable} s
+					       WHERE topic = $1 AND ${held('s')}) c
 					LEFT JOIN LATERAL (
 						SELECT seq, topic, event, data FROM ${table}
 						 WHERE topic = $1 AND c.vacant_until IS NULL
@@ -618,7 +646,8 @@ export function createReplay(client, options = {}) {
 			});
 			const head = res.rows[0];
 			let current = head ? Number(head.epoch) : null;
-			if (create && (!head || head.vacant_until != null)) {
+			// A dropped topic has its number and its epoch.
+			if (create && (!head || (head.vacant_until != null && Number(head.current_seq) === 0))) {
 				current = await vacantEpoch(topic);
 				if (current === null) continue;
 			}
@@ -706,15 +735,24 @@ export function createReplay(client, options = {}) {
 	// Enforce maxTopics after a publish created a topic row. Like the trim, a
 	// failure must not fail the publish that already committed: the cleanup
 	// pass and the next creation evict again.
+	let dropped = 0;
 	async function enforceMaxTopics(slot) {
 		try {
+			const options = slot && { slot };
 			const res = await client.query({
 				name: 'replay_evict_' + table,
 				text: evictSql,
 				values: [maxTopics, CREATE_EVICTION_TOPICS]
-			}, undefined, slot && { slot });
-			for (const row of res.rows) epochCache.delete(row.topic);
-			if (res.rows.length > 0) mEvictions?.inc(res.rows.length);
+			}, undefined, options);
+			if (res.rows.length === 0) return;
+			mEvictions?.inc(res.rows.length);
+			dropped += res.rows.length;
+			// Without a cleanup pass nothing else removes the old records.
+			if (dropped >= DROPPED_CHECK) {
+				dropped = 0;
+				await client.query({ text: expiredSql, values: [1000] }, undefined, options);
+				await client.query({ text: forgetSql, values: [1000] }, undefined, options);
+			}
 		} catch (error) {
 			// Non-fatal; see above.
 			return { error };
@@ -809,31 +847,34 @@ export function createReplay(client, options = {}) {
 	// Keep the statement text and prepared names independent of group size.
 	// An existing topic takes the UPDATE branch. Only a new sequence
 	// space uses the drawn epoch.
+	// The upsert says what the row was before in the microseconds it adds to
+	// last_used_at: none for a topic in use, where the sum is NULL, two for one that
+	// maxTopics had dropped, and one for any other vacant one. Reading the old row
+	// back would cost every publish a lookup. A longer expression would cost it as
+	// well: PostgreSQL prepares this one for known topics too.
+	const usedNow = `GREATEST(now(), now() + (1 + (${seqTable}.last_used_at > '-infinity' AND ${seqTable}.vacant_until <= now())::int) * interval '1 microsecond')`;
 	const singleSql = (last = '') => `WITH bumped AS (
-							UPDATE ${seqTable} SET seq = ${table}_next_seq(seq, caller_floor, $6, 1),
-							       caller_floor = CASE WHEN seq = 0 THEN $6::bigint - 1 ELSE caller_floor END, last_used_at = now(),
-							       epoch = CASE WHEN vacant_until <= now() THEN CASE WHEN epoch = $5 THEN $5 % 4294967295 + 1 ELSE $5 END ELSE epoch END,
-							       vacant_until = NULL
-							 WHERE topic = $1 AND seq > 0
-							RETURNING seq, epoch, false AS created
+							UPDATE ${seqTable} SET seq = ${table}_next_seq(seq, caller_floor, $6, 1), last_used_at = now()
+							 WHERE topic = $1 AND seq > 0 AND vacant_until IS NULL
+							RETURNING seq, epoch, 0 AS opened
 						), fresh AS (
 							INSERT INTO ${seqTable} (topic, seq, epoch, caller_floor)
 							SELECT $1, COALESCE($6, 1), $5, $6::bigint - 1 WHERE NOT EXISTS (SELECT 1 FROM bumped)
 							ON CONFLICT (topic)
-							  DO UPDATE SET seq = ${table}_next_seq(${seqTable}.seq, ${seqTable}.caller_floor, $6, 1),
-							                caller_floor = CASE WHEN ${seqTable}.seq = 0 THEN EXCLUDED.caller_floor ELSE ${seqTable}.caller_floor END, last_used_at = now(),
-							            epoch = CASE WHEN ${seqTable}.vacant_until <= now() THEN CASE WHEN ${seqTable}.epoch = EXCLUDED.epoch THEN EXCLUDED.epoch % 4294967295 + 1 ELSE EXCLUDED.epoch END ELSE ${seqTable}.epoch END,
+							  DO UPDATE SET seq = ${table}_next_seq(CASE WHEN ${expired(seqTable)} THEN 0 ELSE ${seqTable}.seq END, ${seqTable}.caller_floor, $6, 1),
+							                caller_floor = CASE WHEN ${seqTable}.seq = 0 OR ${expired(seqTable)} THEN EXCLUDED.caller_floor ELSE ${seqTable}.caller_floor END, last_used_at = ${usedNow},
+							            epoch = CASE WHEN ${expired(seqTable)} THEN CASE WHEN ${seqTable}.epoch = EXCLUDED.epoch THEN EXCLUDED.epoch % 4294967295 + 1 ELSE EXCLUDED.epoch END ELSE ${seqTable}.epoch END,
 							            vacant_until = NULL
-							  RETURNING seq, epoch, true AS created
+							  RETURNING seq, epoch, CASE WHEN last_used_at > now() + interval '1 microsecond' THEN 2 ELSE 1 END AS opened
 						), new_seq AS (
-							SELECT seq, epoch, created FROM bumped
+							SELECT seq, epoch, opened FROM bumped
 							UNION ALL
-							SELECT seq, epoch, created FROM fresh
+							SELECT seq, epoch, opened FROM fresh
 						)${last}
 						INSERT INTO ${table} (topic, seq, event, data, user_id)
 						SELECT $1, new_seq.seq, $2, $3, $4
 						  FROM new_seq
-						RETURNING seq, (SELECT epoch FROM new_seq) AS epoch, (SELECT created FROM new_seq) AS created`;
+						RETURNING seq, (SELECT epoch FROM new_seq) AS epoch, (SELECT opened FROM new_seq) AS opened`;
 	const publishSql = singleSql();
 	// A caller can step over the number of an event left behind by a removal.
 	// That event goes before the counter passes it and reads would return it.
@@ -860,10 +901,11 @@ export function createReplay(client, options = {}) {
 							SELECT c.topic, c.n, c.epoch FROM counts c
 							 ORDER BY c.topic
 							ON CONFLICT (topic)
-							  DO UPDATE SET seq = ${table}_next_seq(${seqTable}.seq, ${seqTable}.caller_floor, NULL, EXCLUDED.seq), last_used_at = now(),
-							                epoch = CASE WHEN ${seqTable}.vacant_until <= now() THEN CASE WHEN ${seqTable}.epoch = EXCLUDED.epoch THEN EXCLUDED.epoch % 4294967295 + 1 ELSE EXCLUDED.epoch END ELSE ${seqTable}.epoch END,
+							  DO UPDATE SET seq = ${table}_next_seq(CASE WHEN ${expired(seqTable)} THEN 0 ELSE ${seqTable}.seq END, ${seqTable}.caller_floor, NULL, EXCLUDED.seq), last_used_at = ${usedNow},
+							                caller_floor = CASE WHEN ${expired(seqTable)} THEN NULL ELSE ${seqTable}.caller_floor END,
+							                epoch = CASE WHEN ${expired(seqTable)} THEN CASE WHEN ${seqTable}.epoch = EXCLUDED.epoch THEN EXCLUDED.epoch % 4294967295 + 1 ELSE EXCLUDED.epoch END ELSE ${seqTable}.epoch END,
 							                vacant_until = NULL
-							  RETURNING topic, seq AS new_high, epoch
+							  RETURNING topic, seq AS new_high, epoch, last_used_at
 						), numbered AS (
 							SELECT i.*, row_number() OVER (PARTITION BY i.topic ORDER BY i.ord) AS rn
 							  FROM input i
@@ -875,7 +917,8 @@ export function createReplay(client, options = {}) {
 							  JOIN counts c ON c.topic = n.topic
 							RETURNING topic, seq
 						)
-						SELECT b.topic, b.new_high, b.epoch, c.n, (b.new_high = c.n) AS created
+						SELECT b.topic, b.new_high, b.epoch, c.n, CASE WHEN b.last_used_at > now() + interval '1 microsecond' THEN 2
+						       WHEN b.new_high = c.n OR b.last_used_at > now() THEN 1 ELSE 0 END AS opened
 						  FROM bumped b JOIN counts c ON c.topic = b.topic`;
 
 	function groupValues(entries) {
@@ -923,7 +966,9 @@ export function createReplay(client, options = {}) {
 			return;
 		}
 		if (row.epoch != null) epochCacheSet(first.topic, parseInt(row.epoch, 10));
-		if (first.given !== undefined) callerTopics.set(first.topic, row.created !== true);
+		const opened = Number(row.opened);
+		if (opened === 2) returned();
+		if (first.given !== undefined) callerTopics.set(first.topic, opened === 0);
 		let trim;
 		const trimRun = needsTrim(high, entries.length)
 			? () => trim ??= trimTopicsTo([first.topic], [high - maxSize], [row.epoch])
@@ -931,7 +976,7 @@ export function createReplay(client, options = {}) {
 		for (let i = 0; i < entries.length; i++) {
 			const seq = high - entries.length + 1 + i;
 			const entry = entries[i];
-			entry.resolve(entry.run(deliver, entry, seq, row.epoch, i === 0 && row.created === true, trimRun));
+			entry.resolve(entry.run(deliver, entry, seq, row.epoch, i === 0 && opened > 0, trimRun));
 		}
 	}
 
@@ -990,7 +1035,8 @@ export function createReplay(client, options = {}) {
 			highs.set(row.topic, high);
 			committedEpochs.set(row.topic, row.epoch);
 			if (row.epoch != null) epochCacheSet(row.topic, parseInt(row.epoch, 10));
-			if (row.created === true) created = true;
+			if (Number(row.opened) > 0) created = true;
+			if (Number(row.opened) === 2) returned();
 		}
 		const counts = new Map();
 		for (const topic of topics) counts.set(topic, (counts.get(topic) || 0) + 1);
@@ -1050,7 +1096,7 @@ export function createReplay(client, options = {}) {
 	// cannot answer this: an event can outlive the sequence row of its topic.
 	async function ownerTopics(slot) {
 		const res = await client.query(`WITH RECURSIVE long AS MATERIALIZED (
-				SELECT (SELECT count(*) FROM ${seqTable}) * 100 < (SELECT reltuples FROM pg_class WHERE oid = '${table}'::regclass) AS jump
+				SELECT (SELECT count(*) FROM ${seqTable} WHERE vacant_until IS NULL) * 100 < (SELECT reltuples FROM pg_class WHERE oid = '${table}'::regclass) AS jump
 			), topics AS (
 				(SELECT topic FROM ${table} WHERE (SELECT jump FROM long) ORDER BY topic LIMIT 1)
 				UNION ALL
@@ -1140,8 +1186,8 @@ export function createReplay(client, options = {}) {
 			const res = await withBreaker(b, async () => {
 				await ensureTable();
 				return client.query({
-					...readStatement(topic, 'replay_seq_' + table, `SELECT COALESCE(seq, 0)::bigint AS current_seq
-					         FROM ${seqTable}
+					...readStatement(topic, 'replay_seq_' + table, `SELECT (CASE WHEN ${expired('s')} THEN 0 ELSE seq END)::bigint AS current_seq
+					         FROM ${seqTable} s
 					        WHERE topic = $1`),
 					values: [topic]
 				});
@@ -1174,7 +1220,9 @@ export function createReplay(client, options = {}) {
 					await ensureTable();
 					const read = await readGeneration(topic, since, epoch, true);
 					if (read.stale) return null;
-					return safe ? read.events : [];
+					if (!safe) return [];
+					// Nothing is left of what came after the cursor.
+					return read.events.length === 0 && since < (read.floor ?? read.seq) ? null : read.events;
 				});
 			}
 			const res = await withBreaker(b, async () => {
@@ -1331,11 +1379,11 @@ export function createReplay(client, options = {}) {
 						      VALUES ($1, 0, $2, now())
 						 ON CONFLICT (topic)
 						   DO UPDATE SET seq = 0, last_used_at = now(), vacant_until = NULL, caller_floor = NULL,
-						                 epoch = CASE WHEN ${seqTable}.vacant_until > now() OR (${seqTable}.seq = 0 AND ${seqTable}.vacant_until IS NULL) THEN ${seqTable}.epoch
+						                 epoch = CASE WHEN ${seqTable}.seq = 0 AND ${held(seqTable)} THEN ${seqTable}.epoch
 						                      WHEN ${seqTable}.epoch = EXCLUDED.epoch
 						                              THEN EXCLUDED.epoch % 4294967295 + 1
 						                              ELSE EXCLUDED.epoch END
-						   RETURNING epoch, (xmax = 0) AS created`, [topic, drawEpoch()]);
+						   RETURNING epoch, NOT EXISTS (SELECT 1 FROM ${seqTable} o WHERE o.topic = $1 AND o.vacant_until IS NULL) AS created`, [topic, drawEpoch()]);
 					await tx.query(
 						`DELETE FROM ${table}
 						  WHERE topic = $1`, [topic]);

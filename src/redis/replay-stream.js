@@ -27,7 +27,7 @@ import { ScriptWrite, evalWrite } from '../shared/script-write.js';
 import { trackWriteShutdown } from '../shared/redis-lifecycle.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook, sharedReplayOwner } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
-import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, SERVER_NOW, STAMP_REPLAY } from './_replay-sequence.js';
+import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, DROPPED, OPENED, openSequence, SERVER_NOW, STAMP_REPLAY } from './_replay-sequence.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
@@ -84,8 +84,8 @@ const wroteIdempotent = (reply) => reply?.[0] !== 'mode';
  * v1) and may carry a `topic` field (ignored).
  *
  * Generation-safe dedup: the dedup VALUE is `epoch:seq`, not a bare seq, so a hit
- * is honored only while the topic still has a seq space under that same epoch.
- * If the seq space reset (expiry, eviction or clearTopic) between the original
+ * is honored only while the topic, dropped or not, still has that same epoch.
+ * If the seq space reset (clearTopic, or a topic forgotten after a day) between the original
  * publish and a retry, the cached seq belongs to a dead seq space - returning
  * it would point the client at an unrelated entry in the new numbering. Such a
  * request is re-published into the current seq space exactly once (and its
@@ -124,26 +124,34 @@ ${CALLER_FLOOR}
 local live = redis.call('exists', seqKey) == 1
 local state = redis.call('get', stateKey)
 if live and callerFloor(state) then return {'mode', redis.call('get', seqKey)} end
+-- A dropped topic goes on with its number and epoch, and its retries stay retries.
+local keptEpoch, keptSeq, keptMode
+if not live and state then keptEpoch, keptSeq, keptMode = string.match(state, ${DROPPED}) end
+if keptMode == 'f' then return {'mode', keptSeq} end
+local function confirmed()
+  if not confirm then return end
+  if live then redis.call('incrby', seqKey, 0) else redis.call('set', stateKey, state, 'KEEPTTL') end
+end
 -- The epoch stays text for the dedup value: number formatting of a large
 -- epoch is not something the stored value should depend on.
-local epochText = redis.call('get', epochKey) or '0'
+local epochText = keptEpoch or redis.call('get', epochKey) or '0'
 local curEpoch = tonumber(epochText)
 local cached = redis.call('hget', idmpKey, requestId)
-if cached and live then
+if cached and (live or keptEpoch) then
   local sep = string.find(cached, ':', 1, true)
   if sep == nil then
     -- Legacy bare-seq (pre-versioning) carries no epoch, so it is trustworthy
     -- only while no reset has occurred: once the topic takes an epoch the bare
     -- seq may index an unrelated entry in the restarted numbering.
     if curEpoch == 0 then
-      if confirm then redis.call('incrby', seqKey, 0) end
+      confirmed()
       return {1, tonumber(cached), epochText}
     end
   else
     local cachedEpoch = tonumber(string.sub(cached, 1, sep - 1))
     local cachedSeq = tonumber(string.sub(cached, sep + 1))
     if cachedEpoch == curEpoch then
-      if confirm then redis.call('incrby', seqKey, 0) end
+      confirmed()
       return {1, cachedSeq, epochText}
     end
   end
@@ -158,8 +166,9 @@ end
 if not live then
   ${CREATED_EPOCH}
   redis.call('unlink', bufKey)
-  epochText = (tonumber(state) and state) or createdEpoch(epochKey, ARGV[8])
+  epochText = keptEpoch or (tonumber(state) and state) or createdEpoch(epochKey, ARGV[8])
   redis.call('set', epochKey, epochText)
+  if keptEpoch and keptSeq ~= '0' then redis.call('set', seqKey, keptSeq) end
 end
 if state ~= 'c' then redis.call('set', stateKey, 'c') end
 local seq = redis.call('incr', seqKey)
@@ -176,7 +185,7 @@ if idmpTtl > 0 then
 end
 
 ${STAMP_REPLAY}
-return {0, seq, epochText, not live and 'created' or nil}
+return {0, seq, epochText, not live and (keptEpoch and string.sub(state, -1) ~= 'e' and 'returned' or 'created') or nil}
 `;
 
 /**
@@ -200,9 +209,9 @@ return {0, seq, epochText, not live and 'created' or nil}
  * value the reader recovers from the key. Legacy entries carry no `v` (read as
  * v1) and may carry a `topic` field (ignored).
  *
- * A missing seq key means the seq space is fresh (brand-new topic, or one
- * whose keys expired or were evicted), so the numbering restarts: the topic
- * takes a new epoch in the same atomic script, an opaque random value
+ * A missing seq key means a brand-new topic, one that was dropped, or one gone
+ * for longer than its record. A dropped topic goes on with the number and epoch
+ * of its record. Otherwise the numbering restarts, and the topic takes a new epoch in the same atomic script, an opaque random value
  * different from the epoch still stored for the topic. A resuming client holding an earlier epoch
  * then mismatches and re-reads instead of trusting an offset into the
  * restarted numbering. A stale stream left in the slot is dropped first; its
@@ -225,19 +234,7 @@ if maxSize == nil or ttl == nil or drawn == nil then
 end
 ${CALLER_FLOOR}
 ${CHECK_SEQUENCE}
-if not current then
-  redis.call('unlink', bufKey)
-  -- The new seq space adopts the topic's vacant generation, so a cursor read
-  -- while it was empty stays current.
-  local adopted = tonumber(state) and state
-  if adopted then
-    redis.call('set', epochKey, adopted)
-  else
-    ${CREATED_EPOCH}
-    redis.call('set', epochKey, createdEpoch(epochKey, ARGV[5]))
-  end
-end
-${ALLOCATE_SEQUENCE}
+${openSequence(CREATED_EPOCH)}${ALLOCATE_SEQUENCE}
 local id = seqText .. '-0'
 if given == '' then
   redis.call('xadd', bufKey, 'MAXLEN', '~', maxSize, id, 'v', '1', 'event', event, 'data', data)
@@ -245,6 +242,10 @@ else
   -- Caller numbering can skip arbitrary values. Record the last actual
   -- eviction instead of treating gaps before the first survivor as losses.
   local count = redis.call('xlen', bufKey)
+  if count == 0 and floor and current and current ~= '0' then
+    -- The buffer had expired: everything before this event is gone.
+    redis.call('set', stateKey, 'f:' .. current, 'KEEPTTL')
+  end
   if count >= maxSize then
     local old = redis.call('xrange', bufKey, '-', '+', 'COUNT', count - maxSize + 1)
     local removedId = old[#old][1]
@@ -257,7 +258,7 @@ end
 
 `;
 const RETAIN_EVENT = `${SERVER_NOW}${STAMP_REPLAY}
-return {seqNum, redis.call('get', epochKey) or '0', not current and 'created' or nil}
+return {seqNum, redis.call('get', epochKey) or '0', ${OPENED}}
 `;
 const PUBLISH_SCRIPT = `${WRITE_EVENT}
 local function maintain()
@@ -267,7 +268,7 @@ local ok, result = pcall(maintain)
 if ok then return result end
 -- The append already completed inside this atomic script. No live frame has
 -- been sent. Preserve this distinction even when a retention command fails.
-return {seqNum, '0', 'retention', tostring(result), not current and 'created' or nil}
+return {seqNum, '0', 'retention', tostring(result), ${OPENED}}
 `;
 
 
@@ -414,8 +415,7 @@ export function createStreamReplay(client, options = {}) {
 	// Per-topic seq-space epoch. Same hash tag as seq:/buf: so all keys for
 	// one topic co-locate on one slot (the publish eval touches all of them).
 	// Its value is an opaque random draw made when the seq space is created,
-	// so the key may expire or be evicted with the rest of the topic: a
-	// recreated topic draws again.
+	// so the key may expire: a forgotten topic draws again.
 	function epochKey(topic) {
 		return client.key('replay:epoch:{' + clusterTag(topic, tagRequired) + '}');
 	}
@@ -439,10 +439,7 @@ export function createStreamReplay(client, options = {}) {
 		maxTopics,
 		ttl,
 		breaker: b,
-		onEvicted: (topic) => {
-			epochCache.delete(topic);
-			mEvictions?.inc();
-		},
+		onEvicted: () => mEvictions?.inc(),
 		onSeeded: (count) => {
 			if (count > maxTopics && firstReportInProcess(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_TOPICS_OVER_CAP)) {
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_TOPICS_OVER_CAP, { attributes: { topics: count, maxTopics } });
@@ -450,7 +447,7 @@ export function createStreamReplay(client, options = {}) {
 		}
 	});
 
-	const { currentEpoch, currentEpochs, readGeneration, readStamped } = createReplayReads({
+	const { currentEpoch, currentEpochs, currentSeq, readGeneration, readStamped } = createReplayReads({
 		redis, topics, epochCache, ttl, b, bufKey, stream: true
 	});
 
@@ -621,7 +618,7 @@ export function createStreamReplay(client, options = {}) {
 			}
 			// A retry answered from the dedup cache is confirmed like a fresh
 			// write: the caller is told it published only once replicas hold it.
-			const created = result[3] === 'created';
+			const created = topics.opened(result[3]);
 			if (replication !== null) {
 				try { writer.confirm(replication, mReplications, mReplicationTimeouts); }
 				catch (error) {
@@ -708,7 +705,7 @@ export function createStreamReplay(client, options = {}) {
 				}
 				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
 			}
-			const created = seq?.[2] === 'created' || seq?.[4] === 'created';
+			const created = topics.opened(seq?.[2] === 'retention' ? seq[4] : seq?.[2]);
 			const retentionError = Array.isArray(seq) && seq[2] === 'retention' ? new Error(seq[3]) : null;
 			const epoch = Array.isArray(seq) ? seq[1] : null;
 			seq = publishedSeq(seq, given);
@@ -734,9 +731,8 @@ export function createStreamReplay(client, options = {}) {
 		},
 
 		async seq(topic) {
-			const sk = seqKey(topic);
-			const val = await withBreaker(b, () => readStamped(topic, 'get', sk));
-			return val ? parseInt(val, 10) : 0;
+			clusterTag(topic, tagRequired);
+			return withBreaker(b, () => currentSeq(topic));
 		},
 
 		async gap(topic, lastSeenSeq) {
@@ -767,7 +763,10 @@ export function createStreamReplay(client, options = {}) {
 				clusterTag(topic, tagRequired);
 				const read = await withBreaker(b, () => readGeneration(topic, since, epoch, true));
 				if (read.stale) return null;
-				return safe ? decodeMembers(topic, read.raw) : [];
+				if (!safe) return [];
+				// Nothing is left of what came after the cursor.
+				if (read.raw.length === 0 && since < (read.floor ?? read.seq)) return null;
+				return decodeMembers(topic, read.raw);
 			}
 			const bk = bufKey(topic);
 			const raw = await withBreaker(b, () => readStamped(topic, 'xrange', bk, '(' + since + '-0', '+'));

@@ -5,9 +5,9 @@
  *
  * Epochs. As in the adapter, an epoch is an opaque random 32-bit integer,
  * compared only for equality: it comes from the runtime RNG when a topic's
- * seq space is created or recreated and is stored with it. A recreated topic
- * takes a new one, and the creating script makes sure it differs from the
- * epoch still stored for the topic, if any. The appends of a store share one
+ * seq space is created or recreated and is stored with it. A topic that was
+ * cleared, or gone for longer than its record, takes a new one, and the creating
+ * script makes sure it differs from the epoch still stored for the topic, if any. The appends of a store share one
  * draw until a topic was created with it (see CREATED_EPOCH).
  * The accepted failure is a 2^-32 collision with an epoch the topic had before
  * and no longer stores: one missed reset, never corruption.
@@ -21,7 +21,11 @@
  * lowest-scored entries are checked against that stamp, and an entry used
  * since it was scored is moved up rather than evicted. An entry is evicted only
  * when its stamp is no newer than its score, which makes it the least recently
- * used topic. Every time is the Redis server's (TIME), so instance clock skew
+ * used topic. Eviction deletes the events and leaves a record with the topic's
+ * number and epoch in `replay:vacant:{topic}` for a day, so the next event goes
+ * on from there. `replay:dropped:{replay-topics}` scores those topics by when
+ * they were dropped and bounds how many are remembered; they do not count as
+ * topics in use. Every time is the Redis server's (TIME), so instance clock skew
  * does not reorder topics.
  *
  * Seeding. Topics stored before the registry existed are enrolled once per
@@ -48,6 +52,10 @@ import { createLruMap } from '../shared/lru-map.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
 import { monotonicNow, randomUuid, randomU32 } from '../shared/runtime.js';
 import { describeValue } from '../shared/options.js';
+import { DROPPED_TOPIC_SECONDS, MAX_DROPPED_TOPICS, countReturns } from '../shared/replay-dropped.js';
+import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
+import { CALLER_FLOOR, DROPPED, DROPPED_MS } from './_replay-sequence.js';
 
 /** Registry entries checked per eviction round. */
 const EVICTION_BATCH = 16;
@@ -105,11 +113,14 @@ end
  * first publish. `create` draws the token when there is none (a draw that
  * differs from any epoch left behind, as FRESH_EPOCH draws) and refreshes its
  * TTL; without `create` an absent token answers false, so a read named by a
- * client never adds a key. Needs FRESH_EPOCH in the same script.
+ * client never adds a key. A dropped topic answers its epoch, its number and 'f'
+ * when callers number it. Needs FRESH_EPOCH in the same script.
  */
 export const VACANT_EPOCH = `
 local function vacantEpoch(epochKey, vacantKey, drawn, ttl, create)
   local token = redis.call('get', vacantKey)
+  local keptEpoch, keptSeq, keptMode = string.match(token or '', ${DROPPED})
+  if keptEpoch then return keptEpoch, keptSeq, keptMode end
   if tonumber(token) then
     if create then redis.call('expire', vacantKey, ttl) end
     return token
@@ -140,7 +151,8 @@ ${VACANT_EPOCH}
 if redis.call('exists', KEYS[1]) == 1 then
   return redis.call('get', KEYS[2]) or '0'
 end
-return vacantEpoch(KEYS[2], KEYS[3], ARGV[1], tonumber(ARGV[2]), ARGV[3] == '1') or ''
+local epoch = vacantEpoch(KEYS[2], KEYS[3], ARGV[1], tonumber(ARGV[2]), ARGV[3] == '1')
+return epoch or ''
 `;
 
 /** Server time in ms, read by every script that stamps a use. */
@@ -155,7 +167,7 @@ local nowMs = tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]
  * `maxTopics` topics. The reserving topic is never a candidate: its score can
  * tie the lowest one, and skipping it then would leave the store over the cap.
  *
- * KEYS[1] = seed state hash, KEYS[2] = registry
+ * KEYS[1] = seed state hash, KEYS[2] = registry, KEYS[3] = dropped topics
  * ARGV[1] = topic, ARGV[2] = maxTopics, ARGV[3] = batch, rest = missed registrations
  */
 const RESERVE_SCRIPT = `
@@ -185,6 +197,7 @@ for i = 4, #ARGV do
   local prior = tonumber(redis.call('zscore', registryKey, ARGV[i]))
   redis.call('zadd', registryKey, prior and prior + 1 or 0, ARGV[i])
 end
+redis.call('zrem', KEYS[3], topic)
 local prior = tonumber(redis.call('zscore', registryKey, topic))
 if prior and prior >= nowMs then nowMs = prior + 1 end
 redis.call('zadd', registryKey, nowMs, topic)
@@ -249,8 +262,9 @@ return reply
  * Evict one topic unless it was used since its registry score. Runs in the
  * topic's own slot, so the check and the delete are atomic against a publish
  * or a read stamping the topic. Returns {1, newer use stamp} when the topic
- * was used since, else {0, keys removed} (0 for an entry whose keys had
- * already expired).
+ * was used since, else {0, keys removed, 'd'}. The topic's number and epoch stay
+ * behind in the vacant token's key, where the next event finds them. An entry
+ * whose keys had already expired answers {0, 0, ''}.
  *
  * KEYS[1] = seq, KEYS[2] = sorted-set buffer, KEYS[3] = stream buffer,
  * KEYS[4] = epoch, KEYS[5] = use stamp, KEYS[6] = vacant token
@@ -266,60 +280,101 @@ local used = tonumber(redis.call('get', KEYS[5]) or '0') or 0
 if used > seen then
   return {1, used}
 end
-return {0, redis.call('unlink', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6])}
+local seq = redis.call('get', KEYS[1])
+local state = redis.call('get', KEYS[6])
+if not seq and not (state and string.match(state, ${DROPPED})) then
+  return {0, redis.call('unlink', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6]), ''}
+end
+if seq then
+  ${CALLER_FLOOR}
+  local record = 'd:' .. (redis.call('get', KEYS[4]) or '0') .. ':' .. seq .. (callerFloor(state) and 'f' or '')
+  if redis.call('exists', KEYS[2]) == 0 and redis.call('exists', KEYS[3]) == 0 then record = record .. 'e' end
+  redis.call('set', KEYS[6], record, 'EX', ${DROPPED_TOPIC_SECONDS})
+end
+return {0, redis.call('unlink', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]), 'd'}
 `;
 
 /**
  * Seed probe for one topic found by the scan. A topic without a seq key has
  * no seq space left (its counter expired or was deleted): its leftover epoch,
  * use stamp and buffers are deleted here and it is not enrolled, returning -2.
- * Otherwise returns the seq key's remaining TTL in ms (-1 for none), from which
- * the scanning instance estimates the topic's last publish.
+ * The record of a dropped topic stays. Otherwise returns the remaining TTL of the
+ * use stamp or the buffer in ms (-1 for none), from which the scanning instance
+ * estimates the topic's last publish.
  *
  * KEYS[1] = seq, KEYS[2] = sorted-set buffer, KEYS[3] = stream buffer,
  * KEYS[4] = epoch, KEYS[5] = use stamp
  */
 const SEED_PROBE_SCRIPT = `
 -- REPLAY_SEED_PROBE
-local pttl = redis.call('pttl', KEYS[1])
-if pttl == -2 then
+if redis.call('exists', KEYS[1]) == 0 then
   redis.call('unlink', KEYS[2], KEYS[3], KEYS[4], KEYS[5])
   local state = redis.call('get', KEYS[6])
-  if state and not tonumber(state) then redis.call('unlink', KEYS[6]) end
+  if state and not tonumber(state) and not string.match(state, ${DROPPED}) then redis.call('unlink', KEYS[6]) end
+  return -2
 end
-return pttl
+local left = redis.call('pttl', KEYS[5])
+if left < 0 then left = math.max(redis.call('pttl', KEYS[2]), redis.call('pttl', KEYS[3])) end
+return math.max(left, -1)
 `;
 
 /**
  * Apply eviction outcomes to the registry. Each entry is a triple (topic,
- * score read, new score); an empty new score removes the entry. An entry whose
+ * score read, new score); an empty new score removes the entry, and 'd' moves it
+ * to the dropped topics. An entry whose
  * score changed since it was read belongs to a newer use of the topic (it was
- * recreated or cleared meanwhile) and is left alone. Returns entries removed.
+ * recreated or cleared meanwhile) and is left alone. Returns the entries removed
+ * and the topics to forget, dropped first, because more are remembered than the
+ * limit allows.
  *
- * KEYS[1] = registry
+ * KEYS[1] = registry, KEYS[2] = dropped topics
  */
 const SETTLE_SCRIPT = `
 -- REPLAY_TOPIC_SETTLE
+pcall(redis.replicate_commands)
 local registryKey = KEYS[1]
 local removed = 0
+local dropped = false
+${NOW_MS}
 for i = 1, #ARGV, 3 do
   local topic = ARGV[i]
   local current = redis.call('zscore', registryKey, topic)
   if current and tonumber(current) == tonumber(ARGV[i + 1]) then
-    if ARGV[i + 2] == '' then
+    if ARGV[i + 2] == '' or ARGV[i + 2] == 'd' then
       redis.call('zrem', registryKey, topic)
       removed = removed + 1
+      if ARGV[i + 2] == 'd' then
+        dropped = true
+        redis.call('zadd', KEYS[2], nowMs, topic)
+      end
     else
       redis.call('zadd', registryKey, 'XX', ARGV[i + 2], topic)
     end
   end
 end
-return removed
+local forget = {}
+if dropped then
+  redis.call('zremrangebyscore', KEYS[2], '-inf', nowMs - ${DROPPED_MS})
+  local over = math.min(redis.call('zcard', KEYS[2]) - ${MAX_DROPPED_TOPICS}, 100)
+  if over > 0 then
+    forget = redis.call('zrange', KEYS[2], 0, over - 1)
+    redis.call('zremrangebyrank', KEYS[2], 0, over - 1)
+  end
+end
+return {removed, forget}
+`;
+
+/** Forget a dropped topic, unless it has a counter again. KEYS[1] = vacant token */
+const FORGET_SCRIPT = `
+-- REPLAY_TOPIC_FORGET
+if string.match(redis.call('get', KEYS[1]) or '', ${DROPPED}) then return redis.call('unlink', KEYS[1]) end
+return 0
 `;
 
 /**
  * Stamp a read as a use of an existing topic, keeping the topic's expiry.
- * Returns 0 for a topic with no seq space (nothing is created).
+ * Returns 0 for a topic with no seq space (nothing is created). The counter
+ * outlives the events, and the stamp expires with those.
  *
  * KEYS[1] = seq, KEYS[2] = use stamp
  */
@@ -333,7 +388,7 @@ end
 ${NOW_MS}
 redis.call('set', KEYS[2], nowMs)
 if pttl > 0 then
-  redis.call('pexpire', KEYS[2], pttl)
+  redis.call('pexpire', KEYS[2], pttl > ${DROPPED_MS} and pttl - ${DROPPED_MS} or pttl)
 end
 return 1
 `;
@@ -420,7 +475,8 @@ return {redis.call('zcard', KEYS[2]), latest}
  * instead of drawing another) and the epoch and use stamp are set. Returns the
  * epoch stored, which differs from the one it replaces. A topic with no seq
  * space has nothing to reset: it takes its vacant token as the epoch, so a
- * cursor read while it was empty stays current.
+ * cursor read while it was empty stays current. A dropped topic had events, so
+ * it takes a new epoch as well.
  *
  * KEYS[1] = seq, KEYS[2] = buffer, KEYS[3] = epoch, KEYS[4] = use stamp,
  * KEYS[5] = vacant token
@@ -437,7 +493,9 @@ ${NOW_MS}
 ${FRESH_EPOCH}
 local seq = redis.call('get', KEYS[1])
 local state = not seq and redis.call('get', KEYS[5])
-local epoch = (tonumber(state) and state) or (seq == '0' and redis.call('get', KEYS[3]))
+local keptEpoch, keptSeq = string.match(state or '', ${DROPPED})
+if keptEpoch then redis.call('set', KEYS[3], keptEpoch) end
+local epoch = (tonumber(state) and state) or ((seq or keptSeq) == '0' and redis.call('get', KEYS[3]))
 if not epoch then epoch = freshEpoch(KEYS[3], ARGV[1]) end
 redis.call('unlink', KEYS[2])
 redis.call('set', KEYS[5], 'c')
@@ -445,10 +503,10 @@ redis.call('set', KEYS[1], '0')
 redis.call('set', KEYS[3], epoch)
 redis.call('set', KEYS[4], nowMs)
 if ttl > 0 then
-  redis.call('expire', KEYS[1], ttl)
-  redis.call('expire', KEYS[3], ttl)
+  redis.call('expire', KEYS[1], ttl + ${DROPPED_TOPIC_SECONDS})
+  redis.call('expire', KEYS[3], ttl + ${DROPPED_TOPIC_SECONDS})
   redis.call('expire', KEYS[4], ttl)
-  redis.call('expire', KEYS[5], ttl)
+  redis.call('expire', KEYS[5], ttl + ${DROPPED_TOPIC_SECONDS})
 end
 return tonumber(epoch)
 `;
@@ -482,7 +540,7 @@ function nodeName(redis, node, index) {
  *   maxTopics: number,
  *   ttl?: number,
  *   breaker?: import('../shared/breaker.js').CircuitBreaker,
- *   onEvicted?: (topic: string) => void,
+ *   onEvicted?: () => void,
  *   onSeeded?: (topics: number) => void
  * }} options
  */
@@ -491,6 +549,12 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	const tagRequired = needsClusterTag(client);
 	const seedKey = client.key('replay:seed:{replay-topics}');
 	const registryKey = client.key('replay:topics:{replay-topics}');
+	const droppedKey = client.key('replay:dropped:{replay-topics}');
+	const returned = countReturns(maxTopics, () => {
+		if (firstReportInProcess(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_DROPPED_TOPICS_IN_USE)) {
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_DROPPED_TOPICS_IN_USE, { attributes: { maxTopics } });
+		}
+	});
 	const driverPrefix = redis.options?.keyPrefix || '';
 	const seqPrefix = driverPrefix + client.key('replay:seq:{');
 	const epochPrefix = driverPrefix + client.key('replay:epoch:{');
@@ -638,19 +702,23 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 				const [err, value] = results[i];
 				if (err) continue;
 				const [t, score] = candidates[i];
-				const [kind, amount] = value;
+				const [kind, amount, kept] = value;
 				if (Number(kind) === 0) {
-					settle.push(t, score, '');
+					settle.push(t, score, kept);
 					// Counted only when keys were removed, not for a registry entry
 					// whose keys had already expired.
-					if (Number(amount) > 0) onEvicted?.(t);
+					if (Number(amount) > 0) onEvicted?.();
 				} else {
 					settle.push(t, score, String(amount));
 					moved = true;
 				}
 			}
 			if (!settle.length) return;
-			const removed = await evalCached(redis, SETTLE_SCRIPT, 1, registryKey, ...settle);
+			const [removed, forget] = await evalCached(redis, SETTLE_SCRIPT, 2, registryKey, droppedKey, ...settle);
+			if (forget.length > 0) {
+				const command = evalCachedName(redis, FORGET_SCRIPT);
+				await execMultiSlot(redis, forget.map((t) => [command, 1, keys.vacant(t)]));
+			}
 			// A newer reservation may have invalidated this settlement.
 			// Let its own pass choose candidates, protecting its new topic.
 			if (!count && !moved && removed < EVICTION_BATCH) return;
@@ -698,6 +766,12 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 		}
 	}
 
+	/** Whether an append opened its topic, from the marker of its script. */
+	function opened(marker) {
+		if (marker === 'returned') returned();
+		return marker === 'created' || marker === 'returned';
+	}
+
 	async function registerDelivery(topic, delivery) {
 		const [admission, result] = await Promise.all([register(topic), delivery]);
 		if (!admission) return result;
@@ -718,7 +792,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	async function reserve(topic, retries = [], breaker = b) {
 		clusterTag(topic, tagRequired);
 		const reply = await withBreaker(breaker, () =>
-			evalCached(redis, RESERVE_SCRIPT, 2, seedKey, registryKey, topic, maxTopics, EVICTION_BATCH, ...retries));
+			evalCached(redis, RESERVE_SCRIPT, 3, seedKey, registryKey, droppedKey, topic, maxTopics, EVICTION_BATCH, ...retries));
 		if (Number(reply[0]) !== 1) {
 			kickSeed(breaker);
 			if (!scanFailed) return;
@@ -804,7 +878,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 		const error = firstCommandError([...scores, ...replies]);
 		if (error) throw error;
 		const settle = topics.flatMap((t, i) => scores[i][1] === null ? [] : [t, scores[i][1], '']);
-		if (settle.length > 0) await evalCached(redis, SETTLE_SCRIPT, 1, registryKey, ...settle);
+		if (settle.length > 0) await evalCached(redis, SETTLE_SCRIPT, 2, registryKey, droppedKey, ...settle);
 	}
 
 	/** Delete the state of every topic. The seed state stays, so the deployment is not scanned again. */
@@ -840,7 +914,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	}
 
 	return {
-		keys, seedKey, registryKey, remember, register, registerDelivery, clear, reset, destroy, clearTopic, readStampDue, drawEpoch, appendEpoch,
+		keys, seedKey, registryKey, remember, register, registerDelivery, opened, clear, reset, destroy, clearTopic, readStampDue, drawEpoch, appendEpoch,
 		touchCommand: () => evalCachedName(redis, TOUCH_SCRIPT)
 	};
 }

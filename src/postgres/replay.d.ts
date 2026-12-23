@@ -42,9 +42,11 @@ export interface PgReplayOptions {
 	maxDataBytes?: number;
 	/**
 	 * Max number of topics holding replay state in the table, as in the core
-	 * replay plugin: creating a topic past the cap evicts the least recently
-	 * used topic's events and sequence row. One cap for every instance sharing
-	 * the table. Publishes, `clearTopic` and reads (`seq`, `since`, `gap`,
+	 * replay plugin: creating a topic past the cap deletes the events of the
+	 * least recently used one. That topic goes on with its number and epoch for
+	 * 24 hours, but a client that missed an event has to load the full data. Set
+	 * the cap above the number of topics in use at the same time. One cap for
+	 * every instance sharing the table. Publishes, `clearTopic` and reads (`seq`, `since`, `gap`,
 	 * `replay`, at most once a minute per topic per process) count as use.
 	 * @default 100
 	 */
@@ -194,7 +196,7 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 */
 	publishBatch(platform: Platform, messages: ReplayBatchMessage[]): Promise<boolean>;
 
-	/** Get the current sequence number for a topic. Returns 0 if unknown. */
+	/** Get the current sequence number for a topic, also of one whose events were dropped. Returns 0 if unknown. */
 	seq(topic: string): Promise<number>;
 
 	/**
@@ -215,7 +217,11 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 */
 	gap(topic: string, lastSeenSeq: number): Promise<ReplayGap>;
 
-	/** Get all buffered messages after a given sequence number. */
+	/**
+	 * Get all buffered messages after a given sequence number. With an epoch the
+	 * answer is `null` when the epoch is another one, or when none of the missed
+	 * messages is left.
+	 */
 	since(topic: string, since: number): Promise<BufferedMessage[]>;
 	since(topic: string, since: number, epoch: number | null | undefined): Promise<BufferedMessage[] | null>;
 
@@ -285,7 +291,7 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * integer. Empty topics receive an expiring generation that their first publish adopts. Drawn anew whenever the
 	 * authoritative seq numbering for the topic restarts
 	 * (`clearTopic`, or a publish creating the topic's row again after
-	 * eviction, idle expiry or `clear()`). The resume hook compares this to the
+	 * `clear()` or more than 24 hours without its events). The resume hook compares this to the
 	 * client's presented epoch to choose gap-fill (match) or cold-rehydrate
 	 * (mismatch).
 	 */

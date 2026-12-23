@@ -152,16 +152,24 @@ stored is lost.
     Redis refusals such as `NOPERM` during admission still reject. Reload
     current state on `__realtime.gap` after automatic repair. This change
     adds no option or wire format. See [sharded subscriptions](docs/extensions/sharded-pubsub.md).
-14. **PostgreSQL tasks and alarms.** Tasks migration 9 adds `fence_seq`,
-    migration 10 adds the function `<table>_admit` and three list indexes, and
-    alarm-store migration 7 indexes `(fire_at, topic)`. The other stores of
-    `0.6.0-next.66` have no new migration. With `autoMigrate: false` these two
+14. **PostgreSQL tasks, alarms and replay.** Tasks migration 9 adds `fence_seq`,
+    migration 10 adds the function `<table>_admit` and three list indexes,
+    alarm-store migration 7 indexes `(fire_at, topic)`, and replay migration 6
+    indexes the topics in use. The other stores of
+    `0.6.0-next.66` have no new migration. With `autoMigrate: false` these three
     refuse to start (`incomplete ledger`) until the deployment role has run
-    `await migrate(client, { store: 'tasks' })` and
-    `await migrate(client, { store: 'alarm-store' })`, once for each of your
+    `await migrate(client, { store: 'tasks' })`,
+    `await migrate(client, { store: 'alarm-store' })` and
+    `await migrate(client, { store: 'replay' })`, once for each of your
     tables (`table`). Stop the older workers first, they refuse the newer
-    ledger. `due(nowMs)` of the PostgreSQL alarm store now takes a finite number
-    of epoch milliseconds only. Use `due(date.getTime())` for a `Date`.
+    ledger. An index build waits for the transactions that are open in the
+    database and gives up after 5 seconds. So run no backup and no other long
+    transaction in the database during the first start, or run
+    `migrate(client, { store, lockTimeoutMs })` with a longer limit before it.
+    After a build that gave up, the store refuses its calls until `ready()`
+    succeeds or the worker is restarted. `due(nowMs)` of the PostgreSQL alarm
+    store now takes a finite number of epoch milliseconds only. Use
+    `due(date.getTime())` for a `Date`.
 15. **Task takeover and lost fences.** `takeover(taskId)` now ends the running
     attempt for good, its heartbeat can no longer renew the task. If a worker
     cannot renew its fence, `run()` rejects with `TaskFenceLostError`
@@ -196,18 +204,7 @@ stored is lost.
     Redis does not answer. Presence messages between workers are a few bytes
     longer. Raise a `maxEnvelopeBytes` that you set just above your largest
     member.
-21. **Changes you may notice without touching your code.**
-    - Presence heartbeats now reach the viewers on every server. A client gets
-      one heartbeat frame per server and interval, and Redis carries them.
-    - A connection registry rejects with `REGISTRY_DESTROYED` after `destroy()`,
-      no longer with `REGISTRY_TARGET_OFFLINE`.
-    - If Redis loses the leader key, the next leader starts after up to one
-      `leaseMs`, so that two never lead at once.
-    - Failed renewals of a leader's own lease and a failed cursor erasure no
-      longer count against a shared circuit breaker.
-    - `purgeUser(null, '*')` erases the user whose id is `*`. It used to throw.
-
-18. **Erasure in shared streams with tenants.** This concerns replay stores with
+21. **Erasure in shared streams with tenants.** This concerns replay stores with
     `forgetUserId` that hold shared streams (`scope: 'shared'`). An erasure for
     a tenant's user now rejects with `ERASURE_INCOMPLETE`, and `live.forget`
     with `FORGET_STORE_FAILED`, while a shared topic holds an event of that user
@@ -226,6 +223,16 @@ stored is lost.
     with a user ID before, keep such an erasure incomplete until they expire,
     newer events push them out or you call `clearTopic`. See
     [Shared replay topics](docs/extensions/erasure.md#shared-replay-topics).
+22. **Changes you may notice without touching your code.**
+    - Presence heartbeats now reach the viewers on every server. A client gets
+      one heartbeat frame per server and interval, and Redis carries them.
+    - A connection registry rejects with `REGISTRY_DESTROYED` after `destroy()`,
+      no longer with `REGISTRY_TARGET_OFFLINE`.
+    - If Redis loses the leader key, the next leader starts after up to one
+      `leaseMs`, so that two never lead at once.
+    - Failed renewals of a leader's own lease and a failed cursor erasure no
+      longer count against a shared circuit breaker.
+    - `purgeUser(null, '*')` erases the user whose id is `*`. It used to throw.
 
 ### PostgreSQL JSON values
 
@@ -805,7 +812,8 @@ rate limits for a Redis user whose key and channel patterns were written for 0.5
 
 **Why.** Hash-tagged keys change the per-entity key strings, and 0.6 adds key
 families: `replay:vacant:{<topic>}`, `replay:epoch:{<topic>}`, `replay:used:{<topic>}`,
-`replay:seed:{replay-topics}` and `replay:topics:{replay-topics}`;
+`replay:seed:{replay-topics}`, `replay:topics:{replay-topics}` and
+`replay:dropped:{replay-topics}`;
 `presence:pending:{<topic>}`, the private
 identity generations and committed-identity fence that every join writes
 (excluded from roster reads), and `presence:grace:{<topic>}:<userKey>`, the
@@ -817,7 +825,7 @@ prefixes) when erasure is wired; `lock-fences:<key>` for fenced locks;
 emergency scale; and `aggregate-generation:{<namespace>}:counter` and
 `aggregate-generation:{<namespace>}:marks` for aggregate reset generations.
 
-Redis writers and backups need the vacant key family above. This key also stores the active numbering mode and any caller retention floor.
+Redis writers and backups need the vacant key family above. This key also stores the active numbering mode, any caller retention floor, and the number and epoch of a dropped topic.
 
 **Action.** Grant the families your deployment uses. Key patterns sit under the
 client `keyPrefix`; where a factory has its own `keyPrefix` option, its default
@@ -1097,8 +1105,8 @@ cap logs `EXTENSIONS-ERR-REDIS-REPLAY-TOPICS-OVER-CAP` or
 
 **Why.** The Redis (sorted-set and stream) and Postgres replay buffers enforce
 the core plugin's `maxTopics` option with its default, 100, its validation and
-its eviction: creating a topic past the cap evicts the least recently used
-topic, deleting its buffer, sequence counter and epoch. Publishes,
+its eviction: creating a topic past the cap drops the least recently used
+topic, deleting its events. Its number and epoch stay for 24 hours. Publishes,
 `clearTopic` and reads (`seq`, `since`, `gap`, `replay`) count as use. The cap
 is per store - every instance sharing a Redis key prefix or a Postgres table:
 the core plugin refuses multi-worker runtimes, so it keeps exactly one buffer of
@@ -1106,7 +1114,7 @@ the core plugin refuses multi-worker runtimes, so it keeps exactly one buffer of
 before the upgrade count, ranked by their last use as far as it is known:
 Postgres takes each topic's newest event's `created_at`; Redis stores no time
 per entry. With `ttlSeconds > 0`, Redis ranks existing topics by the remaining
-lifetime of their seq key. Otherwise it ranks them all as least recently used, evicted in
+lifetime of their events. Otherwise it ranks them all as least recently used, evicted in
 topic-name order; a publish or read after the upgrade stamps a topic and keeps
 it. The Redis scan deletes leftover epoch and use keys of topics whose seq key
 is gone instead of enrolling them. A deployment with more topics than the cap
@@ -1117,8 +1125,8 @@ history for (Redis: `replay:seq:{*}` keys under the client prefix; Postgres:
 rows in `svti_replay_seq`) and pass `maxTopics` at least that large, with room
 for growth, to every `createReplay` call. Watch `replay_topic_evictions_total`:
 a sustained rate means the cap is too small. A larger cap costs nothing per
-publish; on Postgres, creating a topic and each cleanup pass read the sequence
-table, which the cap bounds.
+publish; on Postgres, creating a topic and each cleanup pass read the rows of the
+topics in use, which the cap bounds.
 
 ### Replay epochs are opaque random integers
 
@@ -1129,19 +1137,17 @@ writer that starts after version 3 is in the ledger refuses to run, but one
 already running keeps writing; on Redis an earlier writer cannot be detected.
 
 **Symptom.** Epoch values are no longer small consecutive numbers per topic;
-they look random. A topic's epoch can read 0 again after `clear()`, expiry or
-eviction. Postgres readiness with `autoMigrate: false` fails with an incomplete
+they look random. A topic's epoch can read 0 again after `clear()`. Postgres readiness with `autoMigrate: false` fails with an incomplete
 ledger until replay schema version 3 is applied.
 
 **Why.** As in the adapter, a topic's epoch is an opaque random 32-bit integer
 drawn from the runtime RNG when its seq space is created or recreated, compared
 only for equality and carrying no time and no count; a draw equal to the epoch
 still stored for the topic is replaced by the next value. Per-topic metadata can
-then be deleted. With `ttlSeconds > 0`, the Redis epoch and last-use keys expire
-with the buffer. Postgres cleanup deletes the sequence row of a topic idle for
-longer than this interval. `clear()` deletes every epoch and the topic registry.
-`maxTopics` eviction deletes the evicted topic's epoch. A recreated topic draws
-anew, so a client holding the old epoch rehydrates. `clearTopic` sets a new epoch
+then be deleted. A topic that `maxTopics` drops, or whose events expired after
+`ttlSeconds`, keeps its number and epoch for 24 hours. `clear()` deletes every
+epoch and the topic registry. A topic forgotten that way draws anew, so a client
+holding the old epoch rehydrates. `clearTopic` sets a new epoch
 which the topic's next publish continues under, on every backend. `gap()` from a
 nonzero position on a topic with no seq space reports truncation. For the wire
 reply, see [Replay publish validation and caller numbering](#replay-publish-validation-and-caller-numbering).
@@ -1158,7 +1164,8 @@ definitions before it runs any DDL.
 use. With `autoMigrate: false`, apply it (`postgresMigrations({ store: 'replay' })`)
 before writers of this release start. The Redis user needs the `SCAN`, `TIME` and
 `HDEL` commands, for example `+scan +time +hdel`, and the `replay:seed:{replay-topics}`,
-`replay:topics:{replay-topics}` and `replay:used:{*}` keys where replay keys are
+`replay:topics:{replay-topics}`, `replay:dropped:{replay-topics}` and
+`replay:used:{*}` keys where replay keys are
 listed explicitly; with `SCAN` denied the existing topics are never enrolled.
 Back up and restore a topic's epoch with its sequence and buffer.
 
@@ -1227,12 +1234,13 @@ for each topic name across clears, expiry, eviction and restarts. See
 [caller-numbered topics](docs/replay-topics.md#caller-numbered-topics).
 
 Stop earlier writers before upgrading. PostgreSQL migration 4 stores expiring
-vacant generations and migration 5 stores the caller floor and adds the
-four-bigint `<table>_next_seq` function. With `autoMigrate: false`, apply both
-versions before startup and grant the runtime role `EXECUTE` on that function.
+vacant generations, migration 5 stores the caller floor and adds the
+four-bigint `<table>_next_seq` function, and migration 6 indexes the topics in
+use. With `autoMigrate: false`, apply them
+before startup and grant the runtime role `EXECUTE` on that function.
 A client carrying the old empty-topic epoch of 0 rehydrates once.
 
-A vacant counter-numbered topic (never published, cleared, expired or evicted)
+A vacant counter-numbered topic (never published, cleared or forgotten)
 now sends a plain `end` for wire replay without an epoch, and reports truncation
 when an explicit epoch matches a generation whose sequence counter is below the
 requested offset. `gap()` still reports truncation for a nonzero position when
@@ -1458,6 +1466,20 @@ If your `subscribe` hook follows the earlier usage examples of presence or
 groups, every client can join every topic, so add a check of the topic there too.
 If `runRedisSim` or `runPgSim` runs such a handler with public topics, pass
 `authorizeWireSubscribe: false`.
+
+### Lower replay numbers after the events are gone
+
+**Symptom.** `publish()` with your own `{ seq }` rejects with
+`REPLAY_SEQ_NOT_INCREASING`, or without one with `REPLAY_SEQ_MODE`, on a topic
+whose events `ttlSeconds` or `maxTopics` removed within the last 24 hours. In
+`0.6.0-next.66` such a topic started over and took any number.
+
+**Why.** The number of a topic now outlives its events by 24 hours, so clients
+that missed nothing need not reload.
+
+**Action.** Keep the numbers rising across restarts. An app that counts from 1
+again with each run calls `clearTopic(topic)` before its first event, or uses a
+new topic name. See [caller-numbered topics](docs/replay-topics.md#caller-numbered-topics).
 
 ### Direct `purgeUser` tenant validation
 
@@ -2944,9 +2966,19 @@ wait for the next upgrade.
   that 0.5 published to for unused. It can then delete them with their events, or
   delete only the counter and refuse every new event of the topic.
 
+### Redis replay: back to 0.6.0-next.66
+
+This concerns replay with `ttlSeconds` on topics that you number yourself with
+`{ seq }`. The number of a topic now outlives its events by 24 hours.
+`0.6.0-next.66` takes such a topic for complete, so a client that missed an
+event before the switch gets no sign of it. Stop every worker, then call
+`clearTopic(topic)` for these topics with the newer version, or `clear()`, before
+you start `0.6.0-next.66`. Clients then load the full data once. All other topics
+need nothing.
+
 ### PostgreSQL: back to 0.6.0-next.66
 
-The task runner and the alarm store of `0.6.0-next.66` refuse tables with schema
+The task runner, the alarm store and replay of `0.6.0-next.66` refuse tables with schema
 versions they do not know (`incompatible ledger`). Stop every worker, run these
 statements as the owner of the tables, change `ttlSeconds`
 [back to `ttl`](#expiry-options-in-seconds) in your code, then start
@@ -2956,7 +2988,8 @@ statements as the owner of the tables, change `ttlSeconds`
 BEGIN;
 ALTER TABLE svti_tasks DROP COLUMN fence_seq;
 DELETE FROM svti_schema_migrations
- WHERE store = 'tasks' OR (store = 'alarm-store' AND version > 6);
+ WHERE store = 'tasks' OR (store = 'alarm-store' AND version > 6)
+    OR (store = 'replay' AND version > 5);
 COMMIT;
 ```
 
@@ -2964,8 +2997,8 @@ Repeat the first statement for each of your task tables. Leave it out if you do
 not use the task runner: without the table it fails with error 42P01, and nothing
 is changed. The other stores need nothing. `0.6.0-next.66` then runs its own task
 migrations again, which keeps the rows and puts back its functions and indexes.
-The function `<table>_admit` and the three list indexes of the newer version can
-stay. `0.6.0-next.66` does not use them, and the next upgrade takes them over.
+The function `<table>_admit`, the three list indexes and the index of the replay
+topics in use can stay. `0.6.0-next.66` does not use them, and the next upgrade takes them over.
 If you use `autoMigrate: false`, run its `migrate(client, { store: 'tasks' })`
 first.
 

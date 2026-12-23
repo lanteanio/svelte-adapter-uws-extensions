@@ -113,7 +113,7 @@ it('replay cleanup deletes idle topic rows past the ttl and topics past maxTopic
 		await client.query(`INSERT INTO ${tables[3]} (topic, seq, last_used_at) SELECT 'legacy-' || i, 1, now() - interval '30 seconds' FROM generate_series(1, 4) i`);
 		await client.query(`UPDATE ${tables[3]} SET last_used_at = now() - interval '2 minutes' WHERE topic = 'idle'`);
 		for (let pass = 0; pass < 3; pass++) await ticks[0].cb();
-		const left = (await client.query(`SELECT topic FROM ${tables[3]} ORDER BY topic`)).rows.map(row => row.topic);
+		const left = (await client.query(`SELECT topic FROM ${tables[3]} WHERE vacant_until IS NULL ORDER BY topic`)).rows.map(row => row.topic);
 		expect(left).toHaveLength(5);
 		expect(left).not.toContain('idle');
 		expect(left).toEqual(expect.arrayContaining(['a', 'b']));

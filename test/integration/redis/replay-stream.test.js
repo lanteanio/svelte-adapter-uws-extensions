@@ -293,30 +293,32 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 			const r = createReplay(client, { storage: 'stream', size: 5, ttlSeconds: 600 });
 			await r.publish(platform, 'chat', 'created', { id: 1 });
 
-			// Every key of the topic, the epoch and use stamp included, carries
-			// the same ttl, and a later publish or read never stretches it.
+			// The number and the epoch outlive the events and the use stamp by a
+			// day, and a later publish or read never stretches a ttl.
+			const most = kind => kind === 'streambuf' || kind === 'used' ? 600 : 600 + 86_400;
 			const kinds = ['seq', 'streambuf', 'epoch', 'used'];
 			for (const kind of kinds) {
 				const ttl = await client.redis.ttl(client.key('replay:' + kind + ':{chat}'));
-				expect(ttl, kind).toBeGreaterThan(0);
-				expect(ttl, kind).toBeLessThanOrEqual(600);
+				expect(ttl, kind).toBeGreaterThan(most(kind) - 60);
+				expect(ttl, kind).toBeLessThanOrEqual(most(kind));
 			}
 			await r.publish(platform, 'chat', 'created', { id: 2 });
 			await r.since('chat', 0);
 			await r.seq('chat');
 			for (const kind of kinds) {
-				expect(await client.redis.ttl(client.key('replay:' + kind + ':{chat}')), kind).toBeLessThanOrEqual(600);
+				expect(await client.redis.ttl(client.key('replay:' + kind + ':{chat}')), kind).toBeLessThanOrEqual(most(kind));
 			}
 		});
 
-		it('clearTopic keeps the counter and epoch under the same ttl', async () => {
+		it('clearTopic keeps the counter and epoch under a ttl', async () => {
 			const r = createReplay(client, { storage: 'stream', size: 5, ttlSeconds: 600 });
 			await r.publish(platform, 'chat', 'created', { id: 1 });
 			await r.clearTopic('chat');
 			for (const kind of ['seq', 'epoch', 'used']) {
 				const ttl = await client.redis.ttl(client.key('replay:' + kind + ':{chat}'));
-				expect(ttl, kind).toBeGreaterThan(0);
-				expect(ttl, kind).toBeLessThanOrEqual(600);
+				const most = kind === 'used' ? 600 : 600 + 86_400;
+				expect(ttl, kind).toBeGreaterThan(most - 60);
+				expect(ttl, kind).toBeLessThanOrEqual(most);
 			}
 		});
 

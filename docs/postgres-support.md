@@ -378,7 +378,8 @@ Replay version 3 adds the
 sequence table's `last_used_at`, seeded from each topic's newest event; version 4
 adds `vacant_until` and partial index `idx_<table>_vacant_expiry` for expiring
 vacant topic generations; version 5 adds `caller_floor` and `<table>_next_seq`
-for caller-numbered topics.
+for caller-numbered topics; version 6 builds the partial index `idx_<table>_in_use`
+of the topics in use, so that a new topic does not read the records of dropped ones.
 
 Tasks version 4 replaces the version 3 pending index with `idx_<table>_pending_scope`
 for dispatch. Version 6 adds `idx_<table>_pending_age` for the oldest pending task.

@@ -37,6 +37,8 @@ for (const backend of BACKENDS) {
 
 		const create = (options = {}) => createReplay(client, { ...backend.options, ...options });
 		const key = (kind, topic) => client.key('replay:' + kind + ':{' + topic + '}');
+		/** 1 while the topic has a counter, 0 once it was dropped. */
+		const held = topic => client.redis.exists(key('seq', topic));
 		const registryKey = () => client.key('replay:topics:{replay-topics}');
 		async function publishAt(replay, ms, topic, n = 1) {
 			clock = ms;
@@ -68,7 +70,7 @@ for (const backend of BACKENDS) {
 				expect(platform.published.filter(f => f.topic === 'new').map(f => f.data)).toEqual([1, 2]);
 			} finally { release.resolve(); await first; }
 			expect((await replay.since('new', 0)).map(row => row.data)).toEqual([1, 2]);
-			expect(await replay.seq('old')).toBe(0);
+			expect(await client.redis.exists(key('seq', 'old'))).toBe(0);
 		});
 
 		it('writes through a burst on a fresh topic without a second trip for its first events', async () => {
@@ -146,7 +148,7 @@ for (const backend of BACKENDS) {
 		it('defaults to 100 topics and evicts the least recently published past it', async () => {
 			const replay = create();
 			for (let i = 0; i <= 100; i++) await publishAt(replay, clock + 1000, 'room-' + i);
-			expect(await replay.seq('room-0')).toBe(0);
+			expect(await held('room-0')).toBe(0);
 			expect(await replay.since('room-0', 0)).toEqual([]);
 			expect(await replay.currentEpoch('room-0')).toBeGreaterThan(0);
 			for (const i of [1, 50, 100]) expect(await replay.seq('room-' + i)).toBe(1);
@@ -161,7 +163,7 @@ for (const backend of BACKENDS) {
 			await publishAt(replay, 3000, 'a');
 			await publishAt(replay, 4000, 'c');
 			expect(await replay.seq('a')).toBe(2);
-			expect(await replay.seq('b')).toBe(0);
+			expect(await held('b')).toBe(0);
 			expect(await replay.seq('c')).toBe(1);
 			expect(await client.redis.zcard(registryKey())).toBe(2);
 		});
@@ -172,7 +174,7 @@ for (const backend of BACKENDS) {
 			const replay = create({ maxTopics: 1 });
 			await publishAt(replay, 1000, 'room');
 			await publishAt(replay, 1000, 'other');
-			expect(await replay.seq('room')).toBe(0);
+			expect(await held('room')).toBe(0);
 			expect(await replay.seq('other')).toBe(1);
 			expect(await client.redis.zcard(registryKey())).toBe(1);
 		});
@@ -181,12 +183,12 @@ for (const backend of BACKENDS) {
 			const replay = create({ maxTopics: 1 });
 			await publishAt(replay, 5000, 'room');
 			await publishAt(replay, 1000, 'late');
-			expect(await replay.seq('room')).toBe(0);
+			expect(await held('room')).toBe(0);
 			expect(await replay.seq('late')).toBe(1);
 		});
 
 		if (backend.name === 'stream') {
-			it('republishes an idempotent request into the generation that follows an eviction', async () => {
+			it('recognises a repeated idempotent request after its topic was dropped', async () => {
 				const replay = create({ maxTopics: 1 });
 				clock = 1000;
 				const opts = { producerId: 'p', requestId: 'r1' };
@@ -194,7 +196,10 @@ for (const backend of BACKENDS) {
 				expect(await replay.publishIdempotent(platform, 'room', 'msg', { id: 1 }, opts)).toEqual({ seq: 1, isDuplicate: true });
 				await new Promise(resolve => setImmediate(resolve));
 				await replay.publish(platform, 'other', 'msg', { id: 1 });
-				expect(await replay.publishIdempotent(platform, 'room', 'msg', { id: 1 }, opts)).toEqual({ seq: 1, isDuplicate: false });
+				expect(await held('room')).toBe(0);
+				expect(await replay.publishIdempotent(platform, 'room', 'msg', { id: 1 }, opts)).toEqual({ seq: 1, isDuplicate: true });
+				expect(await replay.publishIdempotent(platform, 'room', 'msg', { id: 2 }, { ...opts, requestId: 'r2' })).toEqual({ seq: 2, isDuplicate: false });
+				expect(await held('other')).toBe(0);
 			});
 		}
 
@@ -300,11 +305,13 @@ for (const backend of BACKENDS) {
 
 		it('ranks existing topics with a ttl by their remaining expiry', async () => {
 			// ttl 600 s: 'aaa' was published 10 s ago, 'zzz' 500 s ago.
-			await client.redis.set(key('seq', 'aaa'), '3', 'PX', 590_000);
-			await client.redis.set(key('seq', 'zzz'), '3', 'PX', 100_000);
+			for (const kind of ['seq', backend.buf]) {
+				await client.redis.set(key(kind, 'aaa'), '3', 'PX', 590_000);
+				await client.redis.set(key(kind, 'zzz'), '3', 'PX', 100_000);
+			}
 			const replay = create({ maxTopics: 2, ttlSeconds: 600 });
 			await publishAt(replay, clock, 'fresh');
-			expect(await replay.seq('zzz')).toBe(0);
+			expect(await held('zzz')).toBe(0);
 			expect(await replay.seq('aaa')).toBe(3);
 		});
 
@@ -321,39 +328,19 @@ for (const backend of BACKENDS) {
 			expect(await metrics.serialize()).toMatch(/replay_topic_evictions_total 1/);
 		});
 
-		it('removes every per-topic key of an evicted topic', async () => {
+		it('leaves only the number and the epoch of an evicted topic, for a day', async () => {
 			const replay = create({ maxTopics: 1 });
 			await publishAt(replay, 1000, 'gone', 3);
+			const epoch = await replay.currentEpoch('gone');
 			await publishAt(replay, 2000, 'kept');
-			for (const kind of ['seq', backend.buf, 'epoch', 'used', 'vacant']) {
+			for (const kind of ['seq', backend.buf, 'epoch', 'used']) {
 				expect(await client.redis.exists(key(kind, 'gone'))).toBe(0);
 			}
+			expect(await client.redis.get(key('vacant', 'gone'))).toBe(`d:${epoch}:3`);
+			expect(await client.redis.pttl(key('vacant', 'gone'))).toBe(86_400_000);
 		});
 
-		it('never reuses an evicted epoch; a client holding it rehydrates', async () => {
-			const replay = create({ maxTopics: 1 });
-			await publishAt(replay, 1000, 'room', 3);
-			const evictedEpoch = await replay.currentEpoch('room');
-			await publishAt(replay, 2000, 'other');
-
-			// A client holding the old baseline cannot resume an evicted generation.
-			const hook = replay.resumeHook();
-			platform.reset();
-			await hook(mockWs({}), { lastSeenSeqs: { room: 3 }, lastSeenEpochs: { room: 0 }, platform });
-			expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'rehydrate')).toBe(true);
-
-			await publishAt(replay, 3000, 'room', 2);
-			const recreated = await replay.currentEpoch('room');
-			expect(recreated).not.toBe(evictedEpoch);
-			expect(recreated).toBeGreaterThan(0);
-
-			platform.reset();
-			await hook(mockWs({}), { lastSeenSeqs: { room: 1 }, lastSeenEpochs: { room: evictedEpoch }, platform });
-			expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'rehydrate')).toBe(true);
-			expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'msg')).toBe(false);
-		});
-
-		it('enrolls topics stored before the upgrade and recreates them under a new epoch', async () => {
+		it('enrolls topics stored before the upgrade and goes on with their numbers', async () => {
 			// A deployment upgraded from a release without the registry: a room at
 			// seq 50 under epoch 2, and an idle topic whose epoch reached 40.
 			await client.redis.set(key('seq', 'room'), '50');
@@ -364,14 +351,14 @@ for (const backend of BACKENDS) {
 			await publishAt(replay, 1000, 'fresh');
 			// Both legacy topics were enrolled and, never published since, are
 			// the least recently used: the room is evicted.
-			expect(await replay.seq('room')).toBe(0);
+			expect(await held('room')).toBe(0);
 
 			await publishAt(replay, 2000, 'room');
-			expect(await replay.currentEpoch('room')).not.toBe(2);
+			expect(await replay.currentEpoch('room')).toBe(2);
+			expect(await replay.seq('room')).toBe(51);
 			platform.reset();
 			await replay.resumeHook()(mockWs({}), { lastSeenSeqs: { room: 50 }, lastSeenEpochs: { room: 2 }, platform });
-			expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'rehydrate')).toBe(true);
-			expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'msg')).toBe(false);
+			expect(platform.sent.map(({ event, data }) => [event, data?.seq ?? data?.truncated])).toEqual([['msg', 51], ['end', undefined]]);
 		});
 
 		it('keeps a topic stored before the upgrade that is published after it', async () => {
@@ -381,11 +368,11 @@ for (const backend of BACKENDS) {
 			await publishAt(replay, 1000, 'seeder');
 			// The enrollment pass registered a and b at score 0; seeder made it
 			// three, so one went. Publishing to the survivor stamps it as used.
-			const survivor = (await replay.seq('a')) > 0 ? 'a' : 'b';
+			const survivor = (await held('a')) ? 'a' : 'b';
 			await publishAt(replay, 2000, survivor);
 			await publishAt(replay, 3000, 'later');
 			expect(await replay.seq(survivor)).toBe(6);
-			expect(await replay.seq('seeder')).toBe(0);
+			expect(await held('seeder')).toBe(0);
 			expect(await replay.seq('later')).toBe(1);
 		});
 
@@ -449,7 +436,7 @@ for (const backend of BACKENDS) {
 			await replay.since('readonly', 0);
 			await publishAt(replay, 71_000, 'third');
 			expect(await replay.seq('readonly')).toBe(1);
-			expect(await replay.seq('written')).toBe(0);
+			expect(await held('written')).toBe(0);
 		});
 
 		it('a read never creates keys for an unknown topic', async () => {
@@ -479,7 +466,8 @@ for (const backend of BACKENDS) {
 			// Over the cap until the next creation evicts.
 			expect(await replay.seq('old')).toBe(1);
 			await publishAt(replay, 3000, 'third');
-			expect(await replay.seq('old')).toBe(0);
+			expect(await held('old')).toBe(0);
+			expect(await replay.seq('old')).toBe(1);
 		});
 
 		it('gives a topic created by two instances at once one seq space and one epoch', async () => {
@@ -545,7 +533,7 @@ for (const backend of BACKENDS) {
 			await replay.clearTopic('a');
 			await publishAt(replay, 4000, 'c');
 			expect(await replay.currentEpoch('a')).toBeGreaterThan(0);
-			expect(await replay.seq('b')).toBe(0);
+			expect(await held('b')).toBe(0);
 			expect(await replay.currentEpoch('b')).toBeGreaterThan(0);
 		});
 	});

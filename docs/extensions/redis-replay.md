@@ -121,7 +121,7 @@ The returned hook accepts at most `MAX_RESUME_TOPICS` (10,000) own topics from t
 
 Each resume runs at most 16 replay calls at a time. If one fails, the hook sends that topic an `end` frame with `truncated: true` so the client can reload it. The hook keeps successful watermarks for other topics. It reports `EXTENSIONS-ERR-RESUME-REPLAY-FAILED` at most once per minute per hook.
 
-The hook also detects a topic whose seq space was **reset** since the client last saw it - a `clearTopic`, expired keys, a `maxTopics` eviction, or a botched reshard that drops the keys all restart the seq counter at 1.
+The hook also detects a topic whose seq space was **reset** since the client last saw it - a `clearTopic`, a `clear()`, or a botched reshard that drops the keys all restart the seq counter at 1. A topic dropped past `maxTopics`, or whose events expired, [goes on with its number and epoch](../replay-topics.md#the-topic-limit) for 24 hours. A client that missed one of its events gets `truncated`.
 
 Each topic carries an epoch in a shared `replay:epoch:{topic}` key, co-located with `replay:seq:`/`replay:buf:` under the same hash tag so it travels with the slot on a reshard. As in the adapter, the epoch is an opaque random 32-bit integer compared only for equality, drawn when the seq space is created or recreated and never equal to the epoch it replaces; it carries no time and no count. The optional fifth argument `{ seq }` uses the application's sequence. See [topic limits, epochs and caller numbering](../replay-topics.md).
 
@@ -165,7 +165,7 @@ The same `resumeHook()` and the same reset-detection are available on the Postgr
 | `storage` | `'sortedset'` | Backend: `'sortedset'` (default) uses ZADD; `'stream'` uses XADD. See [Stream backend](#stream-backend). |
 | `size` | `1000` | Messages kept per topic. The stream store keeps at least that many and can hold [some more](#stream-backend). |
 | `ttlSeconds` | `0` | Key expiry in seconds (0 = never). All per-topic keys, including the epoch, share a deadline. Idle expiry follows the last publish by `ttlSeconds` plus up to 5%, capped at 250 ms extra. Fresh writes reuse a deadline only if every key has the full TTL left. Duplicate idempotent retries leave the deadline alone. |
-| `maxTopics` | `100` | Max topics holding replay state, as in the core plugin; the least recently used topic (publishes and reads count) is evicted past it. One cap for every instance sharing the key prefix, the store being the one buffer. See [topic limits, epochs and caller numbering](../replay-topics.md). |
+| `maxTopics` | `100` | Max topics holding replay state, as in the core plugin; past it the least recently used topic (publishes and reads count) loses its events. Set it above the number of topics in use at the same time. One cap for every instance sharing the key prefix, the store being the one buffer. See [topic limits, epochs and caller numbering](../replay-topics.md). |
 | `maxDataBytes` | `262144` | Per-message payload cap, applied by every replay backend (Redis sorted-set, Redis stream, Postgres) so the contract does not differ by which one a deployment runs. Rejects with `ReplaySerializationError`; on the Postgres store `publishBatch` enforces it too. Must be a positive integer - `NaN` and `0` are refused rather than silently disabling the cap. |
 | `durability` | - | Set to `'replicated'` for per-publish replication signalling. See [Replicated durability](#replicated-durability). |
 | `minReplicas` | `1` | Minimum replicas that must ack (only with `durability: 'replicated'`). |

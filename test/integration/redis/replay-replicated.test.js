@@ -134,8 +134,8 @@ describe.each([
 
 			const seqKey = client.key('replay:seq:{orders}');
 			const ttl = await client.redis.ttl(seqKey);
-			expect(ttl).toBeGreaterThan(0);
-			expect(ttl).toBeLessThanOrEqual(600);
+			expect(ttl).toBeGreaterThan(86_400);
+			expect(ttl).toBeLessThanOrEqual(600 + 86_400);
 		});
 	}
 });

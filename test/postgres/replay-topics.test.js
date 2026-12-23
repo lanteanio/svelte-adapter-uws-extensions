@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
-import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
+import { subscribedWs } from '../helpers/mock-ws.js';
 import { createReplay } from '../../src/postgres/replay.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { setOperationalEventSink } from '../../src/shared/diagnostic.js';
@@ -59,7 +59,6 @@ describe('postgres replay maxTopics and generations', () => {
 	it('defaults to 100 topics and evicts the least recently published past it', async () => {
 		const replay = create();
 		for (let i = 0; i <= 100; i++) await publishAt(replay, clock + 1000, 'room-' + i);
-		expect(await replay.seq('room-0')).toBe(0);
 		expect(await replay.since('room-0', 0)).toEqual([]);
 		expect(await replay.currentEpoch('room-0')).toBeGreaterThan(0);
 		for (const i of [1, 50, 100]) expect(await replay.seq('room-' + i)).toBe(1);
@@ -72,7 +71,6 @@ describe('postgres replay maxTopics and generations', () => {
 		await publishAt(replay, 3000, 'a');
 		await publishAt(replay, 4000, 'c');
 		expect(await replay.seq('a')).toBe(2);
-		expect(await replay.seq('b')).toBe(0);
 		expect(await replay.since('b', 0)).toEqual([]);
 		expect(await replay.seq('c')).toBe(1);
 	});
@@ -85,30 +83,9 @@ describe('postgres replay maxTopics and generations', () => {
 			{ topic: 'x', event: 'msg', data: 1 },
 			{ topic: 'y', event: 'msg', data: 2 }
 		]);
-		expect(await replay.seq('old')).toBe(0);
+		expect(await replay.since('old', 0)).toEqual([]);
 		expect(await replay.seq('x')).toBe(1);
 		expect(await replay.seq('y')).toBe(1);
-	});
-
-	it('never reuses an evicted epoch; a client holding it rehydrates', async () => {
-		const replay = create({ maxTopics: 1 });
-		await publishAt(replay, 1000, 'room', 3);
-		const evictedEpoch = await replay.currentEpoch('room');
-		await publishAt(replay, 2000, 'other');
-
-		const hook = replay.resumeHook();
-		platform.reset();
-		await hook(mockWs({}), { lastSeenSeqs: { room: 3 }, lastSeenEpochs: { room: 0 }, platform });
-		expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'rehydrate')).toBe(true);
-
-		await publishAt(replay, 3000, 'room', 2);
-		const recreated = await replay.currentEpoch('room');
-		expect(recreated).not.toBe(evictedEpoch);
-
-		platform.reset();
-		await hook(mockWs({}), { lastSeenSeqs: { room: 1 }, lastSeenEpochs: { room: evictedEpoch }, platform });
-		expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'rehydrate')).toBe(true);
-		expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'msg')).toBe(false);
 	});
 
 	it('publishes to an existing topic in one statement and creates one in two', async () => {
@@ -167,7 +144,7 @@ describe('postgres replay maxTopics and generations', () => {
 		await replay.since('readonly', 0);
 		await publishAt(replay, 71_000, 'third');
 		expect(await replay.seq('readonly')).toBe(1);
-		expect(await replay.seq('written')).toBe(0);
+		expect(await replay.since('written', 0)).toEqual([]);
 	});
 
 	it('warns once and counts evictions when the table holds more topics than the cap', async () => {
@@ -224,11 +201,12 @@ describe('postgres replay maxTopics and generations', () => {
 			clock = 70_000;
 			await tick.cb();
 			expect(await replay.currentEpoch('idle')).toBeGreaterThan(0);
-			expect(await replay.seq('idle')).toBe(0);
+			expect(await replay.since('idle', 0)).toEqual([]);
 			expect(await replay.seq('warm')).toBe(1);
 
 			await publishAt(replay, 71_000, 'idle');
-			expect(await replay.currentEpoch('idle')).not.toBe(idleEpoch);
+			expect(await replay.currentEpoch('idle')).toBe(idleEpoch);
+			expect(await replay.seq('idle')).toBe(2);
 		} finally {
 			replay.destroy();
 		}
@@ -244,13 +222,13 @@ describe('postgres replay maxTopics and generations', () => {
 			// One cutoff read and 63 statements of 8 topics (2,000 event rows /
 			// size 1000) per pass.
 			let left = 0;
-			for (let i = 0; i < 600; i++) if (await replay.seq('room-' + i) > 0) left++;
+			for (let i = 0; i < 600; i++) if ((await replay.since('room-' + i, 0)).length) left++;
 			expect(left).toBe(600 - 63 * 8);
 			// A backlog remains, so the next pass comes after 100 ms, not 60 s.
 			expect(ticks.at(-1).ms).toBe(100);
 			await ticks.at(-1).cb();
 			left = 0;
-			for (let i = 0; i < 600; i++) if (await replay.seq('room-' + i) > 0) left++;
+			for (let i = 0; i < 600; i++) if ((await replay.since('room-' + i, 0)).length) left++;
 			expect(left).toBe(2);
 		} finally {
 			replay.destroy();
@@ -266,7 +244,7 @@ describe('postgres replay maxTopics and generations', () => {
 			await tick.cb();
 			// 200 topics per statement (2,000 event rows / size 10): one pass.
 			let left = 0;
-			for (let i = 0; i < 600; i++) if (await replay.seq('room-' + i) > 0) left++;
+			for (let i = 0; i < 600; i++) if ((await replay.since('room-' + i, 0)).length) left++;
 			expect(left).toBe(2);
 		} finally {
 			replay.destroy();
@@ -280,7 +258,7 @@ describe('postgres replay maxTopics and generations', () => {
 		const tick = ticks.at(-1);
 		try {
 			await tick.cb();
-			for (const i of [1, 2, 3]) expect(await replay.seq('room-' + i)).toBe(0);
+			for (const i of [1, 2, 3]) expect(await replay.since('room-' + i, 0)).toEqual([]);
 			for (const i of [4, 5]) expect(await replay.seq('room-' + i)).toBe(1);
 		} finally {
 			replay.destroy();

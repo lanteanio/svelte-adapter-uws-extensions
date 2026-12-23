@@ -110,7 +110,8 @@ describe.each(['sortedset', 'stream'])('replay registration (%s)', storage => {
 			}
 		} finally { release.resolve(); await evicting; }
 		expect.soft((await client.redis.zrange(registry, 0, -1)).sort()).toEqual(retry ? ['a', 'c'] : ['a']);
-		expect(await sequence('a')).toBe('1');
+		// The topic was dropped after its first event and went on from there.
+		expect(await sequence('a')).toBe('2');
 		expect(await sequence('other')).toBeNull();
 		if (retry) {
 			expect(await sequence('b')).toBeNull();

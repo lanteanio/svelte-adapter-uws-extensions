@@ -156,7 +156,13 @@ END` };
 				RETURNS bigint LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $replay$
 				${sequenceTable.replayGuard.body} $replay$`
 		]);
-		schema.checkpoints[5] = schema.tables;
+		schema.checkpoints[5] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns] }));
+		// Version 6: the topics in use, which an eviction reads past the records of
+		// dropped ones. last_used_at is not in the index, see version 3.
+		const inUse = index('in_use', ['topic'], 'vacant_until IS NULL');
+		sequenceTable.indexes = [...sequenceTable.indexes, inUse];
+		versions.push([indexSql(sequenceTable.name, inUse)]);
+		schema.checkpoints[6] = schema.tables;
 	}
 	if (store === 'jobs') {
 		// Version 3: per-claim ownership. Every claim writes a fresh token and

@@ -136,8 +136,20 @@ export function mockPgClient(options = {}) {
 		return [...seqCounters.keys()].filter(t => !vacantUntil.has(t)).sort((a, b) =>
 			(lastUsedAt.get(b) ?? 0) - (lastUsedAt.get(a) ?? 0) || (a < b ? 1 : a > b ? -1 : 0));
 	}
-	/** Drop topic rows and their events, as the eviction and idle statements do. */
+	/** Drop topics past the cap or idle: the events go, the number and epoch stay for a day. */
 	function dropReplayTopics(topics) {
+		for (const topic of topics) {
+			vacantUntil.set(topic, now() + 86_400_000);
+			if (callerFloors.has(topic)) callerFloors.set(topic, seqCounters.get(topic));
+		}
+		rows = rows.filter((r) => !topics.includes(r.topic));
+	}
+	/** A dropped topic's day is over, or a vacant epoch expired a day ago and no cleanup removed it. */
+	const replayForgotten = (topic) => vacantUntil.get(topic) <= now() - (seqCounters.get(topic) > 0 ? 0 : 86_400_000);
+	/** The number of a topic, 0 once the record of a dropped one has expired. */
+	const replaySeq = (topic) => replayForgotten(topic) ? 0 : seqCounters.get(topic) ?? 0;
+	/** Delete topic rows and their events. */
+	function deleteReplayTopics(topics) {
 		const gone = new Set(topics);
 		for (const topic of gone) {
 			seqCounters.delete(topic);
@@ -356,7 +368,7 @@ export function mockPgClient(options = {}) {
 		}
 		// A replay read that also stamps its topic's last use: apply the stamp
 		// (only to a row not used within the interval) and dispatch the read.
-		const stamp = /^WITH stamp AS \( UPDATE \w+ SET last_used_at = now\(\) WHERE topic = \$1 AND last_used_at < now\(\) - interval '1 millisecond' \* (\d+) RETURNING 1 \) /.exec(sql);
+		const stamp = /^WITH stamp AS \( UPDATE \w+ SET last_used_at = now\(\) WHERE topic = \$1 AND vacant_until IS NULL AND last_used_at < now\(\) - interval '1 millisecond' \* (\d+) RETURNING 1 \) /.exec(sql);
 		if (stamp) {
 			const topic = values?.[0];
 			if (seqCounters.has(topic) && (lastUsedAt.get(topic) ?? 0) < now() - Number(stamp[1])) lastUsedAt.set(topic, now());
@@ -1461,16 +1473,25 @@ export function mockPgClient(options = {}) {
 
 		if (sql.startsWith('WITH expired_vacancies AS')) {
 			const removed = [...vacantUntil].filter(([, until]) => until <= now()).slice(0, Number(values[0])).map(([topic]) => topic);
-			dropReplayTopics(removed);
+			deleteReplayTopics(removed);
 			return { rows: removed.map(topic => ({ topic })), rowCount: removed.length };
+		}
+		// Records past the limit, the ones dropped first go first.
+		if (sql.startsWith('DELETE FROM') && sql.includes('ORDER BY vacant_until DESC OFFSET')) {
+			const kept = Number(/OFFSET (\d+)/.exec(sql)[1]);
+			const removed = [...vacantUntil].filter(([topic]) => seqCounters.get(topic) > 0)
+				.sort((a, b) => b[1] - a[1]).slice(kept, kept + Number(values[0])).map(([topic]) => topic);
+			deleteReplayTopics(removed);
+			return { rows: [], rowCount: removed.length };
 		}
 		if (sql.includes('AS s (topic, epoch, vacant_until)')) {
 			const [topic, drawn, seconds] = values;
 			if (seqCounters.has(topic) && !vacantUntil.has(topic)) return { rows: [], rowCount: 0 };
-			if (!(vacantUntil.get(topic) > now())) {
+			if (!vacantUntil.has(topic) || replayForgotten(topic)) {
 				epochCounters.set(topic, epochCounters.get(topic) === drawn ? drawn % 4294967295 + 1 : drawn);
+				callerFloors.delete(topic);
+				seqCounters.set(topic, 0);
 			}
-			seqCounters.set(topic, 0);
 			vacantUntil.set(topic, now() + seconds * 1000);
 			return { rows: [{ epoch: String(epochCounters.get(topic)) }], rowCount: 1 };
 		}
@@ -1555,7 +1576,7 @@ export function mockPgClient(options = {}) {
 		if (sql.startsWith('SELECT') && sql.includes('AS epoch') && sql.includes('_seq') && sql.includes('WHERE topic = ANY($1)')) {
 			const rows = [];
 			for (const topic of values[0] || []) {
-				if (seqCounters.has(topic) && (!vacantUntil.has(topic) || vacantUntil.get(topic) > now())) {
+				if (seqCounters.has(topic) && !replayForgotten(topic)) {
 					rows.push({ topic, epoch: String(epochCounters.get(topic) || 0) });
 				}
 			}
@@ -1566,7 +1587,7 @@ export function mockPgClient(options = {}) {
 		// A topic with no seq row reads the baseline 0.
 		if (sql.startsWith('SELECT') && sql.includes('AS epoch') && sql.includes('_seq') && sql.includes('WHERE topic = $1')) {
 			const topic = values[0];
-			if (seqCounters.has(topic) && !vacantUntil.has(topic)) {
+			if (seqCounters.has(topic) && (!vacantUntil.has(topic) || replaySeq(topic) > 0)) {
 				return { rows: [{ epoch: String(epochCounters.get(topic) || 0) }], rowCount: 1 };
 			}
 			return { rows: [], rowCount: 0 };
@@ -1582,9 +1603,9 @@ export function mockPgClient(options = {}) {
 			sql.includes('RETURNING epoch')
 		) {
 			const topic = values[0];
-			const created = !seqCounters.has(topic);
+			const created = !seqCounters.has(topic) || vacantUntil.has(topic);
 			const drawn = Number(values[1]);
-			const next = vacantUntil.get(topic) > now() || (seqCounters.get(topic) === 0 && !vacantUntil.has(topic)) ? epochCounters.get(topic)
+			const next = seqCounters.get(topic) === 0 && !replayForgotten(topic) ? epochCounters.get(topic)
 				: epochCounters.get(topic) === drawn ? (drawn % 4294967295) + 1 : drawn;
 			callerFloors.delete(topic);
 			vacantUntil.delete(topic);
@@ -1597,7 +1618,7 @@ export function mockPgClient(options = {}) {
 		}
 
 		// maxTopics eviction: topic rows past the newest $1 by last use, at
-		// most $2, deleted with their events. RETURNING the evicted topics.
+		// most $2, dropped with their events. RETURNING the evicted topics.
 		if (sql.startsWith('WITH cutoff AS') && sql.includes('last_used_at DESC')) {
 			const keep = parseInt(values[0], 10);
 			const limit = parseInt(values[1], 10);
@@ -1621,6 +1642,7 @@ export function mockPgClient(options = {}) {
 			const limit = parseInt(values[2], 10);
 			const victims = [...seqCounters.keys()].filter((topic) => {
 				const used = lastUsedAt.get(topic) ?? 0;
+				if (vacantUntil.has(topic)) return false;
 				return used < at || (used === at && topic <= cut);
 			}).slice(0, limit);
 			dropReplayTopics(victims);
@@ -1629,7 +1651,7 @@ export function mockPgClient(options = {}) {
 
 		// Topic count for the over-cap report.
 		if (sql.startsWith('SELECT count(*)::bigint AS n FROM') && sql.includes('_seq')) {
-			return { rows: [{ n: String(seqCounters.size) }], rowCount: 1 };
+			return { rows: [{ n: String(replayTopicsByUse().length) }], rowCount: 1 };
 		}
 
 		// Idle topic expiry: rows not used for $1 seconds, oldest first, at
@@ -1638,10 +1660,11 @@ export function mockPgClient(options = {}) {
 			const cutoff = now() - parseInt(values[0], 10) * 1000;
 			const limit = parseInt(values[1], 10);
 			const idle = [...seqCounters.keys()]
-				.filter((topic) => (lastUsedAt.get(topic) ?? 0) < cutoff)
+				.filter((topic) => !vacantUntil.has(topic) && (lastUsedAt.get(topic) ?? 0) < cutoff)
 				.sort((a, b) => (lastUsedAt.get(a) ?? 0) - (lastUsedAt.get(b) ?? 0))
 				.slice(0, limit);
 			dropReplayTopics(idle);
+			for (const topic of idle) lastUsedAt.set(topic, -Infinity);
 			return { rows: idle.map((topic) => ({ topic })), rowCount: idle.length };
 		}
 
@@ -1652,11 +1675,13 @@ export function mockPgClient(options = {}) {
 		// (UPDATE branch). Both stamp the last use. Per-topic seqs are assigned
 		// contiguously in caller order. Returns one row per distinct topic:
 		// { topic, new_high, epoch, created }.
+		// A topic that expired after the ttl has no last use, one that maxTopics dropped has.
+		const inUse = (topic) => lastUsedAt.get(topic) !== -Infinity;
 		if (sql.includes('UNNEST') && sql.includes('ON CONFLICT') && sql.includes('new_high')) {
 			const [batchTopics, batchEvents, batchDatas, batchUserIds, batchEpochs] = values;
 			const data = batchDatas.map(parseJsonb);
 			for (const topic of batchTopics) {
-				if (callerFloors.has(topic)) throw replayRefusal('P0RS1', seqCounters.get(topic));
+				if (callerFloors.has(topic) && replaySeq(topic)) throw replayRefusal('P0RS1', replaySeq(topic));
 			}
 			const perTopic = new Map();
 			for (let i = 0; i < batchTopics.length; i++) {
@@ -1667,12 +1692,14 @@ export function mockPgClient(options = {}) {
 			const out = [];
 			for (const [topic, indexes] of perTopic) {
 				const hadRow = seqCounters.has(topic) && !vacantUntil.has(topic);
-				const base = seqCounters.get(topic) || 0;
+				const base = replaySeq(topic);
+				const returned = !hadRow && base > 0 && inUse(topic);
 				const high = base + indexes.length;
 				seqCounters.set(topic, high);
+				if (!base) callerFloors.delete(topic);
 				lastUsedAt.set(topic, now());
 				let epoch;
-				if (!hadRow && !(vacantUntil.get(topic) > now())) {
+				if (!hadRow && (!vacantUntil.has(topic) || replayForgotten(topic))) {
 					epoch = Math.min(...indexes.map((i) => Number(batchEpochs[i])));
 					epochCounters.set(topic, epoch);
 				} else {
@@ -1692,7 +1719,7 @@ export function mockPgClient(options = {}) {
 						created_at: new Date(now()) // determinism-allow: created_at is the seam clock (now()) as a Date
 					});
 				}
-				out.push({ topic, new_high: String(high), n: String(indexes.length), epoch: String(epoch), created: !hadRow });
+				out.push({ topic, new_high: String(high), n: String(indexes.length), epoch: String(epoch), opened: hadRow ? 0 : returned ? 2 : 1 });
 			}
 			return { rows: out, rowCount: out.length };
 		}
@@ -1706,17 +1733,21 @@ export function mockPgClient(options = {}) {
 		if (sql.includes('WITH bumped AS') && sql.includes('ON CONFLICT') && sql.includes('RETURNING seq')) {
 			const topic = values[0];
 			const hadRow = seqCounters.has(topic) && !vacantUntil.has(topic);
-			const current = seqCounters.get(topic) || 0;
+			const current = replaySeq(topic);
+			const returned = !hadRow && current > 0 && inUse(topic);
 			const data = parseJsonb(values[2]);
 			const given = values[5];
 			if (current && callerFloors.has(topic) !== (given != null)) throw replayRefusal('P0RS1', current);
 			if (given != null && given <= current) throw replayRefusal('P0RS2', current);
-			if (!current && given != null) callerFloors.set(topic, given - 1);
+			if (!current) {
+				if (given != null) callerFloors.set(topic, given - 1);
+				else callerFloors.delete(topic);
+			}
 			const next = given ?? current + 1;
 			seqCounters.set(topic, next);
 			lastUsedAt.set(topic, now());
 			let epoch;
-			if (!hadRow && !(vacantUntil.get(topic) > now())) {
+			if (!hadRow && (!vacantUntil.has(topic) || replayForgotten(topic))) {
 				epoch = Number(values[4]);
 				epochCounters.set(topic, epoch);
 			} else {
@@ -1733,7 +1764,7 @@ export function mockPgClient(options = {}) {
 				created_at: new Date(now()) // determinism-allow: created_at is the seam clock (now()) as a Date
 			};
 			rows.push(row);
-			return { rows: [{ seq: String(next), epoch: String(epoch), created: !hadRow }], rowCount: 1 };
+			return { rows: [{ seq: String(next), epoch: String(epoch), opened: hadRow ? 0 : returned ? 2 : 1 }], rowCount: 1 };
 		}
 
 		// INSERT INTO *_seq (atomic sequence generation)
@@ -1765,7 +1796,7 @@ export function mockPgClient(options = {}) {
 		if (sql.includes('LEFT JOIN LATERAL') && sql.includes('current_seq')) {
 			const topic = values[0];
 			const since = parseInt(values[1], 10);
-			if (!seqCounters.has(topic) || vacantUntil.get(topic) <= now()) return { rows: [], rowCount: 0 };
+			if (!seqCounters.has(topic) || replayForgotten(topic)) return { rows: [], rowCount: 0 };
 			const head = { caller_floor: callerFloors.get(topic) ?? null, current_seq: String(seqCounters.get(topic)), epoch: String(epochCounters.get(topic) ?? 0), vacant_until: vacantUntil.get(topic) ?? null };
 			const result = rows
 				.filter((r) => r.topic === topic && r.seq > since &&
@@ -1781,8 +1812,8 @@ export function mockPgClient(options = {}) {
 		// SELECT COALESCE(seq, 0) FROM _seq table
 		if (sql.includes('current_seq') && sql.includes('_seq')) {
 			const topic = values[0];
-			const seq = seqCounters.get(topic);
-			if (seq !== undefined) {
+			if (seqCounters.has(topic)) {
+				const seq = replaySeq(topic);
 				return { rows: [{ current_seq: String(seq) }], rowCount: 1 };
 			}
 			return { rows: [], rowCount: 0 };

@@ -515,9 +515,14 @@
 					"id": "topic-registry",
 					"type": "zset",
 					"template": "replay:topics:{replay-topics}"
+				},
+				{
+					"id": "dropped-topics",
+					"type": "zset",
+					"template": "replay:dropped:{replay-topics}"
 				}
 			],
-			"notes": "Restore all selected buffer backends, sequence, epoch, last-use, producer-cache, seed-state and topic-registry keys at one cut. Empty buffers and an absent epoch (zero) are valid; retained events require sequence authority."
+			"notes": "Restore all selected buffer backends, sequence, epoch, last-use, producer-cache, seed-state, topic-registry and dropped-topics keys at one cut. Empty buffers and an absent epoch (zero) are valid; retained events require sequence authority."
 		},
 		{
 			"id": "dead-letter",

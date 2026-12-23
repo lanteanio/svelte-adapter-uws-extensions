@@ -5,13 +5,16 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createReplay } from '../../../src/postgres/replay.js';
 import { getRuntimeEnv, resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
+import { EXTENSIONS_ERROR_IDS } from '../../../src/error-registry.js';
+import { MAX_DROPPED_TOPICS } from '../../../src/shared/replay-dropped.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+import { replayDroppedCases } from '../../helpers/replay-dropped.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 
 const TABLE = 'svti_replay_removal';
 const REMOVAL = 719301, COMMIT = 719302, DONE = 719303, INTERVAL = 1021;
 const connect = options => createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, ...options });
-let admin, publisher, remover, holder, platform, cleanup;
+let admin, publisher, remover, holding, holder, platform, cleanup;
 const stores = [];
 
 function make(client, options) {
@@ -21,7 +24,7 @@ function make(client, options) {
 }
 
 beforeAll(async () => {
-	admin = connect(); publisher = connect(); remover = connect();
+	admin = connect(); publisher = connect(); remover = connect(); holding = connect();
 	// Wait inside the statement, after it took its snapshot and before it locks
 	// a row.
 	const query = remover.query;
@@ -38,10 +41,12 @@ beforeEach(async () => {
 	await make(admin).ready();
 	await admin.query(`CREATE OR REPLACE FUNCTION ${TABLE}_hold() RETURNS trigger LANGUAGE plpgsql AS $$
 			BEGIN PERFORM pg_advisory_xact_lock_shared(TG_ARGV[0]::bigint); RETURN NULL; END $$;
+		CREATE OR REPLACE FUNCTION ${TABLE}_hold_row() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN PERFORM pg_advisory_xact_lock_shared(TG_ARGV[0]::bigint); RETURN NEW; END $$;
 		CREATE CONSTRAINT TRIGGER hold_publish AFTER INSERT ON ${TABLE} DEFERRABLE INITIALLY DEFERRED
 			FOR EACH ROW WHEN (NEW.event = 'held') EXECUTE FUNCTION ${TABLE}_hold(${COMMIT});
-		CREATE CONSTRAINT TRIGGER hold_removal AFTER DELETE ON ${TABLE}_seq DEFERRABLE INITIALLY DEFERRED
-			FOR EACH ROW EXECUTE FUNCTION ${TABLE}_hold(${DONE})`);
+		CREATE CONSTRAINT TRIGGER hold_removal AFTER UPDATE ON ${TABLE}_seq DEFERRABLE INITIALLY DEFERRED
+			FOR EACH ROW WHEN (NEW.vacant_until IS NOT NULL) EXECUTE FUNCTION ${TABLE}_hold(${DONE})`);
 	platform = mockPlatform();
 	holder = await admin.connect();
 	const native = getRuntimeEnv().timers;
@@ -61,9 +66,9 @@ afterEach(async () => {
 	holder.release();
 });
 afterAll(async () => {
-	await admin.query(`DROP TABLE IF EXISTS ${TABLE}, ${TABLE}_seq; DROP FUNCTION IF EXISTS ${TABLE}_hold()`);
+	await admin.query(`DROP TABLE IF EXISTS ${TABLE}, ${TABLE}_seq; DROP FUNCTION IF EXISTS ${TABLE}_hold(), ${TABLE}_hold_row()`);
 	await forgetFixtureMigrations(admin, [TABLE]);
-	await Promise.all([admin.end(), publisher.end(), remover.end()]);
+	await Promise.all([admin.end(), publisher.end(), remover.end(), holding.end()]);
 });
 
 const hold = key => holder.query('SELECT pg_advisory_lock($1)', [key]);
@@ -101,10 +106,9 @@ describe.each(Object.keys(removals))('beside %s', name => {
 		await admin.query(`UPDATE ${TABLE} SET created_at = now() + interval '1 hour'`);
 		await new Promise(resolve => setTimeout(resolve, 1100));
 	}
-	async function works(kept) {
+	async function works(kept, last = kept.at(-1).seq) {
 		expect(await leftovers()).toEqual([]);
 		expect(await events('old')).toEqual(kept);
-		const last = kept.at(-1)?.seq ?? 0;
 		for (let i = 1; i <= 3; i++) expect(await store.publish(platform, 'old', 'e', 'after ' + i)).toMatchObject({ persisted: true, seq: last + i });
 		expect((await store.since('old', last)).map(event => event.data)).toEqual(['after 1', 'after 2', 'after 3']);
 	}
@@ -118,7 +122,7 @@ describe.each(Object.keys(removals))('beside %s', name => {
 		await store.publish(platform, 'old', 'e', 2);
 		await used();
 		await remove();
-		await works([]);
+		await works([], 2);
 	});
 
 	it('keeps a topic whose event is committed after the look and before the lock', async () => {
@@ -146,7 +150,7 @@ describe.each(Object.keys(removals))('beside %s', name => {
 		await works([{ seq: 1, data: 1 }, { seq: 2, data: 2 }]);
 	});
 
-	it.each(['publish', 'publishBatch'])('starts the topic again for a %s that waited for the removal', async method => {
+	it.each(['publish', 'publishBatch'])('goes on with the number for a %s that waited for the removal', async method => {
 		await used();
 		await hold(DONE);
 		const removed = remove();
@@ -156,7 +160,7 @@ describe.each(Object.keys(removals))('beside %s', name => {
 		await release(DONE);
 		await removed;
 		await late;
-		await works([{ seq: 1, data: 2 }]);
+		await works([{ seq: 2, data: 2 }]);
 	});
 });
 
@@ -164,7 +168,7 @@ it('removes a topic with expired events in the pass after theirs', async () => {
 	make(remover, { ttlSeconds: 1, cleanupInterval: INTERVAL });
 	await make(publisher).publish(platform, 'old', 'e', 1);
 	await new Promise(resolve => setTimeout(resolve, 1100));
-	const counters = async () => (await admin.query(`SELECT 1 FROM ${TABLE}_seq`)).rowCount;
+	const counters = async () => (await admin.query(`SELECT 1 FROM ${TABLE}_seq WHERE vacant_until IS NULL`)).rowCount;
 	await cleanup();
 	expect([await counters(), await events('old')]).toEqual([1, []]);
 	await cleanup();
@@ -288,5 +292,144 @@ describe('a topic with an event left over from an earlier removal', () => {
 			CREATE TRIGGER refuse BEFORE DELETE ON ${TABLE} FOR EACH ROW EXECUTE FUNCTION ${TABLE}_refuse()`);
 		try { expect(await store.publish(platform, 'old', 'e', 1)).toMatchObject({ outcome: 'storage-rejected', persisted: false, error: { code: '23505' } }); }
 		finally { await admin.query(`DROP FUNCTION ${TABLE}_refuse() CASCADE`); }
+	});
+});
+
+describe('dropped topics', () => {
+	const age = (columns, topics) => admin.query(`UPDATE ${TABLE}_seq SET ${columns} WHERE topic = ANY($1)`, [topics]);
+	replayDroppedCases(() => ({
+		create: options => make(admin, options.ttlSeconds ? { ...options, cleanupInterval: INTERVAL } : options),
+		platform, warning: EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_DROPPED_TOPICS_IN_USE,
+		expireRecords: topics => age("vacant_until = now() - interval '1 day 1 minute'", topics),
+		async expireEvents(_replay, topic) {
+			await admin.query(`UPDATE ${TABLE} SET created_at = now() - interval '2 minutes' WHERE topic = $1`, [topic]);
+			await age("last_used_at = now() - interval '2 minutes'", [topic]);
+			for (let pass = 0; pass < 4; pass++) await cleanup();
+			expect((await admin.query(`SELECT now() - vacant_until < interval '2 minutes' AS kept FROM ${TABLE}_seq WHERE topic = $1`, [topic])).rows).toEqual([{ kept: true }]);
+		}
+	}));
+
+	const remembered = async () => (await admin.query(`SELECT count(*)::int AS n FROM ${TABLE}_seq WHERE vacant_until IS NOT NULL`)).rows[0].n;
+	const fill = topics => admin.query(`INSERT INTO ${TABLE}_seq (topic, seq, epoch, vacant_until) SELECT 'filler-' || i, 1, 1, now() - interval '1 hour' FROM generate_series(1, $1::int) i`, [topics]);
+
+	it('remembers a bounded number, by cleanup passes and without them', async () => {
+		const store = make(admin, { maxTopics: 1 });
+		await fill(MAX_DROPPED_TOPICS + 300);
+		await store.publish(platform, 'old', 'e', 1);
+		for (let i = 0; i < 255; i++) await store.publish(platform, 'topic-' + i, 'e', 1);
+		expect(await remembered()).toBe(MAX_DROPPED_TOPICS + 300 + 255);
+		await store.publish(platform, 'last', 'e', 1);
+		expect(await remembered()).toBe(MAX_DROPPED_TOPICS);
+		make(admin, { cleanupInterval: INTERVAL });
+		await admin.query(`UPDATE ${TABLE}_seq SET topic = 'renamed-' || topic WHERE topic LIKE 'filler-%'`);
+		await fill(100);
+		for (let pass = 0; pass < 4; pass++) await cleanup();
+		expect(await remembered()).toBe(MAX_DROPPED_TOPICS);
+		// The ones dropped last stay.
+		expect(await store.seq('old')).toBe(1);
+	});
+
+	const inUse = async () => (await admin.query(`SELECT topic FROM ${TABLE}_seq WHERE vacant_until IS NULL ORDER BY last_used_at, topic`)).rows.map(row => row.topic);
+
+	it('drops one topic per new one, the oldest first', async () => {
+		const store = make(admin, { maxTopics: 50 }), other = make(publisher, { maxTopics: 50 });
+		const order = [];
+		const say = async (name, by = store) => {
+			await by.publish(platform, name, 'e', 1);
+			if (order.includes(name)) order.splice(order.indexOf(name), 1);
+			order.push(name);
+			if (order.length > 50) order.shift();
+			expect(await inUse()).toEqual(order);
+		};
+		for (let i = 0; i < 80; i++) await say('t-' + i);
+		// Topics that are used again, dropped by another store or dropped before.
+		for (const i of [30, 31, 33, 36, 37, 38, 39, 40]) await say('t-' + i);
+		for (let i = 80; i < 90; i++) await say('t-' + i, i % 3 ? store : other);
+		for (const i of [1, 2, 3]) await say('t-' + i);
+		await store.publishBatch(platform, ['x', 'y', 'z'].map(topic => ({ topic, event: 'e', data: 1 })));
+		expect(await inUse()).toHaveLength(50);
+		expect((await inUse()).slice(-3)).toEqual(['x', 'y', 'z']);
+	});
+
+	it.each(['the ttl', 'a smaller maxTopics'])('drops nothing below maxTopics after another server removed topics by %s', async by => {
+		const store = make(admin, { maxTopics: 50, ttlSeconds: 60 });
+		const topics = Array.from({ length: 50 }, (_, i) => 't-' + i);
+		for (const topic of topics) await store.publish(platform, topic, 'e', 1);
+		await store.publish(platform, 'one more', 'e', 1);
+		if (by === 'the ttl') await age("last_used_at = last_used_at - interval '1 minute'", topics.slice(20, 40));
+		make(publisher, { maxTopics: by === 'the ttl' ? 50 : 30, ttlSeconds: 60, cleanupInterval: INTERVAL });
+		await cleanup();
+		const left = await inUse();
+		expect(left).toHaveLength(30);
+		for (let i = 0; i < 20; i++) await store.publish(platform, 'new-' + i, 'e', 1);
+		expect((await inUse()).slice(0, 30)).toEqual(left);
+		await store.publish(platform, 'last', 'e', 1);
+		expect(await inUse()).toHaveLength(50);
+		expect(await store.since(left[0], 0)).toEqual([]);
+		expect(await store.since(left[1], 0)).toHaveLength(1);
+	});
+
+	it('drops one topic per new one when several servers and calls open topics at once', async () => {
+		const servers = [admin, publisher, holding].map(client => make(client, { maxTopics: 200 }));
+		const old = Array.from({ length: 200 }, (_, i) => 'old-' + String(i).padStart(3, '0'));
+		for (const topic of old) await servers[0].publish(platform, topic, 'e', 1);
+		await age("last_used_at = now() - interval '1 hour'", old);
+		for (let round = 0, opened = 0; round < 24; round++) {
+			const calls = 1 + round % 4;
+			await Promise.all(servers.flatMap((store, s) => Array.from({ length: calls }, (_, i) => store.publish(platform, `t-${round}-${s}-${i}`, 'e', 1))));
+			opened += calls * servers.length;
+			expect((await inUse()).filter(topic => topic.startsWith('old'))).toEqual(old.slice(opened));
+		}
+	});
+
+	it('does not wait for a batch when it removes old records', async () => {
+		const store = make(admin), other = make(remover, { maxTopics: 1 });
+		// The batch takes them by name, a removal the oldest record first. Each could
+		// then hold the row the other one waits for.
+		for (const topic of ['b', 'a']) await store.publish(platform, topic, 'e', 1);
+		await other.publish(platform, 'first', 'e', 1);
+		await age("vacant_until = now() - interval '2 days'", ['b']);
+		await age("vacant_until = now() - interval '1 day 1 minute'", ['a']);
+		await admin.query(`CREATE TRIGGER hold_batch BEFORE UPDATE ON ${TABLE}_seq
+			FOR EACH ROW WHEN (NEW.topic = 'a') EXECUTE FUNCTION ${TABLE}_hold_row(${COMMIT})`);
+		await hold(COMMIT);
+		const batch = store.publishBatch(platform, ['a', 'b'].map(topic => ({ topic, event: 'e', data: 2 })));
+		await waitsAt(COMMIT);
+		let removed = false;
+		const opens = (async () => {
+			for (let i = 0; i < 260; i++) await other.publish(platform, 'topic-' + i, 'e', 1);
+			removed = true;
+		})();
+		await expect.poll(async () => removed || (await admin.query("SELECT 1 FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted")).rowCount > 0, { interval: 20, timeout: 20_000 }).toBe(true);
+		const waited = !removed;
+		await release(COMMIT);
+		await Promise.all([batch, opens]);
+		expect(waited).toBe(false);
+		expect([await store.seq('a'), await store.seq('b')]).toEqual([1, 1]);
+	}, 40_000);
+
+	it('keeps the epoch of a cleared topic for a day after the drop', async () => {
+		const store = make(admin, { maxTopics: 1 });
+		await store.publish(platform, 'room', 'e', 1);
+		await store.clearTopic('room');
+		const epoch = await store.currentEpoch('room');
+		await store.publish(platform, 'other', 'e', 1);
+		make(remover, { maxTopics: 1, cleanupInterval: INTERVAL });
+		const passes = async () => {
+			for (let pass = 0; pass < 4; pass++) await cleanup();
+			return (await admin.query(`SELECT epoch::float8, vacant_until IS NOT NULL AS dropped FROM ${TABLE}_seq WHERE topic = 'room'`)).rows;
+		};
+		expect(await passes()).toEqual([{ epoch, dropped: true }]);
+		await age("vacant_until = vacant_until - interval '23 hours'", ['room']);
+		expect(await passes()).toEqual([{ epoch, dropped: true }]);
+		await age("vacant_until = vacant_until - interval '1 hour'", ['room']);
+		expect(await passes()).toEqual([]);
+	});
+
+	it('looks like a topic without a history to a server of an earlier version', async () => {
+		const store = make(admin, { maxTopics: 1, ttlSeconds: 60 });
+		for (const topic of ['room', 'other']) await store.publish(platform, topic, 'e', 1);
+		// Earlier versions start a new epoch when this time has passed.
+		expect((await admin.query(`SELECT vacant_until < now() AS past FROM ${TABLE}_seq WHERE topic = 'room'`)).rows).toEqual([{ past: true }]);
 	});
 });

@@ -15,13 +15,20 @@ ${CALLER_FLOOR}
 local live = redis.call('exists', KEYS[1]) == 1
 local seq = '0'
 local current
+local dropped = false
 if live then
   seq = redis.call('get', KEYS[1]) or '0'
   current = redis.call('get', KEYS[3]) or '0'
 else
-  current = vacantEpoch(KEYS[3], KEYS[4], ARGV[3], tonumber(ARGV[4]), ARGV[5] == '1') or ''
+  local kept, mode
+  current, kept, mode = vacantEpoch(KEYS[3], KEYS[4], ARGV[3], tonumber(ARGV[4]), ARGV[5] == '1')
+  current = current or ''
+  seq = kept or '0'
+  dropped = mode == 'f'
 end
 local floor = live and callerFloor(redis.call('get', KEYS[4])) or ''
+-- A caller-numbered topic without events has lost everything up to its number.
+if dropped or (floor ~= '' and redis.call('exists', KEYS[2]) == 0) then floor = seq end
 if (floor == '' or ARGV[6] ~= '1') and ARGV[2] ~= '' and ARGV[2] ~= current then
   return {seq, current, 1, floor, {}}
 end
@@ -51,6 +58,16 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, s
 		const [error, value] = replies[0];
 		if (error) throw error;
 		return value;
+	}
+	// The number of a dropped topic is in its record. A topic that returned
+	// between the two reads has its counter again.
+	async function currentSeq(topic) {
+		const seq = await readStamped(topic, 'get', keys.seq(topic));
+		if (seq !== null) return parseInt(seq, 10);
+		const state = await redis.get(keys.vacant(topic));
+		const kept = /^d:\d+:(\d+)f?e?$/.exec(state ?? '');
+		if (kept) return parseInt(kept[1], 10);
+		return state === 'c' || state?.startsWith('f:') ? parseInt(await redis.get(keys.seq(topic)) ?? '0', 10) : 0;
 	}
 	// A topic's current generation (EPOCH_SCRIPT): its seq space's epoch, or
 	// its vacant token while it has none, drawn and kept when `create` is set.
@@ -108,5 +125,5 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, s
 		return { seq: parseInt(reply[0], 10) || 0, epoch: parseEpoch(topic, reply[1]), stale: Number(reply[2]) === 1, floor: reply[3] === '' ? null : Number(reply[3]), raw: reply[4] };
 	}
 
-	return { currentEpoch, currentEpochs, readGeneration, readStamped };
+	return { currentEpoch, currentEpochs, currentSeq, readGeneration, readStamped };
 }

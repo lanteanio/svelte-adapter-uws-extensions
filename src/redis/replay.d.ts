@@ -88,9 +88,11 @@ export interface RedisReplayOptions {
 	maxDataBytes?: number;
 	/**
 	 * Max number of topics holding replay state, as in the core replay
-	 * plugin: creating a topic past the cap evicts the least recently used
-	 * topic's buffer, sequence counter and epoch. One cap for every instance
-	 * sharing the key prefix. Publishes, `clearTopic` and reads (`seq`,
+	 * plugin: creating a topic past the cap deletes the events of the least
+	 * recently used one. That topic goes on with its number and epoch for 24
+	 * hours, but a client that missed an event has to load the full data. Set
+	 * the cap above the number of topics in use at the same time. One cap for
+	 * every instance sharing the key prefix. Publishes, `clearTopic` and reads (`seq`,
 	 * `since`, `gap`, `replay`, at most once a minute per topic per process)
 	 * count as use.
 	 * @default 100
@@ -246,7 +248,7 @@ export interface RedisReplayBuffer {
 	 */
 	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions | null): Promise<ReplayPublishOutcome>;
 
-	/** Get the current sequence number for a topic. Returns 0 if unknown. */
+	/** Get the current sequence number for a topic, also of one whose events were dropped. Returns 0 if unknown. */
 	seq(topic: string): Promise<number>;
 
 	/**
@@ -293,7 +295,11 @@ export interface RedisReplayBuffer {
 	 */
 	gap(topic: string, lastSeenSeq: number): Promise<ReplayGap>;
 
-	/** Get all buffered messages after a given sequence number. */
+	/**
+	 * Get all buffered messages after a given sequence number. With an epoch the
+	 * answer is `null` when the epoch is another one, or when none of the missed
+	 * messages is left.
+	 */
 	since(topic: string, since: number): Promise<BufferedMessage[]>;
 	since(topic: string, since: number, epoch: number | null | undefined): Promise<BufferedMessage[] | null>;
 
@@ -366,8 +372,8 @@ export interface RedisReplayBuffer {
 	 * integer. Empty topics receive an expiring generation that their first publish adopts. Drawn anew (never equal to
 	 * the epoch it replaces) whenever the authoritative seq numbering for the
 	 * topic restarts (`clearTopic`, or a
-	 * publish creating the topic again after expiry, eviction, `clear()` or a
-	 * lossy reshard). The resume hook compares this to the client's presented
+	 * publish creating the topic again after `clear()`, a lossy reshard or more
+	 * than 24 hours without its events). The resume hook compares this to the client's presented
 	 * epoch to choose gap-fill (match) or cold-rehydrate (mismatch).
 	 */
 	currentEpoch(topic: string): Promise<number>;

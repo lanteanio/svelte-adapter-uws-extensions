@@ -69,7 +69,7 @@ it('was written for these schema versions', () => {
 	// A changed number means: read both rollback sections of MIGRATION.md again, decide what an
 	// older release cannot live with and add the statements. Only then change the number here.
 	expect(Object.fromEntries(stated.map(store => [store, postgresMigrations({ store }).length]))).toEqual({
-		replay: 5, idempotency: 2, jobs: 5, tasks: 10, 'dead-letter': 8, 'alarm-store': 7,
+		replay: 6, idempotency: 2, jobs: 5, tasks: 10, 'dead-letter': 8, 'alarm-store': 7,
 		'forget-jobs': 2, 'forget-cluster': 2, 'aggregate-generations': 2
 	});
 });
@@ -178,7 +178,7 @@ it('lets the stores of 0.6.0-next.66 start again and takes their tables back on 
 	await alarms.set('room', 1, null, generation);
 
 	const newer = Object.keys(next66).filter(store => postgresMigrations({ store }).length > next66[store].length);
-	expect(newer.sort()).toEqual(['alarm-store', 'tasks']);
+	expect(newer.sort()).toEqual(['alarm-store', 'replay', 'tasks']);
 	limits.known = next66;
 	for (const store of newer) {
 		await expect(migrate(client, { store })).rejects.toThrow('incompatible ledger');
@@ -194,7 +194,7 @@ it('lets the stores of 0.6.0-next.66 start again and takes their tables back on 
 	expect([await count('svti_tasks'), await count('svti_alarms')]).toEqual([1, 1]);
 
 	limits.known = null;
-	// With autoMigrate: false only these two stores need migrate() first.
+	// With autoMigrate: false only these stores need migrate() first.
 	for (const store of Object.keys(next66)) {
 		const started = validateSchema(client, { store });
 		if (newer.includes(store)) await expect(started).rejects.toThrow('incomplete ledger');

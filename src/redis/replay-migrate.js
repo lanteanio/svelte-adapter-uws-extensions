@@ -151,7 +151,7 @@ export async function migrateReplayToStream(client, options = {}) {
 			if (existing > 0 && !dryRun) await redis.unlink(target);
 			// Set with the first page, so a copy that fails or outlives its
 			// topic does not leave a stream that never expires.
-			let remaining = dryRun ? -1 : await redis.pttl(client.key('replay:seq:{' + topic + '}'));
+			let remaining = dryRun ? -1 : await redis.pttl(source);
 			const write = async page => {
 				const pipeline = redis.pipeline();
 				for (const entry of page) pipeline.xadd(target, 'MAXLEN', oldFloor === null ? '~' : '=', size, entry.seq + '-0',

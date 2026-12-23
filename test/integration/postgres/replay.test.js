@@ -844,15 +844,15 @@ describe('postgres replay (integration)', () => {
 				const bEpoch = await r.currentEpoch('b');
 				await r.publish(platform, 'c', 'msg', { id: 1 });
 				expect(await r.seq('a')).toBe(2);
-				expect(await r.seq('b')).toBe(0);
+				expect(await r.seq('b')).toBe(1);
 				expect((await client.query(`SELECT count(*)::int AS n FROM ${TABLE} WHERE topic = 'b'`)).rows[0].n).toBe(0);
-				expect((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}_seq`)).rows[0].n).toBe(2);
+				expect((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}_seq WHERE vacant_until IS NULL`)).rows[0].n).toBe(2);
 
 				await r.publishBatch(platform, [{ topic: 'b', event: 'msg', data: 2 }]);
-				expect(await r.currentEpoch('b')).not.toBe(bEpoch);
+				expect(await r.currentEpoch('b')).toBe(bEpoch);
 				platform.reset();
 				await r.resumeHook()({}, { lastSeenSeqs: { b: 1 }, lastSeenEpochs: { b: bEpoch }, platform });
-				expect(platform.sent.some((s) => s.topic === '__replay:b' && s.event === 'rehydrate')).toBe(true);
+				expect(platform.sent.map(({ event, data }) => [event, data?.seq ?? data?.truncated])).toEqual([['msg', 2], ['end', undefined]]);
 			} finally {
 				r.destroy();
 			}
@@ -870,9 +870,10 @@ describe('postgres replay (integration)', () => {
 				await r.ready();
 				await r.publish(platform, 'fresh', 'msg', { id: 1 });
 				// The legacy row counted toward the cap and was the least recently used.
-				expect(await r.seq('room')).toBe(0);
+				expect((await client.query(`SELECT topic FROM ${TABLE}_seq WHERE vacant_until IS NULL`)).rows).toEqual([{ topic: 'fresh' }]);
 				await r.publish(platform, 'room', 'msg', { id: 1 });
-				expect(await r.currentEpoch('room')).not.toBe(41);
+				expect(await r.currentEpoch('room')).toBe(41);
+				expect(await r.seq('room')).toBe(51);
 			} finally {
 				r.destroy();
 			}
@@ -984,7 +985,7 @@ describe('postgres replay (integration)', () => {
 				expect(order).toEqual(['beta', 'gamma', 'alpha', 'empty']);
 				// A new topic keeps the two most recently published existing ones.
 				await r.publish(platform, 'fresh', 'msg', { id: 1 });
-				const left = (await client.query(`SELECT topic FROM ${TABLE}_seq ORDER BY topic`)).rows.map((row) => row.topic);
+				const left = (await client.query(`SELECT topic FROM ${TABLE}_seq WHERE vacant_until IS NULL ORDER BY topic`)).rows.map((row) => row.topic);
 				expect(left).toEqual(['beta', 'fresh']);
 			} finally {
 				r.destroy();
@@ -1323,7 +1324,7 @@ describe('postgres replay (integration)', () => {
 
 				// Pass 1 runs trimTopics against the now-committed sequence rows and removes both idle topics.
 				await handles[handles.length - 1].cb();
-				expect(Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}_seq`)).rows[0].n)).toBe(0);
+				expect(Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}_seq WHERE vacant_until IS NULL`)).rows[0].n)).toBe(0);
 				expect(breaker.failures).toBe(0);
 			} finally {
 				seeder.destroy();

@@ -841,7 +841,7 @@ it.each([false, true])('uses one slot across cold startup, count, erasure and pu
 		const [, result] = await Promise.all([ready, replay.publish(platform, 'a', 'step', 1)]);
 		expect(result).toMatchObject({ outcome: 'committed', seq: 1 });
 		await replay.clearTopic('b');
-		await expect(replay.seq('a')).resolves.toBe(0);
+		await expect(replay.since('a', 0)).resolves.toEqual([]);
 		await expect(replay.publish(platform, 'b', 'step', 2)).resolves.toMatchObject({ outcome: 'committed', seq: 1 });
 	} finally { replay.destroy(); await db.end(); }
 });

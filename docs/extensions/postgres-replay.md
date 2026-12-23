@@ -48,7 +48,7 @@ Subscribe acknowledgements never read Postgres. The line in `init` lets cold sub
 
 Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync).
 
-Upgrading an existing table to schema version 5 requires stopping older writers first and granting `EXECUTE` on `<table>_next_seq` when using `autoMigrate: false` ([migration guide](../../MIGRATION.md#replay-publish-validation-and-caller-numbering)). `maxTopics` bounds the topic rows as on Redis, and with `ttlSeconds > 0` cleanup deletes the row of a topic idle for longer; see [topic limits, epochs and caller numbering](../replay-topics.md).
+Upgrading an existing table to schema version 5 requires stopping older writers first and granting `EXECUTE` on `<table>_next_seq` when using `autoMigrate: false` ([migration guide](../../MIGRATION.md#replay-publish-validation-and-caller-numbering)). `maxTopics` bounds the topic rows as on Redis, and with `ttlSeconds > 0` cleanup drops a topic idle for longer. The row of a dropped topic stays for 24 hours with its number and epoch; see [topic limits, epochs and caller numbering](../replay-topics.md).
 
 ### Setup
 
@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS svti_replay_seq (
 );
 ```
 
-The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` and `read()`. Schema versions 1 through 5 add `epoch` and `user_id` (v1), the unique `(topic, seq)` identity index (v2), `last_used_at` for `maxTopics` LRU eviction (v3), `vacant_until` for vacant topic generations (v4), and `caller_floor` plus `<table>_next_seq` for caller-numbered topics (v5). `postgresMigrations({ store: 'replay' })` returns the exact SQL, and [schema transitions](../postgres-support.md#schema-transitions-and-readiness) lists the full additions.
+The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` and `read()`. Schema versions 1 through 6 add `epoch` and `user_id` (v1), the unique `(topic, seq)` identity index (v2), `last_used_at` for `maxTopics` LRU eviction (v3), `vacant_until` for vacant topic generations and dropped topics (v4), `caller_floor` plus `<table>_next_seq` for caller-numbered topics (v5), and an index of the topics in use (v6). `postgresMigrations({ store: 'replay' })` returns the exact SQL, and [schema transitions](../postgres-support.md#schema-transitions-and-readiness) lists the full additions.
 
 ### Options
 
@@ -96,7 +96,7 @@ The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` 
 | `table` | `'svti_replay'` | Table name |
 | `size` | `1000` | Max messages per topic |
 | `ttlSeconds` | `0` | Row expiry in seconds (0 = never). A topic not published for longer also loses its `svti_replay_seq` row. |
-| `maxTopics` | `100` | Max topics holding replay state in the table, across every instance; the least recently used topic (publishes and reads count) is evicted past it ([topic limit](../replay-topics.md)) |
+| `maxTopics` | `100` | Max topics holding replay state in the table, across every instance; past it the least recently used topic (publishes and reads count) loses its events. Set it above the number of topics in use at the same time ([topic limit](../replay-topics.md)) |
 | `autoMigrate` | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
 | `cleanupInterval` | `60000` | Maximum jitter delay between bounded cleanup passes in ms (0 disables); [retention limits](../postgres-retention.md) |
 | `forgetUserId` | - | `({ topic, event, data }) => userId`: names the author of an event so that `purgeUser` can erase it ([right to erasure](erasure.md)) |

@@ -40,12 +40,14 @@ pass and resumes from an indexed topic cursor. The cursor advances even when a
 busy topic consumes the row budget, so other topics still progress.
 
 Replay topic
-cleanup removes sequence-table rows, with their events, for topics past
-`maxTopics` (least recently used first). If `ttlSeconds > 0`, cleanup also
-removes topics idle for longer than this interval. It reads the cutoff once per pass and then
+cleanup removes the events of topics past `maxTopics` (least recently used
+first). If `ttlSeconds > 0`, cleanup also removes those of topics idle for longer
+than this interval. The sequence-table row stays for 24 hours, with the time of the
+drop in `vacant_until`, so that the topic can go on with its number and epoch. At most 10,000 such
+rows are kept. It reads the cutoff once per pass and then
 removes topics in autocommit statements of about 2,000 event rows each (2,000 /
 `size` topics, between 8 and 256, at most 63 per pass) beside the pass
-transaction, so each removed row stays locked only for its own statement and
+transaction, so each row stays locked only for its own statement and
 rows other sessions hold are skipped. A topic that gets an event while the
 statement runs is kept with all its events. While a topic backlog remains, the
 next pass follows after 100 ms.

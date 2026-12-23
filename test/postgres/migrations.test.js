@@ -18,7 +18,8 @@ describe('PostgreSQL migration contracts', () => {
 				'c2767b2b839b55691f7ed6f1765593557f6dac4df93fe0c135d33cfc0cbcc608',
 				'56a67eb06059997d56a3a8d7953bb5b28f87dc0d2285056c795b417a69df26f1',
 				'4a9e46dd529ed38614d0ff3dad7a70e554f36f728ee7d8e3488fd3c05804994e',
-				'71402cd6cc7bae1b1bb02445bb691dd0e2a39111fedc8a244eff93c0d7e64b21'
+				'71402cd6cc7bae1b1bb02445bb691dd0e2a39111fedc8a244eff93c0d7e64b21',
+				'7d4a69c0a087bdbf97899efa4e06f17655591eb5df5a071b12aaf8e779a8bbc3'
 			],
 			jobs: ['11f28312fe2e244e9ae6d46b047f4a2a7f9a55a41376be0feacd4004229c13c9', '5ef2532f61b39c4c9624b34b8cc9bc16688da0f6bc9a909db0bb98d7cc097faa'],
 			tasks: ['974a263bf65bdcaef75e66700a146bceb117b925eef1cad9435abafa2c5702ae', '0704682d4a9506e64c399c2a5df98b306c9200c89ab8d4ae7e0939a61eb678ce'],
@@ -336,7 +337,10 @@ describe('PostgreSQL migration contracts', () => {
 
 	it('adds replay last use, seeded from the newest event of each topic, as version 3', () => {
 		const versions = postgresMigrations({ store: 'replay' });
-		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5]);
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(versions[5].statements).toEqual([
+			'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_replay_in_use ON svti_replay_seq (topic) WHERE vacant_until IS NULL'
+		]);
 		expect(versions[2].statements).toEqual([
 			'ALTER TABLE svti_replay_seq ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()',
 			'DO $migration$ BEGIN LOCK TABLE svti_replay_seq IN SHARE ROW EXCLUSIVE MODE; UPDATE svti_replay_seq s SET last_used_at = COALESCE((SELECT r.created_at FROM svti_replay r WHERE r.topic = s.topic ORDER BY r.seq DESC LIMIT 1), to_timestamp(0)); END $migration$'
