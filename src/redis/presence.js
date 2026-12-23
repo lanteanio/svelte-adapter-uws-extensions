@@ -1633,6 +1633,7 @@ export function createPresence(client, options = {}) {
 					entry.remoteIdentity = true;
 					snapshotClock(entry, result[3], result[4]);
 					if (mergeSnapshotFields(entry, restored.fields, result[4], observed)) subscriberCtx.reconcileFields(topic, key, entry);
+					bufferDiff(topic, 'join', key, publicData(entry), platform);
 				}
 				// A read-only duplicate inherits the last tab's membership. Only
 				// Redis knows which incarnation the rollback actually removed.
@@ -2412,6 +2413,9 @@ export function createPresence(client, options = {}) {
 				joinWrite.epoch = reply[4];
 				joinWrite.revision = reply[6];
 				joinWrite.fallback = !reply[2] && reply[5] === 1;
+				// A refused join shows the row that won. A roster read shared with
+				// an earlier caller can be older than that row.
+				if (!reply[2] && reply[1]) joinWrite.found = reply[1];
 				reservation.joined = Number(reply[7]);
 				if (reply[8]) {
 					const after = Number(reply[8]);
@@ -2615,7 +2619,9 @@ export function createPresence(client, options = {}) {
 			// Another tab of this identity wrote nothing. What this worker heard of
 			// the member since the read began is newer than the row.
 			const { roster: opened } = reservation;
-			const stored = (joinWrite ? entries : opened.rows ?? entries).get(key);
+			const stored = joinWrite?.found
+				? parseEntries({ [key]: joinWrite.found }, fieldNames.fromServer).get(key)
+				: (joinWrite ? entries : opened.rows ?? entries).get(key);
 			let committed = topicData.get(key);
 			if (reservation.after === undefined) reservation.fenceId ??= fingerprint(topic, key);
 			const localErasure = reservation.after === undefined ? erasures.get(reservation.fenceId) : undefined;

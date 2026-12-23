@@ -17,7 +17,11 @@ const cleanups = [];
 
 /** Hold the next call of a script before Redis runs it, or only its reply. */
 function hold({ redis }, script, part) {
-	const name = evalCachedName(redis, script), original = redis[name];
+	return holdCommand(redis, evalCachedName(redis, script), part);
+}
+
+function holdCommand(redis, name, part) {
+	const original = redis[name];
 	const arrived = Promise.withResolvers(), resume = Promise.withResolvers();
 	redis[name] = async function (...args) {
 		redis[name] = original;
@@ -522,6 +526,51 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await expect(joining).rejects.toMatchObject({ code: 'WS_CLOSED' });
 		expect(await a.stored()).toBe('Two');
 		await poll(() => [a, b, c].map(server => server.name())).toEqual(['Two', 'Two', 'Two']);
+	});
+
+	it('reaches the viewers of a server that takes it over from a join that was given up', async () => {
+		const { servers: [b, a], held, gaps } = start(2, { gap: true, holds: frame => frame.payload?.data?.name === 'New' });
+		await a.watch();
+		await a.join('Old');
+		await gaps[1].reconnect(async () => {});
+		await b.join('New');
+		await poll(() => held.frames.length).toBe(1);
+		const read = holdCommand(a.redis, 'hgetall', 'reply');
+		const closed = mockWs({ id: 'alice', name: 'Other' });
+		const joining = a.tracker.join(closed, 'room', a.platform);
+		await read.arrived;
+		await a.leave(closed);
+		read.release();
+		await expect(joining).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		expect(await b.stored()).toBe('New');
+		held.releaseAll();
+		await poll(() => [a, b].map(server => server.name())).toEqual(['New', 'New']);
+	});
+
+	it('comes from the row that refused a join, not from an older roster read', async () => {
+		const { servers: [a, b, c] } = start(3);
+		for (const server of [a, c]) await server.watch();
+		await a.join('Bob', 'bob');
+		const read = holdCommand(a.redis, 'hgetall', 'reply');
+		const watching = a.watch();
+		await read.arrived;
+		// The join reads its clock first and reaches Redis after the other one.
+		const write = hold(a, JOIN_SCRIPT, 'call');
+		const joining = a.join('Old');
+		await write.arrived;
+		await delay(5);
+		await b.join('New');
+		write.release();
+		await poll(() => a.redis.hlen(a.client.key('presence:user:{room}:alice'))).toBe(2);
+		await delay(50);
+		read.release();
+		const [, tab] = await Promise.all([watching, joining]);
+		a.tracker.flushDiffs();
+		// The new tab, and with it every heartbeat of this server.
+		expect(a.platform.sent.find(frame => frame.ws === tab && frame.event === 'state').data.alice.name).toBe('New');
+		expect(await b.stored()).toBe('New');
+		await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
+		expect(await a.tracker.list('room')).toContainEqual({ id: 'alice', name: 'New' });
 	});
 
 	it('has the field value Redis holds when two servers change it at once', async () => {
