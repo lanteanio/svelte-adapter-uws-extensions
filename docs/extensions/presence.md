@@ -77,6 +77,10 @@ Cross-instance traffic on the dedicated `presence:events:{topic}` Redis pub/sub 
 
 Joins are staged with full rollback on failure: local state is set up first, then the Redis hashes are written, then the WebSocket is subscribed. If any step fails (circuit breaker trips, Redis is down, WebSocket closed during an async gap), all prior steps are undone - local maps, the Redis state, and any buffered diff entry are reversed. Compensating join+leave ops on the same key in the same tick collapse to nothing on the wire.
 
+A `join()` for a connection that is already in the room does nothing. While
+the first one is still waiting for Redis, a second one waits with it and gets
+the same result or the same error. After a `leave()`, a join starts anew.
+
 **Storage layout.** Permit all four key families (`presence:*`) in Redis
 ACLs before upgrading. The `{topic}` hash tag places each topic's hashes
 in one Cluster slot so join, leave, update and grace scripts stay atomic.

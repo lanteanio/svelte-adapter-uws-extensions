@@ -2262,6 +2262,9 @@ export function createPresence(client, options = {}) {
 	 * unsubscribe is noticed before the tap is there. An older snapshot request
 	 * can also be refused meanwhile, and the adapter then takes back a tap that
 	 * no other attempt holds or has confirmed.
+	 *
+	 * A second call for a join that is still running shares its result, or it
+	 * would report a member that the first one then takes back.
 	 */
 	async function joinTopic(ws, topic, platform) {
 		if (typeof topic !== 'string') throw new TypeError('Topic must be a string');
@@ -2275,21 +2278,32 @@ export function createPresence(client, options = {}) {
 			return;
 		}
 		startHeartbeat();
-		if (wsTopics.get(ws)?.has(topic)) return;
+		const present = wsTopics.get(ws)?.get(topic);
+		if (present) return present.join.running;
+		/** @type {{ running: Promise<void> | undefined }} */
+		const join = { running: undefined };
+		join.running = runJoin(ws, topic, platform, join);
+		try { await join.running; } finally { join.running = undefined; }
+	}
+
+	async function runJoin(ws, topic, platform, join) {
 		let ran = false;
 		await pendingSubscribe(ws, '__presence:' + topic, async (lane) => {
 			ran = true;
-			await joinRoom(ws, topic, platform, lane);
+			await joinRoom(ws, topic, platform, join, lane);
 			return wsTopics.get(ws)?.has(topic) === true;
 		});
 		// The adapter runs nothing for a closed socket or one at its limit of
 		// pending subscribes.
-		if (!ran) await joinRoom(ws, topic, platform);
+		if (!ran) await joinRoom(ws, topic, platform, join);
 	}
 
-	async function joinRoom(ws, topic, platform, lane, attempt = 0) {
+	async function joinRoom(ws, topic, platform, join, lane, attempt = 0) {
 			let connTopics = wsTopics.get(ws);
-			if (connTopics && connTopics.has(topic)) return;
+			// A second call shares the result of the join that is still running.
+			// After an erasure that can be a call made while this one started over.
+			const present = connTopics?.get(topic);
+			if (present) return present.join.running;
 			if (connTopics && connTopics.size >= maxTopicsPerConnection) return;
 
 			const selected = select(ws.getUserData());
@@ -2375,7 +2389,7 @@ export function createPresence(client, options = {}) {
 			// connection; a per-connection fallback key is never held.
 			const matchable = selectedKey !== null;
 			const owner = reserveOwner(counts, key);
-			const reservation = { key, data, committed: false, matchable, owner };
+			const reservation = { key, data, committed: false, matchable, owner, join };
 			connTopics.set(topic, reservation);
 			indexAdd(topic, key, ws);
 			counts.set(key, prevCount + 1);
@@ -2474,7 +2488,7 @@ export function createPresence(client, options = {}) {
 					throw err;
 				}
 				cancelAdmission();
-				return joinRoom(ws, topic, platform, lane, attempt + 1);
+				return joinRoom(ws, topic, platform, join, lane, attempt + 1);
 			};
 
 			let entries, shared;

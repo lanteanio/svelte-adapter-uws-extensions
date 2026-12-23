@@ -243,7 +243,8 @@ export class WsClosedError extends Error {
 export interface RedisPresenceTracker {
 	/**
 	 * Add a connection to a topic's presence.
-	 * Ignores `__`-prefixed topics. Idempotent. A subscription refused on an
+	 * Ignores `__`-prefixed topics. Idempotent: a call made while an earlier
+	 * one is still waiting for Redis settles with it. A subscription refused on an
 	 * open connection rolls back server state and resolves without joining.
 	 * `presence_joins_aborted_total` records `rate_limited` at the subscription
 	 * cap and `subscription_refused` for other open-socket refusals.
