@@ -25,7 +25,7 @@ import { isCluster } from '../../shared/cluster.js';
 import { createBusValidator } from '../../shared/bus-validate.js';
 import { mergeFields, newFieldMap } from './field-policy.js';
 import { INTERNAL_EVENTS } from './lua.js';
-import { makePublicData, parseEntries, deepEqual, acceptsDurable } from './data.js';
+import { makePublicData, parseEntries, deepEqual, acceptsDurable, settleDurable } from './data.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
 import { keepCommandDataOutOfErrors } from '../../shared/command-errors.js';
@@ -155,10 +155,12 @@ function isValidPresencePayload(event, payload) {
  *   mKeyspaceCleanups: { inc: () => void } | null | undefined,
  *   transientFields?: Set<string>,
  *   acceptsField: (k: string) => boolean,
- *   onRemoteMember?: (topic: string, event: string, payload: any) => boolean
+ *   onRemoteMember?: (topic: string, event: string, payload: any) => boolean,
+ *   onFields?: (topic: string, payload: any) => void,
+ *   heldEntry?: (topic: string, key: string) => any
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, cancelReconcile, onSubscribed, heardAll = () => true, onEmpty, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, cancelReconcile, onSubscribed, heardAll = () => true, onEmpty, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember, onFields, heldEntry }) {
 	const topicHashKey = providedTopicHashKey || makeKeys(client).topicHashKey;
 	const eventPrefix = client.key('presence:events:');
 	const publicData = makePublicData(transientFields);
@@ -909,10 +911,23 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					// is needed for a topic already admitted by the tracker.
 					if (parsed.topic !== topic) return;
 					if (!isValidPresencePayload(parsed.event, parsed.payload)) return;
-					if (parsed.instanceId === instanceId) return;
-					if (!activePlatform) return;
 					const ev = parsed.event;
 					const payload = parsed.payload;
+					// Our own events have been applied here. Only a stored field
+					// change counts again, in its order: one that Redis ran
+					// before it can arrive after it was applied, and its reply
+					// can find the last tab of the member gone.
+					const own = parsed.instanceId === instanceId;
+					if (own && (ev !== INTERNAL_EVENTS.FIELDS || !payload.revision)) return;
+					if (!activePlatform) return;
+					if (ev === INTERNAL_EVENTS.FIELDS && payload.revision) onFields?.(topic, payload);
+					const presented = own && (localData.get(topic)?.get(payload.key) ?? heldEntry?.(topic, payload.key));
+					if (presented) {
+						if (payload.incarnation !== presented.relayClock?.incarnation) return;
+						const behind = settleDurable(presented, payload.durable, payload.revision);
+						if (behind) bufferUpdate(topic, payload.key, behind, activePlatform);
+						return;
+					}
 					if (ev === INTERNAL_EVENTS.HEARTBEAT) {
 						if (parsed.joined !== undefined && (!isRecord(parsed.joined) || !Object.values(parsed.joined).every(Number.isSafeInteger))) return;
 						// A grace hold may keep a channel open after the last viewer leaves.

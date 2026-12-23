@@ -85,7 +85,7 @@ const {
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, ERASE_MEMBER_SCRIPT, CONFIRM_MEMBER_SCRIPT, CHECK_ERASED_HOLD_SCRIPT, PUBLISH_MEMBER_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
-import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, acceptsDurable, knownRevision } from './presence/data.js';
+import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, settleDurable, knownRevision } from './presence/data.js';
 import { createLocalIndex } from './presence/local-index.js';
 import { mergeFields, newFieldMap, withoutReservedNames } from './presence/field-policy.js';
 import { createDiffBuffer } from './presence/diff-buffer.js';
@@ -1252,6 +1252,8 @@ export function createPresence(client, options = {}) {
 		acceptsField: fieldNames.fromServer,
 		transientFields,
 		onRemoteMember,
+		onFields,
+		heldEntry: (topic, key) => heldMembers.get(topic)?.get(key)?.entry,
 		heardAll: entry => entry.gaps === gaps
 	});
 	const { subscribeToTopic } = subscriberCtx;
@@ -1762,8 +1764,14 @@ export function createPresence(client, options = {}) {
 		return reconcile;
 	}
 
-	/** Remove this reservation and clean up only membership still owned by it. */
 	async function undoJoin(ws, topic, key, reservation, write, platform) {
+		const settled = expectRow(topic, key);
+		try { await takeBackJoin(ws, topic, key, reservation, write, platform); }
+		finally { settled(); }
+	}
+
+	/** Remove this reservation and clean up only membership still owned by it. */
+	async function takeBackJoin(ws, topic, key, reservation, write, platform) {
 		endRoster(reservation);
 		const connTopics = wsTopics.get(ws);
 		if (connTopics?.get(topic) === reservation) {
@@ -1848,6 +1856,24 @@ export function createPresence(client, options = {}) {
 	}
 
 	/**
+	 * Members whose row this worker is writing, with the field changes heard
+	 * meanwhile: the row in the reply can be older than those.
+	 * @type {Map<string, { writes: number, fields: Map<string, any> }>}
+	 */
+	const rowWrites = new Map();
+	function expectRow(topic, key) {
+		const id = fingerprint(topic, key);
+		let record = rowWrites.get(id);
+		if (!record) rowWrites.set(id, record = { writes: 0, fields: new Map() });
+		record.writes++;
+		return () => { if (!--record.writes) rowWrites.delete(id); };
+	}
+	function onFields(topic, payload) {
+		const fields = rowWrites.size && rowWrites.get(fingerprint(topic, payload.key))?.fields;
+		if (fields) for (const name of Object.keys(payload.durable)) fields.set(name, { ...payload, durable: { [name]: payload.durable[name] }, transient: EMPTY_FIELDS });
+	}
+
+	/**
 	 * Take a row this worker wrote for a tab that has closed since. Another tab
 	 * or worker can have written after it, so its number places it as if a peer
 	 * had announced it.
@@ -1857,6 +1883,9 @@ export function createPresence(client, options = {}) {
 		if (!acceptMembership(topic, key, entry.joined)) return false;
 		const held = heldMembers.get(topic)?.get(key), carried = held?.entry;
 		subscriberCtx.receive(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, entry));
+		for (const payload of rowWrites.get(fingerprint(topic, key))?.fields.values() ?? []) {
+			if (payload.revision > entry.relayClock.identity) subscriberCtx.receive(topic, INTERNAL_EVENTS.FIELDS, payload);
+		}
 		// Nobody else presents a member whose hold this heartbeat still carries.
 		if (carried) held.entry = entry;
 		return true;
@@ -1872,6 +1901,7 @@ export function createPresence(client, options = {}) {
 		if (!owner) return;
 		const token = instanceId + ':' + (++joinSequence);
 		const { relayClock, joined } = cached;
+		const settled = expectRow(topic, key);
 		try {
 			const result = await evalCached(redis, RESTORE_IDENTITY_SCRIPT, 3,
 				userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
@@ -1899,6 +1929,7 @@ export function createPresence(client, options = {}) {
 			} else if (!applyOwnWrite(topic, key, restored)) return;
 			if (result[4] !== 1) await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
 		} catch { /* leave remains local if Redis is unavailable */ }
+		finally { settled(); }
 	}
 
 	/**
@@ -3112,17 +3143,12 @@ export function createPresence(client, options = {}) {
 							if (clock && result > 0) {
 								revision = result;
 								const current = localData.get(topic)?.get(key);
-								if (current?.relayClock === clock) for (const name of Object.keys(changedDurable)) {
-									if (!acceptsDurable(clock, name, revision)) {
-										if (waitForWrite) {
-											delete changedDurable[name];
-											delete changed[name];
-										}
-									} else if (!deepEqual(current.fields[name], changedDurable[name])) {
-										// An earlier write of another worker overtook this reply.
-										current.fields[name] = changedDurable[name];
-										current.fieldsBytes = undefined;
-										if (!waitForWrite) bufferUpdate(topic, key, { [name]: changedDurable[name] }, platform);
+								if (current?.relayClock === clock) {
+									const behind = settleDurable(current, changedDurable, revision);
+									if (behind && !waitForWrite) bufferUpdate(topic, key, behind, platform);
+									if (waitForWrite) for (const name of Object.keys(changedDurable)) if ((clock.fields.get(name) ?? clock.floor) > revision) {
+										delete changedDurable[name];
+										delete changed[name];
 									}
 								}
 							}

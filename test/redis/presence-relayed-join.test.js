@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPresence } from '../../src/redis/presence.js';
+import { RESTORE_IDENTITY_SCRIPT, UPDATE_SCRIPT } from '../../src/redis/presence/lua.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
+import { clientRoster, holdFrames } from '../helpers/park-frame.js';
 import { onRelay, relayedEvents } from '../helpers/presence-relay.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
@@ -10,6 +12,132 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 const withoutFields = (_channel, raw, send) => JSON.parse(raw).event === 'fields' ? Promise.resolve(0) : send();
 
 describe('presence relayed joins', () => {
+	it('do not take back a field change that Redis ran after them, once its tab has left', async () => {
+		const client = mockRedisClient(), options = { binary: false, topicThrottle: 0, select: u => ({ id: u.id, name: u.name }) };
+		const { duplicate } = client, held = holdFrames(client, frame => frame.event !== 'leave');
+		const a = createPresence(client, options), pa = mockPlatform(), pb = mockPlatform();
+		await a.sync(mockWs({}), 'room', pa);
+		client.duplicate = duplicate;
+		const b = createPresence(client, options);
+		try {
+			await b.join(mockWs({ id: 'alice', name: 'Old' }), 'room', pb);
+			held.releaseAll();
+			const here = mockWs({ id: 'alice', name: 'Old' });
+			await a.join(here, 'room', pa);
+			await a.update(here, 'room', { step: 1 }, pa);
+			held.frames.length = 0;
+			await b.join(mockWs({ id: 'alice', name: 'New' }), 'room', pb);
+			await a.update(here, 'room', { step: 2 }, pa);
+			await a.leave(here, pa);
+			expect(held.frames.map(({ frame }) => frame.event)).toEqual(['updated', 'fields']);
+			held.releaseAll();
+			a.flushDiffs();
+			expect(await b.list('room')).toEqual([{ id: 'alice', name: 'New', step: 2 }]);
+			expect(clientRoster(pa.published).alice).toEqual({ id: 'alice', name: 'New', step: 2 });
+		} finally { a.destroy(); b.destroy(); }
+	});
+
+	it('keep a field change that overtook another one when its tab leaves before Redis answers', async () => {
+		const client = mockRedisClient(), options = { binary: false, topicThrottle: 0, select: u => ({ id: u.id }) };
+		const { duplicate } = client, held = holdFrames(client, frame => frame.event === 'fields');
+		const a = createPresence(client, options), pa = mockPlatform(), pb = mockPlatform();
+		await a.sync(mockWs({}), 'room', pa);
+		client.duplicate = duplicate;
+		const b = createPresence(client, options), here = mockWs({ id: 'alice' }), there = mockWs({ id: 'alice' });
+		const evaluate = client.redis.eval, stored = Promise.withResolvers(), answer = Promise.withResolvers();
+		try {
+			await a.join(here, 'room', pa);
+			await b.join(there, 'room', pb);
+			await b.update(there, 'room', { step: 1 }, pb);
+			client.redis.eval = async function (script, ...args) {
+				const reply = await evaluate.call(this, script, ...args);
+				if (script !== UPDATE_SCRIPT) return reply;
+				stored.resolve();
+				await answer.promise;
+				return reply;
+			};
+			const update = a.update(here, 'room', { step: 2 }, pa);
+			await stored.promise;
+			expect(held.frames.map(({ frame }) => frame.payload.durable.step)).toEqual([1, 2]);
+			held.releaseAll();
+			await a.leave(here, pa);
+			answer.resolve();
+			await update;
+			a.flushDiffs();
+			expect(await b.list('room')).toEqual([{ id: 'alice', step: 2 }]);
+			expect(clientRoster(pa.published).alice).toEqual({ id: 'alice', step: 2 });
+		} finally { client.redis.eval = evaluate; a.destroy(); b.destroy(); }
+	});
+
+	it('keep a field change of another worker that arrives before the row a closing tab restored', async () => {
+		const client = mockRedisClient(), options = { binary: false, topicThrottle: 0, select: u => ({ id: u.id, name: u.name }) };
+		const a = createPresence(client, options), b = createPresence(client, options), pa = mockPlatform(), pb = mockPlatform();
+		const there = mockWs({ id: 'alice', name: 'Old' }), first = mockWs({ id: 'alice', name: 'Old' }), second = mockWs({ id: 'alice', name: 'New' });
+		const evaluate = client.redis.eval, stored = Promise.withResolvers(), answer = Promise.withResolvers();
+		try {
+			await a.sync(mockWs({}), 'room', pa);
+			await b.join(there, 'room', pb);
+			await a.join(first, 'room', pa);
+			await a.join(second, 'room', pa);
+			client.redis.eval = async function (script, ...args) {
+				const reply = await evaluate.call(this, script, ...args);
+				if (script !== RESTORE_IDENTITY_SCRIPT) return reply;
+				stored.resolve();
+				await answer.promise;
+				return reply;
+			};
+			const leaving = a.leave(second, pa);
+			await stored.promise;
+			await b.update(there, 'room', { step: 1 }, pb);
+			await a.leave(first, pa);
+			answer.resolve();
+			await leaving;
+			a.flushDiffs();
+			expect(await b.list('room')).toEqual([{ id: 'alice', name: 'Old', step: 1 }]);
+			expect(clientRoster(pa.published).alice).toEqual({ id: 'alice', name: 'Old', step: 1 });
+		} finally { client.redis.eval = evaluate; a.destroy(); b.destroy(); }
+	});
+
+	it('leave a member in grace in the heartbeat when its own field change arrives late', async () => {
+		vi.useFakeTimers();
+		const client = mockRedisClient(), held = holdFrames(client, frame => frame.event === 'fields');
+		const a = createPresence(client, { binary: false, grace: 5000, heartbeat: 100 }), pa = mockPlatform(), here = mockWs({ id: 'alice' });
+		try {
+			await a.sync(mockWs({}), 'room', pa);
+			await a.join(here, 'room', pa);
+			await a.update(here, 'room', { step: 1 }, pa);
+			await a.hooks.close(here, { platform: pa, code: 1006 });
+			expect(held.frames).toHaveLength(1);
+			held.releaseAll();
+			pa.reset();
+			await vi.advanceTimersByTimeAsync(100);
+			expect(pa.published.filter(frame => frame.event === 'heartbeat').map(frame => frame.data)).toEqual([{ alice: { id: 'alice', step: 1 } }]);
+		} finally { a.destroy(); vi.useRealTimers(); }
+	});
+
+	it.each(['relayed', 'local'])('keep a field change whose tab closes before the diff goes out (%s join)', async from => {
+		const client = mockRedisClient(), options = { binary: false, topicThrottle: 60000, select: u => ({ id: u.id, name: u.name }) };
+		const a = createPresence(client, options), b = createPresence(client, options), pa = mockPlatform(), pb = mockPlatform();
+		const here = mockWs({ id: 'alice', name: 'Old' });
+		try {
+			await b.join(mockWs({ id: 'alice', name: 'Old' }), 'room', pb);
+			await a.join(here, 'room', pa);
+			await a.sync(mockWs({}), 'room', pa);
+			for (const tracker of [a, b]) tracker.flushDiffs();
+			pa.reset();
+			const tab = from === 'relayed' ? here : mockWs({ id: 'alice', name: 'New' });
+			if (from === 'relayed') await b.join(mockWs({ id: 'alice', name: 'New' }), 'room', pb);
+			else await a.join(tab, 'room', pa);
+			await a.update(tab, 'room', { color: 'red' }, pa);
+			await a.leave(tab, pa);
+			await a.leave(here, pa);
+			a.flushDiffs();
+			const [row] = await b.list('room');
+			expect(row).toMatchObject({ id: 'alice', color: 'red' });
+			expect(pa.published.filter(frame => frame.event === 'diff').map(frame => frame.data)).toEqual([{ joins: { alice: row }, leaves: {} }]);
+		} finally { a.destroy(); b.destroy(); }
+	});
+
 	it('ask Redis once about the member of a transient change that nothing was heard of', async () => {
 		const client = mockRedisClient(), options = { binary: false, transient: ['typing'] };
 		const a = createPresence(client, options), b = createPresence(client, options), pa = mockPlatform(), pb = mockPlatform();
