@@ -14,7 +14,8 @@ import {
 	GAP_HOLD_MS,
 	GAP_MIN_SPACING_MS,
 	GAP_MAX_JITTER_MS,
-	GAP_MAX_LOST_TOPICS
+	GAP_MAX_LOST_TOPICS,
+	GAP_SLICE
 } from '../../src/redis/_gap-notices.js';
 import { DEACTIVATE_DRAIN_DEADLINE_MS } from '../../src/redis/_relay-queue.js';
 import { SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
@@ -111,6 +112,19 @@ describe('gap notices', () => {
 		r.notices.restoreEnded();
 		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
 		expect(r.published).toHaveLength(1);
+	});
+
+	it('tells only the named topics of a late activation, whoever else reports them', async () => {
+		const r = rig(new Map([['early', 2], ['later', 1], ['peer', 1], ['left', 0]]));
+		r.notices.peerLost('early');
+		r.notices.startedLate(['early', 'left'], new Set());
+		r.notices.peerLost('early');
+		r.notices.peerLost('peer');
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		expect(r.published.map((f) => [f.topic, f.data])).toEqual([['early', reconnected('test-bus')], ['peer', dropped('test-bus')]]);
+		expect(r.listings).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(r.published).toHaveLength(2);
 	});
 
 	it('merges losses into one round and keeps two rounds apart under a reconnect storm', async () => {
@@ -615,6 +629,188 @@ describe('pubsub bus gap notices', () => {
 		expect(gaps(p)).toHaveLength(0);
 		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
 		expect(gaps(p).map((f) => f.topic)).toEqual(['room']);
+	});
+
+	/** Activate a fresh bus over `p`. */
+	async function activateLate(p, options) {
+		const bus = createPubSubBus(client, options);
+		cleanups.push(() => bus.deactivate());
+		await bus.activate(p);
+		return bus;
+	}
+
+	it('notifies the topics connections held when a first activation came late, once', async () => {
+		const p = connectedPlatform();
+		p.connect('room', 'board', '__realtime');
+		p.connect('room');
+		p.connect('left').unsubscribe('left');
+		await activateLate(p);
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS / 2);
+		p.connect('later');
+		expect(gaps(p)).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS / 2);
+		expect(gaps(p)).toEqual([
+			{ topic: 'room', event: '__realtime.gap', data: reconnected('redis-pubsub'), options: { relay: false, seq: false, jitterMs: 2 } },
+			{ topic: 'board', event: '__realtime.gap', data: reconnected('redis-pubsub'), options: { relay: false, seq: false, jitterMs: 1 } }
+		]);
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS * 2);
+		expect(gaps(p)).toHaveLength(2);
+	});
+
+	it('notifies once when a bus is closed and activated again while another one runs', async () => {
+		const p = connectedPlatform();
+		await activateLate(p);
+		const bus = await activateLate(p, { channel: 'second' });
+		p.connect('room');
+		for (let runs = 1; runs < 4; runs++) {
+			await bus.deactivate();
+			await bus.activate(Object.create(p));
+			await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+			expect(gaps(p).map((f) => f.topic)).toEqual(Array(runs).fill('room'));
+		}
+	});
+
+	it('raises nothing for connections that subscribe after the first activation', async () => {
+		const p = connectedPlatform();
+		p.connect();
+		p.connect('__realtime');
+		const bus = await activateLate(p);
+		p.connect('room');
+		await bus.activate(p);
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(p.published).toEqual([]);
+	});
+
+	it('notifies the connections that stayed while the bus was deactivated', async () => {
+		const p = connectedPlatform();
+		const bus = await activateLate(p);
+		p.connect('room');
+		await bus.deactivate();
+		await bus.activate(p);
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		expect(gaps(p).map((f) => f.topic)).toEqual(['room']);
+	});
+
+	it('waits for the channel when it is lost within the second after a late first activation', async () => {
+		const p = connectedPlatform();
+		p.connect('room');
+		const opened = vi.spyOn(client, 'duplicate');
+		await activateLate(p);
+		const subscriber = opened.mock.results[0].value;
+		subscriber._listeners.get(SUBSCRIBER_RESTORING)();
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS * 2);
+		expect(gaps(p)).toHaveLength(0);
+		subscriber._listeners.get(SUBSCRIBER_RESTORED)();
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		expect(gaps(p).map((f) => f.topic)).toEqual(['room']);
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS * 2);
+		expect(gaps(p)).toHaveLength(1);
+	});
+
+	it.each([['a held topic', ['room'], 1], ['only the system channel', ['__realtime'], 0]])('asks for a refetch after a late first activation with %s', async (_name, topics, count) => {
+		const breaker = createCircuitBreaker();
+		cleanups.push(() => breaker.destroy());
+		const p = connectedPlatform();
+		p.connect(...topics);
+		await activateLate(p, { breaker });
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(p.published.filter((f) => f.event === 'recovered').map((f) => f.data.recovery)).toEqual(Array(count).fill({ refetch: true }));
+		expect(gaps(p)).toHaveLength(count);
+	});
+
+	it('leaves everybody alone when a bus is added while another one runs', async () => {
+		const p = connectedPlatform();
+		for (let i = 0; i < 5; i++) {
+			// As in a message hook: each connection has its own copy, some wrapped.
+			p.connect('tenant-' + i);
+			const bus = createPubSubBus(client, { channel: 'tenant-' + i });
+			cleanups.push(() => bus.deactivate());
+			await bus.activate(i % 2 ? Object.create(p) : bus.wrap(Object.create(p)));
+			await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		}
+		expect(gaps(p).map((f) => f.topic)).toEqual(['tenant-0']);
+	});
+
+	it.each([['together', 0], ['one after the other', GAP_HOLD_MS * 3]])('notifies for two buses that start %s during init', async (_name, betweenMs) => {
+		const p = connectedPlatform();
+		p.ready = false;
+		p.connect('room');
+		const a = createPubSubBus(client), b = createPubSubBus(client, { channel: 'second' });
+		cleanups.push(() => a.deactivate(), () => b.deactivate());
+		const first = a.activate(p);
+		if (betweenMs) await vi.advanceTimersByTimeAsync(betweenMs);
+		await Promise.all([first, b.activate(p)]);
+		p.ready = true;
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		// Started together, one notice comes after both and covers both.
+		expect(gaps(p).map((f) => f.topic)).toEqual(betweenMs ? ['room', 'room'] : ['room']);
+	});
+
+	it.each([[0, 1], [1, 0]])('still notifies when one of two buses that start together is closed at once (%i)', async (closed, stays) => {
+		const p = connectedPlatform();
+		p.ready = false;
+		p.connect('room');
+		const buses = [createPubSubBus(client), createPubSubBus(client, { channel: 'second' })];
+		cleanups.push(() => buses[stays].deactivate());
+		await Promise.all(buses.map((bus) => bus.activate(p)));
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS / 2);
+		await buses[closed].deactivate();
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(gaps(p).map((f) => f.topic)).toEqual(['room']);
+	});
+
+	it('notifies when a bus takes the place of one that was closed', async () => {
+		const p = connectedPlatform();
+		const first = await activateLate(p);
+		p.connect('room');
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(gaps(p)).toEqual([]);
+		await first.deactivate();
+		await activateLate(p);
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(gaps(p).map((f) => f.topic)).toEqual(['room']);
+	});
+
+	it('keeps the notice of a peer when the late start names as many topics as it can', async () => {
+		const p = connectedPlatform();
+		p.connect(...Array.from({ length: GAP_MAX_LOST_TOPICS }, (_, i) => 'room-' + i));
+		await activateLate(p);
+		// Listed in slices, with the event loop free in between.
+		await vi.advanceTimersByTimeAsync(100);
+		p.connect('later');
+		await client.redis.publish('uws:pubsub', JSON.stringify({ instanceId: 'peer', topic: 'later', event: '__realtime.gap', data: { source: 'redis-pubsub', reason: 'relay-dropped' }, s: false }));
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(gaps(p)).toHaveLength(GAP_MAX_LOST_TOPICS + 1);
+		expect(gaps(p).filter((f) => f.topic === 'later').map((f) => f.data.reason)).toEqual(['relay-dropped']);
+	});
+
+	it('lists the topics of a late start in slices, and stops when the bus is closed', async () => {
+		const p = connectedPlatform();
+		p.connect(...Array.from({ length: GAP_SLICE * 4 }, (_, i) => 'room-' + i));
+		const count = vi.spyOn(p, 'subscribers');
+		const bus = await activateLate(p);
+		expect(count.mock.calls.length).toBeLessThanOrEqual(GAP_SLICE);
+		await bus.deactivate();
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(count.mock.calls.length).toBeLessThanOrEqual(GAP_SLICE);
+		expect(gaps(p)).toEqual([]);
+	});
+
+	it('tells every topic when connections hold more than a round can name', async () => {
+		const p = connectedPlatform();
+		p.connect(...Array.from({ length: GAP_MAX_LOST_TOPICS + 1 }, (_, i) => 'room-' + i));
+		await activateLate(p);
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(gaps(p)).toHaveLength(GAP_MAX_LOST_TOPICS + 1);
+	});
+
+	it('activates although the platform refuses to list its connections', async () => {
+		const p = connectedPlatform();
+		p.sendTo = () => { throw new Error('refused'); };
+		const bus = await activateLate(p);
+		await client.redis.publish('uws:pubsub', JSON.stringify({ instanceId: 'peer', topic: 'chat', event: 'msg', data: 1 }));
+		expect(p.published.map((f) => f.topic)).toEqual(['chat']);
+		await bus.deactivate();
 	});
 
 	it('raises nothing on a first activation or for a platform that cannot list its connections', async () => {

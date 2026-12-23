@@ -112,23 +112,31 @@ Route each request through the tenant-specific stack. If you use the [connection
 // hooks.ws.js
 import { tenantStack } from '#lib/server/redis-per-tenant.js';
 
+let platform;
+export function init(context) { platform = context.platform; }
+
 const stacks = new Map();
-function stackFor(tenantId) {
+async function stackFor(tenantId) {
   let s = stacks.get(tenantId);
   if (!s) { s = tenantStack(tenantId); stacks.set(tenantId, s); }
+  // Receive from other servers. Returns at once on an active bus, and one
+  // that fails to start is reported and tries again on its own.
+  await s.bus.activate(platform).catch(() => {});
   return s;
 }
 
 export async function upgrade({ cookies }) {
   const { tenantId, userId } = await getSession(cookies);
   if (!tenantId) return false;
+  // The tenant's bus runs before its first client can subscribe.
+  await stackFor(tenantId);
   // ws.getUserData() gets tenantId so every message handler can find its stack
   return { tenantId, userId };
 }
 
-export async function message(ws, { data, platform }) {
+export async function message(ws, { data }) {
   const { tenantId } = ws.getUserData();
-  const { bus, lock } = stackFor(tenantId);
+  const { bus, lock } = await stackFor(tenantId);
   // ...use bus / lock / idem from THIS tenant's stack only.
 }
 ```

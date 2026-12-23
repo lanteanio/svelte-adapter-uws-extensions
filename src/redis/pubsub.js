@@ -18,7 +18,7 @@ import { RECEIVED_COALESCED, prepareCoalescedEnvelope, stringifyRelayEnvelope, a
  */
 
 import { assert } from '../shared/assert.js';
-import { randomBytes, now, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
+import { randomBytes, now, monotonicNow, setImmediateTimer, setTimer, clearTimer } from '../shared/runtime.js';
 import { fallbackRandom, fallbackHlc } from '../shared/platform-fallback.js';
 import {
 	createRelayQueue,
@@ -29,7 +29,8 @@ import {
 } from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
 import { resolvePlatformContract, PLATFORM_ACTIVATION_FAILED } from '../shared/platform-contract.js';
-import { createGapNotices, collectApplicationTopics, GAP_EVENT, GAP_MAX_JITTER_MS, GAP_SLICE } from './_gap-notices.js';
+import { createGapNotices, collectApplicationTopics, GAP_EVENT, GAP_MAX_JITTER_MS, GAP_MAX_LOST_TOPICS, GAP_SLICE } from './_gap-notices.js';
+import { countedOn, startsOn } from '../shared/late-start.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { createSignalRouting, isSignal } from './_signals.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
@@ -304,6 +305,13 @@ export function createPubSubBus(client, options = {}) {
 	// recovers. One report per failure streak.
 	let wanted = false;
 	let activateFailing = false;
+	// Whether connections could count on this bus when its activation began,
+	// and the entry it is listed in while it is up (see late-start.js).
+	let counted = false;
+	/** @type {import('../shared/late-start.js').Starts | null} */
+	let starts = null;
+	/** @type {import('../shared/late-start.js').Starts | null} */
+	let ranOn = null;
 	/** @type {number | null} */
 	let subscriberFailedAt = null;
 	/** @type {ReturnType<typeof setTimeout> | null} */
@@ -399,6 +407,42 @@ export function createPubSubBus(client, options = {}) {
 			}
 		}
 		yield* held;
+	}
+
+	// This bus started after connections had subscribed. They are listed now
+	// and their topics read a slice per turn, like a round reads them. More
+	// than a round can name are read when it is due.
+	function startedLate(starts) {
+		const sub = subscriber;
+		const topics = localTopics(activePlatform);
+		let found = 0;
+		function read() {
+			// Lost again, or deactivated: the restore or nobody needs it.
+			if (subscriber !== sub || !active) return;
+			const names = [];
+			let done = true;
+			try {
+				for (let next; !(next = topics.next()).done;) {
+					if (next.value === null) { done = false; break; }
+					names.push(next.value[0]);
+					if (names.length === GAP_SLICE) { done = false; break; }
+				}
+			} catch { /* a platform that cannot be listed */ }
+			if (found + names.length > GAP_MAX_LOST_TOPICS) {
+				gapNotices.lostInbound();
+				return;
+			}
+			if (names.length > 0) {
+				gapNotices.startedLate(names, starts.waiting);
+				if (found === 0) {
+					hints?.lostInbound();
+					hints?.announce();
+				}
+				found += names.length;
+			}
+			if (!done) setImmediateTimer(read);
+		}
+		read();
 	}
 
 	// Gap notices (see _gap-notices.js): the adapter's `__realtime.gap` event
@@ -1097,6 +1141,14 @@ export function createPubSubBus(client, options = {}) {
 			hints?.restoreEnded();
 			gapNotices.lostInbound();
 			gapNotices.restoreEnded();
+		} else {
+			// So did connections that subscribed before a bus they count on
+			// started. Whoever subscribes from now on missed nothing.
+			if (counted) startedLate(starts ?? startsOn(activePlatform, 'pubsub'));
+		}
+		if (starts === null) {
+			starts = ranOn = startsOn(activePlatform, 'pubsub');
+			starts.up++;
 		}
 		activateFailing = false;
 		stopRetry();
@@ -1614,6 +1666,7 @@ export function createPubSubBus(client, options = {}) {
 			// Connections that open together share one activation. A second
 			// subscriber would deliver every remote message again.
 			if (activation) return activation;
+			counted = countedOn(platform, startsOn(platform, 'pubsub'), ranOn);
 			return beginActivation();
 		},
 
@@ -1658,6 +1711,8 @@ export function createPubSubBus(client, options = {}) {
 			activation = null;
 			if (pending) pending.cancel();
 			active = false;
+			if (starts !== null) starts.up--;
+			starts = null;
 			activePlatform = null;
 			activeTracing = false;
 			clearIncomingContext = null;

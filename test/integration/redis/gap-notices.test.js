@@ -7,7 +7,8 @@
  * holds a topic. Killing the bus's subscriber connection on the server loses
  * whatever peers publish until the bus has subscribed again; the client must
  * then receive the adapter's `__realtime.gap` event on its topic, and
- * delivery must work again afterwards.
+ * delivery must work again afterwards. A client that holds its topic before
+ * the pub/sub bus is activated has missed what peers published until then.
  */
 import { afterEach, expect, it as test } from 'vitest';
 import { WebSocket } from 'ws';
@@ -166,3 +167,59 @@ for (const [name, factory, source] of [
 		await expect.poll(() => frames.some((m) => m.topic === 'room' && m.data === 'after'), { timeout: 10000 }).toBe(true);
 	}, 90000);
 }
+
+it('gives the clients that subscribed before the first activation the notice, and no one else', async () => {
+	const rows = [];
+	const channel = 'inttest-late:' + Date.now();
+	const peerClient = createBackendClient();
+	cleanups.push(() => peerClient.quit());
+	await peerClient.redis.ping();
+	const peer = createPubSubBus(peerClient, { channel, platformContract: TEST_PLATFORM_CONTRACT }).wrap(mockPlatform());
+	const write = setInterval(() => {
+		if (rows.length === 2000) return;
+		rows.push(rows.length);
+		peer.publish('rows', 'created', rows.length - 1);
+		peer.publish('other', 'created', rows.length - 1);
+	}, 1);
+	cleanups.push(() => clearInterval(write));
+
+	const client = createBackendClient();
+	cleanups.push(() => client.quit());
+	const bus = createPubSubBus(client, { channel, platformContract: TEST_PLATFORM_CONTRACT });
+	const server = await createTestServer({ handler: {} });
+	cleanups.push(() => server.close());
+
+	/** Loads the rows once subscribed, and again on a notice. */
+	async function page(topic) {
+		const ws = new WebSocket(server.wsUrl);
+		cleanups.push(() => ws.terminate());
+		const state = { seen: new Set(), notices: [] };
+		const load = () => { for (const row of rows) state.seen.add(row); };
+		ws.on('message', (raw, isBinary) => {
+			if (isBinary) return;
+			const frame = JSON.parse(raw.toString());
+			if (frame.type === 'subscribed') { state.ready = true; load(); }
+			else if (frame.event === '__realtime.gap') { state.notices.push(frame); load(); }
+			else if (frame.topic === topic) state.seen.add(frame.data);
+		});
+		await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+		ws.send(JSON.stringify({ type: 'subscribe', topic, ref: 1 }));
+		await expect.poll(() => state.ready, { timeout: 10000 }).toBe(true);
+		return state;
+	}
+
+	const early = await Promise.all(Array.from({ length: 20 }, () => page('rows')));
+	const loaded = rows.length;
+	await expect.poll(() => rows.length, { timeout: 10000 }).toBeGreaterThan(loaded + 20);
+	await bus.activate(server.platform);
+	cleanups.push(() => bus.deactivate());
+	// What was written before the activation is missing, whatever arrives now.
+	expect(early.every((state) => state.seen.size < rows.length)).toBe(true);
+	const later = await page('other');
+
+	await expect.poll(() => early.every((state) => state.notices.length === 1), { timeout: 10000 }).toBe(true);
+	clearInterval(write);
+	for (const state of [...early, later]) await expect.poll(() => state.seen.size, { timeout: 10000 }).toBe(rows.length);
+	expect(early[0].notices).toEqual([{ topic: 'rows', event: '__realtime.gap', data: { source: 'redis-pubsub', reason: 'reconnected' }, j: expect.any(Number) }]);
+	expect(later.notices).toEqual([]);
+}, 60000);

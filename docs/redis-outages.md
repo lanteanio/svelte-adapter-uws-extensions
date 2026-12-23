@@ -168,10 +168,12 @@ been lost, and the client reloads the affected state (svelte-realtime puts it
 on its `degradation` store).
 
 - An instance asks its own clients when its subscriber missed messages: the
-  Redis connection dropped and the channel had to be restored, activation
-  failed before it succeeded, or another instance reported dropped relays. The
-  event goes out once the breaker is healthy and the channel is back, without a
-  `degraded` before it when the breaker never opened.
+  Redis connection dropped and the channel had to be restored, clients had
+  subscribed before the first activation succeeded, activation failed before
+  it succeeded, or another instance reported dropped relays. The event goes
+  out once the breaker is healthy and the channel is back, without a
+  `degraded` before it when the breaker never opened. It reaches every client
+  on `systemChannel` at that moment, also one that connected later.
 - An instance whose relays were dropped (refused by the open breaker, failed
   in Redis, or shed by a full relay queue) cannot reach the other instances'
   clients itself. It relays one `recovered` envelope on `systemChannel` when
@@ -323,16 +325,30 @@ client that does not implement the event ignores it. `source` is
 `systemChannel` for it, and the `recovered` events above are unchanged.
 
 - **This instance missed frames** (`reason: 'reconnected'`): its subscriber
-  connection dropped and restored its channels, or activation failed before it
-  succeeded. One second after delivery is back, the instance publishes the
-  notice to its own subscribers only (`relay: false`, `seq: false`), 256
-  topics per timer turn.
+  connection dropped and restored its channels, clients had subscribed before
+  the first activation succeeded, or activation failed before it succeeded. One
+  second after delivery is back, the instance publishes the notice to its own
+  subscribers only (`relay: false`, `seq: false`), 256 topics per timer turn.
 
   The pub/sub bus carries every topic on one channel,
   so it notifies every application topic a local connection holds; the
   platform does not list its topics, so the bus reads them from the
   connections through `platform.sendTo` with a filter that matches none, and
   on a platform without `sendTo` it raises no notice.
+
+  The server accepts connections while an `init` that awaits other setup has
+  not activated the pub/sub bus yet. When the activation succeeds, the bus
+  notifies exactly the topics held at that moment. If nobody had subscribed
+  there is no notice, and a topic subscribed afterwards gets none. Activating
+  the bus first in `init` keeps that window short.
+
+  This applies to a pub/sub bus activated while no other one runs on the
+  worker, to every one activated before `init` has finished, and to one that
+  you deactivate and activate again. A new bus added while another one runs
+  notifies nobody, because it cannot tell its own topics from those of the
+  others. Activate a
+  [bus per tenant](operations/multi-tenant.md#full-multi-tenant-example) before
+  the tenant's clients can subscribe.
 
   On an active [sharded bus](extensions/sharded-pubsub.md), new follows
   and both subscribe hooks keep their counts during an outage or an open

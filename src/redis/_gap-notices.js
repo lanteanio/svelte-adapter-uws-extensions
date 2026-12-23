@@ -62,7 +62,9 @@ export function collectApplicationTopics(topics, out) {
  * This instance missed frames, while its subscriber connection was restoring
  * its channels or while its activation kept failing. Once delivery is back
  * (restoreEnded(), lostInbound()), every application topic `localTopics`
- * names is owed a notice on this instance. Its peers missed nothing.
+ * names is owed a notice on this instance. Its peers missed nothing. A bus
+ * that started late names the topics connections already held (startedLate()),
+ * so nobody who subscribes later is told to reload.
  *
  * This instance's relay did not reach Redis (lostOutbound(topics)): the queue
  * refused the envelope, its breaker was open, or the publish failed. Its own
@@ -105,6 +107,10 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 	let sweepOwed = false;
 	/** @type {Set<string>} */
 	const reported = new Set();
+	/** @type {Set<string>} topics held when the bus started late */
+	const late = new Set();
+	/** @type {Set<Set<string>> | null} the same of every bus on this worker */
+	let waiting = null;
 	/** @type {GapOffer[]} Distinct refused offers waiting for a replacement round. */
 	let carried = [];
 	let running = false;
@@ -114,7 +120,12 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 	let lastRoundAt = -Infinity;
 
 	const canSweep = () => sweepOwed && !restoring;
-	const owes = () => canSweep() || reported.size > 0;
+	const owes = () => canSweep() || reported.size > 0 || late.size > 0;
+
+	function forgetLate() {
+		waiting?.delete(late);
+		late.clear();
+	}
 
 	function later(fn, ms) {
 		roundTimer = setTimer(() => {
@@ -134,10 +145,17 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 	function startRound(gen) {
 		if (gen !== generation || !owes()) return;
 		const sweep = canSweep();
-		const named = [...reported];
-		if (sweep) sweepOwed = false;
-		reported.clear();
 		const target = platform();
+		const named = [];
+		if (target && late.size > 0) {
+			// This notice covers every bus that waits to send the same one.
+			for (const other of waiting) if (other !== late) for (const topic of late) other.delete(topic);
+			for (const topic of late) named.push([topic, reconnected]);
+		}
+		for (const topic of reported) named.push([topic, dropped]);
+		if (sweep) sweepOwed = false;
+		forgetLate();
+		reported.clear();
 		if (!target) { carried = []; return; }
 		running = true;
 		let topicIter = null;
@@ -190,7 +208,7 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 	 *   target: any,
 	 *   topicIter: Iterator<[string, number] | null> | null,
 	 *   listed: Set<string>,
-	 *   named: string[],
+	 *   named: [string, object][],
 	 *   namedIndex: number,
 	 *   carried: GapOffer[],
 	 *   carriedIndex: number,
@@ -221,10 +239,10 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 			budget--;
 		}
 		while (budget > 0 && round.namedIndex < round.named.length) {
-			const topic = round.named[round.namedIndex++];
+			const [topic, data] = round.named[round.namedIndex++];
 			if (round.listed.has(topic)) continue;
 			round.listed.add(topic);
-			deliverOffer(round, { topic, subscribers: round.countable ? 0 : null, data: dropped, refusals: 0 });
+			deliverOffer(round, { topic, subscribers: round.countable ? 0 : null, data, refusals: 0 });
 			budget--;
 		}
 		while (budget > 0 && round.carriedIndex < round.carried.length) {
@@ -292,10 +310,25 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 
 	return {
 		get generation() { return generation; },
+		/**
+		 * The bus started after connections had subscribed to `topics`. Of the
+		 * buses on this worker that wait to say so, the first one tells a topic.
+		 * @param {Iterable<string>} topics
+		 * @param {Set<Set<string>>} shared - what each of those buses owes
+		 */
+		startedLate(topics, shared) {
+			waiting = shared;
+			for (const topic of topics) late.add(topic);
+			shared.add(late);
+			scheduleRound();
+		},
 		/** The subscriber lost its channels and is restoring them. */
 		restoreStarted() {
 			restoring = true;
 			sweepOwed = true;
+			// The sweep after the restore covers these as well. Sent now,
+			// clients would reload while frames still get lost.
+			forgetLate();
 		},
 		/** The channels are back; does nothing unless a restore was started. */
 		restoreEnded() {
@@ -395,6 +428,7 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 			restoring = false;
 			sweepOwed = false;
 			reported.clear();
+			forgetLate();
 			carried = [];
 			running = false;
 			lastRoundAt = -Infinity;
