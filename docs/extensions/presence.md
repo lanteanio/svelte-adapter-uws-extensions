@@ -248,10 +248,15 @@ field update leaves the selected data alone, and a row written back after a
 data loss gives way to any join.
 
 The numbers follow the clock of the server that writes. They keep rising when
-Redis restarts empty or a failover loses the last writes, so the next join
-wins. Keep the server clocks in sync: if a clock is further behind than the
-time since a lost write, the other servers ignore that join until a later
-change.
+Redis restarts empty or a failover loses the last writes, so the next change
+of name wins. Keep the server clocks in sync. If a clock is further behind
+than the time since a lost write, the other servers ignore that change until a
+later one. If a clock ran ahead before the failover, viewers can see both
+names in turn until the next change.
+
+A failover can also lose a leave. The other servers have heard it, so when the
+user joins again, viewers who are already there miss them for up to one roster
+TTL. A viewer who opens the room sees them at once.
 
 Events without a number, from an older version, apply in the order they arrive
 until a numbered one is known for that member.
