@@ -22,7 +22,11 @@ export interface RedisReplayOptions {
 	 * @default 'sortedset'
 	 */
 	storage?: 'sortedset' | 'stream';
-	/** Max messages per topic. @default 1000 */
+	/**
+	 * Messages kept per topic. `storage: 'stream'` keeps at least that many and
+	 * can hold up to 99 more with the default `stream-node-max-entries` of 100.
+	 * @default 1000
+	 */
 	size?: number;
 	/** TTL in seconds for replay keys (0 = no expiry). Idle expiry can exceed `ttlSeconds` by up to 5% (at most 250 ms) across all keys of a topic. @default 0 */
 	ttlSeconds?: number;

@@ -136,12 +136,9 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 			expect(await replay.seq('chat')).toBe(total);
 
 			const all = await replay.since('chat', 0);
-			// Approximate trimming keeps >= maxSize (5) but bounded by
-			// listpack overshoot. The whole buffer must be much smaller
-			// than the total written, and the latest entry must be the
-			// most recent seq.
+			// Whole blocks go at once, so up to 99 entries stay above maxSize (5).
 			expect(all.length).toBeGreaterThanOrEqual(5);
-			expect(all.length).toBeLessThan(total);
+			expect(all.length).toBeLessThanOrEqual(5 + 99);
 			expect(all[all.length - 1].seq).toBe(total);
 		});
 

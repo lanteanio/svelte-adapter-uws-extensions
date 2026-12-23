@@ -59,7 +59,7 @@ export { migrateReplayToStream } from './replay-migrate.js';
 
 /**
  * @typedef {Object} RedisReplayOptions
- * @property {number} [size=1000] - Max messages per topic
+ * @property {number} [size=1000] - Messages kept per topic; the stream store can hold some more
  * @property {number} [ttlSeconds=0] - TTL in seconds for replay keys (0 = no expiry)
  * @property {'replicated'} [durability] - Opt into per-publish replication signalling. Each write goes out with `WAIT minReplicas replicationTimeoutMs` behind it in one pipeline on a connection of the store's own; reports an indeterminate outcome and skips the local broadcast when fewer than `minReplicas` replicas ack.
  * @property {number} [minReplicas=1] - Minimum replicas that must ack before publish is considered durable. Required when `durability: 'replicated'`.

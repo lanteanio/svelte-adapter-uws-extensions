@@ -336,6 +336,7 @@ links to individual options and examples.
 - The presence subscription example reads the authenticated identity with `ws.getUserData()` and denies guests.
 - Both Postgres setup alternatives export `pg` for the store examples. The shared-pool variant imports its SvelteKit environment.
 - The install command uses the Redis driver supplied by the package. Installing a separate major is unnecessary.
+- The [breaker table](docs/extensions/breaker.md#api) names the key of `success()`, `failure()` and `reset()`, and the replay page says that the stream store can hold up to 99 events more than `size`.
 - Correct the replay storage error example and use Svelte 5 runes for degradation notices. Documentation checks now compile examples directly from Markdown.
 - The Redis Functions example loads `ws_presence` and runs `cleanup` on Redis 7.
 - The testing example flushes queued presence changes and checks the joined member in the published `diff`.

@@ -149,7 +149,7 @@ The same `resumeHook()` and the same reset-detection are available on the Postgr
 | Option | Default | Description |
 |---|---|---|
 | `storage` | `'sortedset'` | Backend: `'sortedset'` (default) uses ZADD; `'stream'` uses XADD. See [Stream backend](#stream-backend). |
-| `size` | `1000` | Max messages per topic |
+| `size` | `1000` | Messages kept per topic. The stream store keeps at least that many and can hold [some more](#stream-backend). |
 | `ttlSeconds` | `0` | Key expiry in seconds (0 = never). All per-topic keys, including the epoch, share a deadline. Idle expiry follows the last publish by `ttlSeconds` plus up to 5%, capped at 250 ms extra. Fresh writes reuse a deadline only if every key has the full TTL left. Duplicate idempotent retries leave the deadline alone. |
 | `maxTopics` | `100` | Max topics holding replay state, as in the core plugin; the least recently used topic (publishes and reads count) is evicted past it. One cap for every instance sharing the key prefix, the store being the one buffer. See [topic limits, epochs and caller numbering](../replay-topics.md). |
 | `maxDataBytes` | `262144` | Per-message payload cap, applied by every replay backend (Redis sorted-set, Redis stream, Postgres) so the contract does not differ by which one a deployment runs. Rejects with `ReplaySerializationError`; on the Postgres store `publishBatch` enforces it too. Must be a positive integer - `NaN` and `0` are refused rather than silently disabling the cap. |
@@ -159,10 +159,11 @@ The same `resumeHook()` and the same reset-detection are available on the Postgr
 
 ### Stream backend
 
-`storage: 'stream'` dispatches to a Redis Streams implementation (`XADD`/`XRANGE`) instead of the default sorted-set one. Same external contract - the same `publish` / `seq` / `gap` / `since` / `replay` / `clear` methods, same `durability: 'replicated'` mode, same metrics. Two changes under the hood:
+`storage: 'stream'` dispatches to a Redis Streams implementation (`XADD`/`XRANGE`) instead of the default sorted-set one. Same external contract - the same `publish` / `seq` / `gap` / `since` / `replay` / `clear` methods, same `durability: 'replicated'` mode, same metrics. Three changes under the hood:
 
 - Listpack encoding is more compact than sorted-set encoding for typical message shapes - meaningfully smaller memory for buffers in the thousands of entries per topic.
 - Stream IDs are `<seq>-0` where `seq` is the same INCR counter the sorted-set backend uses. `XRANGE` against `(seq-0` filters natively by sequence number, so range queries skip the app-side scan the sorted-set backend does for some paths.
+- Redis removes old stream entries in whole blocks. A topic keeps at least `size` events and can hold up to 99 more, with the default `stream-node-max-entries` of 100. When the number matters, as in a list of the last ten, cut it yourself: `(await replay.since('chat', 0)).slice(-10)`.
 
 <!-- doc-code: ambient names="createReplay,redis" -->
 ```js

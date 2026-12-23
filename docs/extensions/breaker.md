@@ -65,14 +65,37 @@ the replacement probe. A timeout does not cancel the underlying work.
 
 | Method / Property | Description |
 |---|---|
-| `breaker.state` | `'healthy'`, `'broken'`, or `'probing'` |
-| `breaker.isHealthy` | `true` only when state is `'healthy'` |
-| `breaker.failures` | Current consecutive failure count |
+| `breaker.state` | `'healthy'`, `'broken'`, or `'probing'`, for the default key |
+| `breaker.isHealthy` | `true` only when that state is `'healthy'` |
+| `breaker.failures` | Current consecutive failure count of the default key |
+| `breaker.stateOf(key?)` | State of one key |
+| `breaker.failuresOf(key?)` | Current consecutive failure count of one key |
 | `breaker.guard(key?)` | Throws `CircuitBrokenError` when admission is refused. An admitted call returns a release function. Call it when the operation supplies no backend verdict. It returns one probe slot only in its original probing window and is safe to call again or after destroy. |
-| `breaker.success()` | Record a successful operation |
-| `breaker.failure()` | Record a failed operation |
-| `breaker.reset()` | Force back to healthy |
+| `breaker.success(key?)` | Record a successful operation |
+| `breaker.failure(error?, key?)` | Record a failed operation. The key comes second. |
+| `breaker.reset(key?)` | Force back to healthy |
+| `breaker.subscribe(handler)` | Call `(from, to, key) => void` on every state change. Returns a function that ends it. |
 | `breaker.destroy()` | Clear internal timers, drop every state-change listener (including `onStateChange` and metrics wiring) and stop re-probing for good |
+
+`success`, `failure` and `reset` need the key that was given to `guard`. Without
+it they act on the default circuit, which every call and every store without a
+key shares. The outage of one tenant would then refuse all of those, and the
+tenant's own circuit would never open.
+
+<!-- doc-code: ambient names="breaker,loadOrders" -->
+```js
+export async function ordersOf(shop) {
+  breaker.guard(shop);
+  try {
+    const orders = await loadOrders(shop);
+    breaker.success(shop);
+    return orders;
+  } catch (error) {
+    breaker.failure(error, shop);
+    throw error;
+  }
+}
+```
 
 ### How extensions use it
 
