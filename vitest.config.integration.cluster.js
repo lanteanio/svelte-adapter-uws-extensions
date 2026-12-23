@@ -9,6 +9,7 @@ export default defineConfig({
 	test: {
 		include: ['test/integration/redis-cluster/**/*.test.js'],
 		globalSetup: ['./test/integration/global-setup-cluster.js'],
+		setupFiles: ['./test/integration/redis-cluster/setup-complete.js'],
 		fileParallelism: false,
 		isolate: true,
 		pool: 'forks',

@@ -147,12 +147,31 @@ describe('PostgreSQL aggregate reset generations', () => {
 		const store = make(writer);
 		await store.ready();
 		await a.query("ALTER SYSTEM SET synchronous_standby_names = 'svti_test_absent'");
+		const waitEventOf = async pid => (await a.query('SELECT wait_event FROM pg_stat_activity WHERE pid = $1', [pid])).rows[0]?.wait_event;
+		// Commits wait only once the checkpointer has read the setting too, which
+		// can be later than this session. No view shows it, so commit until one waits.
+		async function commitsWait() {
+			const conn = await b.connect();
+			const end = performance.now() + 10_000;
+			try {
+				await conn.query("SET client_min_messages = 'error'");
+				for (let waiting = false; !waiting;) {
+					if (performance.now() > end) throw new Error('no commit waits for the standby');
+					let settled = false;
+					const commit = conn.query("SELECT pg_logical_emit_message(true, 'svti_test', '')").finally(() => { settled = true; });
+					while (!settled && !(waiting = await waitEventOf(conn.processID) === 'SyncRep'));
+					if (waiting) await a.query('SELECT pg_cancel_backend($1)', [conn.processID]);
+					await commit;
+				}
+			} finally { conn.release(); }
+		}
 		const configured = async () => (await a.query('SHOW synchronous_standby_names')).rows[0].synchronous_standby_names;
 		try {
 			await a.query('SELECT pg_reload_conf()');
 			await expect.poll(configured).toBe('svti_test_absent');
+			await commitsWait();
 			const outcome = store.issueErasure().then(() => null, error => error);
-			const waitEvent = async () => (await a.query('SELECT wait_event FROM pg_stat_activity WHERE pid = $1', [writerPid])).rows[0]?.wait_event;
+			const waitEvent = () => waitEventOf(writerPid);
 			await expect.poll(waitEvent).toBe('SyncRep');
 			const started = performance.now();
 			// The server disarms statement_timeout before this part of COMMIT.
