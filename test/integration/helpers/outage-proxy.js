@@ -16,6 +16,7 @@ export async function outageProxy(target, listenPort = 0) {
 	let marker = null;
 	let disconnect = null;
 	let offline = false;
+	let swallowing = false;
 	let hold = null;
 	const paused = new Set();
 	let seen = 0;
@@ -45,6 +46,7 @@ export async function outageProxy(target, listenPort = 0) {
 			});
 		}
 		inbound.on('data', chunk => {
+			if (swallowing) return;
 			if (disconnect !== null && chunk.includes(disconnect)) {
 				seen++;
 				silent = true;
@@ -99,7 +101,9 @@ export async function outageProxy(target, listenPort = 0) {
 			offline = true;
 			for (const socket of sockets) socket.destroy();
 		},
-		restore() { offline = false; marker = null; },
+		/** Take every request in and pass none on, until `restore()`. */
+		swallow() { swallowing = true; },
+		restore() { offline = swallowing = false; marker = null; },
 		/** Drop the first matching Redis reply and let subsequent requests through. */
 		loseOneReply(text, take = () => true) { marker = text; takeReply = take; },
 		holdNewConnections() { holdNext = true; },

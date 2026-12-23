@@ -384,8 +384,9 @@ return redis.call('PUBLISH', ARGV[3], ARGV[4])
  * Returns 1 if this instance was the last one presenting this user on the
  * topic -> the per-topic hash entry is removed and the leave event, when
  * given, is published to peers in the same atomic step. Returns 0 if another
- * instance still has the user (no broadcast, per-topic hash unchanged), or if
- * no committed public row or retired hold existed.
+ * instance still has the user (no broadcast, per-topic hash unchanged), and -1
+ * if there was no committed public row or retired hold to remove: an earlier
+ * try of this leave did it, or Redis lost the row.
  *
  * Publishing from the script means peers learn of the leave as soon as Redis
  * runs it, even when the leaving instance stops before reading the reply.
@@ -415,7 +416,7 @@ if KEYS[4] then
     local hadPrior = redis.call('HDEL', userKey, ARGV[6]) == 1
     hadHold = hadGrace or hadPrior
   end
-  if removedOwner == 0 and not hadHold then return 0 end
+  if removedOwner == 0 and not hadHold then return redis.call('HEXISTS', topicKey, userKeyStr) - 1 end
   if ARGV[5] == '1' and eraseHolds(userKey, KEYS[4]) == 1 then hadHold = true end
 end
 local remaining = KEYS[4] and refreshRosterLease(userKey, topicKey, KEYS[3], userKeyStr) or #redis.call('HKEYS', userKey)
@@ -434,7 +435,7 @@ if remaining == 0 then
   if announce and pendingRemoved == 0 then recordDeparture(KEYS[3], joined, ARGV[8]) end
   if announce and KEYS[4] then redis.call('DEL', KEYS[4]) end
   if announce and envelope and envelope ~= '' then redis.call('PUBLISH', ARGV[3], envelope) end
-  return announce and 1 or 0
+  return announce and 1 or -1
 end
 return 0
 `;

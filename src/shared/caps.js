@@ -81,6 +81,9 @@ export const MAX_PRESENCE_INFLIGHT_HGETALL = 1_000_000;
 /** Recent erasure fingerprints protecting active presence channels from late frames. */
 export const MAX_PRESENCE_RECENT_ERASURES = 1_000_000;
 
+/** Leaves one presence tracker keeps to send again after Redis did not answer. */
+export const MAX_PRESENCE_UNANSWERED_LEAVES = 100_000;
+
 /** Per-topic dirty cursor entries before flush-and-evict. */
 export const MAX_CURSOR_DIRTY_PER_TOPIC = 1_000_000;
 

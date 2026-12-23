@@ -466,6 +466,19 @@ unconditional immediate eviction. Observability: the
 the `presence_self_preservation_activations_total` counter, the `onChange`
 callback, and the synchronous accessor.
 
+### Leaves during an outage
+
+When a leave gets no answer from Redis, or the circuit breaker is open, the
+worker keeps it and sends it again after each heartbeat. The user disappears
+from the room with the first heartbeat after Redis is back, and every other
+worker hears one leave. The same holds for a member whose `grace` window ends
+during the outage, and for a join that failed after Redis had stored it.
+
+A user who comes back first stays present, on the same worker or another one.
+The worker keeps up to 100,000 such leaves, each for `ttlSeconds`. A leave
+beyond that, one that Redis refuses, and one still waiting when the process
+stops are not sent again, and the entry expires after `ttlSeconds`.
+
 ### Redis subscriber recovery
 
 When Redis restores the subscription, the worker reads one roster for each topic with local members or observers. Up to eight topics recover at once. The worker publishes a local `state` on `__presence:<topic>` using the same field rules as `sync()`. A room held open only for a reconnect grace period needs no snapshot.

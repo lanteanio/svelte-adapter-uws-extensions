@@ -261,11 +261,19 @@ export function isReplyError(err) {
 	return err instanceof ReplyError || /** @type {any} */ (err)?.name === 'ReplyError';
 }
 
-// Redirects and temporary unavailability leave a shard channel wanted.
-// Only a definitive refusal warrants splitting a multi-channel command.
-export function refusedShardSubscription(err) {
-	return isReplyError(err) && !/^(?:CLUSTERDOWN|MASTERDOWN|LOADING|TRYAGAIN|READONLY|MOVED|ASK|BUSY)\b/.test(err.message);
+/**
+ * Whether the server refused the command for good. Redirects and temporary
+ * unavailability say nothing about the command itself.
+ *
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function isRefusal(err) {
+	return isReplyError(err) && !/^(?:CLUSTERDOWN|MASTERDOWN|LOADING|TRYAGAIN|READONLY|MOVED|ASK|BUSY)\b/.test(/** @type {Error} */ (err).message);
 }
+
+// Only a definitive refusal warrants splitting a multi-channel command.
+export const refusedShardSubscription = isRefusal;
 
 /**
  * Send `conn` a PING and resolve what it says of the connection: ANSWERED
