@@ -43,20 +43,21 @@ export interface DegradationSpec {
 	mitigation?: Mitigation | ((transition: DegradationTransition) => Mitigation | null);
 	/**
 	 * De-herd window (ms) for the degraded push. Default `min(retryAfterMs / 4, 5000)`
-	 * when the mitigation sets `retryAfterMs`, else 0 (no jitter). Max 60000.
+	 * when the mitigation sets `retryAfterMs`, else 0 (no jitter).
+	 * Works without a `mitigation` too. Max 60000.
 	 */
 	jitterMs?: number;
 	/** Optional envelope broadcast on recover. */
 	recovery?: RecoveryHint | ((transition: DegradationTransition) => RecoveryHint | null);
-	/** De-herd window (ms) for the recovered push. Max 60000. */
+	/** De-herd window (ms) for the recovered push, also without a `recovery` envelope. Max 60000. */
 	recoveryJitterMs?: number;
 }
 
 export interface DegradationPolicy {
-	/** Resolve the degraded mitigation + its de-herd window for a transition. */
-	onDegraded(transition: DegradationTransition): { mitigation: Mitigation; jitterMs: number } | null;
-	/** Resolve the recovery hint + its de-herd window for a transition. */
-	onRecovered(transition: DegradationTransition): { recovery: RecoveryHint; jitterMs: number } | null;
+	/** Resolve the degraded mitigation + its de-herd window for a transition. A window without a mitigation has `null` for it. */
+	onDegraded(transition: DegradationTransition): { mitigation: Mitigation | null; jitterMs: number } | null;
+	/** Resolve the recovery hint + its de-herd window for a transition. A window without a hint has `null` for it. */
+	onRecovered(transition: DegradationTransition): { recovery: RecoveryHint | null; jitterMs: number } | null;
 }
 
 /**

@@ -213,7 +213,7 @@ function createAnnouncer(platform, topic, forget) {
 			const out = degraded ? p.onDegraded(transition) : p.onRecovered(transition);
 			handleRejection(out);
 			const detail = snapshotPolicyEnvelope(out?.[key], key, true);
-			const result = detail ? { [key]: detail, jitterMs: out.jitterMs } : null;
+			const result = detail || out?.jitterMs ? { [key]: detail, jitterMs: out.jitterMs } : null;
 			if (omittedBannerCopy(detail)) {
 				reportPolicyFailure(p, key, { field: 'bannerCopy', reason: 'retired', replacement: 'messageKey' });
 			} else failures[key].delete(p);

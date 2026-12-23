@@ -44,6 +44,12 @@ function resolveJitter(envelope, explicit) {
 	return r > 0 ? Math.min(Math.floor(r / 4), DEFAULT_JITTER_CAP_MS) : 0;
 }
 
+/** A window spreads the event also when there is no envelope to send with it. */
+function resolved(key, envelope, explicit) {
+	const jitterMs = resolveJitter(envelope, explicit);
+	return envelope || jitterMs > 0 ? { [key]: envelope, jitterMs } : null;
+}
+
 /**
  * @typedef {Object} Mitigation
  * @property {string[]} [streams] - Stream topics to treat as unavailable while degraded (at most 256 entries, each at most 256 UTF-16 code units like a topic).
@@ -97,12 +103,11 @@ export function createDegradationPolicy(spec = {}) {
 	return {
 		/**
 		 * @param {{ from: string, to: string }} transition
-		 * @returns {{ mitigation: Mitigation, jitterMs: number } | null}
+		 * @returns {{ mitigation: Mitigation | null, jitterMs: number } | null}
 		 */
 		onDegraded(transition) {
 			const env = validateEnvelope(mitigationFn ? mitigationFn(transition) : staticMitigation, 'mitigation', !!mitigationFn);
-			if (!env) return null;
-			return { mitigation: env, jitterMs: resolveJitter(env, spec.jitterMs) };
+			return resolved('mitigation', env, spec.jitterMs);
 		},
 
 		/**
@@ -111,8 +116,7 @@ export function createDegradationPolicy(spec = {}) {
 		 */
 		onRecovered(transition) {
 			const env = validateEnvelope(recoveryFn ? recoveryFn(transition) : staticRecovery, 'recovery', !!recoveryFn);
-			if (!env) return null;
-			return { recovery: env, jitterMs: resolveJitter(env, spec.recoveryJitterMs) };
+			return resolved('recovery', env, spec.recoveryJitterMs);
 		}
 	};
 }

@@ -17,6 +17,7 @@ import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
+import { createDegradationPolicy } from '../../../src/shared/degradation.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 
 const recovered = (platform) => platform.published.filter((f) => f.topic === '__realtime' && f.event === 'recovered');
@@ -36,6 +37,9 @@ for (const [name, factory] of [['pub/sub', createPubSubBus], ['sharded', createS
 		const client = createBackendClient({ options: isClusterBackend() ? { redisOptions: auth } : auth });
 		const channel = 'inttest-partition:' + user;
 		const options = { channel, channelPrefix: channel + ':' };
+		// The sharded bus takes no policy.
+		const spread = name === 'sharded' ? {} : { jitterMs: 2000 };
+		if (spread.jitterMs) options.degradationPolicy = createDegradationPolicy({ recoveryJitterMs: spread.jitterMs });
 		const breakerA = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 200 });
 		const breakerB = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 200 });
 		const a = factory(client, { ...options, breaker: breakerA });
@@ -93,7 +97,8 @@ for (const [name, factory] of [['pub/sub', createPubSubBus], ['sharded', createS
 			expect(data(platformB, 'room')).not.toContain('from-a');
 			// B's frame is its own, local only, with nothing of A's outage on it.
 			expect(refetches(platformB)[0].data).toEqual({ at: expect.any(Number), recovery: { refetch: true } });
-			expect(refetches(platformB)[0].options).toEqual({ relay: false, seq: false });
+			expect(refetches(platformB)[0].options).toEqual({ relay: false, seq: false, ...spread });
+			expect(refetches(platformA)[0].options).toEqual({ relay: false, seq: false, ...spread });
 			expect(breakerB.state).toBe('healthy');
 		} finally {
 			await a.deactivate();

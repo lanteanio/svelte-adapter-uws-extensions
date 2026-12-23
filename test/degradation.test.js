@@ -46,6 +46,14 @@ describe('createDegradationPolicy', () => {
 		expect(createDegradationPolicy({}).onDegraded(degrade)).toBeNull();
 	});
 
+	it('keeps a window that has no envelope, for each event on its own', () => {
+		const degraded = createDegradationPolicy({ jitterMs: 500 });
+		expect([degraded.onDegraded(degrade), degraded.onRecovered(degrade)]).toEqual([{ mitigation: null, jitterMs: 500 }, null]);
+		const recovery = createDegradationPolicy({ recoveryJitterMs: 2000, recovery: () => null });
+		expect([recovery.onDegraded(degrade), recovery.onRecovered(degrade)]).toEqual([null, { recovery: null, jitterMs: 2000 }]);
+		expect(createDegradationPolicy({ jitterMs: 0 }).onDegraded(degrade)).toBeNull();
+	});
+
 	it('resolves a recovery hint + its own jitter window', () => {
 		const p = createDegradationPolicy({ recovery: { refetch: true, messageKey: 'live.restored' }, recoveryJitterMs: 3000 });
 		const out = p.onRecovered({ from: 'broken', to: 'healthy' });
@@ -267,6 +275,29 @@ describe('createPubSubBus degradationPolicy integration', () => {
 		expect(deg).toBeDefined();
 		expect(deg.data.mitigation).toEqual(mitigation);
 		expect(deg.options).toEqual({ relay: false, seq: false, jitterMs: 1000 }); // min(4000/4, 5000)
+	});
+
+	it('spreads both events with a window alone, and adds nothing to them', () => {
+		const { platform, breaker } = wire({ degradationPolicy: createDegradationPolicy({ jitterMs: 500, recoveryJitterMs: 2000 }) });
+		breaker.failure(new Error('down'));
+		breaker.reset();
+		expect(['degraded', 'recovered'].map((event) => find(platform, event)).map(({ data, options }) => [data, options])).toEqual([
+			[{ at: expect.any(Number) }, { relay: false, seq: false, jitterMs: 500 }],
+			[{ at: expect.any(Number) }, { relay: false, seq: false, jitterMs: 2000 }]
+		]);
+	});
+
+	it.each([
+		['nothing', () => null],
+		['an envelope of null and no window', () => ({ mitigation: null, recovery: null, jitterMs: 0 })]
+	])('sends the plain events for a policy that returns %s', (_label, answer) => {
+		const { platform, breaker } = wire({ degradationPolicy: { onDegraded: answer, onRecovered: answer } });
+		breaker.failure(new Error('down'));
+		breaker.reset();
+		for (const event of ['degraded', 'recovered']) {
+			expect(find(platform, event)).toMatchObject({ data: { at: expect.any(Number) }, options: { relay: false, seq: false } });
+			expect(find(platform, event).options).not.toHaveProperty('jitterMs');
+		}
 	});
 
 	it('without a policy the degraded event is { at } only (unchanged)', () => {

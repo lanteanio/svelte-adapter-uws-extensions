@@ -1581,6 +1581,22 @@ describe('redis pubsub bus', () => {
 			expect(recovery).toEqual({ messageKey: 'live.restored', clearCache: true });
 		});
 
+		it('spreads the request to refetch over a window that is set alone', async () => {
+			const degradationPolicy = createDegradationPolicy({ recoveryJitterMs: 2000 });
+			const a = await instance({ bus: { degradationPolicy } }), b = await instance({ bus: { degradationPolicy } });
+			a.breaker.failure();
+			a.wrapped.publish('chat', 'msg', { n: 1 });
+			restore(a);
+			await tick();
+			a.breaker.reset();
+			await tick();
+			await hold();
+			// Its own frame, and the one the other instance asked for.
+			for (const { platform } of [a, b]) {
+				expect(frames(platform).map((frame) => [frame.data.recovery, frame.options])).toEqual([[{ refetch: true }, { relay: false, seq: false, jitterMs: 2000 }]]);
+			}
+		});
+
 		it('leaves refetch to a policy that sets it', async () => {
 			const decided = { refetch: false, messageKey: 'live.restored' };
 			const a = await instance({ bus: { degradationPolicy: createDegradationPolicy({ recovery: decided }) } });
