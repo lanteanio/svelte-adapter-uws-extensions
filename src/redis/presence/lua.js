@@ -38,6 +38,28 @@ local function nextRevision(revision, now)
 end
 `;
 
+// Announce an identity that a script has just stored, in the same step. From
+// ARGV[at] on the caller gives the channel, the most bytes the event may have,
+// the event up to its name, and from there to its data. The rest, up to the
+// revision, follows as `tail`. Returns 0 when the event is too large or the row
+// had members this version does not know.
+const ANNOUNCE_HELPER = `
+local function announce(at, name, data, row, tail, revision)
+  if not ARGV[at] or (row and row.extra) then return 0 end
+  local identity = 'true'
+  if row and row.fields then
+    identity = data .. ',"fields":' .. row.fields
+    -- A repeated name takes the later value, that of the field.
+    if data == '{}' then data = row.fields
+    elseif not string.find(row.fields, '^{%s*}$') then data = string.sub(data, 1, -2) .. ',' .. string.sub(row.fields, 2) end
+  end
+  local event = ARGV[at + 2] .. name .. ARGV[at + 3] .. data .. ',"identity":' .. identity .. tail .. string.format('%.0f', revision) .. '}}'
+  if #event > tonumber(ARGV[at + 1]) then return 0 end
+  redis.call('PUBLISH', ARGV[at], event)
+  return 1
+end
+`;
+
 // Public data and durable values stay in their original JSON representation.
 // The private hash holds a quoted copy of the identity. Its known length
 // lets the normal path skip over all nested data without parsing it.
@@ -234,19 +256,22 @@ return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.e
 /**
  * Promote a successfully admitted generation using current durable fields.
  * The private incarnation fences expired/recreated membership. A legacy writer
- * that changes public identity remains authoritative. Returns {entry, created, authority, incarnation, revision, changed};
+ * that changes public identity remains authoritative. Returns {entry, created, authority, incarnation, revision, changed, announced};
  * the created token makes a lost-reply retry report the same first promotion.
  * `changed` is 1 when this write replaced another identity, which can be a
  * different one than the join found. It compares the stored text, so another
  * order of the same names counts. A retry cannot tell and reports 1.
+ * A write that others have to hear of is announced in the same step.
  * KEYS: membership, topic, pending hashes. ARGV: instance, user, token,
  * incarnation, generation, selected JSON, timestamp, field TTL,
- * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
+ * optional preserveLease ('1' to preserve longer held roster/pending TTLs),
+ * optional announcement (see ANNOUNCE_HELPER).
  */
 export const FINALIZE_JOIN_SCRIPT = `
 -- PRESENCE_FINALIZE
 ${IDENTITY_HELPERS}
 ${REVISION_HELPER}
+${ANNOUNCE_HELPER}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local user, token, epoch = ARGV[2], ARGV[3], ARGV[4]
 local version, ts, ttl = tonumber(ARGV[5]), tonumber(ARGV[7]), tonumber(ARGV[8])
@@ -258,7 +283,7 @@ if metadata.epoch ~= epoch or (tonumber(metadata.version) or 0) < version then r
 local value = publicRow(raw, metadata.identity)
 if not sameIdentity(metadata.identity, value and value.data) then return raw and {raw, 0, ''} or false end
 local fallback = version == 0 and not value
-local changed = metadata.committedToken == token
+local changed, announced = metadata.committedToken == token, 0
 if fallback or version > (tonumber(metadata.committedVersion) or 0) then
   changed = not value or value.data ~= ARGV[6]
   metadata.revision = nextRevision(metadata.revision, ts)
@@ -271,8 +296,9 @@ if fallback or version > (tonumber(metadata.committedVersion) or 0) then
   redis.call('HPEXPIRE', topicKey, math.max(ttl, topicTTL), 'FIELDS', 1, user)
   redis.call('HSET', pendingKey, user, cjson.encode(metadata))
   redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
+  if changed then announced = announce(10, value and 'updated' or 'join', ARGV[6], value, ARGV[14], metadata.revision) end
 end
-return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committedToken or '', metadata.epoch, tonumber(metadata.revision) or 0, changed and 1 or 0} or false
+return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committedToken or '', metadata.epoch, tonumber(metadata.revision) or 0, changed and 1 or 0, announced} or false
 `;
 
 /**
@@ -281,16 +307,18 @@ return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committ
  * expires per user even when unrelated users keep the topic active.
  * An operation that created or last changed the public row fails before it
  * announced that, and a later join of the same member found the row in place.
- * The caller announces it, under a revision newer than any worker holds.
- * Returns {currentOrRemovedEntry, unannounced, removedVisibleEntry, incarnation, revision, joined, authority}.
+ * It is announced here, under a revision newer than any worker holds.
+ * Returns {currentOrRemovedEntry, unannounced, removedVisibleEntry, incarnation, revision, joined, authority, announced}.
  * KEYS: membership, topic, pending hashes, optional lease witness hash (KEYS[4]).
- * ARGV: instance, user, token, remove, TTL.
+ * ARGV: instance, user, token, remove, TTL, optional announcement without its
+ * tail (see ANNOUNCE_HELPER).
  */
 export const ROLLBACK_JOIN_SCRIPT = `
 -- PRESENCE_ROLLBACK
 ${LEASE_HELPERS}
 ${DEPARTURE_HELPER}
 ${ROW_HELPERS}
+${ANNOUNCE_HELPER}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local instance, user, token = ARGV[1], ARGV[2], ARGV[3]
 if ARGV[4] == '1' and redis.call('HGET', userKey, instance) == token then redis.call('HDEL', userKey, instance) end
@@ -306,15 +334,20 @@ if remaining == 0 then
   if raw and KEYS[4] then redis.call('DEL', KEYS[4]) end
   return {raw or false, 0, raw and 1 or 0, epoch, revision, joined}
 end
-local unannounced = raw and (metadata.committedToken == token or metadata.createdToken == token)
+local unannounced, announced = raw and (metadata.committedToken == token or metadata.createdToken == token), 0
 if unannounced then
   revision = revision + 1
   metadata.revision = revision
   local pendingTTL = redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1]
   redis.call('HSET', pendingKey, user, cjson.encode(metadata))
   if pendingTTL > 0 then redis.call('HPEXPIRE', pendingKey, pendingTTL, 'FIELDS', 1, user) end
+  local value = publicRow(raw, metadata.identity)
+  if value and joined ~= '' then
+    announced = announce(6, 'updated', value.data, value, ',"joined":' .. joined .. ',"authority":' .. cjson.encode(metadata.committedToken or '') ..
+      ',"incarnation":' .. cjson.encode(epoch) .. ',"revision":', revision)
+  end
 end
-return {raw or false, unannounced and 1 or 0, 0, epoch, revision, joined, metadata.committedToken or ''}
+return {raw or false, unannounced and 1 or 0, 0, epoch, revision, joined, metadata.committedToken or '', announced}
 `;
 
 /**
@@ -323,13 +356,15 @@ return {raw or false, unannounced and 1 or 0, 0, epoch, revision, joined, metada
  * still finalize after this write; a committed peer identity prevents the write.
  * KEYS: membership, topic, pending hashes. ARGV: instance, user, expected identity,
  * selected identity, timestamp, field TTL, expected authority, new authority,
- * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
- * Returns {writtenEntry, authority, incarnation, revision}, or false.
+ * optional preserveLease ('1' to preserve longer held roster/pending TTLs),
+ * optional announcement (see ANNOUNCE_HELPER).
+ * Returns {writtenEntry, authority, incarnation, revision, announced}, or false.
  */
 export const RESTORE_IDENTITY_SCRIPT = `
 -- PRESENCE_RESTORE
 ${IDENTITY_HELPERS}
 ${REVISION_HELPER}
+${ANNOUNCE_HELPER}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local user, ttl = ARGV[2], tonumber(ARGV[6])
 if not redis.call('HGET', userKey, ARGV[1]) then return false end
@@ -346,7 +381,7 @@ redis.call('HPEXPIRE', topicKey, math.max(ttl, topicTTL), 'FIELDS', 1, user)
 metadata.identity, metadata.committedToken = ARGV[4], ARGV[8]
 redis.call('HSET', pendingKey, user, cjson.encode(metadata))
 redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
-return {raw, ARGV[8], metadata.epoch, metadata.revision}
+return {raw, ARGV[8], metadata.epoch, metadata.revision, announce(10, 'updated', ARGV[4], value, ARGV[14], metadata.revision)}
 `;
 
 /**
@@ -450,7 +485,8 @@ return 0
  *
  * KEYS: topic hash and, for fenced updates, the private pending hash.
  * ARGV: user, changed fields as one JSON object, timestamp, field TTL,
- * preserveLease, optional incarnation for fenced writes.
+ * preserveLease, optional incarnation for fenced writes, optional event channel
+ * and the event up to its changed fields, which a fenced write then announces.
  * Returns the shared revision, or -1 if that membership has ended.
  * Single-key callers receive 1 for an applied write and 0 for an absent user.
  */
@@ -530,6 +566,9 @@ end
 local topicTTL = preserve and redis.call('HPTTL', topicKey, 'FIELDS', 1, userKey)[1] or 0
 redis.call('HSET', topicKey, userKey, raw)
 redis.call('HPEXPIRE', topicKey, math.max(ttlMs, topicTTL), 'FIELDS', 1, userKey)
+if metadata and ARGV[7] then
+  redis.call('PUBLISH', ARGV[7], ARGV[8] .. ARGV[2] .. ',"revision":' .. string.format('%.0f', metadata.revision) .. '}}')
+end
 return metadata and metadata.revision or 1
 `;
 

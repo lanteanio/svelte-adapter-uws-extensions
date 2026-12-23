@@ -574,21 +574,41 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 	});
 
 	it('is not announced once the member is gone', async () => {
-		const { servers: [a, b] } = start(2);
+		const { servers: [a, b] } = start(2, { transient: ['typing'] });
+		const alice = await a.join('Alice');
 		const announcing = hold(a, PUBLISH_MEMBER_SCRIPT, 'call');
-		const alice = mockWs({ id: 'alice', name: 'Alice' });
-		const joining = a.tracker.join(alice, 'room', a.platform);
+		const updating = a.update(alice, { typing: true });
 		await announcing.arrived;
 		await a.leave(alice);
 		await b.watch();
 		announcing.release();
-		await joining;
+		await updating;
 		// This server hears later events, so the late one has passed.
 		await a.join('Carol', 'carol');
 		await poll(() => b.name('carol')).toBe('Carol');
-		expect(b.name()).toBeUndefined();
+		expect(JSON.stringify(b.platform.published)).not.toContain('typing');
 	});
 
+	it.each(['an erasure', 'a closed tab', 'a lost connection'])('ends right on every server when %s stops a join that Redis has announced already', async cause => {
+		const { servers: [a, b, c] } = start(3, { grace: 60000 });
+		for (const server of [a, b]) await server.watch();
+		if (cause === 'a lost connection') {
+			const name = evalCachedName(a.redis, RESUME_MEMBERSHIP_SCRIPT), run = a.redis[name];
+			a.redis[name] = async () => { a.redis[name] = run; throw new Error('connection lost'); };
+		}
+		const step = hold(a, RESUME_MEMBERSHIP_SCRIPT, 'call');
+		const ws = mockWs({ id: 'alice', name: 'Alice' });
+		const joining = a.tracker.join(ws, 'room', a.platform).then(() => 'joined', () => 'failed');
+		await step.arrived;
+		await poll(() => b.name()).toBe('Alice');
+		if (cause === 'an erasure') await c.tracker.purgeUser(null, 'alice');
+		else if (cause === 'a closed tab') await a.tracker.hooks.close(ws, { platform: a.platform, code: 1006 });
+		step.release();
+		const back = cause === 'an erasure';
+		expect(await joining).toBe(back ? 'joined' : 'failed');
+		await poll(() => [a, b].map(server => server.name())).toEqual(Array(2).fill(back ? 'Alice' : undefined));
+		expect(await c.tracker.list('room')).toEqual(back ? [{ id: 'alice', name: 'Alice' }] : []);
+	});
 
 	it.each(['typing', 'color'])('reaches the other servers after Redis lost its data, before the next heartbeat (%s)', async name => {
 		const { servers: [a, b] } = start(2, { transient: ['typing'] });
@@ -640,6 +660,23 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await poll(() => [a, c].map(seen)).toEqual(['red', 'red']);
 	});
 
+	it('shows a viewer the field value Redis holds, in 200 rounds of two servers changing it', async () => {
+		const { servers: [a, b, c] } = start(3);
+		await c.watch();
+		const one = await a.join('Alice'), two = await b.join('Alice');
+		let wrong = 0;
+		for (let round = 0; round < 200; round++) {
+			await Promise.all([a.update(one, { step: 'a' + round }), b.update(two, { step: 'b' + round })]);
+			await a.update(one, { round });
+			await poll(() => clientRoster(c.platform.published).alice?.round).toBe(round);
+			const [{ step }] = await b.tracker.list('room');
+			if (clientRoster(c.platform.published).alice.step !== step) wrong++;
+			c.platform.reset();
+			c.platform.published.push({ event: 'heartbeat', data: { alice: { id: 'alice' } } });
+		}
+		expect(wrong).toBe(0);
+	});
+
 	it('is gone everywhere when the tab that took a held member back closes before Redis answers', async () => {
 		const { servers: [a, b] } = start(2, { grace: 60000, heartbeat: 40 });
 		for (const server of [a, b]) await server.watch();
@@ -676,22 +713,25 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 			expect(clientRoster(c.platform.published).alice).toEqual(stays ? { id: 'alice', name: 'Alice', color: 'red' } : undefined);
 		});
 
-		it('keeps it to itself when the member was erased meanwhile', async () => {
+		it('shows it nowhere when the member was erased meanwhile and the event comes late', async () => {
 			const { servers: [a, b, c], held } = start(3, { holds: frame => frame.event === 'fields' });
 			for (const server of [b, c]) await server.watch();
 			const tab = await a.join('Alice');
 			await a.watch();
 			await poll(() => c.name()).toBe('Alice');
 			const reply = hold(a, UPDATE_SCRIPT, 'reply');
-			const updating = a.update(tab, { note: 'erased' });
+			const updating = a.update(tab, { note: 'private' });
 			await reply.arrived;
 			expect(await b.tracker.purgeUser(null, 'alice')).toBe(1);
 			await poll(() => [a, c].map(server => server.name())).toEqual([undefined, undefined]);
 			reply.release();
 			await updating;
+			// It was sent in the step that stored it, before the erasure.
+			await poll(() => held.frames.length).toBe(1);
+			held.releaseAll();
 			await a.join('Bob', 'bob');
 			await poll(() => c.name('bob')).toBe('Bob');
-			expect(held.frames).toEqual([]);
+			expect(JSON.stringify(c.platform.published)).not.toContain('private');
 		});
 	});
 

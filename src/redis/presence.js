@@ -1531,6 +1531,35 @@ export function createPresence(client, options = {}) {
 		return payload;
 	}
 
+	/**
+	 * What a script needs to announce the identity it stores itself: the channel,
+	 * the bound, and the parts of the envelope that it does not know. Same event
+	 * as encodeEvent() makes of an identityPayload().
+	 */
+	function announcement(topic, key) {
+		return [
+			eventChannel(topic), maxEnvelopeBytes,
+			'{"instanceId":"' + instanceId + '","topic":' + JSON.stringify(topic) + ',"event":"',
+			'","payload":{"key":' + JSON.stringify(key) + ',"data":'
+		];
+	}
+	function announcementTail(token, epoch, joined, after) {
+		return ',"joined":' + joined + ',"authority":"' + token + '","incarnation":' + JSON.stringify(epoch) +
+			(after === undefined ? '' : ',"erased":' + after) + ',"revision":';
+	}
+
+	/**
+	 * The same for UPDATE_SCRIPT: the envelope up to the changed fields. Empty
+	 * when it could exceed the bound, which encodeEvent() decides.
+	 */
+	function updateAnnouncement(topic, key, patch, { incarnation }, joined) {
+		const head = '{"instanceId":"' + instanceId + '","topic":' + JSON.stringify(topic) + ',"event":"' + INTERNAL_EVENTS.FIELDS +
+			'","payload":{"key":' + JSON.stringify(key) + ',"transient":{},"incarnation":' + JSON.stringify(incarnation) +
+			(joined === undefined ? '' : ',"joined":' + joined) + ',"durable":';
+		// The revision takes at most 40 characters with its name and brackets.
+		return head.length + patch.length + 40 > safeEnvelopeChars ? [] : [eventChannel(topic), head];
+	}
+
 	// Reuse the eager identity encoding when building the Redis entry.
 	let joinSequence = 0;
 	function storedValue(serializedData, ts) {
@@ -1727,7 +1756,7 @@ export function createPresence(client, options = {}) {
 				: [userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic)];
 			const result = await evalCached(redis, ROLLBACK_JOIN_SCRIPT, rollbackKeys.length,
 				...rollbackKeys, reservation.owner, key,
-				write.token, removeMembership ? '1' : '0', presenceTtlMs
+				write.token, removeMembership ? '1' : '0', presenceTtlMs, ...announcement(topic, key)
 			).catch(error => {
 				if (removeMembership) repeatLater(leave, error);
 				return null;
@@ -1756,7 +1785,7 @@ export function createPresence(client, options = {}) {
 					snapshotClock(restored, result[3], result[4]);
 					restored.joined = joined;
 					restored.authorityToken = result[6];
-					if (applyOwnWrite(topic, key, restored)) await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
+					if (applyOwnWrite(topic, key, restored) && result[7] !== 1) await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
 				}
 			}
 		}
@@ -1786,10 +1815,13 @@ export function createPresence(client, options = {}) {
 		const revisions = { ...cached.fieldRevisions };
 		const owner = ownerFor(localCounts.get(topic), key);
 		if (!owner) return;
+		const token = instanceId + ':' + (++joinSequence);
+		const { relayClock, joined } = cached;
 		try {
 			const result = await evalCached(redis, RESTORE_IDENTITY_SCRIPT, 3,
 				userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
-				owner, key, JSON.stringify(expected), JSON.stringify(newest), wallEpoch(), presenceTtlMs, authority || '', instanceId + ':' + (++joinSequence), preserveLease
+				owner, key, JSON.stringify(expected), JSON.stringify(newest), wallEpoch(), presenceTtlMs, authority || '', token, preserveLease,
+				...(relayClock && joined !== undefined ? [...announcement(topic, key), announcementTail(token, relayClock.incarnation, joined)] : [])
 			);
 			if (destroyed || !result?.[0]) return;
 			const restored = parseEntries({ [key]: result[0] }, fieldNames.fromServer).get(key);
@@ -1810,7 +1842,7 @@ export function createPresence(client, options = {}) {
 				if (mergeSnapshotFields(entry, restored.fields, result[3], revisions)) subscriberCtx.reconcileFields(topic, key, entry);
 				bufferDiff(topic, 'join', key, publicData(entry), platform);
 			} else if (!applyOwnWrite(topic, key, restored)) return;
-			await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
+			if (result[4] !== 1) await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
 		} catch { /* leave remains local if Redis is unavailable */ }
 	}
 
@@ -2658,12 +2690,13 @@ export function createPresence(client, options = {}) {
 				throwWsClosed(topic, cancelAdmission);
 			}
 
-			let expired = false;
+			let expired = false, announced = false;
 			if (reservedIdentity || joinWrite?.fallback) {
 				try {
+					const event = [...announcement(topic, key), announcementTail(joinWrite.token, joinWrite.epoch, reservation.joined, reservation.after)];
 					const finalize = () => evalCached(redis, FINALIZE_JOIN_SCRIPT, 3,
 						userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic), owner, key,
-						joinWrite.token, joinWrite.epoch, joinWrite.version, serializedData, wallEpoch(), presenceTtlMs, preserveLease);
+						joinWrite.token, joinWrite.epoch, joinWrite.version, serializedData, wallEpoch(), presenceTtlMs, preserveLease, ...event);
 					// Finalization is idempotent. A lost reply must be reconciled
 					// before compensating; rollback never undoes a committed value.
 					let current;
@@ -2675,6 +2708,7 @@ export function createPresence(client, options = {}) {
 						// missing or with the same identity.
 						if (current[5] === 1) identityChanged = true;
 						isNewUser = current[1] === 1;
+						announced = current[6] === 1;
 						authorityToken = current[2];
 						joinWrite.epoch = current[3];
 						joinWrite.revision = current[4];
@@ -2816,11 +2850,11 @@ export function createPresence(client, options = {}) {
 			if (isNewUser) {
 				mJoins?.inc({ topic: mt(topic) });
 				bufferDiff(topic, 'join', key, data, platform);
-				publishing = publishEvent(topic, INTERNAL_EVENTS.JOIN, { ...identityPayload(key, topicData.get(key)), erased: reservation.after });
+				if (!announced) publishing = publishEvent(topic, INTERNAL_EVENTS.JOIN, { ...identityPayload(key, topicData.get(key)), erased: reservation.after });
 			} else if (identityChanged) {
 				const current = publicData(topicData.get(key));
 				bufferDiff(topic, 'join', key, current, platform);
-				publishing = publishEvent(topic, INTERNAL_EVENTS.UPDATED, { ...identityPayload(key, topicData.get(key)), erased: reservation.after });
+				if (!announced) publishing = publishEvent(topic, INTERNAL_EVENTS.UPDATED, { ...identityPayload(key, topicData.get(key)), erased: reservation.after });
 			} else if (joinWrite && opened.gaps !== gaps) {
 				// The row can hold a change whose announcement fell into the gap, or
 				// one that the recovered roster was read too early to contain.
@@ -2982,7 +3016,7 @@ export function createPresence(client, options = {}) {
 			// the field still relays + buffers locally if the write is skipped, and
 			// a later durable update reconciles the cross-instance read.
 			const clock = entry.relayClock;
-			let revision, durableConfirmed = false;
+			let revision, durableConfirmed = false, announced = false;
 			if (changedDurable) {
 				let release = null;
 				try { release = guardBreaker(b); } catch { /* breaker open */ }
@@ -2994,9 +3028,10 @@ export function createPresence(client, options = {}) {
 						try {
 							const ts = wallEpoch();
 							const keys = clock ? [topicHashKey(topic), pendingHashKey(topic)] : [topicHashKey(topic)];
+							const event = clock ? updateAnnouncement(topic, key, patch, clock, entry.joined) : [];
 							const write = () => evalCached(redis,
 								UPDATE_SCRIPT, keys.length, ...keys,
-								key, patch, ts, presenceTtlMs, preserveLease, clock?.incarnation ?? ''
+								key, patch, ts, presenceTtlMs, preserveLease, clock?.incarnation ?? '', ...event
 							);
 							let result = await write();
 							admittedBreaker(b, release)?.success();
@@ -3005,6 +3040,7 @@ export function createPresence(client, options = {}) {
 								if (result === -1) return;
 							}
 							durableConfirmed = result > 0;
+							announced = durableConfirmed && event.length > 0;
 							if (clock && result > 0) {
 								revision = result;
 								const current = localData.get(topic)?.get(key);
@@ -3047,6 +3083,13 @@ export function createPresence(client, options = {}) {
 				if (changedDurable && !durableConfirmed && reader) {
 					rememberUnconfirmed(topic, key, changedDurable, reader);
 				}
+			}
+			if (announced) {
+				// Transient fields go out on their own: they can end while the
+				// write is on its way.
+				if (!changedTransient) return;
+				changedDurable = null;
+				revision = undefined;
 			}
 			const payload = { key, durable: changedDurable || EMPTY_FIELDS, transient: changedTransient || EMPTY_FIELDS };
 			if (clock) payload.incarnation = clock.incarnation;

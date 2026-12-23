@@ -10,6 +10,54 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 const withoutFields = (_channel, raw, send) => JSON.parse(raw).event === 'fields' ? Promise.resolve(0) : send();
 
 describe('presence relayed joins', () => {
+	it.each([0, 5000])('and updates are announced by the script that stores them, as an event of their own would be (grace %s)', async grace => {
+		vi.useFakeTimers();
+		/** Every event peers get while users join, change their name, return after an erasure and leave. */
+		async function events(prepare) {
+			const client = mockRedisClient('p:'), platform = mockPlatform(), frames = [];
+			const subscriber = client.duplicate();
+			subscriber.on('message', (_channel, raw) => frames.push(raw));
+			await subscriber.subscribe(client.key('presence:events:room-%d'));
+			prepare?.(client);
+			const publish = vi.spyOn(client.redis, 'publish');
+			const tracker = createPresence(client, { binary: false, grace, transient: ['typing'], select: u => ({ id: u.id, name: u.name, tags: u.tags }) });
+			const join = async (id, name, tags) => {
+				const ws = mockWs({ id, name, tags });
+				await tracker.join(ws, 'room-%d', platform);
+				return ws;
+			};
+			try {
+				await join('b"o\\b', 'Ue\u0308 \ud800 "x"', { deep: [1, null, { a: '%d' }] });
+				const alice = await join('alice', 'Old');
+				await join('alice', 'New');
+				await tracker.update(alice, 'room-%d', { color: 'red' }, platform);
+				// The identity of the tab that stays comes back.
+				await tracker.leave(await join('alice', 'Newer'), platform);
+				await tracker.update(alice, 'room-%d', { color: 'blue', typing: true }, platform);
+				await tracker.purgeUser(null, 'alice');
+				await tracker.leave(await join('alice', 'Back'), platform);
+				const [{ instanceId }] = frames.map(raw => JSON.parse(raw));
+				return { frames: frames.map(raw => JSON.parse(raw.replaceAll(instanceId, 'worker'))), alone: publish.mock.calls.length };
+			} finally { tracker.destroy(); }
+		}
+		try {
+			vi.setSystemTime(1_800_000_000_000);
+			const { frames } = await events();
+			vi.setSystemTime(1_800_000_000_000);
+			const separate = [];
+			const { frames: expected } = await events(client => onRelay(client, (_channel, raw, send) => { separate.push(JSON.parse(raw).event); return send(); }));
+			expect(separate).toEqual(['join', 'join', 'updated', 'fields', 'updated', 'updated', 'fields', 'fields', 'join']);
+			expect(frames.map(frame => frame.event)).toEqual(['join', 'join', 'updated', 'fields', 'updated', 'updated', 'fields', 'fields', 'leave', 'join', 'leave']);
+			expect(frames).toEqual(expected);
+			expect(frames[9].payload.erased).toBe(frames[8].payload.erased);
+			const { joined, incarnation, revision } = frames[2].payload;
+			expect(frames[3].payload).toEqual({ key: 'alice', durable: { color: 'red' }, transient: {}, joined, incarnation, revision: revision + 1 });
+			expect(frames[4].payload).toMatchObject({ data: { id: 'alice', name: 'Newer', color: 'red' }, identity: { id: 'alice', name: 'Newer' }, fields: { color: 'red' } });
+			expect(frames[5].payload.data).toEqual({ id: 'alice', name: 'New', color: 'red' });
+			expect(frames.slice(6, 8).map(({ payload }) => [payload.durable, payload.transient])).toEqual([[{ color: 'blue' }, {}], [{}, { typing: true }]]);
+		} finally { vi.useRealTimers(); }
+	});
+
 	it.each([false, true])('restores a surviving tab identity after its original TTL (closeAll=%s)', async closeAll => {
 		vi.useFakeTimers();
 		const client = mockRedisClient();

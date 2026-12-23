@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPresence } from '../../src/redis/presence.js';
+import { FINALIZE_JOIN_SCRIPT, PUBLISH_MEMBER_SCRIPT, UPDATE_SCRIPT } from '../../src/redis/presence/lua.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -229,18 +230,17 @@ it('retires the inherited membership when a read-only duplicate loses the last t
 it('orders cluster announcements with the leave script on the roster slot', async () => {
 	const redis = client.redis;
 	redis.nodes = () => [redis];
-	const viewer = worker(), host = worker();
+	const viewer = worker(), host = worker({ transient: ['typing'] });
 	await viewer.join('bob');
 	const evaluated = vi.spyOn(redis, 'eval');
 	const ws = await host.join('alice');
 	const other = await host.join('alice', 'Renamed');
 	await host.tracker.update(ws, 'room', { color: 'red' }, host.platform);
-	const relays = evaluated.mock.calls.filter(([, count, ...args]) =>
-		count === 1 && args.at(-2) === client.key('presence:events:room'));
-	expect(relays.map(([, , key, ...args]) => [key, JSON.parse(args.at(-1)).event])).toEqual(
-		['join', 'updated', 'fields'].map(event => [client.key('presence:pending:{room}'), event])
-	);
-	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Renamed', color: 'red' });
+	await host.tracker.update(ws, 'room', { typing: true }, host.platform);
+	const relays = evaluated.mock.calls.filter(([, , ...args]) => args.includes(client.key('presence:events:room')));
+	expect(relays.map(([script]) => script)).toEqual([FINALIZE_JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, UPDATE_SCRIPT, PUBLISH_MEMBER_SCRIPT]);
+	for (const [, count, ...args] of relays) for (const key of args.slice(0, count)) expect(key).toContain('{room}');
+	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Renamed', color: 'red', typing: true });
 	await host.tracker.leave(ws, host.platform);
 	await host.tracker.leave(other, host.platform);
 	expect(viewer.roster()).not.toHaveProperty('alice');
