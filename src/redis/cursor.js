@@ -502,20 +502,74 @@ export function createCursor(client, options = {}) {
 
 	/**
 	 * Release what this tracker keeps for (ws, topic) on the strength of an
-	 * earlier authorization: the granted membership, the relay interest and
-	 * the viewport report. Other rooms are untouched. A roster read bound to
+	 * earlier authorization: the granted membership, the relay interest, the
+	 * viewport report and the connection's own cursor, which could not move
+	 * there any more. Other rooms are untouched. A roster read bound to
 	 * the room re-checks its own authority before each send.
 	 * @param {any} ws
 	 * @param {string} topic
+	 * @param {any} [platform] - by default the one the cursor was last moved on
 	 */
-	function withdrawMembership(ws, topic) {
+	function withdrawMembership(ws, topic, platform) {
 		const state = wsState.get(ws);
 		state?.member.delete(topic);
 		unwatchTopic(ws, topic);
 		if (state) {
 			dropViewport(state, topic);
+			// Nobody awaits it here, and an unhandled rejection ends the worker.
+			removeCursor(ws, state, topic, platform).catch(() => {});
+		}
+	}
+
+	/**
+	 * Take the connection's cursor off one topic. Resolves once Redis has
+	 * answered, also for a caller that comes while the deletion is under way.
+	 * @param {any} ws
+	 * @param {any} state
+	 * @param {string} topic
+	 * @param {any} [platform]
+	 */
+	async function removeCursor(ws, state, topic, platform) {
+		const topicMap = topics.get(topic);
+		const entry = state.topics.has(topic) ? topicMap?.get(state.key) : undefined;
+		if (!entry) {
+			state.topics.delete(topic);
+			dropWsStateIfIdle(ws, state);
+			return;
+		}
+
+		if (entry.deleting) return entry.deleting;
+		// Viewers here do not wait for Redis, as on a close.
+		if (!entry.removing) queueRemove(topic, state.key, platform ?? entry.platform);
+		// This activation is over whatever Redis answers. A refused deletion
+		// leaves the entry behind only so that another remove() or the close
+		// can retry it, and a new move replaces it on the same key.
+		entry.removing = true;
+		if (entry.timer) { clearTimer(entry.timer); entry.timer = null; }
+		if (entry.settleTimer) { clearTimer(entry.settleTimer); entry.settleTimer = null; }
+		const flushState = topicFlush.get(topic);
+		flushState?.order.delete(flushState.dirty.get(state.key));
+		flushState?.dirty.delete(state.key);
+		flushState?.joins?.delete(state.key);
+		const current = () => topics.get(topic)?.get(state.key) === entry;
+		async function retire() {
+			let removed;
+			try { removed = await broadcastRemove(topic, state.key, entry.activation, current); }
+			finally { entry.deleting = undefined; }
+			if (!removed || !current()) return;
+
+			topicMap.delete(state.key);
+			state.topics.delete(topic);
+			if (topicMap.size === 0) {
+				dropLocalTopic(topic);
+				activeTopics.delete(topic);
+				if (!hasLocalInterest(topic)) dropFlush(topic);
+				dropTopicPending(topic);
+				stopCleanupTimer();
+			}
 			dropWsStateIfIdle(ws, state);
 		}
+		return entry.deleting = retire();
 	}
 
 	/**
@@ -620,7 +674,7 @@ export function createCursor(client, options = {}) {
 	 * Per-topic local cursor state. Drives the per-(ws,topic) throttle and the
 	 * post-disconnect timer cleanup. The Redis snapshot is the cross-replica
 	 * source of truth; this map is the local-replica cache.
-	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, renew: boolean, stored: boolean, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settleTimer?: any, removing?: boolean }>>}
+	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, renew: boolean, stored: boolean, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settleTimer?: any, removing?: boolean, deleting?: Promise<void> }>>}
 	 */
 	const topics = new Map();
 
@@ -646,7 +700,7 @@ export function createCursor(client, options = {}) {
 				activeTopics.delete(topic);
 				if (!hasLocalInterest(topic)) dropFlush(topic);
 			}
-			queueRemove(topic, key, entry.platform);
+			if (!entry.removing) queueRemove(topic, key, entry.platform);
 		}
 		stopCleanupTimer();
 		if (rows.length === 0) return;
@@ -955,7 +1009,6 @@ export function createCursor(client, options = {}) {
 		onMessage: onPeerMessage,
 		erasureApplies,
 		rememberErasure,
-		queueRemove,
 		inUse: () => wsState.size > 0 || topicMembers.size > 0
 	});
 	const {
@@ -1257,8 +1310,12 @@ export function createCursor(client, options = {}) {
 		if (!hasNativeTap(ws, topic)) {
 			const state = wsState.get(ws);
 			// A server can report a viewport directly, without registering a watcher.
-			if (state?.member.has(topic) || topicMembers.get(topic)?.has(watchRefs.get(ws)) || (state && subViewport.get(state.key)?.has(topic))) {
+			if (state?.member.has(topic) || topicMembers.get(topic)?.has(watchRefs.get(ws))) {
 				withdrawMembership(ws, topic);
+			} else if (state) {
+				// Its cursor stays: only the server placed it, without a tap.
+				dropViewport(state, topic);
+				dropWsStateIfIdle(ws, state);
 			}
 			if (hasWsSubscription(ws, '__cursor:' + topic)) releaseSubscription(ws, '__cursor:' + topic);
 			return false;
@@ -1494,6 +1551,7 @@ export function createCursor(client, options = {}) {
 		},
 
 		detach(ws, topic, platform) {
+			if (typeof topic !== 'string' || topic.length === 0) return;
 			try {
 				platform?.unsubscribe?.(ws, '__cursor:' + topic);
 			} catch { /* closed, or a platform that cannot unsubscribe */ }
@@ -1505,7 +1563,7 @@ export function createCursor(client, options = {}) {
 			// must not keep writing cursor state into the room, nor receive a
 			// roster read still in flight for it.
 			supersedeSnapshots(ws, topic);
-			withdrawMembership(ws, topic);
+			withdrawMembership(ws, topic, platform);
 		},
 
 		update(ws, topic, data, platform) {
@@ -1559,7 +1617,7 @@ export function createCursor(client, options = {}) {
 			const nowTs = monotonicNow();
 			const rejoining = entry && nowTs - entry.lastBroadcast >= cursorTtl * 1000;
 			if (!entry) {
-				entry = { user: state.user, data, activation: ++nextActivation, renew: false, stored: false, lastBroadcast: 0, timer: null, memberships: state.topics, platform };
+				entry = { user: state.user, data, activation: ++nextActivation, renew: false, stored: false, lastBroadcast: 0, timer: null, watched: false, memberships: state.topics, platform };
 				topicMap.set(state.key, entry);
 				cancelRemove(topic, state.key);
 			} else if (rejoining) {
@@ -1568,6 +1626,12 @@ export function createCursor(client, options = {}) {
 				cancelRemove(topic, state.key);
 			}
 			if (isFirstOnTopic || rejoining) entry.renew = renewals.fits(topic, state.key, state.user, entry.activation);
+			// The cursor goes with the tap, also one that no request through this
+			// tracker installed, before the first move or after it.
+			if (!entry.watched && hasNativeTap(ws, topic)) {
+				entry.watched = true;
+				watchTopic(ws, topic);
+			}
 			if (isFirstOnTopic) {
 				// Tell the mover which roster key is its own BEFORE the join
 				// broadcast announces that key to everyone (the mover included),
@@ -1698,41 +1762,7 @@ export function createCursor(client, options = {}) {
 				// removing one topic never touches the subscriber's other topics.
 				dropViewport(state, topic);
 
-				const topicMap = topics.get(topic);
-				const entry = state.topics.has(topic) ? topicMap?.get(state.key) : undefined;
-				if (!entry) {
-					state.topics.delete(topic);
-					dropWsStateIfIdle(ws, state);
-					return;
-				}
-
-				if (entry.deleting) return;
-				// This activation is over whatever Redis answers. A refused deletion
-				// leaves the entry behind only so that another remove() or the close
-				// can retry it, and a new move replaces it on the same key.
-				entry.removing = entry.deleting = true;
-				if (entry.timer) { clearTimer(entry.timer); entry.timer = null; }
-				if (entry.settleTimer) { clearTimer(entry.settleTimer); entry.settleTimer = null; }
-				const flushState = topicFlush.get(topic);
-				flushState?.order.delete(flushState.dirty.get(state.key));
-				flushState?.dirty.delete(state.key);
-				flushState?.joins?.delete(state.key);
-				const current = () => topics.get(topic)?.get(state.key) === entry;
-				const removed = await broadcastRemove(topic, state.key, platform, entry.activation, current);
-				entry.deleting = false;
-				if (!removed || !current()) return;
-
-				topicMap.delete(state.key);
-				state.topics.delete(topic);
-				if (topicMap.size === 0) {
-					dropLocalTopic(topic);
-					activeTopics.delete(topic);
-					if (!hasLocalInterest(topic)) dropFlush(topic);
-					dropTopicPending(topic);
-					stopCleanupTimer();
-				}
-				dropWsStateIfIdle(ws, state);
-				return;
+				return removeCursor(ws, state, topic, platform);
 			}
 
 			// No topic: the connection itself is gone, so its per-ws record has
@@ -1760,7 +1790,7 @@ export function createCursor(client, options = {}) {
 					if (entry.timer) clearTimer(entry.timer);
 					if (entry.settleTimer) clearTimer(entry.settleTimer);
 					removedTopics.push(t);
-					queueRemove(t, state.key, platform);
+					if (!entry.removing) queueRemove(t, state.key, platform);
 					topicMap.delete(state.key);
 					if (topicMap.size === 0) {
 						dropLocalTopic(t);

@@ -62,21 +62,20 @@ describe('cursor frames are judged on the live tap', () => {
 		await cursor.attach(ws, 'board', platform);
 		move(cursor, ws, platform, 1);
 		await new Promise((resolve) => setImmediate(resolve));
-		const row = await client.redis.hgetall(client.key('cursor:{board}'));
 		expect(positions(platform)).toHaveLength(1);
 
+		const bus = vi.spyOn(client.redis, 'publish');
 		withdraw(platform, ws);
 		platform.reset();
-		const bus = vi.spyOn(client.redis, 'publish');
 		move(cursor, ws, platform, 2);
 		report(cursor, ws, platform);
 		await new Promise((resolve) => setImmediate(resolve));
 
-		// Nothing delivered, nothing written to the room's hash, nothing
-		// relayed to the other instances, no viewport recorded.
+		// The cursor leaves the room, and nothing but that is delivered, written
+		// to the room's hash or relayed. No viewport is recorded.
 		expect(positions(platform)).toEqual([]);
-		expect(await client.redis.hgetall(client.key('cursor:{board}'))).toEqual(row);
-		expect(relayed(bus)).toEqual([]);
+		expect(await cursor.list('board')).toEqual([]);
+		expect(relayed(bus)).toEqual(['remove']);
 		expect(cursor.viewportFor(ws, 'board')).toBeNull();
 		expect(ws.getUserData()[WS_SUBSCRIPTIONS].has('__cursor:board')).toBe(false);
 	});
@@ -152,6 +151,143 @@ describe('cursor frames are judged on the live tap', () => {
 		platform.reset();
 		move(cursor, ws, platform);
 		expect(positions(platform)).toEqual([]);
+	});
+});
+
+describe('a connection that loses the tap loses its cursor there', () => {
+	const events = (platform, topic) => platform.published.filter((frame) => frame.topic === '__cursor:' + topic).map((frame) => frame.event);
+	const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+	/** Hold the next deletion of a cursor row until `release()`. */
+	function pauseRemoval(client) {
+		const entered = deferred(), release = deferred();
+		for (const name of ['eval', 'evalsha']) {
+			const run = client.redis[name].bind(client.redis);
+			let armed = true;
+			client.redis[name] = async (...args) => {
+				if (armed) { armed = false; entered.resolve(); await release.promise; }
+				return run(...args);
+			};
+		}
+		return { entered: entered.promise, release: release.resolve };
+	}
+
+	it.each([
+		['detach', (cursor, platform, ws) => cursor.detach(ws, 'board', platform)],
+		['a detach without the platform', (cursor, _platform, ws) => cursor.detach(ws, 'board')],
+		['an unsubscribe of the tap', (_cursor, platform, ws) => platform.unsubscribe(ws, '__cursor:board')]
+	])('and keeps it in the other rooms, with %s', async (_label, leave) => {
+		const { cursor, client, platform, ws } = setup();
+		for (const topic of ['board', 'other']) {
+			await cursor.attach(ws, topic, platform);
+			move(cursor, ws, platform, 1, topic);
+		}
+		await settled();
+		expect([await cursor.list('board'), await cursor.list('other')].map((entries) => entries.length)).toEqual([1, 1]);
+		platform.reset();
+		const bus = vi.spyOn(client.redis, 'publish');
+		leave(cursor, platform, ws);
+		await settled();
+		expect([events(platform, 'board'), events(platform, 'other'), relayed(bus)]).toEqual([['remove'], [], ['remove']]);
+		expect([await cursor.list('board'), await cursor.list('other')].map((entries) => entries.length)).toEqual([0, 1]);
+		await cursor.remove(ws, platform, 'board');
+		await cursor.hooks.close(ws, { platform });
+		await settled();
+		expect([events(platform, 'board'), events(platform, 'other')]).toEqual([['remove'], ['remove']]);
+	});
+
+	it('also when only the server moves it and another path installed the tap', async () => {
+		const { cursor, platform, ws } = setup();
+		await platform.subscribe(ws, '__cursor:board');
+		cursor.update(ws, 'board', { x: 1, y: 0 }, platform);
+		await settled();
+		platform.unsubscribe(ws, '__cursor:board');
+		await settled();
+		expect([events(platform, 'board').at(-1), await cursor.list('board')]).toEqual(['remove', []]);
+	});
+
+	it('and a detach takes off one that never had a tap', async () => {
+		const { cursor, platform, ws } = setup();
+		cursor.update(ws, 'board', { x: 1, y: 0 }, platform);
+		await settled();
+		cursor.detach(ws, 'board', platform);
+		await settled();
+		expect([events(platform, 'board').at(-1), await cursor.list('board')]).toEqual(['remove', []]);
+	});
+
+	it('but not the new one when it comes back before the deletion is done', async () => {
+		const { cursor, client, platform, ws } = setup();
+		await cursor.attach(ws, 'board', platform);
+		move(cursor, ws, platform, 1);
+		await settled();
+		const removal = pauseRemoval(client);
+		platform.unsubscribe(ws, '__cursor:board');
+		await removal.entered;
+		await cursor.attach(ws, 'board', platform);
+		move(cursor, ws, platform, 2);
+		platform.reset();
+		const bus = vi.spyOn(client.redis, 'publish');
+		removal.release();
+		await settled();
+		expect([events(platform, 'board').includes('remove'), relayed(bus).includes('remove')]).toEqual([false, false]);
+		expect((await cursor.list('board')).map((entry) => entry.data.x)).toEqual([2]);
+	});
+
+	it('and viewers here see it at once, while the other instances wait for Redis', async () => {
+		const { cursor, client, platform, ws } = setup();
+		await cursor.attach(ws, 'board', platform);
+		move(cursor, ws, platform, 1);
+		await settled();
+		platform.reset();
+		const bus = vi.spyOn(client.redis, 'publish');
+		const removal = pauseRemoval(client);
+		platform.unsubscribe(ws, '__cursor:board');
+		await removal.entered;
+		await settled();
+		expect([events(platform, 'board'), relayed(bus)]).toEqual([['remove'], []]);
+		// The close does not say it again.
+		const closed = cursor.hooks.close(ws, { platform });
+		removal.release();
+		await closed;
+		await settled();
+		expect([events(platform, 'board'), relayed(bus), await cursor.list('board')]).toEqual([['remove'], ['remove'], []]);
+	});
+
+	it('also when the tap came after the first move', async () => {
+		const { cursor, platform, ws } = setup();
+		cursor.update(ws, 'board', { x: 1, y: 0 }, platform);
+		await platform.subscribe(ws, '__cursor:board');
+		cursor.update(ws, 'board', { x: 2, y: 0 }, platform);
+		await settled();
+		platform.unsubscribe(ws, '__cursor:board');
+		await settled();
+		expect([events(platform, 'board').at(-1), await cursor.list('board')]).toEqual(['remove', []]);
+	});
+
+	it('but a frame of a client without a tap leaves a cursor the server placed', async () => {
+		const { cursor, platform, ws } = setup({ viewport: true });
+		cursor.update(ws, 'board', { x: 1, y: 0 }, platform);
+		cursor.viewport(ws, 'board', { x: 0, y: 0, w: 10, h: 10 });
+		await settled();
+		report(cursor, ws, platform);
+		await settled();
+		expect([events(platform, 'board').includes('remove'), (await cursor.list('board')).length]).toEqual([false, 1]);
+	});
+
+	it('and remove() then waits for the deletion that is under way', async () => {
+		const { cursor, client, platform, ws } = setup();
+		await cursor.attach(ws, 'board', platform);
+		move(cursor, ws, platform, 1);
+		await settled();
+		const removal = pauseRemoval(client);
+		cursor.detach(ws, 'board', platform);
+		let done = false;
+		const removed = cursor.remove(ws, platform, 'board').then(() => { done = true; });
+		await removal.entered;
+		await settled();
+		expect(done).toBe(false);
+		removal.release();
+		await removed;
+		expect(await cursor.list('board')).toEqual([]);
 	});
 });
 

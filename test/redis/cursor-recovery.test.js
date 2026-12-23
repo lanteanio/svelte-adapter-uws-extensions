@@ -727,7 +727,7 @@ describe('cursor relay recovery', () => {
 		vi.spyOn(client.redis, 'eval').mockReturnValueOnce(reply.promise);
 		const removal = cursor.remove(mover, platform, 'room');
 		await vi.advanceTimersByTimeAsync(17);
-		expect(platform.published.map(frame => frame.event)).toEqual(['bulk']);
+		expect(platform.published.map(frame => frame.event)).toEqual(['bulk', 'remove']);
 		reply.resolve(1);
 		await removal;
 	});

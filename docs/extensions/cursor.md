@@ -83,10 +83,16 @@ request is being answered. `attach` does not need the room: run `joinBoard`
 again after a reconnect and when a board is opened again.
 
 The subscription ends when the socket gives up or loses the room, on `detach`,
-and on disconnect. Dropping the cursor store alone sends nothing to the server.
-On a page that people leave without closing the connection, also subscribe to
-the room with `on(topic)`, whose release ends both, or call `detach` when they
-leave.
+and on disconnect. A user who had moved in the room takes their cursor along: it
+leaves the screens of everybody else, on every instance, and stays in the other
+rooms of that connection.
+
+A page can also be left while the connection stays open. One second after its
+last `cursor(topic)` store is gone, the client of the adapter gives the
+subscription back, unless a store is mounted again within that second. A page
+that only calls `move()` has no such store; call `detach` for it. The client in
+0.6.0-next.99 and earlier sends nothing here. With those, also subscribe the page
+to the room with `on(topic)`, whose release ends both, or call `detach`.
 
 `detach` is for users who leave, not for users who may no longer watch. The
 client can ask again, and gets the cursors back while its socket holds the room
@@ -115,20 +121,20 @@ export async function joinBoard(ws, { topic, platform }) {
   }
 }
 
-export async function leaveBoard(ws, { topic, platform }) {
-  if (typeof topic !== 'string') return { error: 'INVALID_TOPIC' };
-  cursors.detach(ws, topic, platform);          // stops delivery and moves until the user asks again
-  await cursors.remove(ws, platform, topic);    // takes the user's own cursor off the board
+export function leaveBoard(ws, { topic, platform }) {
+  cursors.detach(ws, topic, platform); // stops delivery and moves, and takes the user's cursor off the board
 }
 ```
 
-Call `leaveBoard` when the user leaves a board and stays connected. `detach`
-alone leaves the user's last cursor on the board for everybody else. Check
-the topic before calling `remove`: without one it clears every room of the
-connection.
+Call `leaveBoard` when the user leaves a board, stays connected and does not
+unsubscribe from it. To hide a cursor and keep the user in the room, call
+`remove(ws, platform, topic)`: the next move shows it again. Check the topic
+before calling `remove`: without one it clears every room of the connection.
+`remove` also resolves only once Redis has answered, which `detach` does not
+wait for.
 
-`remove` announces the departure and stops renewing the cursor even if Redis
-refuses the deletion. It still resolves, and the refusal is reported once per
+The departure is announced and the cursor no longer renewed even if Redis
+refuses the deletion. The refusal is reported once per
 tracker as `redis.cursor.input-dropped` at stage `remove`. The row stays
 behind until it expires after `ttlSeconds`. Until then `list()` returns the
 cursor on every instance, and an instance that missed the departure can show
@@ -138,13 +144,8 @@ closing the connection. A new move in the room replaces it.
 ```js
 // src/hooks.ws.js
 import { cursors } from '#lib/server/cursors.js';
-import { leaveBoard } from '#lib/server/rpc.js';
 
 export const { message, close } = cursors.hooks;
-
-export async function unsubscribe(ws, topic, { platform }) {
-  await leaveBoard(ws, { topic, platform });
-}
 ```
 
 The message hook takes the adapter's context as it is and reads the frame the
@@ -159,20 +160,12 @@ frame itself can pass the object as `msg` or `data`.
 // src/hooks.ws.js
 import { cursors } from '#lib/server/cursors.js';
 import { presence } from '#lib/server/presence.js';
-import { leaveBoard } from '#lib/server/rpc.js';
 
-export const { subscribe } = presence.hooks;
+export const { subscribe, unsubscribe } = presence.hooks;
 
 export function message(ws, ctx) {
   if (cursors.hooks.message(ws, ctx)) return;
   return presence.hooks.message(ws, ctx);
-}
-
-export async function unsubscribe(ws, topic, ctx) {
-  await Promise.all([
-    leaveBoard(ws, { topic, platform: ctx.platform }),
-    presence.hooks.unsubscribe(ws, topic, ctx)
-  ]);
 }
 
 export async function close(ws, ctx) {
@@ -209,11 +202,11 @@ so that clients may join a room.
 | Method | Description |
 |---|---|
 | `attach(ws, topic, platform)` | Opt the connection into receiving cursor updates for `topic` (subscribes to `__cursor:{topic}` server-side and sends a snapshot). A client that asks for a snapshot itself is subscribed the same way if it [may watch the room](#viewers-who-do-not-join). |
-| `detach(ws, topic, platform)` | Stop delivery to the connection and moves from it for `topic`, until its client asks for the room again. To [take access away](#viewers-who-do-not-join), call `platform.unsubscribe(ws, topic)` for the room. Follow with `remove` to take its cursor off the board. Not needed on disconnect. |
+| `detach(ws, topic, platform)` | Stop delivery to the connection and moves from it for `topic`, until its client asks for the room again, and take its cursor off that room. To [take access away](#viewers-who-do-not-join), call `platform.unsubscribe(ws, topic)` for the room, which does the same. Not needed on disconnect. |
 | `update(ws, topic, data, platform)` | Broadcast cursor position (throttled per user per topic). Throws `TypeError`, before retaining state, for a topic containing double quotes, backslashes or control characters; `snapshot()` ignores such a topic before authorization or reads. |
 | `viewport(ws, topic, rect)` | Record a subscriber's viewport rect `{ x, y, w, h, zoom }` so viewport culling delivers only the cursors inside it. Auto-handled when you route a `{ type: 'cursor-viewport', topic, rect }` frame through `cursor.hooks.message`, or call it directly. |
 | `viewportFor(ws, topic)` | The subscriber's last reported viewport rect for a topic, or `null`. |
-| `remove(ws, platform, topic?)` | Take the connection's cursor off one topic, or off all topics if omitted, which is meant for the `close` hook. |
+| `remove(ws, platform, topic?)` | Take the connection's cursor off one topic, or off all topics if omitted, which is meant for the `close` hook. With a topic the connection stays in the room, and its next move shows the cursor again. |
 | `snapshot(ws, topic, platform)` | Subscribe a viewer that [may watch the room](#viewers-who-do-not-join) and send it the current state. Sends nothing when the room refuses it. |
 | `list(topic)` | Get current positions across all instances |
 | `clear()` | Reset all local and Redis state |

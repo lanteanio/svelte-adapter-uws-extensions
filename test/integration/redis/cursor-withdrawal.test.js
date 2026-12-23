@@ -148,8 +148,7 @@ it.runIf(nativeTestServer).each([
 	await fence(fx);
 	await delay(50);
 	expect(seen(observer, topic, 2)).toBe(false);
-	// The room's Redis hash still holds the last authorized position.
-	expect((await cursor.list(topic)).find((entry) => entry.user.id === 'actor').data.x).toBe(1);
+	await waitFor(async () => (await cursor.list(topic)).every((entry) => entry.user.id !== 'actor'), 'the cursor to leave');
 
 	expect((await command(actor, 'attach')).tap).toBe(true);
 	move(actor, topic, 4);

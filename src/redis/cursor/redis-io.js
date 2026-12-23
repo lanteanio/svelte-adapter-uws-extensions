@@ -47,7 +47,7 @@ const SWEEP_ROWS = "if redis.call('HGET', KEYS[1], '\\0cursor.active') then retu
  *   client: import('../index.js').RedisClient, redis: import('ioredis').Redis,
  *   channel: string, instanceId: string, b: any, validator: any,
  *   cursorTtl: number, snapshotIntervalMs: number, activeTopics: Set<string>, mergeRoster: Function, restoreLocal: Function, watchedTopics: Function, recoverTopic: Function,
- *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, rememberErasure: Function, localEntry?: Function, announce?: Function, invalidateConfirmations?: Function, relayLost?: Function, activationOf?: Function, erasureApplies: Function,
+ *   onMessage: (parsed: any, platform: any) => void, rememberErasure: Function, localEntry?: Function, announce?: Function, invalidateConfirmations?: Function, relayLost?: Function, activationOf?: Function, erasureApplies: Function,
  *   inUse: () => boolean, invalidateRead?: (topic: string) => void, inputDropped?: (reason: string, stage: string) => void
  * }} deps
  */
@@ -75,7 +75,6 @@ export function createRedisIo({
 	onMessage,
 	erasureApplies,
 	rememberErasure,
-	queueRemove,
 	inUse
 }) {
 	const cursorTtlMs = cursorTtl * 1000;
@@ -875,16 +874,15 @@ export function createRedisIo({
 	}
 
 	/**
-	 * Delete one cursor and announce the departure, which stands even if Redis
-	 * refuses the deletion. A close, eviction, erasure or rejoin during the
-	 * command has settled it already: `current` answers false and nothing is
-	 * sent. Resolves whether the row is gone.
+	 * Delete one cursor and tell the other instances, which stands even if Redis
+	 * refuses the deletion. The caller has told the viewers here. A close,
+	 * eviction, erasure or rejoin during the command has settled it already:
+	 * `current` answers false and nothing is sent. Resolves whether the row is gone.
 	 */
-	async function broadcastRemove(topic, key, platform, activation, current) {
+	async function broadcastRemove(topic, key, activation, current) {
 		dropKeyPending(topic, key);
 		const removed = await deleteCursor(topic, key, activation);
 		if (!disposed && removed !== -1 && current()) {
-			queueRemove(topic, key, platform);
 			relay(topic, EVENTS.REMOVE, { key }, activation);
 		}
 		return removed !== null;

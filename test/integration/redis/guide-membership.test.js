@@ -46,7 +46,6 @@ function example(name, plugin, sections, client, extra) {
 			imports['#lib/server/' + id + '.js'] = exports;
 			onTestFinished(() => tracker.destroy());
 		}
-		if (exports.leaveBoard) imports['#lib/server/rpc.js'] = exports;
 		Object.assign(app, exports);
 	}
 	return app;
@@ -309,8 +308,8 @@ it.runIf(nativeTestServer && hashFieldTtl).each(['Usage', 'Zero-config hooks'])(
 async function cursorRoom() {
 	// Shorten the renewal delay only. Redis time and socket delivery stay live.
 	setRuntimeEnv({ timers: { set: (fn, ms, ...args) => setTimeout(fn, ms === 30000 ? 150 : ms, ...args) } });
-	const local = await start('cursor', { createCursor });
-	const peer = await start('cursor', { createCursor }, ['Usage'], local.client.keyPrefix);
+	const local = await start('cursor', { createCursor }, ['Joining and moving']);
+	const peer = await start('cursor', { createCursor }, ['Joining and moving'], local.client.keyPrefix);
 	const mover = await local.connect('mover'), viewer = await peer.connect('viewer');
 	const { platform } = local;
 	for (const topic of ['a', 'b']) {
@@ -323,15 +322,14 @@ async function cursorRoom() {
 }
 
 it.runIf(nativeTestServer)('keeps both active cursors on a missing or invalid leave topic', async () => {
-	const { local, peer, mover, platform } = await cursorRoom();
-	for (const topic of [undefined, null, ['a']]) {
-		expect(await local.leaveBoard(mover.ws, { topic, platform })).toEqual({ error: 'INVALID_TOPIC' });
-	}
-	for (const topic of ['', '__cursor:a', 'a"', '\ud800']) await local.leaveBoard(mover.ws, { topic, platform });
+	const { local, peer, mover, viewer, platform } = await cursorRoom();
+	for (const topic of [undefined, null, ['a'], {}, '', '__cursor:a', 'a"', '\ud800']) local.leaveBoard(mover.ws, { topic, platform });
 	for (const topic of ['a', 'b']) {
 		expect(mover.ws.isSubscribed('__cursor:' + topic)).toBe(true);
-		expect(await peer.cursors.list(topic)).toMatchObject([{ user: { id: 'mover' } }]);
+		mover.send('cursor', topic, { x: 2, y: 0 });
+		await poll(() => peer.cursors.list(topic)).toMatchObject([{ user: { id: 'mover' }, data: { x: 2 } }]);
 	}
+	expect(viewer.frames.filter(frame => frame.event === 'remove')).toEqual([]);
 });
 
 it.runIf(nativeTestServer)('withdraws the cursor on a room unsubscribe while another room stays live', async () => {
@@ -346,7 +344,7 @@ it.runIf(nativeTestServer)('withdraws the cursor on a room unsubscribe while ano
 
 it.runIf(nativeTestServer && hashFieldTtl)('shares one set of hooks between cursors and presence', async () => {
 	let presence;
-	const { cursors, joinBoard, connect, platform } = await start('cursor', { createCursor }, ['Usage', 'Together with presence'], undefined, client => {
+	const { cursors, joinBoard, connect, platform } = await start('cursor', { createCursor }, ['Joining and moving', 'Together with presence'], undefined, client => {
 		presence = createPresence(client, { key: 'id' });
 		onTestFinished(() => presence.destroy());
 		return { '#lib/server/presence.js': { presence } };
@@ -373,9 +371,10 @@ it.runIf(nativeTestServer)('withdraws just the departed cursor from peer snapsho
 	await local.joinBoard(other.ws, { topic: 'a', platform });
 	other.send('cursor', 'a', { x: 4, y: 0 });
 	await poll(() => peer.cursors.list('a')).toHaveLength(2);
-	await local.leaveBoard(mover.ws, { topic: 'a', platform });
-	await local.leaveBoard(mover.ws, { topic: 'a', platform });
+	local.leaveBoard(mover.ws, { topic: 'a', platform });
+	local.leaveBoard(mover.ws, { topic: 'a', platform });
 	expect(mover.ws.isSubscribed('__cursor:a')).toBe(false);
+	await local.cursors.remove(mover.ws, platform, 'a');
 	expect(await peer.cursors.list('a')).toMatchObject([{ user: { id: 'other' } }]);
 	await poll(() => viewer.frames.some(f => f.topic === '__cursor:a' && f.event === 'remove' && f.data.key === key)).toBe(true);
 	viewer.frames.length = 0;

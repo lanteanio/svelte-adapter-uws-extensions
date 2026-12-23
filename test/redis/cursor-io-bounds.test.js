@@ -349,22 +349,19 @@ it('discards parked standalone moves when broadcastRemove runs while subscribe i
 	const subscriber = client.duplicate();
 	subscriber.subscribe = () => subscription.promise;
 	client.duplicate = () => subscriber;
-	const queueRemove = vi.fn();
 	io = createRedisIo({
 		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 30,
-		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false,
-		queueRemove
+		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false
 	});
 	const ready = io.ensureSubscriber({});
 	io.relay('room', 'join', { key: 'gone' });
 	io.relay('room', 'update', { key: 'gone', data: 1 });
 	io.relay('room', 'update', { key: 'stay', data: 2 });
 	await redis.hset(io.hashKey('room'), 'gone', 'stored');
-	expect(await io.broadcastRemove('room', 'gone', {}, '', () => true)).toBe(true);
+	expect(await io.broadcastRemove('room', 'gone', '', () => true)).toBe(true);
 	subscription.resolve(1);
 	await ready;
 	await flush();
-	expect(queueRemove).toHaveBeenCalledWith('room', 'gone', {});
 	expect(seen.map(e => [e.topic, e.event, e.payload])).toEqual([
 		['room', 'update', { key: 'stay', data: 2 }],
 		['room', 'remove', { key: 'gone' }]

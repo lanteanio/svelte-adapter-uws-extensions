@@ -120,10 +120,10 @@ describeIntegration('redis cursor (integration)', () => {
 		const hash = client.key('cursor:{' + topic + '}');
 		await waitFor(async () => Object.keys(await snapshotRows(client.redis, hash)).length);
 		const target = await storageKey(client.redis, hash);
-		mover.detach(socket, topic, platform);
 		await client.redis.rename(target, target + ':saved');
 		try {
 			await client.redis.set(target, 'unavailable');
+			mover.detach(socket, topic, platform);
 			const pending = [mover.remove(socket, platform, topic), mover.remove(socket, platform, topic)];
 			await meanwhile?.();
 			await Promise.all(pending);

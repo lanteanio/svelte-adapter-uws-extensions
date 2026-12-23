@@ -1,5 +1,6 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createCursor } from '../../../src/redis/cursor.js';
@@ -192,4 +193,78 @@ it.runIf(nativeTestServer)('keeps both subscriptions of a client that asks for t
 	expect(viewer.ws.getTopics().toSorted()).toEqual([TAP, ROOM].toSorted());
 	viewer.send({ type: 'unsubscribe', topic: ROOM });
 	await expect.poll(() => viewer.ws.getTopics(), WAIT).toEqual([]);
+});
+
+/** The adapter's client gives the subscription of a page back since it has this module. */
+const clientLeaves = existsSync(new URL('./plugins/_shared/tap.js', import.meta.resolve('svelte-adapter-uws/client')));
+
+it.runIf(nativeTestServer).each([
+	['detach', ({ cursors, platform }, { ws }) => cursors.detach(ws, ROOM, platform)],
+	['an unsubscribe of the cursor topic', (_instance, { send }) => send({ type: 'unsubscribe', topic: TAP })],
+	['an unsubscribe of the room', (_instance, { send }) => send({ type: 'unsubscribe', topic: ROOM })],
+	['a revocation of the room', ({ platform }, { ws }) => platform.unsubscribe(ws, ROOM)]
+])('takes the cursor of a connection off that room only with %s, on both instances', async (_how, leave) => {
+	const prefix = 'inttest-cursor-leave:' + randomUUID() + ':', options = { binary: false };
+	const local = await serve(prefix, options), peer = await serve(prefix, options), other = '__cursor:other';
+	const mover = await join(local, 'mover', 1), viewers = [await open(local, 'near'), await open(peer, 'far')];
+	for (const [i, { ws }] of viewers.entries()) for (const topic of [ROOM, 'other']) await [local, peer][i].cursors.attach(ws, topic, [local, peer][i].platform);
+	await local.cursors.attach(mover.ws, 'other', local.platform);
+	mover.send({ type: 'cursor', topic: 'other', data: { x: 1 } });
+	const named = (viewer, tap) => viewer.tap(tap).flatMap(({ event, data }) => event === 'catalog' ? data : event === 'join' ? [data] : []).map(({ user }) => user.id);
+	for (const viewer of viewers) for (const tap of [TAP, other]) await expect.poll(() => named(viewer, tap), WAIT).toContain('mover');
+	const [{ key }] = await peer.cursors.list(ROOM);
+
+	leave(local, mover);
+	const removed = (viewer, tap) => viewer.tap(tap).filter(({ event }) => event === 'remove').map(({ data }) => data.key);
+	for (const viewer of viewers) await expect.poll(() => removed(viewer, TAP), WAIT).toEqual([key]);
+	// A move that comes too late changes nothing, and one in the other room arrives.
+	mover.move(2);
+	mover.send({ type: 'cursor', topic: 'other', data: { x: 2 } });
+	await expect.poll(async () => (await peer.cursors.list('other')).map(({ data }) => data.x), WAIT).toEqual([2]);
+	expect(await peer.cursors.list(ROOM)).toEqual([]);
+	for (const instance of [local, peer]) {
+		const late = await open(instance, 'late');
+		await instance.cursors.attach(late.ws, ROOM, instance.platform);
+		await late.handled();
+		expect(named(late, TAP)).toEqual([]);
+	}
+	for (const viewer of viewers) expect([removed(viewer, TAP), removed(viewer, other)]).toEqual([[key], []]);
+});
+
+it.runIf(nativeTestServer)('keeps the cursor of somebody who leaves and comes back at once', async () => {
+	const prefix = 'inttest-cursor-leave:' + randomUUID() + ':', options = { binary: false };
+	const local = await serve(prefix, options), peer = await serve(prefix, options);
+	const mover = await join(local, 'mover', 1), viewer = await open(peer, 'viewer');
+	await peer.cursors.attach(viewer.ws, ROOM, peer.platform);
+	await expect.poll(async () => (await peer.cursors.list(ROOM)).length, WAIT).toBe(1);
+	for (let x = 2; x < 30; x++) {
+		mover.send({ type: 'unsubscribe', topic: TAP });
+		mover.send({ type: 'cursor-snapshot', topic: ROOM });
+		await mover.handled();
+		await expect.poll(() => mover.ws.isSubscribed(TAP), WAIT).toBe(true);
+		mover.move(x);
+	}
+	await expect.poll(async () => (await peer.cursors.list(ROOM)).map(({ data }) => data.x), WAIT).toEqual([29]);
+	// The viewer ends with the cursor shown: nothing removes it after its last join.
+	const last = () => viewer.tap().filter(({ event }) => event === 'join' || event === 'remove').at(-1).event;
+	await expect.poll(() => viewer.tap().flatMap(({ event, data }) => event === 'bulk' ? data : event === 'update' ? [data] : []).at(-1)?.data.x, WAIT).toBe(29);
+	mover.move(30);
+	await expect.poll(async () => (await peer.cursors.list(ROOM)).map(({ data }) => data.x), WAIT).toEqual([30]);
+	expect(last()).toBe('join');
+});
+
+it.runIf(nativeTestServer && clientLeaves)('takes the cursor along when a page is left with its connection open', async () => {
+	const prefix = 'inttest-cursor-leave:' + randomUUID() + ':';
+	const local = await serve(prefix), peer = await serve(prefix, { binary: false });
+	const viewer = await open(peer, 'far');
+	await peer.cursors.attach(viewer.ws, ROOM, peer.platform);
+	const left = await page(local, false);
+	const { move } = await import('svelte-adapter-uws/plugins/cursor/store');
+	await expect.poll(() => local.platform.subscribers(TAP), WAIT).toBe(1);
+	move(ROOM, { x: 1, y: 1 });
+	await expect.poll(async () => (await peer.cursors.list(ROOM)).length, WAIT).toBe(1);
+	left.leave();
+	await expect.poll(() => viewer.tap().filter(({ event }) => event === 'remove').length, WAIT).toBe(1);
+	expect(await peer.cursors.list(ROOM)).toEqual([]);
+	expect([local.server.wsConnections.size, local.platform.subscribers(TAP)]).toEqual([1, 0]);
 });

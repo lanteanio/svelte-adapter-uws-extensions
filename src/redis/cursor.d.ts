@@ -254,7 +254,9 @@ export interface RedisCursorTracker {
 	/**
 	 * Stop this connection from receiving cursor updates for `topic`, and end
 	 * its right to send `cursor` / `cursor-viewport` frames for it. A roster
-	 * read still in flight for the room sends nothing more. Safe to call on a
+	 * read still in flight for the room sends nothing more. The connection's own
+	 * cursor leaves the room, as it does whenever the connection loses
+	 * `__cursor:{topic}` some other way. Safe to call on a
 	 * closed connection. uWS releases subscriptions on disconnect
 	 * automatically, so `detach` is only needed when a still-connected user
 	 * leaves a room. The client's next snapshot request subscribes it again
@@ -281,9 +283,10 @@ export interface RedisCursorTracker {
 
 	/**
 	 * Remove a connection's cursor state from a specific topic, or all topics if omitted.
-	 * Call this from your `close` hook, and with a topic when a user leaves one
-	 * room and stays connected. The departure stands even if Redis refuses the
-	 * deletion; a later call or the close retries it.
+	 * Call this from your `close` hook. With a topic it hides the cursor and keeps
+	 * the connection in the room: its next move shows the cursor again. The
+	 * departure stands even if Redis refuses the deletion; a later call or the
+	 * close retries it.
 	 */
 	remove(ws: WebSocket<any>, platform: Platform, topic?: string): Promise<void>;
 
