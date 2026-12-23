@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPgClient, migrate, postgresMigrations, postgresReadiness, validateSchema } from '../../src/postgres/index.js';
 import { createReplay } from '../../src/postgres/replay.js';
 import { createJobQueue } from '../../src/postgres/jobs.js';
 import { setOperationalEventSink } from '../../src/shared/diagnostic.js';
 import { mockPgClient } from '../../src/testing/mock-pg.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 import { topicTenantScopeSql } from '../../src/shared/tenant-topic.js';
 
 afterEach(() => {
@@ -356,6 +357,52 @@ describe('PostgreSQL migration contracts', () => {
 		await expect(migrate(client, { store: 'replay' })).rejects.toThrow('postgres schema: incompatible default for svti_replay_seq.epoch');
 		// Version 1 would have created the event table first.
 		expect((await client.query('SELECT to_regclass($1) IS NOT NULL AS present', ['svti_replay'])).rows).toEqual([{ present: false }]);
+	});
+
+	describe('an automatic start beside a session that holds the lock', () => {
+		const LOCK = "hashtextextended(current_database() || ':' || current_schema() || ':svti_schema_migrations', 0)";
+		let client, holder, passed, tick;
+		beforeEach(async () => {
+			client = mockPgClient();
+			holder = await client.connect();
+			await holder.query(`SELECT pg_advisory_lock(${LOCK})`);
+			passed = 0; tick = null;
+			setRuntimeEnv({ clock: { monotonic: () => passed }, timers: { set(cb, ms) { return setImmediate(() => { passed += ms; tick?.(); cb(); }); }, clear: clearImmediate } });
+		});
+		afterEach(() => resetRuntimeEnv());
+
+		it('gives up a minute after the last recorded migration', async () => {
+			let rows = 0;
+			tick = () => {
+				if (rows < 3 && passed > 40000 * (rows + 1)) holder.query("INSERT INTO svti_schema_migrations (table_name, store, version, checksum) VALUES ($1, $2, $3, $4)", ['svti_other', 'jobs', ++rows, 'x']);
+			};
+			await holder.query('CREATE TABLE IF NOT EXISTS svti_schema_migrations (table_name TEXT NOT NULL)');
+			const jobs = createJobQueue(client);
+			await expect(jobs.ready()).rejects.toMatchObject({ code: '55P03', message: 'postgres migrations: advisory lock deadline exceeded' });
+			expect(rows).toBe(3);
+			expect(passed).toBeGreaterThan(120000 + 59000);
+			expect(passed).toBeLessThan(120000 + 61500);
+			expect(jobs.status().state).toBe('idle');
+			holder.release(true);
+			await jobs.enqueue('test', {});
+			expect(jobs.status()).toEqual({ state: 'ready', error: null });
+		});
+
+		it('repeats a try that finds the pool full and reports another connection error', async () => {
+			const connect = client.connect;
+			const full = Object.assign(new Error('full'), { [Symbol.for('svti.pg.capacityRefusal')]: true });
+			client.connect = vi.fn(connect).mockImplementationOnce(connect).mockRejectedValueOnce(full).mockRejectedValueOnce(new Error('timeout exceeded when trying to connect')).mockImplementationOnce(connect).mockRejectedValueOnce(new Error('server is gone'));
+			await expect(createJobQueue(client).ready()).rejects.toThrow('server is gone');
+			expect(client.connect).toHaveBeenCalledTimes(5);
+			client.connect = vi.fn(connect).mockRejectedValueOnce(full);
+			await expect(createJobQueue(client).ready()).rejects.toBe(full);
+		});
+
+		it('keeps an explicit migrate() at its own limit', async () => {
+			await expect(migrate(client, { store: 'jobs' })).rejects.toMatchObject({ code: '55P03' });
+			expect(passed).toBeGreaterThanOrEqual(5000);
+			expect(passed).toBeLessThan(6000);
+		});
 	});
 
 	it('explicitly unlocks the advisory lock before releasing on success and on post-lock failure', async () => {

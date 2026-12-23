@@ -337,6 +337,10 @@ restrictions, unexpected required or computed columns and changed defaults.
 Review operator-added constraints before rollout; nullable columns without
 defaults and ordinary nonunique indexes remain permitted.
 
+Servers that start together migrate one after the other. Await `ready()` of each
+store: it [waits for the others](docs/postgres-support.md#schema-transitions-and-readiness)
+and does not wait when the tables are finished.
+
 For large tables, run `migrate()` before traffic using an owner connection and
 explicit `statementTimeoutMs` / `lockTimeoutMs` suited to the rehearsed DDL.
 Automatic migration uses 30-second statement and 5-second lock limits; changing

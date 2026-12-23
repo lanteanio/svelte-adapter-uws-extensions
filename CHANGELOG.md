@@ -254,6 +254,7 @@ links to individual options and examples.
 - `withBreaker()` ignores late successes and failures from expired or superseded probes. The caller still receives its original result or error.
 - Redis session transactions and erasure checks preserve the shared breaker's current probe when an older operation finishes late.
 - PostgreSQL notification socket events and task sweeps can no longer settle a newer circuit breaker probe.
+- `ready()` of a PostgreSQL store no longer rejects when several servers start together and the database is some milliseconds away. Finished tables are checked without the migration lock, and a start [waits for the server that migrates](docs/postgres-support.md#schema-transitions-and-readiness) as long as that makes progress. All stores of all servers waited for one lock and gave up after 5 seconds, also when nothing was left to migrate.
 
 - Destroying a PostgreSQL task runner stops late dispatch and recovery claims from starting handlers. Unstarted claims return through one pool slot even when fence acquisition fails or outlasts the lease. `onStateChange` reports each successful return, and a live runner can pick up the rows without spending a retry.
 

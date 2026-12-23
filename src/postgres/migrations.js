@@ -2,6 +2,7 @@ import { incompatibleTrigger } from './_schema-triggers.js';
 import { schemaFor } from './_schema.js';
 import { schemaExpression } from './_schema-expression.js';
 import { monotonicNow, setTimer } from '../shared/runtime.js';
+import { refusedBeforeAdmission } from './_pool-operations.js';
 import { withTimeoutSignal } from './_timeout-signal.js';
 import { defineOptions, option } from '../shared/options.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -161,6 +162,14 @@ function detectClientTransactionPooler(client) {
 
 const LEDGER = 'svti_schema_migrations';
 const LOCK = "hashtextextended(current_database() || ':' || current_schema() || ':svti_schema_migrations', 0)";
+const LOCK_TIMEOUT_MS = 5000;
+// How long ready() waits for the lock, counted from the last migration any
+// server recorded. One migration may run several statements of 30 s each.
+const START_WAIT_MS = 60000;
+const HAS_LEDGER = 'SELECT to_regclass($1) IS NOT NULL AS present';
+// Migrations create the ledger in the current schema, so one further down the
+// search_path belongs to other tables. A read-only server cannot serve a store.
+const CAN_USE_LEDGER = "SELECT current_setting('transaction_read_only') = 'off' AND EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass($1) AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())) AS present";
 const warnedPoolerClients = new WeakSet();
 // Migration DDL failures that retrying under the same bounds would repeat
 // after the same full-table work: a statement deadline, or a lock deadline
@@ -169,6 +178,12 @@ const warnedPoolerClients = new WeakSet();
 // index). Automatic initialization latches them; ending the long transaction
 // or an explicit migrate() with raised bounds is the remedy.
 const boundedDdl = new WeakSet();
+
+function lockDeadline() {
+	const error = new Error('postgres migrations: advisory lock deadline exceeded');
+	error.code = '55P03';
+	return error;
+}
 
 // Only a comparison of returned catalog data can confirm a schema difference.
 class SchemaDifference extends Error {}
@@ -212,14 +227,16 @@ export function postgresMigrations(options) {
 
 /** Apply resumable migrations using a schema-owner connection. Existing data is never repaired or discarded. */
 export async function migrate(client, options) {
-	return applyMigrations(client, options);
+	await applyMigrations(client, options);
 }
 
-async function applyMigrations(client, options, slot) {
+// An automatic start passes `wait`. It needs no lock when nothing is left to
+// migrate, and gets false when another session holds the lock.
+async function applyMigrations(client, options, slot, wait) {
 	options = validateMigrateOptions(options);
 	const schema = schemaFor(options);
 	const statementTimeoutMs = options.statementTimeoutMs ?? 30000;
-	const lockTimeoutMs = options.lockTimeoutMs ?? 5000;
+	const lockTimeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
 	for (const [name, value] of [['statementTimeoutMs', statementTimeoutMs], ['lockTimeoutMs', lockTimeoutMs]]) {
 		if (!Number.isSafeInteger(value) || value <= 0 || value > 2147482647) throw new TypeError(`postgres migrations: ${name} must be an integer between 1 and 2147482647`);
 	}
@@ -230,7 +247,12 @@ async function applyMigrations(client, options, slot) {
 			attributes: { indicator: poolerIndicator, store: schema.store }
 		});
 	}
-	const connection = await withTimeoutSignal(10000, signal => client.connect(slot ? { signal, slot } : { signal }));
+	const connection = await withTimeoutSignal(10000, signal => client.connect(slot ? { signal, slot } : { signal })).catch(error => {
+		// A waiting start gave its connection back. The pool may be full since.
+		if (wait?.tries && (refusedBeforeAdmission(error) || error?.name === 'TimeoutError' || error?.message === 'timeout exceeded when trying to connect')) return null;
+		throw error;
+	});
+	if (!connection) return false;
 	let disconnected = null;
 	const onError = error => { disconnected = error; };
 	connection.on?.('error', onError);
@@ -250,21 +272,35 @@ async function applyMigrations(client, options, slot) {
 		}
 		throw error;
 	});
-	let lockAcquired = false;
+	let lockAcquired = false, unchanged = false;
 	try {
+		if (wait) {
+			// Migrations of others can hold these tables. The transaction keeps the
+			// deadline for them out of the session.
+			await query(`BEGIN; SET LOCAL lock_timeout = ${LOCK_TIMEOUT_MS}`);
+			const ledger = await readLedger({ query }, schema, CAN_USE_LEDGER);
+			const done = ledger !== null && await finished({ query }, schema, ledger);
+			await query('COMMIT');
+			if (done) return unchanged = true;
+			const lock = await query(`SELECT pg_try_advisory_lock(${LOCK}) AS acquired`);
+			if (lock.rows[0]?.acquired === false) {
+				wait.recorded = ledger ? (await query(`SELECT count(*)::int AS versions FROM ${LEDGER}`)).rows[0].versions : 0;
+				unchanged = true;
+				return false;
+			}
+			// Null without a current schema: no other session will end that.
+			lockAcquired = lock.rows[0]?.acquired === true;
+		}
 		await query("SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)", [String(lockTimeoutMs), String(statementTimeoutMs)]);
-		const lockDeadline = monotonicNow() + lockTimeoutMs;
-		while (true) {
-			const remaining = Math.max(1, Math.ceil(lockDeadline - monotonicNow()));
+		const deadline = monotonicNow() + lockTimeoutMs;
+		while (!lockAcquired) {
+			const remaining = Math.max(1, Math.ceil(deadline - monotonicNow()));
 			const lock = await query(`SELECT pg_try_advisory_lock(${LOCK}) AS acquired`, undefined, Math.min(remaining, statementTimeoutMs + 1000));
 			if (lock.rows[0]?.acquired) {
 				lockAcquired = true;
 				break;
 			}
-			if (monotonicNow() >= lockDeadline) {
-				const error = new Error('postgres migrations: advisory lock deadline exceeded');
-				error.code = '55P03'; throw error;
-			}
+			if (monotonicNow() >= deadline) throw lockDeadline();
 			// A blocking lock query retains a snapshot that concurrent index
 			// creation may need to finish. Poll only between completed queries.
 			await new Promise(resolve => setTimer(resolve, Math.min(10, remaining)));
@@ -308,6 +344,7 @@ async function applyMigrations(client, options, slot) {
 			await query(`INSERT INTO ${LEDGER} (table_name, store, version, checksum) VALUES ($1, $2, $3, $4)`, [schema.table, schema.store, version.version, version.checksum]);
 		}
 		await validateCatalog({ query }, schema);
+		return true;
 	} finally {
 		if (lockAcquired && !disconnected) {
 			try {
@@ -318,8 +355,26 @@ async function applyMigrations(client, options, slot) {
 		}
 		// Discard this checkout, including its timeout settings and session lock,
 		// on success or any failure. No session state can leak to runtime queries.
-		connection.release(true);
+		// One that only read goes back to the pool.
+		connection.release(!unchanged || disconnected !== null);
 		connection.removeListener?.('error', onError);
+	}
+}
+
+// Bring the tables of a store up for ready(). While another session holds the
+// lock, the connection is back in the pool and each try looks at the ledger
+// again: that session may be another server doing this store's work.
+async function startStore(client, options, slot, waiting) {
+	const wait = { tries: 0, recorded: 0 };
+	let recorded = -1, expires = 0;
+	while (!await applyMigrations(client, options, slot, wait)) {
+		const now = monotonicNow();
+		if (wait.recorded !== recorded) {
+			recorded = wait.recorded;
+			expires = now + START_WAIT_MS;
+		} else if (now >= expires) throw lockDeadline();
+		waiting(now);
+		await new Promise(resolve => setTimer(resolve, Math.min(10 * 2 ** wait.tries++, 100)));
 	}
 }
 
@@ -404,13 +459,33 @@ export async function validateSchema(client, options) {
 	options = validateCatalogOptions(options);
 	const schema = schemaFor(options);
 	const query = (text, values) => withTimeoutSignal(10000, signal => client.query({ text, values, query_timeout: 10000 }, undefined, { signal }));
-	const ledger = await query('SELECT to_regclass($1) IS NOT NULL AS present', [LEDGER]);
-	if (ledger.rows[0]?.present) {
-		const { rows } = await query(`SELECT store, version, checksum FROM ${LEDGER} WHERE table_name = $1 ORDER BY version`, [schema.table]);
+	const rows = await readLedger({ query }, schema);
+	if (rows) {
 		validateLedger(rows, schema);
 		if (rows.length && rows.length !== schema.versions.length) throw new SchemaDifference(`postgres migrations: incomplete ledger for ${schema.table}`);
 	}
 	await validateCatalog({ query }, schema);
+}
+
+/** The recorded versions of the schema's table, or null without a ledger. */
+async function readLedger(client, schema, presence = HAS_LEDGER) {
+	const ledger = await client.query(presence, [LEDGER]);
+	if (!ledger.rows[0]?.present) return null;
+	return (await client.query(`SELECT store, version, checksum FROM ${LEDGER} WHERE table_name = $1 ORDER BY version`, [schema.table])).rows;
+}
+
+// A version is recorded after its statements ran and were validated, so a full
+// ledger leaves nothing to do. Any difference is decided again under the lock.
+async function finished(client, schema, rows) {
+	if (rows.length !== schema.versions.length) return false;
+	try {
+		validateLedger(rows, schema);
+		await validateCatalog(client, schema);
+		return true;
+	} catch (error) {
+		if (error instanceof SchemaDifference) return false;
+		throw error;
+	}
 }
 
 function validateLedger(rows, schema) {
@@ -437,7 +512,7 @@ function compatibleIndex(actual, expected) {
 	// can have another direction. Listing indexes rely on distinct orderings even
 	// though the timestamp itself is required.
 	const columns = expected.checkNullOrder ? actual.columns : actual.columns.map((column, i) => {
-		const ordered = column.replace(/ NULLS (FIRST|LAST)$/, '');
+		const ordered = column?.replace(/ NULLS (FIRST|LAST)$/, '');
 		return expected.columns[i]?.endsWith(' DESC') ? ordered : ordered.replace(/ DESC$/, '');
 	});
 	const predicate = schemaExpression(actual.predicate);
@@ -557,6 +632,32 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 	// If ready() starts first, its checkout and the first queued write
 	// can use the same slot in turn, even with maxInFlight set to one.
 	let startupSlot;
+	// Ordinary calls and rechecks that wait for the start. While that waits for
+	// the lock, each of them waits `LOCK_TIMEOUT_MS` at most, and the start goes
+	// on. The start holds no other reference to them.
+	const calls = new Set();
+	let lockedSince = null, joined = false;
+	function waiting(now) {
+		lockedSince ??= now;
+		for (const call of calls) {
+			if (now - Math.max(call.since, lockedSince) < LOCK_TIMEOUT_MS) continue;
+			calls.delete(call);
+			call.reject(lockDeadline());
+		}
+	}
+	function ensure(slot) {
+		if (complete) return Promise.resolve();
+		if (state === 'failed') return Promise.reject(failure);
+		if (!pending && checkingCatalog) return checkingCatalog.then(() => ensure(slot), () => ensure(slot));
+		const started = ready(slot);
+		return started === pending ? join() : started;
+	}
+	function join() {
+		// The calls report a failed start, so it is no unhandled rejection.
+		if (!joined) pending.catch(() => {});
+		joined = true;
+		return new Promise((resolve, reject) => { calls.add({ since: monotonicNow(), resolve, reject }); });
+	}
 	function reserveWrite() {
 		if (!startupSlot) return reserve();
 		const slot = startupSlot;
@@ -568,7 +669,7 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 	function recheck() {
 		if (checkingCatalog) return checkingCatalog;
 		// An in-flight startup owns its migration. A refresh itself only reads.
-		const comparison = pending ?? Promise.resolve().then(() => validateSchema(client, { store, table }));
+		const comparison = pending ? join() : Promise.resolve().then(() => validateSchema(client, { store, table }));
 		checkingCatalog = comparison.then(() => {
 			// A repaired cold store can run its original initialization on the
 			// next ordinary operation. A read-only probe never replaces migration.
@@ -591,11 +692,11 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 			catch (error) { return Promise.reject(error); }
 		}
 		observation = null;
-		state = 'checking'; failure = null;
+		state = 'checking'; failure = null; lockedSince = null; joined = false;
 		pending = Promise.resolve().then(async () => {
 			const delay = retryAt - monotonicNow();
 			if (delay > 0) await new Promise(resolve => setTimer(resolve, delay));
-			return automatic ? applyMigrations(client, { store, table }, slot) : validateSchema(client, { store, table });
+			return automatic ? startStore(client, { store, table }, slot, waiting) : validateSchema(client, { store, table });
 		})
 			.then(() => { complete = true; state = 'ready'; }, error => {
 				state = retryable(error) ? 'idle' : 'failed'; failure = error;
@@ -606,6 +707,8 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 				pending = null;
 				startupSlot?.release();
 				startupSlot = undefined;
+				for (const call of calls) complete ? call.resolve() : call.reject(failure);
+				calls.clear();
 			});
 		return pending;
 	}
@@ -613,7 +716,7 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 		// Schema/data/privilege errors and DDL statement deadlines need explicit
 		// repair. Transient connection, admission and lock failures retry on the
 		// next ordinary operation.
-		ensure: automatic ? slot => state === 'failed' ? Promise.reject(failure) : ready(slot) : () => Promise.resolve(),
+		ensure: automatic ? ensure : () => Promise.resolve(),
 		reserve: reserve && reserveWrite,
 		ready: () => ready(),
 		recheck,

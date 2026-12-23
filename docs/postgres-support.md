@@ -246,12 +246,23 @@ server for every store.
 | Aggregate generations | Stores the shared erasure counter and per-topic marks. | First store operation or `ready()`. | Await `store.ready()`. |
 
 Every durable store exposes `ready()` and `status()`. With automatic migration
-enabled, readiness migrates and validates the schema. With `autoMigrate: false`,
-readiness issues only catalog reads: required columns, types, nullability,
+enabled, readiness migrates and validates the schema. If the ledger holds every
+version of the store's table and the catalog matches, it only reads and takes no
+migration lock, so a server with finished tables starts while another one
+migrates. A ledger outside the current schema does not count. With
+`autoMigrate: false`, readiness issues only catalog reads: required columns, types, nullability,
 defaults, primary keys, valid indexes, CHECK expressions, operation privileges
 and serial-sequence privileges must match. When a ledger exists, readiness also
 verifies its selected table's versions and checksums; grant runtime SELECT on
 the ledger. Compatible manually provisioned schemas may have no ledger.
+
+While tables are unfinished, one server at a time migrates and the others wait. `ready()` returns
+its connection to the pool between two tries and rejects with `55P03` 60 seconds
+after the last version any server added to the ledger. An ordinary operation
+or `recheck()` that meets a store still waiting for the lock rejects with `55P03` after five
+seconds, and the start goes on. A table that another session holds exclusively
+for five seconds rejects them all. A health check that awaits `ready()` or
+`postgresReadiness()` waits with the start, so give it a time limit of its own.
 
 Readiness rejects unknown required columns, CHECK constraints, unique indexes,
 foreign keys and exclusion constraints because they can reject valid store writes.
@@ -429,7 +440,8 @@ The ledger columns are `table_name`, `store`, `version`, `checksum` and
 `applied_at`, with primary key `(table_name, version)`. A replay ledger entry
 also covers its `_seq` companion; an alarm entry covers `_generations` and `_executions`.
 Migrations are serialized per database/schema
-with bounded advisory-lock polling. Each version is recorded only after its
+with bounded advisory-lock polling; checking [finished tables](#schema-transitions-and-readiness)
+needs no lock. Each version is recorded only after its
 schema validates; checksum drift, gaps, future versions and missing tables
 after an applied migration fail closed. Restore the ledger with its stores.
 Validation uses schema names and catalogs, without persisting relation OIDs.
@@ -443,11 +455,11 @@ not an all-or-nothing transaction.
 
 Every migration uses a dedicated checkout, with a ten-second checkout deadline,
 a default five-second lock deadline and a default thirty-second statement
-deadline. Override `lockTimeoutMs` and `statementTimeoutMs` with positive finite
+deadline. An automatic start waits [longer for other servers](#schema-transitions-and-readiness). Override `lockTimeoutMs` and `statementTimeoutMs` with positive finite
 integer millisecond values up to `2147482647`; migration bounds cannot be disabled.
 Driver query deadlines allow one additional second for server errors. The
 checkout is destroyed on success or failure so session locks and settings
-cannot leak into runtime queries. Busy tables can make a bounded migration fail;
+cannot leak into runtime queries; one that only read returns to the pool. Busy tables can make a bounded migration fail;
 rehearse DDL on a restored copy and schedule a suitable deployment window.
 Large tables should use explicit deployment migrations with measured bounds,
 then runtime `autoMigrate: false`. Automatic initialization uses the migration

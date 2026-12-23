@@ -26,7 +26,8 @@ export function mockPgSchema() {
 	}
 	function query(sql, values, connection) {
 		if (sql === 'SHOW server_version_num') return result([{ server_version_num: '160015' }]);
-		if (sql === 'SELECT to_regclass($1) IS NOT NULL AS present') return result([{ present: tables.has(values[0]) }]);
+		if (sql.startsWith('BEGIN; SET LOCAL lock_timeout =')) return result([]);
+		if (sql === 'SELECT to_regclass($1) IS NOT NULL AS present' || sql.startsWith("SELECT current_setting('transaction_read_only') = 'off' AND EXISTS")) return result([{ present: tables.has(values[0]) }]);
 		if (sql.startsWith('SELECT relpersistence =')) return result([{ durable: tables.has(values[0]) }]);
 		if (sql.startsWith('SELECT s.seqcache =')) return result([{ ordered: tables.has(values[0]) }]);
 		if (sql.startsWith('SELECT privilege, has_table_privilege')) return result(values[1].map(privilege => ({ privilege, granted: tables.has(values[0]) })));
@@ -41,6 +42,7 @@ export function mockPgSchema() {
 			return new Promise(resolve => waiters.push({ connection, resolve }));
 		}
 		if (sql.startsWith('SELECT store, version, checksum FROM svti_schema_migrations')) return result([...(ledger.get(values[0]) ?? [])]);
+		if (sql === 'SELECT count(*)::int AS versions FROM svti_schema_migrations') return result([{ versions: [...ledger.values()].reduce((n, rows) => n + rows.length, 0) }]);
 		if (sql.startsWith('INSERT INTO svti_schema_migrations')) {
 			const rows = ledger.get(values[0]) ?? [];
 			rows.push({ store: values[1], version: values[2], checksum: values[3] }); ledger.set(values[0], rows); return result([]);

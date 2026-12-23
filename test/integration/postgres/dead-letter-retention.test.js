@@ -22,7 +22,8 @@ function timers() {
 		rng: { float: () => 1 },
 		timers: {
 			set(cb, ms) {
-				if (ms === 10) return setTimeout(cb, ms);
+				// Two replicas can start together, and one then waits for the other.
+				if ([10, 20, 40, 80, 160, 250].includes(ms)) return setTimeout(cb, ms);
 				const handle = { cb, ms };
 				if (ms === 10000) ticks.push(handle);
 				return handle;
