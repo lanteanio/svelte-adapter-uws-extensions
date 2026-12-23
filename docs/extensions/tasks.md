@@ -173,7 +173,7 @@ With `autoMigrate: false`, run `migrate(client, { store: 'tasks' })` with the de
 | `onStateChange` | - | Local-worker callback fired AFTER each state-machine transition commits. See [Live observation](#live-observation) below. |
 | `platform` | - | Default structural Platform request/tracing surface for background dispatch and recovery. Per-call `platform` wins. |
 | `breaker` | - | Circuit breaker. While it is open, calls reject and the dispatch and recovery sweeps wait. The first sweep after `resetTimeout` [probes it](breaker.md#how-extensions-use-it) |
-| `metrics` | - | Prometheus registry; emits `tasks_*_total` counters |
+| `metrics` | - | Prometheus registry for the [task counters](../reference/metrics.md#metrics-reference) |
 
 **On `maxPayloadBytes`.** The input and result sides of the bound fail in different places, and only one of them is free:
 

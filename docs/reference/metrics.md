@@ -196,6 +196,7 @@ The adapter provides `topPublishers` on the pressure snapshot and duration, mess
 | `sharded_pubsub_parse_errors_total` | counter | | Malformed envelopes dropped on receive |
 | `sharded_pubsub_ssubscribes_total` | counter | | SSUBSCRIBE calls (first follower per channel) |
 | `sharded_pubsub_sunsubscribes_total` | counter | | SUNSUBSCRIBE calls (last follower out) |
+| `sharded_pubsub_resubscribes_total` | counter | | Channels subscribed again after their slot moved to another master or a lost subscription was repaired |
 
 **Adapter telemetry (`wirePublishRateMetrics` + `connectionMetricsHook`)**
 
@@ -236,13 +237,15 @@ The adapter provides `topPublishers` on the pressure snapshot and duration, mess
 | `replay_idmp_writes_total` | counter | `topic` | `publishIdempotent` calls that produced a new entry |
 | `replay_corruptions_total` | counter | `topic` | Stored entries dropped on read as corrupt or an unknown envelope version (Redis only) |
 
-**Rate limiting**
+**Rate limiting**. With a `tenant` function or a budget per tenant the first three carry the label `tenant_id`.
 
 | Metric | Type | Description |
 |---|---|---|
 | `ratelimit_allowed_total` | counter | Requests allowed |
 | `ratelimit_denied_total` | counter | Requests denied |
 | `ratelimit_bans_total` | counter | Bans applied |
+| `ratelimit_composite_allowed_total` | counter | Checks of a [composite limiter](../extensions/ratelimit.md#composite-limits-createcompositeratelimit) that passed every dimension |
+| `ratelimit_composite_denied_total{dimension}` | counter | Checks of a composite limiter that were denied, by the name of the dimension that denied them |
 
 **Broadcast groups**
 
@@ -260,6 +263,7 @@ The adapter provides `topPublishers` on the pressure snapshot and duration, mess
 | `cursor_updates_total` | counter | `topic` | Cursor update calls |
 | `cursor_broadcasts_total` | counter | `topic` | Broadcasts actually sent |
 | `cursor_throttled_total` | counter | `topic` | Updates deferred by throttle |
+| `cursor_attaches_aborted_total` | counter | `topic`, `reason` | `attach()` calls that ended because the connection had closed (`ws_closed`) |
 
 **LISTEN/NOTIFY bridge**
 
@@ -304,10 +308,77 @@ The adapter's own upgrade-path counters and gauges (`upgrade_admitted_total`, `u
 | `jobs_completed_total` | counter | `queue` | Jobs completed (deleted) |
 | `jobs_failed_total` | counter | `queue` | Jobs released via `fail()` for retry |
 
+**[Tasks](../extensions/tasks.md)**. `name` is the task name, or what `mapTask` returns for it.
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `tasks_enqueued_total` | counter | `name` | Tasks stored by `enqueue()` and `enqueueOnce()` |
+| `tasks_enqueue_capacity_rejections_total` | counter | `limit` | Submissions refused by a pending limit; `limit` is the option that refused, such as `maxPending` |
+| `tasks_dispatched_total` | counter | `name` | Pending tasks this process claimed for a handler |
+| `tasks_recovered_total` | counter | `name` | Running tasks this process took over because their worker had stopped renewing them |
+| `tasks_started_total` | counter | `name` | Attempts started, retries included |
+| `tasks_retried_total` | counter | `name` | Failed attempts that are tried again |
+| `tasks_committed_total` | counter | `name` | Tasks that ended with a stored result. An attempt that lost its fence and found the result of another worker counts too, so a task can count on two instances |
+| `tasks_failed_total` | counter | `name` | Tasks that failed for good, after the last retry. Counted like `tasks_committed_total` |
+| `tasks_fence_lost_total` | counter | `name` | Attempts that lost their fence to another worker, or could not renew it in time. A loss that shows only when the result is stored is not counted |
+| `tasks_idempotency_hits_total` | counter | | `run()` calls answered with the cached result of their `idempotencyKey` |
+
+**[Idempotency store](../extensions/idempotency.md) (Redis and Postgres)**
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `idempotency_acquired_total` | counter | | Keys acquired, so the caller does the work |
+| `idempotency_hits_total` | counter | | Calls answered with a stored result |
+| `idempotency_pending_total` | counter | | Calls told that another caller is still working on the key |
+| `idempotency_commits_total` | counter | | `commit()` calls that succeeded, also with a TTL of zero, where the result is only handed to waiting callers |
+| `idempotency_aborts_total` | counter | | `abort()` calls that succeeded, also when the key had been released already |
+
+**[Alarm store](../extensions/alarm-store.md) (Redis and Postgres)**
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `alarm_store_set_total` | counter | | Alarms stored or moved to another time |
+| `alarm_store_claimed_total` | counter | | Alarms claimed to be run |
+| `alarm_store_due_total` | counter | | Due alarms returned to a poll. One that nobody claims counts at every poll |
+
+**[Topic broadcast](../extensions/topic-broadcast.md)**
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `topic_broadcasts_total` | counter | `result` | Requests sent by this instance: `complete` when every known peer replied or an open circuit breaker kept the request on this instance, `timeout` when a reply was missing, `overflow` when too many requests were waiting, so that no peer was asked |
+| `topic_broadcast_replies_total` | counter | | Replies received from other instances |
+| `topic_broadcast_served_total` | counter | | Requests of other instances answered here |
+
+**[Shared documents](../extensions/crdt.md)**
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `crdt_sync_window_incomplete_total` | counter | | Synchronizations that ended before every other instance had replied |
+| `crdt_persist_lease_renewals_total` | counter | | Renewals of the lease to save a document |
+| `crdt_persist_lease_lost_total` | counter | | Leases lost before the document was saved |
+
 **Redis Functions**
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `redis_function_loads_total` | counter | `library` | `FUNCTION LOAD` calls |
-| `redis_function_calls_total` | counter | `library`, `function` | `FCALL` calls |
-| `redis_function_errors_total` | counter | `library`, `function` | `FCALL` calls that threw |
+| `redis_function_calls_total` | counter | `library`, `function` | `FCALL` calls, failed ones and those an open circuit breaker refused included |
+| `redis_function_errors_total` | counter | `library`, `function` | The calls among them that threw |
+
+**On the page of their feature**
+
+| Page | Metrics |
+|---|---|
+| [Relay outcomes](../relay-metrics.md) | `pubsub_relay_*`, `sharded_pubsub_relay_*`, `*_messages_local_only_total`, `*_batch_rejected_total` |
+| [Presence](../extensions/presence.md#metrics-snapshot) | `presence_diff_*`, `presence_self_preservation_*` |
+| [Connection registry](../extensions/registry.md#metrics) | `push_*` |
+| [Sessions](../extensions/session.md#metrics) | `session_*` |
+| [Locks](../extensions/lock.md#metrics), [leader](../extensions/leader.md#metrics) | `lock_*`, `leader_*` |
+| [Clock](../extensions/clock.md), [clock skew](../extensions/clock-skew.md) | `platform_clock_*` |
+| [Publish rate across instances](../extensions/publish-rate.md) | `cluster_*` |
+| [Dead letters](../extensions/dead-letter.md) | `dead_letter_*` |
+| [Circuit breaker](../breaker-metrics.md) | `circuit_breaker_*` |
+| [Dropped input](../input-drops.md) | `replay_input_dropped_total`, `cursor_input_dropped_total` |
+| [Background work](../background-metrics.md), [task worker threads](../task-workers.md) | `svelte_realtime_background_*`, `tasks_worker_*`, `tasks_pending_input_bytes` |
+| [PostgreSQL pool](../postgres-support.md), [retention](../postgres-retention.md) | `postgres_*` |
+| [Replay topic limits](../replay-topics.md) | `replay_topic_evictions_total` |

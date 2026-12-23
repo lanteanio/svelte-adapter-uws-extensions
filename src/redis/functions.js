@@ -182,6 +182,7 @@ export function createFunctionLibrary(client, code, options = {}) {
 				throw new Error('redis functions: keys and args must be arrays');
 			}
 
+			mCalls?.inc({ library: name, function: funcName });
 			let result;
 			try {
 				result = await withBreaker(b, async () => {
@@ -199,7 +200,6 @@ export function createFunctionLibrary(client, code, options = {}) {
 				mErrors?.inc({ library: name, function: funcName });
 				throw err;
 			}
-			mCalls?.inc({ library: name, function: funcName });
 			return result;
 		},
 

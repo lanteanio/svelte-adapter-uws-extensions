@@ -122,7 +122,7 @@ in the database as well, since a pending lease eventually expires.
 | `autoMigrate` (Postgres) | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
 | `cleanupInterval` (Postgres) | `60000` | Maximum jitter delay between bounded expired-row passes in ms (0 disables); [retention limits](../postgres-retention.md) |
 | `breaker` | - | Circuit breaker; bypassed when broken |
-| `metrics` | - | Prometheus registry; emits `idempotency_*_total` counters |
+| `metrics` | - | Prometheus registry for the [idempotency counters](../reference/metrics.md#metrics-reference) |
 
 ### API
 

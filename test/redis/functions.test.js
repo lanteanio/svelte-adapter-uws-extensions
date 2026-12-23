@@ -304,6 +304,23 @@ describe('redis function library', () => {
 			expect(out).toMatch(/redis_function_calls_total\{function="cleanup",library="ws-presence"\} 1/);
 			expect(out).toMatch(/redis_function_errors_total\{function="count_live",library="ws-presence"\} 1/);
 		});
+
+		it('counts failed and refused calls as calls too', async () => {
+			const { createMetrics } = await import('../../src/prometheus/index.js');
+			const metrics = createMetrics(), breaker = createCircuitBreaker({ failureThreshold: 10, resetTimeout: 60_000 });
+			const lib = createFunctionLibrary(client, SAMPLE_LIB, { metrics, breaker });
+			const count = name => Number(new RegExp('^redis_function_' + name + '_total\\{[^}]*\\} (\\d+)$', 'm').exec(metrics.serialize())?.[1] ?? 0);
+			let fails = false;
+			client._registerFunction('cleanup', () => { if (fails) throw new Error('boom'); return 0; });
+			await lib.load();
+			for (fails of [false, true, false, true, false]) await lib.call('cleanup').catch(() => {});
+			expect([count('calls'), count('errors')]).toEqual([5, 2]);
+
+			for (let i = 0; i < 10; i++) breaker.failure(new Error('offline'));
+			await expect(lib.call('cleanup')).rejects.toMatchObject({ code: 'CIRCUIT_BROKEN' });
+			expect([count('calls'), count('errors')]).toEqual([6, 3]);
+			breaker.destroy();
+		});
 	});
 
 	it('runs the guide example with a key under the client prefix', async () => {
