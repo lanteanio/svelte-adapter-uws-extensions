@@ -39,6 +39,14 @@ it('refuses forged identities, altered serialized payloads and invalid counts be
 	for (const invalid of [{ status: 'pending' }, { rowsAffected: -1 }, { surfaces: [] }, { surfaces: { holder: 'private' } }]) {
 		await expect(store.record('left', a, id, { status: 'completed', rowsAffected: 1, surfaces: {}, ...invalid })).rejects.toThrow();
 	}
+	const digest = 'a'.repeat(43), times = { at: 1, until: 2 };
+	for (const digests of [undefined, digest, ['private-doc'], [digest, digest + 'a'], [1]]) {
+		await expect(store.markErased(digests, times)).rejects.toThrow('invalid document erasure');
+	}
+	for (const wrong of [undefined, null, { at: 1 }, { at: 1.5, until: 2 }, { at: 1, until: -1 }, { at: '1', until: 2 }]) {
+		await expect(store.markErased([digest], wrong)).rejects.toThrow('invalid document erasure');
+	}
+	await expect(store.erasure('private-doc')).rejects.toThrow('invalid document digest');
 	expect(client.connect).not.toHaveBeenCalled();
 	expect(client.query).not.toHaveBeenCalled();
 });

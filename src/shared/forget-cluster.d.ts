@@ -28,7 +28,15 @@ export interface ForgetClusterIntent {
 		tenantId: string | null;
 		cascade: boolean | { crdt?: string[] };
 		aggregateErasure?: { readonly namespace: string; readonly sequence: string };
+		/** When the erasure was requested, in epoch milliseconds. */
+		at?: number;
 	};
+}
+
+/** Two epoch times in milliseconds. `at` names the erasure of a document. Pages that synced before `until` may hold its old content. */
+export interface ForgetClusterDocErasure {
+	at: number;
+	until: number;
 }
 
 /**
@@ -52,6 +60,15 @@ export interface ForgetClusterStore {
 	record(worker: string, incarnation: string, id: string, receipt: ForgetClusterReceipt): Promise<boolean>;
 	/** Return null for an unknown request or an expired receipt. */
 	get(id: string): Promise<ForgetClusterStatus | null>;
+	/**
+	 * Keep an erasure for each document digest, durably and without expiry. Of
+	 * the stored and the new times keep the later ones, atomically for each
+	 * document. Resolves `true` when all are stored. After a rejection some of
+	 * them can be stored: repeat the call, which is safe any number of times.
+	 */
+	markErased?(digests: string[], erasure: ForgetClusterDocErasure): Promise<boolean>;
+	/** The erasure of a document, or null. */
+	erasure?(digest: string): Promise<ForgetClusterDocErasure | null>;
 }
 
 /** Options shared by stores implementing Realtime's worker inbox. */

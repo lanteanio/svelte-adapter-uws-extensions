@@ -1,7 +1,9 @@
 import { defineOptions, option } from '../shared/options.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { erasureTransaction } from './_erasure-transaction.js';
+import { withTimeoutSignal } from './_timeout-signal.js';
 import { createStoreSchema } from './migrations.js';
+import { clearTimer, setTimer } from '../shared/runtime.js';
 
 const label = 'postgres cluster erasure';
 const validate = defineOptions({
@@ -12,8 +14,15 @@ const validate = defineOptions({
 });
 const name = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+const digest = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+/** Documents that one statement writes or reads. */
+const DOCUMENTS = 1000;
+const READ_MS = 4000;
+// A read that takes longer than this no longer holds up the next one.
+const LATE_MS = 500;
+const MAX_READS = 4;
 const now = 'floor(extract(epoch from statement_timestamp()) * 1000)::bigint';
 
 function check(valid, reason) {
@@ -59,12 +68,13 @@ export function createForgetClusterStore(client, options) {
 	check(slots.every(name) && new Set(slots).size === slots.length, 'invalid worker roster');
 	const roster = JSON.stringify(slots);
 	assertSafeTableName(base, label);
-	const table = base.toLowerCase(), requests = table + '_requests';
+	const table = base.toLowerCase(), requests = table + '_requests', documents = table + '_documents';
 	const schema = createStoreSchema(client, 'forget-cluster', table, autoMigrate);
+	const initialize = autoMigrate ? schema.ensure : schema.ready;
 	const slot = worker => check(slots.includes(worker), 'unknown worker');
 
 	function call(readOnly, operation) {
-		return erasureTransaction(client, autoMigrate ? schema.ensure : schema.ready, async tx => {
+		return erasureTransaction(client, initialize, async tx => {
 			const lock = `SELECT roster, owners FROM ${table} WHERE namespace=$1 FOR ${readOnly ? 'SHARE' : 'UPDATE'}`;
 			let [row] = (await tx.query(lock, [namespace])).rows;
 			if (!row) {
@@ -109,6 +119,49 @@ export function createForgetClusterStore(client, options) {
 		const owed = slots.filter(key => receipts.get(key)?.status !== 'completed');
 		check(row.open === (owed.length > 0) && JSON.stringify(row.owed ?? []) === JSON.stringify(owed), 'inconsistent worker receipt');
 		return { origin: row.origin, receipts, owed };
+	}
+
+	// An erasure asks for all of its documents at once, and so do the pages that
+	// come back after a restart. One query at a time answers whoever waits, so
+	// they take one place of `maxInFlight`. Who asks later is in a later query,
+	// which waits for the one before only while that is not late.
+	const asked = new Map();
+	let reads = 0, late = 0;
+
+	function readNext() {
+		if (asked.size && reads === late && reads < MAX_READS) void readErasures();
+	}
+
+	async function readErasures() {
+		reads++;
+		let isLate = false;
+		const timer = setTimer(() => {
+			isLate = true;
+			late++;
+			readNext();
+		}, LATE_MS);
+		timer?.unref?.();
+		// Lets the calls of one turn share the query.
+		await null;
+		const batch = [...asked].slice(0, DOCUMENTS);
+		for (const [key] of batch) asked.delete(key);
+		try {
+			await initialize();
+			const { rows } = await withTimeoutSignal(READ_MS, signal => client.query({
+				name: 'forget_documents_' + table,
+				text: `SELECT pg_is_in_recovery() AS standby, digest, erased_at, stale_until
+					FROM (VALUES (1)) one LEFT JOIN ${documents} ON namespace=$1 AND digest=ANY($2::text[])`,
+				values: [namespace, batch.map(([key]) => key)], query_timeout: READ_MS
+			}, undefined, { signal }));
+			// A standby can lack an erasure that the primary has confirmed.
+			check(rows[0]?.standby === false, 'erasure() requires a primary connection');
+			const found = new Map(rows.map(row => [row.digest, { at: Number(row.erased_at), until: Number(row.stale_until) }]));
+			for (const [key, { resolve }] of batch) resolve(found.get(key) ?? null);
+		} catch (error) { for (const [, { reject }] of batch) reject(error); }
+		clearTimer(timer);
+		if (isLate) late--;
+		reads--;
+		readNext();
 	}
 
 	return Object.freeze({
@@ -199,6 +252,31 @@ export function createForgetClusterStore(client, options) {
 				return { id, origin: request.origin, workers: Object.fromEntries(slots.map(key =>
 					[key, request.receipts.get(key) ?? { status: 'pending' }])) };
 			});
+		},
+		async markErased(digests, erasure) {
+			check(Array.isArray(digests) && digests.every(digest) && count(erasure?.at) && count(erasure.until), 'invalid document erasure');
+			const { at, until } = erasure;
+			// Every call locks the rows in the same order, so that two for the same
+			// documents wait for each other instead of ending in a deadlock. All
+			// workers of an erasure store the same documents, so each transaction
+			// holds its locks for one statement only.
+			const keys = [...new Set(digests)].sort();
+			for (let i = 0; i < keys.length; i += DOCUMENTS) {
+				await erasureTransaction(client, initialize, tx => tx.query(`INSERT INTO ${documents} AS d (namespace, digest, erased_at, stale_until)
+					SELECT $1, digest, $3::bigint, $4::bigint FROM unnest($2::text[]) WITH ORDINALITY AS t (digest, n) ORDER BY n
+					ON CONFLICT (namespace, digest) DO UPDATE SET erased_at=greatest(d.erased_at, EXCLUDED.erased_at),
+						stale_until=greatest(d.stale_until, EXCLUDED.stale_until)
+					WHERE d.erased_at < EXCLUDED.erased_at OR d.stale_until < EXCLUDED.stale_until`,
+				[namespace, keys.slice(i, i + DOCUMENTS), at, until]), { synchronousCommit: label });
+			}
+			return true;
+		},
+		async erasure(key) {
+			check(digest(key), 'invalid document digest');
+			let request = asked.get(key);
+			if (!request) asked.set(key, request = Promise.withResolvers());
+			readNext();
+			return request.promise;
 		}
 	});
 }

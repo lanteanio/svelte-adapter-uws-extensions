@@ -70,7 +70,7 @@ it('was written for these schema versions', () => {
 	// older release cannot live with and add the statements. Only then change the number here.
 	expect(Object.fromEntries(stated.map(store => [store, postgresMigrations({ store }).length]))).toEqual({
 		replay: 6, idempotency: 2, jobs: 5, tasks: 10, 'dead-letter': 8, 'alarm-store': 7,
-		'forget-jobs': 2, 'forget-cluster': 2, 'aggregate-generations': 2
+		'forget-jobs': 2, 'forget-cluster': 3, 'aggregate-generations': 2
 	});
 });
 

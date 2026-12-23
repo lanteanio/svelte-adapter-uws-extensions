@@ -229,7 +229,7 @@ Do not pass `replace` on every start. If two running processes share a slot, the
 
 With `CLUSTER_WORKERS` all threads read the same `WORKER_SLOT`, and each needs a slot of its own. See [worker threads](#worker-threads).
 
-By default the `forget-cluster` migration creates `svti_forget_cluster` for ownership and `svti_forget_cluster_requests` for pending work and receipts. Set `table` to change the base name. For a runtime role without DDL privileges, run `migrate(pg, { store: 'forget-cluster' })` as the owner with the same table option and set `autoMigrate: false` on the store. Grant the runtime role SELECT, INSERT and UPDATE on both tables and USAGE on the request sequence. Keep both tables logged and the sequence ascending with NO CYCLE and CACHE 1 so pooled connections preserve admission order.
+By default the `forget-cluster` migration creates `svti_forget_cluster` for ownership, `svti_forget_cluster_requests` for pending work and receipts, and `svti_forget_cluster_documents` for [erased documents](#erased-documents-and-open-pages). Set `table` to change the base name. For a runtime role without DDL privileges, run `migrate(pg, { store: 'forget-cluster' })` as the owner with the same table option and set `autoMigrate: false` on the store. Grant the runtime role SELECT, INSERT and UPDATE on all three tables and USAGE on the request sequence. Keep the tables logged and the sequence ascending with NO CYCLE and CACHE 1 so pooled connections preserve admission order.
 
 For Redis or Valkey, pass the ioredis handle from `createRedisClient` (or a compatible Cluster handle) to Realtime. Enable persistence, disable eviction and allow scripting. The keys for one namespace share a hash slot.
 
@@ -281,6 +281,12 @@ Use 2 to 128 distinct worker names. Each name and the namespace take 1 to 64 ASC
 3. Workers poll every 250 ms by default. Call `await cluster.drain()` after reconnect for an immediate pass. Stop traffic and writers before `await cluster.close()`. A disconnected worker may still be running, so losing its connection is no reason to take its slot.
 
 Protect storage and backups as sensitive data. Pending requests include the raw user, tenant and cascade until every slot confirms. Missing workers stay pending indefinitely. `maxPending` defaults to 1000 open requests. Final confirmation clears the payload. Receipt lookup expires after `receiptTtlSeconds` (default 86400). Each PostgreSQL poll clears up to 100 expired receipt details. Both backends permanently reserve each request UUID for deduplication, so budget for growth.
+
+### Erased documents and open pages
+
+A page keeps a copy of a shared document and uploads what the server lacks when it reconnects. If the erasure names documents, a Realtime build that supports it refuses pages from before the erasure. To know them after a restart too, it keeps one row per erased document in `svti_forget_cluster_documents`: a digest of the document name and two times. The rows hold no user data and are never deleted, because a page can come back after any time. A row and its index entry take about 220 bytes, so a million erased documents need about 220 MB. An older Realtime build leaves the table empty. Storing them can stop halfway when the database fails. Realtime then reports the worker as failed and repeats the whole step, which is safe.
+
+Restore this table together with the other two. After restoring an older backup, run later erasures again, or pages from before them can bring the documents back.
 
 ## Cluster room state: owner succession and presence rosters
 

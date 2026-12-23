@@ -59,7 +59,7 @@ export interface PgForgetJobStore extends PostgresStoreReadiness {
 export function createForgetJobStore(client: PgClient, options?: PgForgetJobStoreOptions): PgForgetJobStore;
 
 export interface PgForgetClusterStoreOptions extends ForgetClusterStoreOptions {
-	/** Base table name. The request table uses the same name with _requests appended. @default 'svti_forget_cluster' */
+	/** Base table name. The tables of requests and erased documents append _requests and _documents. @default 'svti_forget_cluster' */
 	table?: string;
 	/** Apply migrations automatically. Set false to validate the existing schema. @default true */
 	autoMigrate?: boolean;

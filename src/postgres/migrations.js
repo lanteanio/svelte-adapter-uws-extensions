@@ -515,7 +515,7 @@ function compatibleIndex(actual, expected) {
 	// though the timestamp itself is required.
 	const columns = expected.checkNullOrder ? actual.columns : actual.columns.map((column, i) => {
 		const ordered = column?.replace(/ NULLS (FIRST|LAST)$/, '');
-		return expected.columns[i]?.endsWith(' DESC') ? ordered : ordered.replace(/ DESC$/, '');
+		return expected.columns[i]?.endsWith(' DESC') ? ordered : ordered?.replace(/ DESC$/, '');
 	});
 	const predicate = schemaExpression(actual.predicate);
 	return JSON.stringify(columns) === JSON.stringify(expected.columns) && predicate !== null && predicate === schemaExpression(expected.predicate);
@@ -526,7 +526,8 @@ async function validateCatalog(client, schema, known = schema) {
 	for (const relation of schema.tables) {
 		const permitted = known.tables.find(entry => entry.name === relation.name) ?? relation;
 		if (known.store === 'forget-cluster') {
-			// A crash must preserve both the owner roster and every pending intent.
+			// A crash must preserve the owner roster, every pending intent and
+			// every erased document.
 			const storage = await client.query("SELECT relpersistence = 'p' AS durable FROM pg_class WHERE oid = to_regclass($1)", [relation.name]);
 			if (!storage.rows[0]?.durable) throw new SchemaDifference(`postgres schema: permanent logged table required for ${relation.name}`);
 		}

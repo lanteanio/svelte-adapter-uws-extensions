@@ -163,7 +163,8 @@
 			"store": "forget-cluster",
 			"tables": [
 				"svti_forget_cluster",
-				"svti_forget_cluster_requests"
+				"svti_forget_cluster_requests",
+				"svti_forget_cluster_documents"
 			],
 			"restoreTogether": true,
 			"initialization": "first store operation or ready()",
@@ -171,9 +172,10 @@
 			"changeClass": "new store",
 			"additions": [
 				"version 1 stores stable worker slots, ordered private requests, receipts and permanently retired request IDs",
-				"version 2 checks the pending, completed and retired request states"
+				"version 2 checks the pending, completed and retired request states",
+				"version 3 adds svti_forget_cluster_documents: digests of erased documents with two epoch times, kept without expiry"
 			],
-			"rollbackLimit": "Stop every worker. Restore the roster, requests and migration ledger together. Reconcile all outstanding erasures before serving writes."
+			"rollbackLimit": "Stop every worker. Restore the roster, requests, erased documents and migration ledger together. Reconcile all outstanding erasures before serving writes."
 		},
 		{
 			"subpath": "postgres/aggregate-generations",
@@ -222,7 +224,8 @@
 			"postgres/jobs",
 			"postgres/tasks",
 			"postgres/dead-letter",
-			"postgres/alarm-store"
+			"postgres/alarm-store",
+			"postgres/forget-cluster"
 		],
 		"version4Stores": [
 			"postgres/replay",

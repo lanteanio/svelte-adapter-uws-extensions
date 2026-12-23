@@ -36,7 +36,7 @@ beforeEach(async () => {
 	await deployment.query(`GRANT USAGE ON SCHEMA ${schema} TO ${role}`);
 	await deployment.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${tables.join(', ')} TO ${role}`);
 	await deployment.query(`GRANT SELECT, INSERT, UPDATE ON svti_alarms_floors, svti_forget_cluster,
-		svti_forget_cluster_requests, svti_aggregate_generations, svti_aggregate_generations_marks TO ${role}`);
+		svti_forget_cluster_requests, svti_forget_cluster_documents, svti_aggregate_generations, svti_aggregate_generations_marks TO ${role}`);
 	await deployment.query(`GRANT SELECT ON svti_schema_migrations, svti_dead_letter_pages TO ${role}`);
 	await deployment.query(`GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${schema} TO ${role}`);
 	runtime = connect(role, { options: `-c search_path=${schema}` });

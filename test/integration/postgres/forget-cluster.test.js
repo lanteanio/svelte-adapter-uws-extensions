@@ -4,7 +4,7 @@ import { createPgClient, postgresMigrations, validateSchema } from 'svelte-adapt
 import { createForgetClusterStore } from 'svelte-adapter-uws-extensions/postgres/forget-jobs';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 
-const table = 'svti_test_cluster', requests = table + '_requests';
+const table = 'svti_test_cluster', requests = table + '_requests', documents = table + '_documents';
 const namespace = 'primary', workers = ['bravo', 'alpha'];
 const a = randomUUID(), b = randomUUID();
 const complete = { status: 'completed', rowsAffected: 3, surfaces: { presence: 3 } };
@@ -25,17 +25,17 @@ beforeAll(async () => {
 	second = connect();
 	await make(first, { autoMigrate: true }).ready();
 });
-beforeEach(() => first.query(`TRUNCATE ${requests}, ${table}`));
+beforeEach(() => first.query(`TRUNCATE ${requests}, ${table}, ${documents}`));
 afterAll(async () => {
 	try {
-		await first.query(`DROP TABLE IF EXISTS ${requests}, ${table}`);
+		await first.query(`DROP TABLE IF EXISTS ${requests}, ${table}, ${documents}`);
 		await forgetFixtureMigrations(first, [table]);
 	} finally { await Promise.all([first.end(), second.end()]); }
 });
 
-it('validates both tables and observes a changed companion schema without running DDL', async () => {
+it('validates every table and observes a changed companion schema without running DDL', async () => {
 	const scope = { store: 'forget-cluster', table };
-	expect(postgresMigrations(scope).map(v => v.version)).toEqual([1, 2]);
+	expect(postgresMigrations(scope).map(v => v.version)).toEqual([1, 2, 3]);
 	await validateSchema(second, scope);
 	const store = make(second);
 	await store.ready();
@@ -49,7 +49,7 @@ it('validates both tables and observes a changed companion schema without runnin
 
 it('rejects crash-volatile ownership and inbox tables and out-of-order serial allocation', async () => {
 	const scope = { store: 'forget-cluster', table };
-	for (const relation of [table, requests]) {
+	for (const relation of [table, requests, documents]) {
 		await first.query(`ALTER TABLE ${relation} SET UNLOGGED`);
 		try {
 			await expect(validateSchema(second, scope)).rejects.toThrow(/permanent logged table/);
@@ -198,4 +198,113 @@ it('survives lost commit replies without admitting a duplicate or replacing a fi
 	expect(await writer.record('alpha', a, request.id, failed)).toBe(true);
 	expect((await observer.get(request.id)).workers.alpha).toEqual({ ...complete, incarnation: a });
 	expect((await row(request.id)).intent).toBeNull();
+});
+
+it('keeps the latest erasure of each document, also from two workers at once', async () => {
+	const store = make(first), other = make(second);
+	const [one, two, never] = [...'abc'].map(letter => letter.repeat(43));
+	expect(await store.markErased([one, two, one], { at: 5, until: 1_800_000_060_000 })).toBe(true);
+	await Promise.all([store.markErased([one], { at: 9, until: 10 }), other.markErased([one], { at: 7, until: 1_800_000_060_001 })]);
+	expect(await other.erasure(one)).toEqual({ at: 9, until: 1_800_000_060_001 });
+	expect(await other.erasure(two)).toEqual({ at: 5, until: 1_800_000_060_000 });
+	expect(await other.erasure(never)).toBeNull();
+	expect(await make(second, { namespace: 'other' }).erasure(one)).toBeNull();
+	expect(await store.markErased([], { at: 1, until: 2 })).toBe(true);
+	// Every worker of an erasure stores the same times. Only the first one writes.
+	const version = async () => (await first.query(`SELECT ctid::text FROM ${documents} WHERE digest=$1`, [two])).rows[0].ctid;
+	const before = await version();
+	expect(await other.markErased([two], { at: 5, until: 1_800_000_060_000 })).toBe(true);
+	expect(await version()).toBe(before);
+});
+
+it('takes thousands of documents in opposite orders from several workers', async () => {
+	const many = Array.from({ length: 5001 }, (_, i) => String(i).padStart(43, '0'));
+	const stores = [make(first), make(second), make(first), make(second)];
+	await Promise.all(stores.map((store, i) => store.markErased(i % 2 ? many : [...many].reverse(), { at: 10 + i, until: 20 - i })));
+	// An erasure asks for all of its documents at once. The client admits 100 queries.
+	const reader = make(second), found = await Promise.all(many.map(key => reader.erasure(key)));
+	expect(new Set(found.map(value => JSON.stringify(value)))).toEqual(new Set(['{"at":13,"until":20}']));
+});
+
+it('completes a call that stopped halfway when it is repeated', async () => {
+	const many = Array.from({ length: 2500 }, (_, i) => String(i).padStart(43, '0'));
+	const store = make(first), found = async () => (await Promise.all(many.map(key => store.erasure(key)))).filter(Boolean).length;
+	await store.ready();
+	await first.query(`ALTER TABLE ${documents} ADD CONSTRAINT refused CHECK (digest <> '${many[1400]}')`);
+	try {
+		await expect(store.markErased(many, { at: 1, until: 2 })).rejects.toMatchObject({ code: '23514' });
+	} finally { await first.query(`ALTER TABLE ${documents} DROP CONSTRAINT refused`); }
+	expect(await found()).toBe(1000);
+	expect(await store.markErased(many, { at: 1, until: 2 })).toBe(true);
+	expect(await found()).toBe(2500);
+});
+
+it('answers other documents while a read hangs, with a limit on reads at once', async () => {
+	let hold = false;
+	const hung = [], key = i => String(i).padStart(43, '0');
+	const store = make({ ...second, query: (...args) => {
+		if (!hold || hung.length === 4) return second.query(...args);
+		const held = Promise.withResolvers();
+		hung.push(() => second.query(...args).then(held.resolve, held.reject));
+		return held.promise;
+	} });
+	await make(first).markErased([key(0), key(5)], { at: 1, until: 2 });
+	await store.ready();
+	hold = true;
+	const slow = [];
+	for (let i = 0; i < 4; i++) {
+		slow.push(store.erasure(key(i)));
+		await expect.poll(() => hung.length, { timeout: 5000 }).toBe(i + 1);
+	}
+	let answer;
+	const fifth = store.erasure(key(5)).then(value => { answer = value; });
+	await new Promise(resolve => setTimeout(resolve, 1000));
+	expect(answer).toBeUndefined();
+	hung[0]();
+	await fifth;
+	expect(answer).toEqual({ at: 1, until: 2 });
+	expect(await slow[0]).toEqual({ at: 1, until: 2 });
+	for (const go of hung.slice(1)) go();
+	expect(await Promise.all(slow.slice(1))).toEqual([null, null, null]);
+});
+
+it('reads an erasure while another session holds the worker roster', async () => {
+	const store = make(first), key = 'd'.repeat(43);
+	await store.join('alpha', a);
+	const holder = await second.connect();
+	try {
+		await holder.query('BEGIN');
+		await holder.query(`SELECT 1 FROM ${table} FOR UPDATE`);
+		await store.markErased([key], { at: 1, until: 2 });
+		expect(await store.erasure(key)).toEqual({ at: 1, until: 2 });
+	} finally {
+		await holder.query('ROLLBACK');
+		holder.release();
+	}
+});
+
+it('answers whoever asks after a write with that write, and goes on after a failed read', async () => {
+	const store = make(first), key = 'e'.repeat(43);
+	const early = store.erasure(key);
+	await store.markErased([key], { at: 1, until: 2 });
+	expect(await store.erasure(key)).toEqual({ at: 1, until: 2 });
+	await early;
+	await first.query(`ALTER TABLE ${documents} RENAME COLUMN digest TO missing`);
+	try {
+		const failures = await Promise.allSettled([store.erasure(key), store.erasure('f'.repeat(43))]);
+		expect(failures.map(({ reason }) => reason?.code)).toEqual(['42703', '42703']);
+	} finally { await first.query(`ALTER TABLE ${documents} RENAME COLUMN missing TO digest`); }
+	expect(await store.erasure(key)).toEqual({ at: 1, until: 2 });
+});
+
+it('adds the table of erased documents to an installation without it, and keeps the requests', async () => {
+	const store = make(first), request = intent();
+	await store.join('alpha', a);
+	await store.begin('alpha', a, request);
+	await first.query(`DROP TABLE ${documents}`);
+	await first.query('DELETE FROM svti_schema_migrations WHERE table_name=$1 AND version=3', [table]);
+	await expect(make(second).ready()).rejects.toThrow('incomplete ledger');
+	const upgraded = make(second, { autoMigrate: true }), key = 'g'.repeat(43);
+	expect(await upgraded.markErased([key], { at: 1, until: 2 })).toBe(true);
+	expect(await make(second).pending('alpha', a, 1)).toStrictEqual([request]);
 });

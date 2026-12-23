@@ -484,6 +484,23 @@ END` };
 		versions.push([admission.statement, accounting.replaceSync, ...listings.map(entry => indexSql(table, entry)), `ANALYZE ${table}`]);
 		schema.checkpoints[versions.length] = schema.tables;
 	}
+	if (store === 'forget-cluster') {
+		// Version 3: when a document was erased, for workers that start later.
+		const documents = {
+			name: table + '_documents',
+			columns: [text('namespace', true), text('digest', true), ['erased_at', 'bigint', true], ['stale_until', 'bigint', true]],
+			primary: ['namespace', 'digest'], indexes: [], additions: [],
+			checks: [check('documents', 'erased_at >= 0 AND stale_until >= 0')],
+			privileges: ['SELECT', 'INSERT', 'UPDATE']
+		};
+		schema.tables = [...schema.tables, documents];
+		versions.push([
+			`CREATE TABLE IF NOT EXISTS ${documents.name} (${documents.columns.map(columnSql).join(', ')}, PRIMARY KEY (${documents.primary.join(', ')}))`,
+			...documents.checks.map(entry => `DO $migration$ BEGIN ALTER TABLE ${documents.name} ADD CONSTRAINT ${entry.name} CHECK (${entry.expression}) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $migration$`),
+			...documents.checks.map(entry => `ALTER TABLE ${documents.name} VALIDATE CONSTRAINT ${entry.name}`)
+		]);
+		schema.checkpoints[3] = schema.tables;
+	}
 	for (const [offset, statements] of versions.entries()) {
 		const version = offset + 1;
 		const checksum = createHash('sha256').update(JSON.stringify({ store, version, statements })).digest('hex');

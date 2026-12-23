@@ -345,7 +345,7 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 | Jobs `svti_jobs` and sampler `svti_jobs_sampler` | SELECT, INSERT, UPDATE, DELETE |
 | Aggregate counters `svti_aggregate_generations` and marks `svti_aggregate_generations_marks` | SELECT, INSERT, UPDATE |
 | Erasure intents `svti_forget_jobs` | SELECT, INSERT, UPDATE, DELETE |
-| Cluster worker ownership `svti_forget_cluster` and requests `svti_forget_cluster_requests` | SELECT, INSERT, UPDATE |
+| Cluster worker ownership `svti_forget_cluster`, requests `svti_forget_cluster_requests` and erased documents `svti_forget_cluster_documents` | SELECT, INSERT, UPDATE |
 | Tasks `svti_tasks`, enqueue receipts `svti_tasks_receipts`, capacity counters `svti_tasks_pending` and sampler `svti_tasks_sampler` | SELECT, INSERT, UPDATE, DELETE and EXECUTE on `svti_tasks_admit` |
 | Idempotency `svti_idempotency` | SELECT, INSERT, UPDATE, DELETE |
 | Dead letters `svti_dead_letter`, erasure fences `svti_dead_letter_purges`, scope counts `svti_dead_letter_scopes` and sampler `svti_dead_letter_sampler` | SELECT, INSERT, UPDATE, DELETE |
@@ -358,7 +358,7 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 
 Grant `USAGE` (or `UPDATE`) on the owned serial sequences for replay, jobs,
 erasure intents, cluster requests and dead letters. For `forget-cluster`, the
-sequence belongs to `svti_forget_cluster_requests.sequence`. Keep both tables
+sequence belongs to `svti_forget_cluster_requests.sequence`. Keep all three tables
 and the sequence logged, with an ascending sequence, `NO CYCLE` and `CACHE 1`.
 Substitute configured names and grant only the stores in use.
 Readiness checks the sampler privileges even when metrics are disabled.
