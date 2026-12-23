@@ -702,7 +702,7 @@ describe('mockPlatform and the adapter test platform contract', () => {
 		expect(platform.subscribers(ROOM)).toBe(1);
 		ws.close();
 		expect(platform.subscribers(ROOM)).toBe(0);
-		expect(() => ws.close()).toThrow('closed');
+		expect(() => ws.send('late')).toThrow('closed');
 	});
 
 	it('keeps socket membership when clearing recorded calls', async () => {
@@ -742,7 +742,24 @@ describe('mockWs', () => {
 		expect(() => ws.send('after end')).toThrow('Invalid access');
 	});
 
-	it('throws the uWS closed-socket error on every socket member while keeping getUserData()', () => {
+	it('closes once and refuses invalid close requests, open or closed', () => {
+		for (const first of ['end', 'close', null]) {
+			const ws = mockWs();
+			if (first) ws[first]();
+			for (const [code, reason] of [[99], [1005], [1006], [1015], [2999], [5000], [4001.5], ['4001'], [null], [undefined, 'why'], [undefined, Buffer.from('why')], [4001, 7], [4001, {}], [4001, Uint8Array.of(0xff)]]) {
+				expect(() => ws.end(code, reason), String([code, reason])).toThrow(TypeError);
+			}
+			expect(ws._closed).toBe(first !== null);
+			for (const args of [[4401, 'session over'], [], [undefined, ''], [1000, null], [3000, Buffer.from('why')], [4999, new TextEncoder().encode('why').buffer]]) {
+				expect(ws.end(...args)).toBeUndefined();
+				expect(ws._closed).toBe(true);
+			}
+			expect(ws.close()).toBeUndefined();
+			expect(() => ws.send('late')).toThrow('Invalid access of closed uWS.WebSocket');
+		}
+	});
+
+	it('throws the uWS closed-socket error on every other socket member while keeping getUserData()', () => {
 		const ws = mockWs({ userId: 'u1' });
 		ws.subscribe('room');
 		ws.close();
@@ -753,7 +770,7 @@ describe('mockWs', () => {
 		expect(() => ws.getTopics()).toThrow('ws.getTopics() was called after the connection closed.');
 		expect(() => ws.send('hi')).toThrow(CLOSED);
 		for (const method of [
-			'end', 'ping', 'publish', 'sendFirstFragment', 'sendFragment', 'sendLastFragment',
+			'ping', 'publish', 'sendFirstFragment', 'sendFragment', 'sendLastFragment',
 			'getRemoteAddress', 'getRemoteAddressAsText', 'getRemotePort'
 		]) expect(() => ws[method]()).toThrow(CLOSED);
 		expect(() => ws.cork(() => {})).toThrow(CLOSED);

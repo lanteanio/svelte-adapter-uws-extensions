@@ -88,6 +88,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- `end()` and `close()` of [`mockWs`](docs/extensions/testing.md) do nothing on a closed socket, as in the adapter. `end()` now throws for a close code or reason that the adapter refuses.
 - The docs now explain how `PUBLISH` can fill the memory of [Redis Cluster nodes](docs/redis-outages.md#memory-of-the-cluster-links), which Redis setting limits it, what to watch and what subscribers lose at the limit.
 - The rate limiter examples set `localFloorOnStorageFailure`, so a Redis outage no longer disconnects whoever sends a message. The [upgrade guide](MIGRATION.md#redis-clients-bound-waits-and-disconnected-buffering) names the Redis calls that now throw in `open` and `message`, and the error codes to match instead of the old offline text.
 - The [job worker example](docs/extensions/jobs.md#consumer-worker-loop) stops waiting for a send after 20 seconds and leaves a job in PostgreSQL after its last attempt, with a query that lists such jobs. With its archive down for some minutes the old example lost sight of them.
@@ -259,7 +260,7 @@ links to individual options and examples.
 - After a Redis Cluster failover that kept the old master running, the sharded bus [moves to the new master](docs/extensions/sharded-pubsub.md) within about ten seconds and closes its connection to the old one. Channels could stay subscribed there, also after their last follower had left.
 - Return the sharded bus breaker probe when INFO replies but the local version check refuses activation.
 - Exclude final gap notices from local-only message counts and warn when queued relays expire without a metrics registry.
-- Discover sockets that plugins subscribe through the mock platform, reject a second socket close and keep wire calls out of publish spies.
+- Discover sockets that plugins subscribe through the mock platform and keep wire calls out of publish spies.
 - `instanceof WebhookCircuitOpenError` from `/redis/webhook-controls` also matches the error of an adapter that carries the same brand, and the reverse. The code stays `WEBHOOK_CIRCUIT_OPEN`.
 - Reject non-string named webhook control keys before they can consume or reset another endpoint's allowance.
 - Single Redis rate limiters with `budget: 'tenant'` separate tenant IDs containing lone surrogates from literal replacement characters. [Reapply bans](MIGRATION.md#rate-limit-no-key-bucket-encoding-and-admin-validation) for malformed IDs after upgrading.

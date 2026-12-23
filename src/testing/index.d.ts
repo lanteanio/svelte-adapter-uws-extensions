@@ -255,16 +255,18 @@ export const PLATFORM_KEYS: ReadonlyArray<string>;
 
 export interface MockWs<T extends Record<string, any> = Record<string, any>> extends WebSocket<T> {
 	cork(callback: () => void): this;
-	/** Simulate socket close. After this, native socket operations throw. The user data remains available. */
+	/** Simulate socket close. After this, native socket operations except `close()` and `end()` throw. The user data remains available. */
 	close(): void;
-	/** Whether close() has been called. */
+	/** Whether close() or end() has been called. */
 	readonly _closed: boolean;
 	/** Currently subscribed topics. */
 	readonly _topics: Set<string>;
 }
 
 /**
- * Create an in-memory WebSocket mock. Native operations throw after close() or end().
+ * Create an in-memory WebSocket mock. After close() or end(), native
+ * operations throw, except close() and end(), which do nothing then.
+ * end() refuses the close codes and reasons that the adapter refuses.
  * Sends and pings succeed. The socket has no peers (publish returns false)
  * and reports the loopback address 127.0.0.1 and port 0.
  */
