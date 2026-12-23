@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
+import { receivedLists } from '../helpers/group-lists.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { createGroup } from '../../src/redis/groups.js';
 import { createGroup as createLocalGroup } from 'svelte-adapter-uws/plugins/groups';
@@ -821,6 +822,7 @@ describe('redis groups', () => {
 		let group, ws;
 
 		beforeEach(async () => {
+			receivedLists(platform);
 			group = createGroup(client, 'lists');
 			ws = mockWs();
 			await group.join(ws, platform);
@@ -852,6 +854,25 @@ describe('redis groups', () => {
 			};
 			await group.join(late, platform);
 			expect(listsFor(late)).toEqual([['member', 'member', 'admin']]);
+		});
+
+		it('corrects a member counted twice although another join on its way makes the numbers equal', async () => {
+			const reader = mockWs(), roster = client.key('group:{lists}:members');
+			const seat = (id) => client.redis.hset(roster, id, JSON.stringify({ role: 'admin', ts: Date.now() }));
+			await seat('x:1');
+			const first = Date.now();
+			await wait(5);
+			await group.join(reader, platform);
+			expect(listsFor(reader)).toEqual([['member', 'admin', 'member']]);
+			await deliver('join', { id: 'x:1', at: first });
+			await seat('x:2');
+			const second = Date.now();
+			await wait(250);
+			// The client shows two admins and there are two, but not the same two.
+			expect(listsFor(reader)).toHaveLength(1);
+			await deliver('join', { id: 'x:2', at: second });
+			await expect.poll(() => listsFor(reader).length).toBe(2);
+			expect(listsFor(reader)[1].toSorted()).toEqual(['admin', 'admin', 'member', 'member']);
 		});
 
 		it('sends nothing to a member who left, and nothing after destroy()', async () => {
@@ -894,8 +915,9 @@ describe('redis groups', () => {
 			await group.join(reader, platform);
 			expect(listsFor(reader)[0].toSorted()).toEqual(['admin', 'admin', 'member', 'member']);
 			await leave(gone);
-			await expect.poll(() => listsFor(reader).length).toBe(2);
-			expect(listsFor(reader)[1].toSorted()).toEqual(['admin', 'member', 'member']);
+			await wait(250);
+			// The leave event has already corrected this client. A list for all changes nothing.
+			for (const list of listsFor(reader).slice(1)) expect(list.toSorted()).toEqual(['admin', 'member', 'member']);
 			await group.join(late, platform);
 			expect(listsFor(late)[0].toSorted()).toEqual(['admin', 'member', 'member', 'member']);
 		});
@@ -919,7 +941,7 @@ describe('redis groups', () => {
 		describe('a seat that is given back before its join was announced', () => {
 			let far, farPlatform, early, late;
 			beforeEach(async () => {
-				farPlatform = mockPlatform();
+				farPlatform = receivedLists(mockPlatform());
 				far = createGroup(client, 'lists', { memberTtl: 1 });
 				early = mockWs();
 				// Not in the millisecond of the joins around it, which would send lists again.
@@ -1003,20 +1025,32 @@ describe('redis groups', () => {
 				['was sent before the join, whose time is unknown', () => ({ age: -60000 }), 1],
 				['was sent after the join, whose time is unknown', () => ({ age: 60000 }), 2]
 			])('leaves alone a list unless it can hold the seat: one that %s', async (_label, gone, lists) => {
+				const holder = mockWs(), roster = client.key('group:{lists}:members');
+				await client.redis.hset(roster, 'x:1', JSON.stringify({ role: 'admin', ts: Date.now() }));
+				await group.join(holder, platform);
+				expect(listsFor(holder)[0]).toContain('admin');
+				await client.redis.hdel(roster, 'x:1');
 				await deliver('__role_filtered', { data: { event: 'leave', role: '' }, gone: { id: 'x:1', age: 0, ...gone() } });
 				await wait(250);
-				expect(listsFor(ws)).toHaveLength(lists);
+				expect(listsFor(holder)).toHaveLength(lists);
+				// This one never held it.
+				expect(listsFor(ws)).toHaveLength(1);
 				expect(platform.published.filter(({ event }) => event === 'leave')).toEqual([]);
 			});
 
-			it('is not mentioned after a leave that everybody was told about', async () => {
+			it.each([
+				['confirmed', ['join', 'leave']],
+				// A server that joined in after the leave event can have the member in its lists.
+				// The removal that failed may also have removed others, so all lists are checked.
+				['failed', ['join', 'leave', '__role_filtered', '__role_filtered']]
+			])('is mentioned after a leave only if its removal %s', async (removal, events) => {
 				const publish = vi.spyOn(client.redis, 'publish');
 				const beating = createGroup(client, 'lists', { memberTtl: 1 }), member = mockWs();
 				await beating.join(member, platform);
-				failNextGroupLeave(client.redis);
+				if (removal === 'failed') failNextGroupLeave(client.redis);
 				await beating.leave(member, platform);
 				await wait(800);
-				expect(publish.mock.calls.map(([, raw]) => JSON.parse(raw).event)).toEqual(['join', 'leave']);
+				expect(publish.mock.calls.map(([, raw]) => JSON.parse(raw).event)).toEqual(events);
 				beating.destroy();
 			});
 		});
@@ -2126,7 +2160,7 @@ describe('redis groups', () => {
 			for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
 		};
 
-		it('a queued removal is retried for one memberTtl of monotonic time when the wall clock steps back', async () => {
+		it('a queued removal is retried until Redis takes it, whatever the wall clock does', async () => {
 			const g = createGroup(client, 'step-back', { memberTtl: 1 });
 			const [heartbeat] = clock.intervals;
 			const ws = mockWs();
@@ -2158,8 +2192,8 @@ describe('redis groups', () => {
 				client.redis.pipeline = pipeline;
 				g.destroy();
 			}
-			// Beats at 333, 666 and 999 ms retry it; at 1332 ms it is past memberTtl.
-			expect(retries).toBe(3);
+			// The last two are past memberTtl. The peers still have to hear of it.
+			expect(retries).toBe(5);
 		});
 
 		it('a leave still waits for a beat in flight when the wall clock steps forward', async () => {

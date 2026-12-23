@@ -5,13 +5,14 @@ import { createGroup } from '../../src/redis/groups.js';
 import { knowsPageJoins, pagePlatform, WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
+import { receivedLists } from '../helpers/group-lists.js';
 import { mockWs } from '../helpers/mock-ws.js';
 
 const TOPIC = '__group:room';
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 let client, platform, group, calls;
 const open = options => { group = createGroup(client, 'room', options); return group; };
-beforeEach(() => { client = mockRedisClient('page:'); platform = mockPlatform(); calls = []; });
+beforeEach(() => { client = mockRedisClient('page:'); platform = receivedLists(mockPlatform()); calls = []; });
 afterEach(() => group.destroy());
 
 // What the adapter passes to the hook that decides the group's topic.

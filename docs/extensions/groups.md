@@ -140,11 +140,15 @@ A joining client receives the `members` list once, then a `join` or `leave` even
 
 A list read while a join is still running already names that member. If the join is then cancelled or fails, there is no event, and the servers send the clients who got such a list a new one.
 
-The list is sent again only to the clients concerned, and it costs one roster read for all of them. A join that nothing overlaps adds no Redis call, and `publish()` never does. A cancelled join adds one message to the other servers.
+The list is sent again only to the clients concerned, and it costs one roster read for all of them. If they are more than half of the clients of a server, all its clients get the list in one message, which the server encodes once. A join that nothing overlaps adds no Redis call, and `publish()` never does. A cancelled join adds one message to the other servers.
+
+After an outage of Redis the lists become right again without a reload. A `leave` that could not be sent follows with the next heartbeat, at most 5 seconds after Redis is back. Other events that were lost, on a server that could not send them or on one that was cut off, are found about 6 seconds later: each server then compares the lists of its clients with the roster and sends new ones only if some differ. The members of a server that crashed leave the lists the same way, once `memberTtl` has passed. After an outage longer than `memberTtl`, a server that returns seconds before the others shows their members as gone until they are back as well. A server that was cut off also learns that the group was closed meanwhile.
+
+While its [circuit breaker](breaker.md) is open a server sends no heartbeat, so its part waits until another call has closed the breaker. All of this needs servers newer than `0.6.0-next.66`.
 
 ### Leaving and destroying
 
-`leave()` ends the local membership at once, even while the join is still running or Redis cannot be reached. If Redis did not confirm the removal, the leave event reports the remaining local count, the heartbeat retries, and the entry otherwise expires after `memberTtl`.
+`leave()` ends the local membership at once, even while the join is still running or Redis cannot be reached. If Redis did not confirm the removal, the leave event reports the remaining local count, and the heartbeat retries the removal.
 
 A cancelled join gives its slot back. If its join event had already gone out, a leave event and `onLeave` follow.
 
