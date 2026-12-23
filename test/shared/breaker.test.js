@@ -301,6 +301,27 @@ describe('circuit breaker', () => {
 			} finally { breaker.destroy(); vi.useRealTimers(); }
 		});
 
+		it('tests again after a minute when a probe is lost, unless the timeout is off', async () => {
+			vi.useFakeTimers();
+			try {
+				for (const [options, after] of [[{}, 'broken'], [{ probeTimeout: 0 }, 'probing']]) {
+					const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 50, ...options });
+					breaker.failure(new Error('outage'));
+					await vi.advanceTimersByTimeAsync(50);
+					// A wrapper that drops the release function leaves the probe like this.
+					breaker.guard();
+					await vi.advanceTimersByTimeAsync(59_999);
+					expect(breaker.state).toBe('probing');
+					await vi.advanceTimersByTimeAsync(1);
+					expect(breaker.state).toBe(after);
+					await vi.advanceTimersByTimeAsync(50);
+					if (after === 'broken') expect(() => breaker.guard()()).not.toThrow();
+					else expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+					breaker.destroy();
+				}
+			} finally { vi.useRealTimers(); }
+		});
+
 		it('validates probeTimeout', () => {
 			expect(() => createCircuitBreaker({ probeTimeout: -1 })).toThrow('non-negative number');
 			expect(() => createCircuitBreaker({ probeTimeout: NaN })).toThrow('non-negative number');

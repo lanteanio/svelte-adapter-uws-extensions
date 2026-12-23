@@ -52,7 +52,7 @@ errors, including data exceptions.
 | `failureThreshold` | `5` | Consecutive failures before breaking |
 | `resetTimeout` | `30000` | Ms before transitioning from broken to probing |
 | `probeConcurrency` | `1` | Maximum simultaneous probes per breaker key during recovery. Must be a positive integer. |
-| `probeTimeout` | `0` | Ms an admitted half-open probe may stay unsettled before the circuit re-opens; `0` disables the timeout |
+| `probeTimeout` | `60000` | Ms an admitted half-open probe may stay unsettled before the circuit re-opens and tests again. Set it above your longest guarded operation: one that always takes longer never closes the circuit. With `0` a probe that is never settled or given back keeps the circuit in `probing` for good |
 | `onStateChange` | - | Called on state transitions: `(from, to, key) => void`, where `key` is the partition (`''` for the default) |
 
 ### API
@@ -125,6 +125,10 @@ function, these components check `stateOf()` or the live `state` property and
 use `subscribe()` to distinguish consecutive probe windows when available.
 State alone cannot distinguish two probing windows. A wrapper that hides
 these transitions must forward the original token to share a breaker safely.
+Without the function a probe cannot be given back. If the operation then ends
+without a verdict, for example because the socket closed, the shared breaker
+refuses its other callers for `probeTimeout` plus `resetTimeout`, 90 seconds by
+default.
 
 ### Replay publish outcomes
 

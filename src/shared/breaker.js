@@ -37,7 +37,7 @@ export class CircuitBrokenError extends Error {
  * @property {number} [failureThreshold=5] - Consecutive failures before breaking
  * @property {number} [resetTimeout=30000] - Ms before transitioning from broken to probing
  * @property {number} [probeConcurrency=1] - In-flight probes admitted per probing window; the first success closes the circuit, any failure re-opens it
- * @property {number} [probeTimeout=0] - Optional ms ceiling for an admitted half-open probe before re-opening the circuit (0 disables)
+ * @property {number} [probeTimeout=60000] - Ms an admitted half-open probe may stay unsettled before the circuit re-opens (0 disables)
  * @property {(from: string, to: string, key: string) => void} [onStateChange] - Called on state transitions
  */
 
@@ -119,7 +119,7 @@ export function createCircuitBreaker(options = {}) {
 	const failureThreshold = options.failureThreshold ?? 5;
 	const resetTimeout = options.resetTimeout ?? 30000;
 	const probeConcurrency = options.probeConcurrency ?? 1;
-	const probeTimeout = options.probeTimeout ?? 0;
+	const probeTimeout = options.probeTimeout ?? 60000;
 	const onStateChange = options.onStateChange ?? null;
 
 	if (!Number.isInteger(failureThreshold) || failureThreshold < 1) {

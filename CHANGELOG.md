@@ -354,6 +354,7 @@ links to individual options and examples.
 
 ### Changed
 
+- [`probeTimeout`](docs/extensions/breaker.md#options) of the circuit breaker now defaults to 60 seconds instead of off. A probe that nobody settles or gives back, for example behind a wrapper whose `guard()` returns nothing, kept the breaker in `probing` and refused every call until a restart. Now the circuit re-opens and tests again. If a guarded operation can take longer than a minute, set a higher `probeTimeout`, or `0` for the earlier behavior.
 - With metrics enabled, repeated values of a single label such as `topic` cost less in the built-in registry. A Redis cursor update between two sends takes over 40 % less time. This applies to metrics with up to 32 different values, and the default `mapTopic` returns one. The exported series are the same.
 - `deactivate()` on both Redis buses sends the relays still queued, then [gap notices](docs/relay-metrics.md) for those it could not send, before it closes the old subscriber. It used to discard the queue and close at once. A second call waits for the first. Allow it up to 2.5 seconds when Redis does not answer.
 - A Redis Cluster worker no longer waits out the whole [sync window](docs/extensions/crdt.md#when-a-write-can-proceed), 2 seconds by default, each time it takes over a document's write lease. It does so once after connecting and then waits only for the workers it knows.

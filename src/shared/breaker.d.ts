@@ -14,8 +14,10 @@ export interface CircuitBreakerOptions {
 	 */
 	probeConcurrency?: number;
 	/**
-	 * Optional ceiling in milliseconds for an admitted half-open probe before
-	 * re-opening the circuit (`0` disables automatic timeout). @default 0
+	 * Milliseconds an admitted half-open probe may stay unsettled before the
+	 * circuit re-opens, so that a lost probe cannot block recovery for good.
+	 * Set it above the longest guarded operation, which otherwise never closes
+	 * the circuit. `0` disables the timeout. @default 60000
 	 */
 	probeTimeout?: number;
 	/** Called on state transitions. */
