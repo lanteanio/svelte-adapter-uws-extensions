@@ -337,11 +337,23 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	let restoreReconciling = false;
 	let restoreReconcileAgain = false;
 	let interrupted = false;
+	// Topics whose roster could not be read after a reconnect. The subscriber
+	// can be back a moment before the connection for commands.
+	/** @type {Set<string>} */
+	const unread = new Set();
+
+	function retryRestore() {
+		if (!unread.size || restoreReconciling || interrupted || disposed || !activePlatform) return;
+		const topics = [...unread];
+		unread.clear();
+		restoreRosters(topics);
+	}
 
 	function reconcileOnRestore() {
 		if (disposed || !activePlatform || typeof reconcileTopic !== 'function') return;
 		interrupted = false;
 		emptyChecks.clear();
+		unread.clear();
 		if (restoreReconciling) {
 			// A second interruption may have hidden a departure. No older
 			// read can cover the gap. Finish those reads before the next pass.
@@ -349,17 +361,23 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 			restoreReconcileAgain = true;
 			return;
 		}
+		restoreRosters();
+	}
+
+	/** @param {string[]} [only] - without it every subscribed topic */
+	function restoreRosters(only) {
 		restoreReconciling = true;
 		void (async () => {
 			try {
 				do {
 					restoreReconcileAgain = false;
-					const topics = [];
-					for (const ch of subscribedChannels) {
+					const topics = only ?? [];
+					if (!only) for (const ch of subscribedChannels) {
 						if (!ch.startsWith(eventPrefix)) continue;
 						const topic = ch.slice(eventPrefix.length);
 						if (hasRecipients(topic)) topics.push(topic);
 					}
+					only = undefined;
 					if (topics.length === 0) break;
 					let cursor = 0;
 					const workerCount = Math.min(RESTORE_RECONCILE_CONCURRENCY, topics.length);
@@ -371,14 +389,17 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 							if (!hasRecipients(topic) || !subscribedChannels.has(eventChannel(topic))) continue;
 							try {
 								await reconcileTopic(topic, activePlatform);
-							} catch {
-								// Best-effort: leave failed topics to the next heartbeat or reconnect.
-							}
+							} catch { unread.add(topic); }
 						}
 					}));
 				} while (restoreReconcileAgain && !disposed && activePlatform);
 			} finally {
 				restoreReconciling = false;
+				// As soon as that connection is ready, otherwise after a heartbeat.
+				if (unread.size && !disposed && client.redis.status !== 'ready') {
+					client.redis.removeListener?.('ready', retryRestore);
+					client.redis.once?.('ready', retryRestore);
+				}
 			}
 		})();
 	}
@@ -1070,6 +1091,8 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 		subscribedChannels.clear();
 		keyspaceSubscribed = false;
 		activePlatform = null;
+		unread.clear();
+		client.redis.removeListener?.('ready', retryRestore);
 	}
 
 	const stopDashboard = registerClusterHealth('presence-subscriber', () => ({
@@ -1082,6 +1105,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	return {
 		receive,
 		reconcileFields,
+		retryRestore,
 		cancelEmptyCheck: topic => emptyChecks.delete(topic),
 		subscribeToTopic,
 		unsubscribeFromTopic,

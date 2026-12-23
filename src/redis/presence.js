@@ -949,6 +949,7 @@ export function createPresence(client, options = {}) {
 			cycle.context.release();
 			reportHeartbeatLatency(cycle.context.tickStart);
 			if (unansweredLeaves.size > 0) void repeatLeaves();
+			subscriberCtx.retryRestore();
 			if (pendingMissing) {
 				const missing = pendingMissing;
 				pendingMissing = null;
