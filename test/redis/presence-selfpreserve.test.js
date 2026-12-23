@@ -1,8 +1,8 @@
-// The mass-disconnect self-preservation guard. A heartbeat tick that finds a
-// large fraction of the tracked sockets simultaneously dead treats it as a
-// network event: evictions are HELD (no leave broadcast, cluster TTLs kept
-// alive) for up to holdMaxMs so reconnecting clients land on unbroken roster
-// entries instead of a leave/join flap. Individual deaths, small
+// The self-preservation guard for sockets that died without a close. A
+// heartbeat tick that finds a large fraction of the tracked sockets dead HOLDS
+// their evictions (no leave broadcast, cluster TTLs kept alive) for up to
+// holdMaxMs so reconnecting clients land on unbroken roster entries instead of
+// a leave/join flap. Individual deaths, small
 // populations, and the opt-out keep the previous evict-immediately behavior.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';

@@ -154,17 +154,16 @@ export function createPresenceState(client, options = {}) {
 	}
 	const presenceTtlMs = presenceTtl * 1000;
 
-	// Fleet-level self-preservation guard (on by default). When one heartbeat
-	// tick finds a large fraction of this instance's tracked sockets
-	// simultaneously dead, that is a network event (an upstream blip, a
-	// proxy restart), not that many users leaving at once: instead of
-	// broadcasting a leave storm and flapping every roster, the tick HOLDS
-	// those evictions - keeping the members' cluster TTLs refreshed - for up
-	// to `holdMaxMs`, giving clients time to reconnect and their roster
-	// entries to survive the gap. Individually-dying sockets (below the
-	// threshold, or when the population is too small to read a ratio from)
-	// evict exactly as before. `selfPreservation: false` restores the
-	// previous evict-immediately behavior.
+	// Self-preservation guard (on by default) for sockets that died without
+	// their close reaching presence. When one heartbeat tick finds a large
+	// fraction of this instance's tracked sockets dead, it HOLDS those
+	// evictions - keeping the members' cluster TTLs refreshed - for up to
+	// `holdMaxMs`, giving clients time to reconnect. While any are held, later
+	// deaths join them. Otherwise dead sockets below the threshold, or in a
+	// population too small to read a ratio from, are evicted immediately, and
+	// all of them with `selfPreservation: false`.
+	// A reported close never gets here: the close hook has removed the socket
+	// already, and `grace` decides how long its user stays.
 	const spOpt = options.selfPreservation;
 	/** @type {{ threshold: number, minPopulation: number, holdMaxMs: number, onChange: Function | null } | null} */
 	let selfPreservation = { threshold: 0.15, minPopulation: 8, holdMaxMs: 90000, onChange: null };

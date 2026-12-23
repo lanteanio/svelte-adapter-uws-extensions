@@ -172,7 +172,7 @@ function presenceSubscriptions(client) {
 
 it.runIf(nativeTestServer && hashFieldTtl).each(['Usage', 'Zero-config hooks'])('leaves one presence room with its observer role and keeps the other (%s)', async section => {
 	const { presence, connect, client, platform } = await start('presence', {
-		createPresence: (client, options) => createPresence(client, { ...options, heartbeat: 100 })
+		createPresence: (client, options) => createPresence(client, { ...options, heartbeat: 100, grace: 0 })
 	}, [section]);
 	const subscriptions = presenceSubscriptions(client);
 	if (section === 'Zero-config hooks') {

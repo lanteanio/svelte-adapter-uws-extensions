@@ -2596,15 +2596,16 @@ down are published with `seq: false`, as the adapter's bundled plugins' frames
 are. Clients rebuild these from snapshots and heartbeats; a client that read
 `seq` on them gets none and must stop relying on it.
 
-### Presence holds evictions after a mass disconnect
+### Presence holds sockets that died without a close
 
-When one heartbeat tick finds at least 15% of an instance's tracked sockets
-dead, and it tracks at least 8, presence treats it as a network event: leaves
-are held, with cluster TTLs refreshed, for up to 90 seconds so reconnecting
-clients keep their roster entries. A user who does not return is evicted when
-the hold ends. Tests and dashboards that expect an immediate leave after a
-mass disconnect need `selfPreservation: false`, or tuned `threshold`,
-`minPopulation` and `holdMaxMs`.
+When one heartbeat finds that at least 15% of an instance's tracked sockets have
+died without a close reaching presence, and it tracks at least 8, their leaves
+are held for up to 90 seconds with their cluster TTLs refreshed. A user who does
+not return is evicted when the hold ends. This only concerns sockets the close
+hook did not report. If your app exports `presence.hooks.close`, every reported
+close is still a leave at once, however many close together, unless you set
+`grace`. A test that lets sockets die without calling the hook, and expects the
+leave at the next heartbeat, needs `selfPreservation: false`.
 
 ### Cursor frames are membership-gated in `hooks.message`
 

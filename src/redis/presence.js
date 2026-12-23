@@ -557,11 +557,10 @@ export function createPresence(client, options = {}) {
 	/** @type {Set<string>} */
 	const activeTopics = new Set();
 	// Self-preservation hold state: dead sockets whose eviction is deferred
-	// because they died as part of a suspected network event (a large
-	// fraction of the tracked population failing the probe in one tick).
-	// While held, a socket stays in wsTopics/localData, so the refresh loop
-	// below keeps its cluster TTLs alive - the roster survives the blip and
-	// the user's reconnect lands on an unbroken entry instead of a
+	// because a large fraction of the tracked population failed the probe in
+	// one tick, without a close for any of them. While held, a socket stays in
+	// wsTopics/localData, so the refresh loop below keeps its cluster TTLs
+	// alive and the user's reconnect lands on an unbroken entry instead of a
 	// leave/join flap. Keyed by ws; value is the hold start (monotonic ms).
 	/** @type {Map<any, number>} */
 	const spHeld = new Map();
@@ -785,8 +784,9 @@ export function createPresence(client, options = {}) {
 			recentMemberships.delete(id);
 		}
 		mHeartbeats?.inc();
-		// Detect dead connections whose close handler never fired.
-		// Under mass disconnect, the runtime may drop close events.
+		// Detect dead connections whose close handler never fired: the
+		// runtime dropped the event, or the app does not export the hook.
+		// A reported close has already left wsTopics.
 		// Probe each tracked ws; if the probe throws the socket is
 		// dead and we synchronously purge it from local state so the
 		// refresh loop below never touches it.
@@ -816,10 +816,9 @@ export function createPresence(client, options = {}) {
 				}
 				// A dead socket never revives (the probe throwing means the
 				// native handle is gone), so the guard's protection is TIME:
-				// hold the leave storm while the users behind a correlated
-				// mass drop reconnect on new sockets. The activation test is
-				// per-tick simultaneity - a slow trickle of individual deaths
-				// never reads as a network event. Measure holds on the monotonic
+				// hold the leaves while the users reconnect on new sockets. The
+				// activation test is per-tick simultaneity - a slow trickle of
+				// individual deaths never activates it. Measure holds on the monotonic
 				// clock and expose their start to operators as an epoch time.
 				const heldNow = monotonicNow();
 				if (!spActive
@@ -2910,7 +2909,7 @@ export function createPresence(client, options = {}) {
 		},
 
 		/**
-		 * Live state of the mass-disconnect self-preservation guard: whether
+		 * Live state of the self-preservation guard for dead sockets: whether
 		 * the hold is active, since when (epoch ms), and how many dead
 		 * sockets it is currently holding from eviction. Always inactive when
 		 * the guard is disabled. Synchronous - safe to poll from a health

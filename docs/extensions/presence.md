@@ -142,7 +142,8 @@ export const presence = createPresence(redis, {
   key: 'id',
   select: (userData) => ({ id: userData.id, name: userData.name }),
   heartbeat: 30000,
-  ttlSeconds: 90
+  ttlSeconds: 90,
+  grace: 5000 // a reload or a short loss of the network is no leave
 });
 ```
 
@@ -174,7 +175,8 @@ only about those with a roster. See [who may subscribe](../operations/authorizat
 | `ttlSeconds` | `90` | Per-entry expiry in seconds. Entries from crashed instances expire individually after this period, even if other instances are still active on the same topic. |
 | `maxFieldsBytes` | `8192` | Maximum serialized bytes in one update; oversized or unserializable updates are dropped. |
 | `maxTotalFieldsBytes` | `65536` | Cumulative field budget per user, including serialized names and framing. An update exceeding it is dropped as a whole. |
-| `maxTopicsPerConnection` | `100` | Maximum presence topics tracked per connection. Excess joins are ignored. For `grace`, `maxConnections`, `maxTopics` and `releaseHeld`, see [Redis presence grace and capacity](../factory-options.md#redis-presence-grace-and-capacity). |
+| `maxTopicsPerConnection` | `100` | Maximum presence topics tracked per connection. Excess joins are ignored. For `maxConnections`, `maxTopics` and `releaseHeld`, see [Redis presence grace and capacity](../factory-options.md#redis-presence-grace-and-capacity). |
+| `grace` | `0` | How long in ms people stay on the list after their last connection closed. Whoever is back in time causes no leave and no join on any server, for example after a reload, a short loss of the network or a restart of the proxy. The server cannot tell a closed tab from a reload, so whoever closes the tab stays on the list for this time too. `5000` covers the first retry of the client (after 2.25 to 3.75 s); if your proxy needs longer to restart, set more. Needs [`presence.hooks.close`](#usage) with the whole close context. Holds after close codes 1000, 1001, 1005, 1006, 1011, 1012 and 1014, and after a 1013 that the adapter itself sends so that the client recovers. Does not hold after any other 1013, a leave of the client, an unsubscribe, a refusal or an erasure, and not for people without a key. [More about held members](../factory-options.md#redis-presence-grace-and-capacity). |
 | `topicThrottle` | `16` | Minimum diff batching interval in milliseconds; `0` flushes on the next timer turn. |
 | `clientUpdateFields` | unset | Field names a client may write through a wire `presence-update` frame. Unset, a client frame writes nothing. Set, only the listed names are taken, and the list is also the whole rule for direct `update()` calls in place of the reserved-name guard; every listed name is one clients can write, and prototype and `__`-prefixed names are always left out. A non-array value throws at construction. See [Field-level updates](#field-level-updates). |
 | `transient` | `[]` | Dynamic field names (set via `update()`) broadcast live but NEVER persisted to Redis and NEVER included in the `state` snapshot or heartbeat roster. A (re)joining or swept-then-readded client never inherits a stale value (e.g. a disconnected typer). Durable `update()` fields not listed here persist and ride the snapshot. See [Field-level updates](#field-level-updates). |
@@ -414,22 +416,23 @@ Two additional counters track the diff-protocol behavior:
 
 ### Self-preservation (mass-disconnect guard)
 
-A correlated mass disconnect - an upstream network blip, a proxy restart, a
-load-balancer hiccup - kills a large share of an instance's sockets in the
-same instant. Those users are not gone; they are already reconnecting. Without
-a guard, the next heartbeat tick would broadcast a leave for every one of them
-and every roster in the fleet would flap empty and refill seconds later.
+Some connections end without presence hearing about it: the runtime drops the
+close event, or your app does not pass its closes to `presence.hooks.close`.
+The heartbeat finds these dead sockets and removes their people from the list.
+The guard is for a heartbeat that finds many of them at once.
 
-The guard is ON by default: when one heartbeat tick finds **`threshold`**
-(default 15%) or more of the tracked sockets simultaneously dead - and at
-least **`minPopulation`** (default 8) sockets are tracked, so a small
-population cannot read as a ratio - the tick treats it as a network event and
-**holds** those evictions: no leave is broadcast, and the held members'
-cluster TTLs keep being refreshed, so a reconnecting client lands on an
-unbroken roster entry instead of a leave/join flap. A held socket whose user
-never reconnects is evicted for real when its hold expires (**`holdMaxMs`**,
-default 90000). Individually-dying sockets below the threshold evict
-immediately, exactly as before.
+It is on by default. If one heartbeat finds that **`threshold`** (15%) or more
+of the tracked sockets have died, and at least **`minPopulation`** (8) are
+tracked, it holds their people on the list for up to **`holdMaxMs`** (90000):
+no leave is sent and their entries in Redis stay alive. Whoever has not come
+back by then is removed. While it holds anybody, it also holds every socket that
+dies later, each for its own `holdMaxMs`. Otherwise dead sockets below the
+threshold are removed at once.
+
+The guard does nothing for a connection whose close arrives, however many close
+at the same time. There the person leaves at once, or after
+[`grace`](#options) if you set it. Use `grace` to keep people on the list while
+they reconnect.
 
 <!-- doc-code: ambient names="createPresence,log,redis" -->
 ```js
@@ -446,11 +449,9 @@ const presence = createPresence(redis, {
 presence.selfPreservation();    // { enabled, active, since, held } - sync, poll-safe
 ```
 
-The deliberate trade: during a real mass departure that somehow arrives as
-silent socket deaths (not clean closes - those bypass the guard entirely),
-rosters show the departed for up to `holdMaxMs` longer. Stale-for-a-minute
-beats flapping the whole fleet, and `selfPreservation: false` restores
-unconditional immediate eviction. Observability: the
+If the people behind the dead sockets have really left, the list shows them for
+up to `holdMaxMs` longer. `selfPreservation: false` removes them at the
+heartbeat that finds them. Observability: the
 `presence_self_preservation_active` / `presence_self_preservation_held` gauges,
 the `presence_self_preservation_activations_total` counter, the `onChange`
 callback, and the synchronous accessor.
