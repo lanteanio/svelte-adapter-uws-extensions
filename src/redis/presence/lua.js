@@ -29,6 +29,15 @@ local function nextStamp(now, joined, erased)
 end
 `;
 
+// Redis numbers the writes of a membership, and workers drop the lower number
+// when two announcements arrive in the other order. The time in it keeps the
+// numbers rising after Redis lost some writes and counts from an older one.
+const REVISION_HELPER = `
+local function nextRevision(revision, now)
+  return math.max((tonumber(revision) or 0) + 1, tonumber(now) or 0)
+end
+`;
+
 // Public data and durable values stay in their original JSON representation.
 // The private hash holds a quoted copy of the identity. Its known length
 // lets the normal path skip over all nested data without parsing it.
@@ -225,8 +234,10 @@ return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.e
 /**
  * Promote a successfully admitted generation using current durable fields.
  * The private incarnation fences expired/recreated membership. A legacy writer
- * that changes public identity remains authoritative. Returns {entry, created, authority, incarnation, revision};
+ * that changes public identity remains authoritative. Returns {entry, created, authority, incarnation, revision, changed};
  * the created token makes a lost-reply retry report the same first promotion.
+ * `changed` is 1 when this write replaced another identity, which can be a
+ * different one than the join found. A retry cannot tell and reports 1.
  * KEYS: membership, topic, pending hashes. ARGV: instance, user, token,
  * incarnation, generation, selected JSON, timestamp, field TTL,
  * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
@@ -234,6 +245,7 @@ return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.e
 export const FINALIZE_JOIN_SCRIPT = `
 -- PRESENCE_FINALIZE
 ${IDENTITY_HELPERS}
+${REVISION_HELPER}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local user, token, epoch = ARGV[2], ARGV[3], ARGV[4]
 local version, ts, ttl = tonumber(ARGV[5]), tonumber(ARGV[7]), tonumber(ARGV[8])
@@ -245,8 +257,10 @@ if metadata.epoch ~= epoch or (tonumber(metadata.version) or 0) < version then r
 local value = publicRow(raw, metadata.identity)
 if not sameIdentity(metadata.identity, value and value.data) then return raw and {raw, 0, ''} or false end
 local fallback = version == 0 and not value
+local changed = metadata.committedToken == token
 if fallback or version > (tonumber(metadata.committedVersion) or 0) then
-  metadata.revision = (tonumber(metadata.revision) or 0) + 1
+  changed = not value or not sameIdentity(value.data, ARGV[6])
+  metadata.revision = nextRevision(metadata.revision, ts)
   if not value then metadata.createdToken = token end
   metadata.identity, metadata.committedVersion, metadata.committedToken = ARGV[6], version, token
   raw = encodeRow(ARGV[6], math.max(value and value.ts or 0, ts), value and value.fields, value and value.extra)
@@ -257,7 +271,7 @@ if fallback or version > (tonumber(metadata.committedVersion) or 0) then
   redis.call('HSET', pendingKey, user, cjson.encode(metadata))
   redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
 end
-return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committedToken or '', metadata.epoch, tonumber(metadata.revision) or 0} or false
+return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committedToken or '', metadata.epoch, tonumber(metadata.revision) or 0, changed and 1 or 0} or false
 `;
 
 /**
@@ -314,6 +328,7 @@ return {raw or false, unannounced and 1 or 0, 0, epoch, revision, joined, metada
 export const RESTORE_IDENTITY_SCRIPT = `
 -- PRESENCE_RESTORE
 ${IDENTITY_HELPERS}
+${REVISION_HELPER}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local user, ttl = ARGV[2], tonumber(ARGV[6])
 if not redis.call('HGET', userKey, ARGV[1]) then return false end
@@ -321,7 +336,7 @@ local metadata = privateRow(redis.call('HGET', pendingKey, user))
 if not metadata or not ARGV[7] or ARGV[7] == '' or metadata.committedToken ~= ARGV[7] then return false end
 local value = publicRow(redis.call('HGET', topicKey, user), metadata.identity)
 if not value or not sameIdentity(value.data, ARGV[3]) or not sameIdentity(metadata.identity, value.data) then return false end
-metadata.revision = (tonumber(metadata.revision) or 0) + 1
+metadata.revision = nextRevision(metadata.revision, ARGV[5])
 local raw = encodeRow(ARGV[4], math.max(value.ts or 0, tonumber(ARGV[5])), value.fields, value.extra)
 local topicTTL = ARGV[9] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, user)[1] or 0
 local pendingTTL = ARGV[9] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
@@ -427,6 +442,7 @@ return 0
  */
 export const UPDATE_SCRIPT = String.raw`
 ${ROW_HELPERS}
+${REVISION_HELPER}
 ${JSON_VALIDATION}
 -- Replace a single simple name in place. Only called after patch has already
 -- been validated as a single-key JSON object with no outer whitespace.
@@ -492,7 +508,7 @@ local fields = merge(row.fields, ARGV[2])
 if not fields then return 0 end
 local raw = encodeRow(row.data, newTs, fields, row.extra)
 if metadata then
-  metadata.revision = (tonumber(metadata.revision) or 0) + 1
+  metadata.revision = nextRevision(metadata.revision, newTs)
   local remaining = preserve and redis.call('HPTTL', KEYS[2], 'FIELDS', 1, userKey)[1] or 0
   redis.call('HSET', KEYS[2], userKey, cjson.encode(metadata))
   redis.call('HPEXPIRE', KEYS[2], math.max(ttlMs, remaining), 'FIELDS', 1, userKey)
@@ -559,7 +575,8 @@ return {stamp, present and 1 or 0, refused or ''}
  * recorded after the member joined wins; without one Redis merely lost the rows
  * (a restart without persistence, an outage past the TTL, an eviction, another
  * worker's clear()) and the missing ones are written again. Rows another worker
- * wrote meanwhile are kept and returned. A restored entry carries no time of
+ * wrote meanwhile are kept and returned, unless this owner knows a later
+ * write of the same incarnation. A restored entry carries no time of
  * its own, so a join on its way commits over it in either order.
  * KEYS: membership, topic, pending hashes. ARGV: owner, user, receipt field,
  * joined stamp, membership token, entry JSON, incarnation, revision, authority,
@@ -580,16 +597,20 @@ if erasedNum and erasedNum >= joined then return {-1, erased, raw and 1 or 0} en
 if not redis.call('HGET', userKey, owner) then redis.call('HSET', userKey, owner, ARGV[5]) end
 redis.call('HPEXPIRE', userKey, ARGV[10], 'FIELDS', 1, owner)
 local metadata = privateRow(redis.call('HGET', pendingKey, user))
-local complete = raw and metadata
+-- The owner can know a later write than the row that was written back.
+local behind = raw and metadata and metadata.epoch == ARGV[7] and (tonumber(metadata.revision) or 0) < tonumber(ARGV[8])
+local complete = raw and metadata and not behind
 if not metadata then metadata = {epoch=ARGV[7], version=0, committedVersion=0, ts=0} end
-if not raw then
+if not raw or behind then
   raw = ARGV[6]
   redis.call('HSET', topicKey, user, raw)
   if ARGV[9] ~= '' then metadata.committedToken = ARGV[9] end
 end
 if not complete then
   metadata.identity = (publicRow(raw, metadata.identity) or {}).data
-  metadata.revision = math.max(tonumber(metadata.revision) or 0, tonumber(ARGV[8])) + 1
+  -- The row keeps the number of the write it holds, so that an owner who
+  -- knows a later one still replaces it.
+  metadata.revision = math.max(1, tonumber(ARGV[8]))
 end
 local after = math.max(tonumber(ARGV[11]) or 0, erasedNum or 0)
 local afterUpdated = after > 0 and after > (tonumber(metadata.after) or 0)

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FINALIZE_JOIN_SCRIPT, JOIN_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { evalCachedName } from '../../../src/shared/eval-cached.js';
@@ -32,6 +33,7 @@ function holdReply(target, method) {
 /** Apply a frame the way the browser store does. */
 function applyFrame(roster, event, data) {
 	if (event === 'state') return { ...data };
+	if (event === 'heartbeat') return { ...roster, ...data };
 	if (event !== 'diff') return roster;
 	const next = { ...roster };
 	for (const key of Object.keys(data.leaves)) delete next[key];
@@ -252,7 +254,7 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 		for (const watcher of watchers) await poll(() => watcher.roster).toEqual(alice);
 	});
 
-	it.each(['join', 'rename'])('show the %s of another server that arrives after a local join of the same user', async change => {
+	it.each([['join', 'stays'], ['rename', 'stays'], ['join', 'has left'], ['rename', 'has left']])('show the %s of another server that arrives after a local join of the same user who %s', async (change, tab) => {
 		const [host, peer] = start({}, client => parkFrame(client, frame => frame.event === (change === 'join' ? 'join' : 'updated')));
 		const watcher = await host.watch();
 		const first = change === 'rename' && await peer.join('alice', 'Old');
@@ -260,7 +262,8 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 		await peer.join('alice', 'New');
 		const deliver = await host.parked;
 		// The row is in place, so this join has nothing to announce.
-		await host.join('alice', 'New');
+		const local = await host.join('alice', 'New');
+		if (tab === 'has left') await host.leave(local);
 		deliver();
 		await poll(() => watcher.roster).toEqual({ alice: { id: 'alice', name: 'New' } });
 	});
@@ -286,7 +289,10 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 		for (const watcher of watchers) await poll(() => watcher.roster).toEqual({});
 	});
 
-	it('leave no viewer or member with a wrong roster in a random run', async () => {
+	// A heartbeat also repairs a missed join, so the first run has none. Field
+	// changes of two servers can cross on the way to a third connection, and the
+	// next heartbeat settles them.
+	it.each([['members and names', 600000, ({ id, name }) => ({ id, name })], ['fields', 100, data => ({ ...data })]])('leave no viewer or member with wrong %s in a random run', async (_what, heartbeat, seen) => {
 		let seed = 20;
 		const random = n => {
 			seed = seed + 0x6D2B79F5 | 0;
@@ -294,9 +300,10 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 			t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
 			return ((t ^ t >>> 14) >>> 0) % n;
 		};
-		const servers = start();
+		const servers = start({ heartbeat });
 		const seats = servers.flatMap(server => Array.from({ length: 5 }, (_, i) => ({ server, id: 'user' + i, view: null })));
 		const viewers = [], pending = [];
+		const pick = roster => Object.fromEntries(Object.entries(roster).map(([id, data]) => [id, seen(data)]));
 		for (let round = 0; round < 60; round++) {
 			for (let i = 0; i < 8; i++) {
 				const seat = seats[random(seats.length)], { server } = seat, op = random(4);
@@ -309,7 +316,7 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 					pending.push(server.leave(seat.view));
 					seat.view = null;
 				} else {
-					seat.view = server.open(seat.id);
+					seat.view = server.open(seat.id, 'Name ' + random(3));
 					pending.push(server.tracker.join(seat.view.ws, 'room', server.platform).catch(error => {
 						if (error.code !== 'WS_CLOSED') throw error;
 					}));
@@ -317,9 +324,11 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 				if (random(3) === 0) await delay(random(3));
 			}
 			await Promise.all(pending.splice(0));
-			const stored = await members(servers[0]);
 			const watching = [...viewers.map(({ view }) => view), ...seats.filter(seat => seat.view).map(seat => seat.view)];
-			await poll(() => watching.map(view => Object.keys(view.roster).sort().join())).toEqual(watching.map(() => Object.keys(stored).sort().join()));
+			await expect.poll(async () => {
+				const stored = await members(servers[0]);
+				return watching.filter(({ roster }) => !isDeepStrictEqual(pick(roster), pick(stored))).length;
+			}, { timeout: 5000, interval: 10 }).toBe(0);
 			for (const { server, view } of viewers.splice(8)) await server.leave(view);
 		}
 	});

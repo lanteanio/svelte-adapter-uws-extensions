@@ -6,6 +6,7 @@ import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
+import { subscriberGap } from '../helpers/subscriber-gap.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { clientRoster, holdFrames } from '../../helpers/park-frame.js';
 import { mockWs } from '../../helpers/mock-ws.js';
@@ -28,8 +29,8 @@ function hold({ redis }, script, part) {
 	return { arrived: arrived.promise, release: resume.resolve };
 }
 
-/** Hold the replies of the next pipeline that has a call of a script. */
-function holdPipeline({ redis }, script) {
+/** Hold the replies of the next pipeline that has a call of a script. It is sent once `ready` resolves. */
+function holdPipeline({ redis }, script, ready) {
 	const name = evalCachedName(redis, script), pipeline = redis.pipeline;
 	const arrived = Promise.withResolvers(), resume = Promise.withResolvers();
 	redis.pipeline = function (...args) {
@@ -37,7 +38,10 @@ function holdPipeline({ redis }, script) {
 		let holds = false;
 		pipe[name] = function (...values) { holds = true; return call.apply(this, values); };
 		pipe.exec = async function (...values) {
-			if (holds) redis.pipeline = pipeline;
+			if (holds) {
+				redis.pipeline = pipeline;
+				await ready;
+			}
 			const replies = await exec.apply(this, values);
 			if (holds) {
 				arrived.resolve();
@@ -54,12 +58,14 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 	afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 	/** Servers on one Redis. `holds` selects the peer frames the last one gets late. */
-	function start(count, { holds, ...options } = {}) {
+	function start(count, { holds, gap, ...options } = {}) {
 		const keyPrefix = 'latest-data:' + randomUUID() + ':';
+		const gaps = [];
 		let held;
 		const servers = Array.from({ length: count }, (_, i) => {
 			const client = createBackendClient({ keyPrefix });
 			if (holds && i === count - 1) held = holdFrames(client, holds);
+			if (gap) gaps.push(subscriberGap(client));
 			const platform = mockPlatform();
 			const tracker = createPresence(client, {
 				binary: false, heartbeat: 600000, topicThrottle: 0, select: ({ id, name }) => ({ id, name }), ...options
@@ -82,13 +88,20 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 				platform,
 				/** The name viewers of this server see. */
 				name: (id = 'alice') => clientRoster(platform.published)[id]?.name,
+				/** What the next heartbeat of this server says of a member. */
+				async beat(id = 'alice') {
+					platform.reset();
+					const next = () => platform.published.find(frame => frame.event === 'heartbeat' && frame.data[id])?.data[id];
+					await poll(next).toBeDefined();
+					return next();
+				},
 				/** The name this server would tell a new viewer or a heartbeat. */
 				async stored(id = 'alice') {
 					return JSON.parse(await client.redis.hget(client.key('presence:topic:{room}'), id))?.data.name;
 				}
 			};
 		});
-		return { servers, held };
+		return { servers, held, gaps };
 	}
 
 	it.each(['viewer', 'member'])('stays when an earlier join arrives later at a server with another %s', async role => {
@@ -181,10 +194,12 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		const { servers: [a, b, c] } = start(3, { heartbeat: 40 });
 		await c.watch();
 		await a.join('Old');
-		await resetBackendKeys(b.client);
 		// Server A reads the first new identity. The second one overtakes the reply.
+		const written = Promise.withResolvers();
+		const reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT, written.promise);
+		await resetBackendKeys(b.client);
 		await b.join('New');
-		const reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT);
+		written.resolve();
 		await reply.arrived;
 		await b.join('Newest');
 		await poll(() => c.name()).toBe('Newest');
@@ -193,12 +208,61 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		expect(await b.stored()).toBe('Newest');
 	});
 
+	it.each(['the server that wrote it last', 'the server that hears it too late'])('replaces the older row that was written back first, by %s', async by => {
+		const { servers: [b, c, a], held } = start(3, { heartbeat: 40, holds: frame => frame.event === 'updated' && frame.payload.data.name === 'New' });
+		await c.watch();
+		await a.join('Old');
+		const tab = await b.join('New');
+		await poll(() => c.name()).toBe('New');
+		await poll(() => held.frames.length).toBe(1);
+		// Server A has the old name until the held event arrives.
+		const wiped = Promise.withResolvers(), written = Promise.withResolvers();
+		const restoring = by === 'the server that wrote it last' && holdPipeline(b, CONFIRM_MEMBER_SCRIPT, written.promise);
+		const reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT, wiped.promise);
+		if (!restoring) await b.leave(tab);
+		await resetBackendKeys(b.client);
+		wiped.resolve();
+		await reply.arrived;
+		expect(await b.stored()).toBe('Old');
+		held.releaseAll();
+		reply.release();
+		written.resolve();
+		if (restoring) {
+			await restoring.arrived;
+			restoring.release();
+		}
+		await poll(() => b.stored()).toBe('New');
+		await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
+	});
+
+	it('reaches a server that learns the number of a later join from its heartbeat first', async () => {
+		const { servers: [b, a], held } = start(2, { heartbeat: 40, holds: frame => frame.payload?.data?.name === 'New' });
+		await a.watch();
+		await b.watch();
+		await b.join('Old');
+		await a.join('Old');
+		// Only this membership is gone, and the row holds the later identity.
+		await b.join('New');
+		const reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT);
+		await a.redis.del(a.client.key('presence:user:{room}:alice'));
+		await reply.arrived;
+		reply.release();
+		await poll(() => a.redis.hlen(a.client.key('presence:user:{room}:alice'))).toBe(2);
+		await poll(() => held.frames.length).toBe(1);
+		held.releaseAll();
+		await poll(() => [a, b].map(server => server.name())).toEqual(['New', 'New']);
+	});
+
 	it('is restored after Redis lost its data when nobody replaced it', async () => {
 		const { servers: [a, b] } = start(2, { heartbeat: 40 });
 		await b.watch();
 		await a.join('Alice');
+		const number = async () => JSON.parse(await b.redis.hget(b.client.key('presence:pending:{room}'), 'alice'))?.revision;
+		const before = await number();
 		await resetBackendKeys(b.client);
 		await poll(() => b.stored()).toBe('Alice');
+		// Not a new write, or it could pass for a later one.
+		expect(await number()).toBe(before);
 		await poll(() => b.tracker.count('room')).toBe(1);
 		expect(b.name()).toBe('Alice');
 	});
@@ -220,14 +284,197 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await poll(() => b.name()).toBe('Numbered again');
 	});
 
+	it('reaches every server when the old data is written back over a change that Redis ran in between', async () => {
+		const { servers: [a, b, c, d] } = start(4);
+		await d.watch();
+		await a.join('Old');
+		const renaming = hold(b, FINALIZE_JOIN_SCRIPT, 'call'), returning = hold(c, FINALIZE_JOIN_SCRIPT, 'call');
+		const first = b.join('New');
+		await renaming.arrived;
+		const second = c.join('Old');
+		await returning.arrived;
+		renaming.release();
+		await first;
+		await poll(() => d.name()).toBe('New');
+		returning.release();
+		await second;
+		expect(await a.stored()).toBe('Old');
+		await poll(() => [a, b, c, d].map(server => server.name())).toEqual(['Old', 'Old', 'Old', 'Old']);
+	});
+
+	describe('wins after Redis lost writes', () => {
+		it('all of them, while two servers know different numbers', async () => {
+			const { servers: [a, b, c, d] } = start(4, { heartbeat: 40 });
+			await d.watch();
+			await a.join('Old');
+			// Every return of this tab raises the number, and only its server knows.
+			for (let i = 0; i < 5; i++) await b.leave(await b.join('Old'));
+			await b.join('Old');
+			await resetBackendKeys(a.client);
+			// One of them writes the row back, and the other finds it complete.
+			await poll(() => a.stored()).toBe('Old');
+			await delay(100);
+			await c.join('New');
+			await poll(() => [a, b, c, d].map(server => server.name())).toEqual(['New', 'New', 'New', 'New']);
+		});
+
+		it('all of them, on the server that wrote last', async () => {
+			const { servers: [a, b, c] } = start(3);
+			await c.watch();
+			for (const name of ['One', 'Two', 'Three']) await a.join(name);
+			await poll(() => c.name()).toBe('Three');
+			await resetBackendKeys(a.client);
+			await b.join('Three');
+			await a.join('New');
+			await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
+			expect(await a.stored()).toBe('New');
+		});
+
+		it.each([1, 2])('the last ones, in a failover (%s)', async lost => {
+			const { servers: [a, b, c, d] } = start(4);
+			await d.watch();
+			await a.join('First');
+			const { redis, client } = a;
+			const keys = ['topic:{room}', 'pending:{room}', 'user:{room}:alice'].map(key => client.key('presence:' + key));
+			const saved = await Promise.all(keys.map(key => redis.hgetall(key)));
+			for (let i = 0; i < lost; i++) await b.join('Lost ' + i);
+			await poll(() => [a, d].map(server => server.name())).toEqual(Array(2).fill('Lost ' + (lost - 1)));
+			for (let i = 0; i < keys.length; i++) {
+				await redis.del(keys[i]);
+				await redis.hset(keys[i], saved[i]);
+				await redis.hpexpire(keys[i], 90000, 'FIELDS', Object.keys(saved[i]).length, ...Object.keys(saved[i]));
+			}
+			await c.join('Third');
+			await poll(() => [a, b, c, d].map(server => server.name())).toEqual(['Third', 'Third', 'Third', 'Third']);
+			expect(await a.stored()).toBe('Third');
+			// Durable fields are numbered the same way.
+			await c.update(await c.join('Third'), { color: 'red' });
+			for (const server of [a, b, d]) await poll(() => clientRoster(server.platform.published).alice.color).toBe('red');
+			await b.join('Third');
+			expect(b.tracker._consistencyAuditor?.runOnce() ?? []).toEqual([]);
+		});
+	});
+
+	it.each(['name', 'field'])('stays when another tab reads the row before a changed %s and joins after it', async change => {
+		const { servers: [a, b, c] } = start(3, { heartbeat: 40 });
+		await c.watch();
+		const tab = await a.join('Old');
+		await a.update(tab, { color: 'red' });
+		const other = await b.join('Old');
+		const { hgetall } = a.redis, arrived = Promise.withResolvers(), resume = Promise.withResolvers();
+		a.redis.hgetall = async function (...args) {
+			const rows = await hgetall.apply(this, args);
+			arrived.resolve();
+			await resume.promise;
+			return rows;
+		};
+		const joining = a.join('Old');
+		await arrived.promise;
+		a.redis.hgetall = hgetall;
+		const now = change === 'name' ? { id: 'alice', name: 'New', color: 'red' } : { id: 'alice', name: 'Old', color: 'blue' };
+		if (change === 'name') await b.join('New'); else await b.update(other, { color: 'blue' });
+		await poll(() => clientRoster(a.platform.published).alice).toEqual(now);
+		resume.resolve();
+		await joining;
+		expect(await a.beat()).toEqual(now);
+		const own = await a.join('Late', 'late');
+		for (const server of [a, c]) {
+			await poll(() => { server.tracker.flushDiffs(); return clientRoster(server.platform.published).alice; }).toEqual(now);
+		}
+		expect(a.platform.sent.findLast(f => f.ws === own && f.event === 'state').data.alice).toEqual(now);
+		expect(a.tracker._consistencyAuditor?.runOnce() ?? []).toEqual([]);
+	});
+
+	it('replaces what a server kept of a member through a gap of its subscription', async () => {
+		const { servers: [a, b, c], gaps } = start(3, { gap: true, heartbeat: 40 });
+		await c.watch();
+		await a.join('Old');
+		await poll(() => c.name()).toBe('Old');
+		await gaps[0].reconnect(async () => { await b.join('New'); });
+		await poll(() => a.name()).toBe('New');
+		// Its own heartbeats name the member as well.
+		await delay(150);
+		expect([a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
+	});
+
+	it('reaches a server whose own join of the user is overtaken while its roster recovers', async () => {
+		const { servers: [b, a], gaps, held } = start(2, { gap: true, holds: frame => frame.payload?.data?.name === 'New' });
+		await a.watch();
+		await b.join('Old');
+		await poll(() => a.name()).toBe('Old');
+		const step = hold(a, FINALIZE_JOIN_SCRIPT, 'call');
+		const { hgetall } = a.redis, read = Promise.withResolvers(), resume = Promise.withResolvers();
+		let joining;
+		await gaps[1].reconnect(async () => {
+			joining = a.join('Old');
+			await step.arrived;
+			a.redis.hgetall = async function (...args) {
+				const rows = await hgetall.apply(this, args);
+				read.resolve();
+				await resume.promise;
+				return rows;
+			};
+		});
+		await read.promise;
+		a.redis.hgetall = hgetall;
+		await b.join('New');
+		await poll(() => held.frames.length).toBe(1);
+		step.release();
+		await joining;
+		held.releaseAll();
+		resume.resolve();
+		await poll(() => a.platform.published.findLast(frame => frame.event === 'state')?.data.alice?.name).toBe('New');
+	});
+
+	it('keeps the field another server changes while a join of the same user waits for its answer', async () => {
+		const { servers: [a, b, c] } = start(3, { heartbeat: 40 });
+		for (const server of [a, c]) await server.watch();
+		const tab = await b.join('Alice');
+		await b.update(tab, { color: 'red' });
+		const reply = hold(a, FINALIZE_JOIN_SCRIPT, 'reply');
+		const joining = a.join('Alice');
+		await reply.arrived;
+		await b.update(tab, { color: 'blue' });
+		const seen = server => clientRoster(server.platform.published).alice?.color;
+		await poll(() => [a, c].map(seen)).toEqual(['blue', 'blue']);
+		reply.release();
+		await joining;
+		expect(await a.beat()).toEqual({ id: 'alice', name: 'Alice', color: 'blue' });
+	});
+
+	it('replaces the older field value that was written back first', async () => {
+		const { servers: [b, c, a], held } = start(3, { heartbeat: 40, holds: frame => frame.event === 'fields' && frame.payload.durable.color === 'blue' });
+		await c.watch();
+		const tab = await b.join('Alice');
+		await a.join('Alice');
+		await b.update(tab, { color: 'red' });
+		await poll(() => clientRoster(c.platform.published).alice.color).toBe('red');
+		await b.update(tab, { color: 'blue' });
+		await poll(() => held.frames.length).toBe(1);
+		const wiped = Promise.withResolvers(), written = Promise.withResolvers();
+		const restoring = holdPipeline(b, CONFIRM_MEMBER_SCRIPT, written.promise), reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT, wiped.promise);
+		await resetBackendKeys(b.client);
+		wiped.resolve();
+		await reply.arrived;
+		held.releaseAll();
+		reply.release();
+		written.resolve();
+		await restoring.arrived;
+		restoring.release();
+		await poll(async () => (await c.tracker.list('room'))[0]).toEqual({ id: 'alice', name: 'Alice', color: 'blue' });
+	});
+
 	it('is the same everywhere after concurrent joins', async () => {
 		const { servers } = start(3);
 		await Promise.all(servers.map(server => server.join('Guest', 'guest')));
-		for (let round = 0; round < 60; round++) {
-			const joined = await Promise.all(servers.slice(0, 2 + round % 2).map((server, i) => server.join(round + '-' + i)));
+		for (let round = 0; round < 200; round++) {
+			// In every second round the data in place comes back with the new.
+			const back = round % 2 === 0;
+			const present = back ? [[servers[2], await servers[2].join('Old')]] : [];
+			const joined = await Promise.all(servers.slice(0, back ? 2 : 3).map((server, i) => server.join(back && i ? 'Old' : round + '-' + i)));
 			const latest = await servers[0].stored();
 			await poll(() => servers.map(server => server.name())).toEqual(servers.map(() => latest));
-			await Promise.all(joined.map((ws, i) => servers[i].leave(ws)));
+			await Promise.all([...joined.map((ws, i) => servers[i].leave(ws)), ...present.map(([server, ws]) => server.leave(ws))]);
 			await poll(() => servers.map(server => server.name())).toEqual(servers.map(() => undefined));
 		}
 	}, 60000);

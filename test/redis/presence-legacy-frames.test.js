@@ -153,6 +153,20 @@ describe('with a 0.6.0-next.66 worker', () => {
 		expect(viewer.roster()).not.toHaveProperty('alice');
 	});
 
+	it('shows a member who joins here and there at once when only the other worker announces it', async () => {
+		const { viewer, host } = await departed();
+		// The other worker has written the row, and its announcement is on its way.
+		const { publish } = client.redis;
+		client.redis.publish = async () => 1;
+		await host.join('alice', 'There');
+		client.redis.publish = publish;
+		const { epoch, revision } = JSON.parse(await client.redis.hget(client.key('presence:pending:{room}'), 'alice'));
+		await viewer.join('alice', 'There');
+		expect(viewer.roster()).not.toHaveProperty('alice');
+		await join('There', epoch, revision);
+		expect(viewer.roster().alice).toEqual(user('There'));
+	});
+
 	it('keeps an erased member out although the clock here is behind', async () => {
 		const { viewer } = await departed();
 		await vi.advanceTimersByTimeAsync(10);

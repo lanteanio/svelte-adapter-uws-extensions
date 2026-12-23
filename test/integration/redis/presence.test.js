@@ -994,7 +994,10 @@ ${LEAVE_SCRIPT}`;
 			// Valid patches including lone surrogates, DEL byte, empty containers and outer whitespace still succeed.
 			const meta = JSON.parse(await client.redis.hget(pending, 'alice'));
 			const good = ' {"tag":"a\\ud83d\x7f","arr":[],"obj":{}} ';
-			expect(await evalCached(client.redis, UPDATE_SCRIPT, 2, topic, pending, 'alice', good, Date.now(), 60000, '0', meta.epoch)).toBe(meta.revision + 1);
+			const later = meta.revision + 1000;
+			expect(await evalCached(client.redis, UPDATE_SCRIPT, 2, topic, pending, 'alice', good, later, 60000, '0', meta.epoch)).toBe(later);
+			// A clock that is behind does not take the number back.
+			expect(await evalCached(client.redis, UPDATE_SCRIPT, 2, topic, pending, 'alice', good, meta.revision, 60000, '0', meta.epoch)).toBe(later + 1);
 			expect(JSON.parse(await client.redis.hget(topic, 'alice')).fields).toEqual({ keep: 'ok', tag: 'a\ud83d\x7f', arr: [], obj: {} });
 
 			// Duplicate keys and \u-escaped keys in existing fields cannot shadow a later single-key update.
@@ -1041,8 +1044,8 @@ ${LEAVE_SCRIPT}`;
 					const diffJoin = await evalCached(client.redis, JOIN_SCRIPT, 3, userKey, topic, pending, 'inst', 'alice', '{"data":' + sameA + ',"ts":30}', 30, 60000, 'tok2', '0', '');
 					fastest = Math.min(fastest, performance.now() - t0);
 					expect(sameJoin[6]).toBe(1);
-					expect(sameFin[4]).toBe(2);
-					expect(diffJoin[6]).toBe(3);
+					expect(sameFin[4]).toBe(20);
+					expect(diffJoin[6]).toBe(21);
 				}
 				// Previously O(depth^2) blocked Redis for 13.7 / 46.3 / 110.3 ms per call; single-pass finishes 3 calls in a few ms.
 				expect(fastest).toBeLessThan(200);

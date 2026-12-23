@@ -81,7 +81,7 @@ const { pendingSubscribe, releaseSubscription } = await adapterModule('subscript
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, ERASE_MEMBER_SCRIPT, CONFIRM_MEMBER_SCRIPT, CHECK_ERASED_HOLD_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
-import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, acceptsDurable } from './presence/data.js';
+import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, acceptsDurable, knownRevision } from './presence/data.js';
 import { createLocalIndex } from './presence/local-index.js';
 import { mergeFields, newFieldMap, withoutReservedNames } from './presence/field-policy.js';
 import { createDiffBuffer } from './presence/diff-buffer.js';
@@ -326,16 +326,12 @@ export function createPresence(client, options = {}) {
 	// change per member from the start of each roster read until every reader
 	// of it has its state.
 	/** @typedef {{ op: 'join' | 'leave' | 'update', data: any, fields: Record<string, any> | null }} RosterChange */
-	/** @typedef {{ topic: string, read: Promise<any>, readers: number, gap: boolean, rows: Map<string, any> | null, changes: Map<string, RosterChange> }} OpenRoster */
+	/** @typedef {{ topic: string, read: Promise<any>, readers: number, gaps: number, rows: Map<string, any> | null, changes: Map<string, RosterChange> }} OpenRoster */
 	/** @type {Map<string, Map<Promise<any>, OpenRoster>>} */
 	const openRosters = new Map();
-	// Gaps of the subscription so far, and up to which one a heartbeat has
-	// looked for the erasures that fell into it.
-	let gaps = 0, checkedGaps = 0;
-	function beginGap() {
-		gaps++;
-		for (const rosters of openRosters.values()) for (const roster of rosters.values()) roster.gap = true;
-	}
+	// Times the subscription dropped. What was seen under an older count can
+	// have been erased since without this worker hearing of it.
+	let gaps = 0;
 	function releaseRoster(roster) {
 		if (--roster.readers) return;
 		const rosters = openRosters.get(roster.topic);
@@ -350,7 +346,7 @@ export function createPresence(client, options = {}) {
 		if (!roster) {
 			// Others can still share the read when its first reader has gone, so
 			// it counts as a reader itself until Redis answers.
-			rosters.set(read, roster = { topic, read, readers: 1, gap: subscriberCtx.interrupted, rows: null, changes: new Map() });
+			rosters.set(read, roster = { topic, read, readers: 1, gaps: subscriberCtx.interrupted ? -1 : gaps, rows: null, changes: new Map() });
 			const settle = () => releaseRoster(roster);
 			read.then(settle, settle);
 		}
@@ -390,7 +386,7 @@ export function createPresence(client, options = {}) {
 	function replaceRows(topic, rows) {
 		for (const roster of openRosters.get(topic)?.values() ?? []) {
 			roster.rows = rows;
-			roster.gap = false;
+			roster.gaps = gaps;
 			roster.changes.clear();
 		}
 	}
@@ -499,6 +495,7 @@ export function createPresence(client, options = {}) {
 		}
 		if (joined < prior.joined || (prior.ended && !prior.reopens)) return false;
 		if (leaving || prior.ended) storeMembership(id, { ...prior, ended: leaving, legacyClosed: true, reopens: false, incarnation: named ? incarnation : prior.incarnation, until });
+		else if (named) prior.incarnation ??= incarnation;
 		return true;
 	}
 
@@ -657,7 +654,7 @@ export function createPresence(client, options = {}) {
 					}
 					return [script, 3, userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
 						owner, key, receiptField(key), entry.joined, token, JSON.stringify(stored),
-						entry.relayClock?.incarnation ?? token, entry.relayClock?.identity ?? 0, entry.authorityToken ?? '', presenceTtlMs,
+						entry.relayClock?.incarnation ?? token, knownRevision(entry), entry.authorityToken ?? '', presenceTtlMs,
 						entry.after === undefined ? '' : String(entry.after)];
 				}));
 				const error = firstCommandError(results);
@@ -693,26 +690,28 @@ export function createPresence(client, options = {}) {
 		}
 		const [, raw, incarnation, revision, joined] = reply;
 		if (joined) entry.joined = Number(joined);
-		let current = entry;
-		const { heard } = entry;
 		if (entry.relayClock?.incarnation !== incarnation) {
 			// Another worker wrote this member again first. Its row is the
 			// authority, as it is for a join that finds an existing member.
 			const stored = parseEntries({ [key]: raw }, fieldNames.fromServer).get(key);
 			if (stored) {
 				setLocalData(topicData, key, stored.data);
-				current = topicData.get(key);
+				const current = topicData.get(key), { heard } = entry;
 				current.remoteIdentity = true;
 				snapshotClock(current, incarnation, Number(revision));
 				mergeSnapshotFields(current, stored.fields, Number(revision));
 				// That worker can have announced a later identity already.
 				if (heard?.payload.incarnation === incarnation && heard.payload.revision > current.relayClock.identity) {
 					subscriberCtx.receive(topic, heard.event, heard.payload);
-				}
+				} else bufferDiff(topic, 'join', key, publicData(current), subscriberCtx.activePlatform);
 				return;
 			}
+			snapshotClock(entry, incarnation, Number(revision));
 		}
-		snapshotClock(current, incarnation, Number(revision));
+		// The announcement of a higher number is on its way here and must still
+		// count as news. A lower one means that a later change arrived while the
+		// older row was being written back.
+		if (knownRevision(entry) > revision) (pendingMissing ??= new Set()).add(userHashKey(topic, key));
 	}
 
 	// A topic's keys share its `{topic}` hash tag (the join and leave scripts
@@ -816,7 +815,6 @@ export function createPresence(client, options = {}) {
 			// A tick that reached no owner returns the probe it was admitted with.
 			cycle.context.release();
 			reportHeartbeatLatency(cycle.context.tickStart);
-			if (cycle.error === null && !pendingMissing) checkedGaps = Math.max(checkedGaps, cycle.context.gap);
 			if (pendingMissing) {
 				const missing = pendingMissing;
 				pendingMissing = null;
@@ -984,7 +982,7 @@ export function createPresence(client, options = {}) {
 				if (publishFailed++ === 0) { firstPublishError = err; firstFailedTopic = topic; }
 			}
 		}
-		refreshTopics(topics, { tickStart, release, gap: subscriberCtx.interrupted ? 0 : gaps });
+		refreshTopics(topics, { tickStart, release });
 		if (publishFailed === 0) {
 			heartbeatPublishReported = false;
 		} else if (!heartbeatPublishReported) {
@@ -1010,6 +1008,22 @@ export function createPresence(client, options = {}) {
 
 	// A pending roster read counts: what it returns can predate a reconnect.
 	const hasRecipients = (topic) => localCounts.has(topic) || syncCounts.has(topic) || openRosters.has(topic);
+
+	/** This worker's own members can have missed the same changes as its viewers. */
+	function adoptRows(topic, rows) {
+		// A replica can be behind what this worker already knows.
+		if (usesReplicaReads(redis)) return;
+		const members = localData.get(topic);
+		for (const [key, entry] of members ?? []) {
+			const row = rows.get(key);
+			if (!row) continue;
+			if (!deepEqual(entry.data, row.data)) {
+				setLocalData(members, key, row.data);
+				members.get(key).remoteIdentity = true;
+			}
+			mergeSnapshotFields(members.get(key), row.fields);
+		}
+	}
 
 	/**
 	 * Re-read one topic's authoritative roster from Redis and broadcast a fresh
@@ -1051,6 +1065,7 @@ export function createPresence(client, options = {}) {
 				restoring.delete(topic);
 				replaceRows(topic, entries);
 				replaceWithState(topic, reader, rosterState(topic, entries, openRosters.has(topic)), subscriberCtx.activePlatform);
+				adoptRows(topic, entries);
 				return;
 			}
 		} finally {
@@ -1081,9 +1096,8 @@ export function createPresence(client, options = {}) {
 		cancelReconcile(topic) {
 			if (topic !== undefined) { restoring.delete(topic); return; }
 			restoring.clear();
-			beginGap();
+			gaps++;
 		},
-		mayMissErasure: () => gaps !== checkedGaps,
 		onEmpty(topic, platform) {
 			restoring.delete(topic);
 			hgetallInflight.delete(topicHashKey(topic));
@@ -1093,7 +1107,8 @@ export function createPresence(client, options = {}) {
 		mKeyspaceCleanups,
 		acceptsField: fieldNames.fromServer,
 		transientFields,
-		onRemoteMember
+		onRemoteMember,
+		heardAll: entry => entry.gaps === gaps
 	});
 	const { subscribeToTopic, unsubscribeFromTopic } = subscriberCtx;
 
@@ -1319,18 +1334,26 @@ export function createPresence(client, options = {}) {
 		const identity = event === INTERNAL_EVENTS.JOIN || event === INTERNAL_EVENTS.UPDATED;
 		if (!acceptMembership(topic, key, joined, leaving, false, id, incarnation, identity)) return false;
 		if (record !== undefined) record.entry = null;
-		if (!identity) return true;
-		const newer = acceptIdentity(id, incarnation, payload.revision);
-		// A member of this worker is compared with its own entry. A join that
-		// still waits for its reply has none and takes the event afterwards.
-		if (localData.get(topic)?.has(key)) return true;
-		if (!newer) return false;
-		if (localCounts.get(topic)?.has(key)) {
+		// A join that still waits for its reply has no entry yet and takes what
+		// was heard afterwards.
+		const waiting = !leaving && localCounts.get(topic)?.has(key) && !localData.get(topic)?.has(key);
+		const keep = (field, heard) => {
 			for (const ws of socketsFor(topic, key) ?? []) {
 				const reservation = wsTopics.get(ws)?.get(topic);
-				if (reservation?.key === key) reservation.heard = { event, payload };
+				if (reservation?.key === key) (reservation.heard ??= new Map()).set(field, heard);
 			}
+		};
+		if (!identity) {
+			if (waiting) for (const name of Object.keys(payload.durable)) {
+				keep(name, { event, payload: { ...payload, durable: { [name]: payload.durable[name] }, transient: undefined } });
+			}
+			return true;
 		}
+		const newer = acceptIdentity(id, incarnation, payload.revision);
+		// A member of this worker is compared with its own entry.
+		if (localData.get(topic)?.has(key)) return true;
+		if (!newer) return false;
+		if (waiting) keep(null, { event, payload });
 		return true;
 	}
 
@@ -2058,7 +2081,7 @@ export function createPresence(client, options = {}) {
 		const members = localData.get(topic);
 		for (const [userKey, { op, data, fields }] of changes) {
 			if (op === 'leave') delete state[userKey];
-			else if (op === 'join' && !roster.gap) {
+			else if (op === 'join' && roster.gaps === gaps) {
 				// As in a diff, a member of this worker has its newest data here.
 				const local = members?.get(userKey);
 				state[userKey] = copyRosterData(local ? publicData(local) : { ...data, ...fields });
@@ -2492,10 +2515,9 @@ export function createPresence(client, options = {}) {
 					if (!current?.[0]) {
 						expired = true;
 					} else {
-						// The row was missing when this join began. Another worker wrote it
-						// meanwhile, for example on a heartbeat after Redis lost its
-						// data, and this identity has just replaced that one.
-						if (isNewUser && current[1] !== 1 && current[2] === joinWrite.token) identityChanged = true;
+						// Another worker can have written the row since this join found it
+						// missing or with the same identity.
+						if (current[5] === 1) identityChanged = true;
 						isNewUser = current[1] === 1;
 						authorityToken = current[2];
 						joinWrite.epoch = current[3];
@@ -2566,7 +2588,10 @@ export function createPresence(client, options = {}) {
 				topicData = new Map();
 				localData.set(topic, topicData);
 			}
-			const stored = entries.get(key);
+			// Another tab of this identity wrote nothing. What this worker heard of
+			// the member since the read began is newer than the row.
+			const { roster: opened } = reservation;
+			const stored = (joinWrite ? entries : opened.rows ?? entries).get(key);
 			let committed = topicData.get(key);
 			if (reservation.after === undefined) reservation.fenceId ??= fingerprint(topic, key);
 			const localErasure = reservation.after === undefined ? erasures.get(reservation.fenceId) : undefined;
@@ -2575,7 +2600,8 @@ export function createPresence(client, options = {}) {
 				topicData.delete(key);
 				committed = undefined;
 			}
-			const newerIdentity = joinWrite?.epoch && committed?.relayClock?.incarnation === joinWrite.epoch && committed.relayClock.identity > joinWrite.revision;
+			const overtaken = !joinWrite && committed !== undefined && opened.changes.has(key);
+			const newerIdentity = overtaken || (joinWrite?.epoch && committed?.relayClock?.incarnation === joinWrite.epoch && committed.relayClock.identity > joinWrite.revision);
 			const matchesSelection = newerIdentity ? deepEqual(committed.data, data) : !stored || deepEqual(stored.data, data);
 			if (!newerIdentity && (!matchesSelection || committed?.serializedIdentity !== serializedData)) {
 				setLocalData(topicData, key, stored ? stored.data : data);
@@ -2597,12 +2623,12 @@ export function createPresence(client, options = {}) {
 			} else {
 				committed.remoteIdentity = true;
 			}
-			mergeSnapshotFields(committed, stored?.fields, joinWrite?.revision);
+			if (!overtaken) mergeSnapshotFields(committed, stored?.fields, joinWrite?.revision);
 			committed.joined = reservation.joined;
+			committed.gaps = opened.gaps;
 			reservation.fenceId ??= fingerprint(topic, key);
 			committed.fenceId = reservation.fenceId;
-			acceptMembership(topic, key, committed.joined, false, false, reservation.fenceId);
-			acceptIdentity(reservation.fenceId, committed.relayClock?.incarnation, committed.relayClock?.identity);
+			acceptMembership(topic, key, committed.joined, false, false, reservation.fenceId, committed.relayClock?.incarnation);
 			reservation.committed = true;
 			activeTopics.add(topic);
 			if (reservation.after !== undefined) {
@@ -2618,13 +2644,15 @@ export function createPresence(client, options = {}) {
 				}
 			}
 
-			const { heard } = reservation;
 			// Buffer join only after the operation is fully committed.
 			// Prevents orphaned diffs when snapshot or subscribe fails - the
 			// compensating leave inside undoJoin would collapse with this
 			// join in the buffer anyway, but skipping the buffer entirely
 			// keeps the cross-instance pubsub clean.
 			let publishing;
+			// A join that found the row in place tells nobody, so the announcement
+			// of that row is still news here, also after this tab has left.
+			if (isNewUser || identityChanged) acceptIdentity(reservation.fenceId, committed.relayClock?.incarnation, committed.relayClock?.identity);
 			if (isNewUser) {
 				mJoins?.inc({ topic: mt(topic) });
 				bufferDiff(topic, 'join', key, data, platform);
@@ -2633,11 +2661,15 @@ export function createPresence(client, options = {}) {
 				const current = publicData(topicData.get(key));
 				bufferDiff(topic, 'join', key, current, platform);
 				publishing = publishEvent(topic, INTERNAL_EVENTS.UPDATED, { ...identityPayload(key, topicData.get(key)), erased: reservation.after });
+			} else if (joinWrite && opened.gaps !== gaps) {
+				// The row can hold a change whose announcement fell into the gap, or
+				// one that the recovered roster was read too early to contain.
+				bufferDiff(topic, 'join', key, publicData(topicData.get(key)), platform);
 			}
-			// Another worker's identity of this user arrived before this one was
-			// committed. It applies unless this one is newer.
-			if (heard && !(heard.payload.incarnation === committed.relayClock?.incarnation && heard.payload.revision <= committed.relayClock?.identity)) {
-				subscriberCtx.receive(topic, heard.event, heard.payload);
+			// What other workers told of this user before this join was committed
+			// applies unless this one is newer.
+			for (const { event, payload } of reservation.heard?.values() ?? []) {
+				if (payload.incarnation !== committed.relayClock?.incarnation || !(payload.revision <= committed.relayClock.identity)) subscriberCtx.receive(topic, event, payload);
 			}
 			if (publishing) await publishing;
 

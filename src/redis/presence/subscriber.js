@@ -150,7 +150,7 @@ function isValidPresencePayload(event, payload) {
  *   eventChannel: (topic: string) => string,
  *   reconcileTopic?: (topic: string, platform: any) => Promise<void>,
  *   cancelReconcile?: (topic?: string) => void,
- *   mayMissErasure?: () => boolean,
+ *   heardAll?: (entry: any) => boolean,
  *   onEmpty?: (topic: string, platform: any) => void,
  *   mKeyspaceCleanups: { inc: () => void } | null | undefined,
  *   transientFields?: Set<string>,
@@ -158,7 +158,7 @@ function isValidPresencePayload(event, payload) {
  *   onRemoteMember?: (topic: string, event: string, payload: any) => boolean
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, cancelReconcile, mayMissErasure = () => false, onEmpty, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, cancelReconcile, heardAll = () => true, onEmpty, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
 	const topicHashKey = providedTopicHashKey || makeKeys(client).topicHashKey;
 	const eventPrefix = client.key('presence:events:');
 	const publicData = makePublicData(transientFields);
@@ -754,12 +754,10 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 			const clock = localEntry?.relayClock;
 			if (clock && typeof payload.incarnation === 'string') {
 				if (payload.revision <= clock.identity) {
-					// An erasure that fell into a gap of the subscription can
-					// have ended both. The next heartbeat finds out.
-					if (mayMissErasure()) return;
 					// The local identity is as new. A local join that found the
-					// row in place told nobody, so this is the announcement.
-					bufferDiff(topic, 'join', payload.key, publicData(localEntry), activePlatform);
+					// row in place told nobody, so this is the announcement. An
+					// erasure in a gap of the subscription can have ended both.
+					if (heardAll(localEntry)) bufferDiff(topic, 'join', payload.key, publicData(localEntry), activePlatform);
 					return;
 				}
 				clock.identity = payload.revision;

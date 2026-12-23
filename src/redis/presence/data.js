@@ -101,7 +101,7 @@ export function makePublicData(transientFields) {
  */
 export function setLocalData(topicData, key, data) {
 	const existing = topicData.get(key);
-	const next = existing ? { data, fields: existing.fields, authorityToken: existing.authorityToken, fieldRevisions: existing.fieldRevisions, relayClock: existing.relayClock, joined: existing.joined, after: existing.after } : { data, fields: null };
+	const next = existing ? { data, fields: existing.fields, authorityToken: existing.authorityToken, fieldRevisions: existing.fieldRevisions, relayClock: existing.relayClock, joined: existing.joined, gaps: existing.gaps, after: existing.after } : { data, fields: null };
 	if (existing?.remoteIdentity && deepEqual(existing.data, data)) {
 		next.remoteIdentity = true;
 		if (existing.legacyData) next.legacyData = existing.legacyData;
@@ -252,6 +252,11 @@ export function snapshotClock(entry, incarnation, revision) {
 		prior.floor = Math.max(prior.floor, revision);
 		for (const [field, revision] of prior.fields) if (revision <= prior.floor) prior.fields.delete(field);
 	}
+}
+
+/** The number of the latest write this worker's entry contains, or 0. */
+export function knownRevision({ relayClock: clock }) {
+	return clock ? Math.max(clock.identity, clock.floor, ...clock.fields.values()) : 0;
 }
 
 export function acceptsDurable(clock, name, revision) {
