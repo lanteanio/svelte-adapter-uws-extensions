@@ -114,7 +114,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, reportCommandError, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber, closeConnection, createSubscriberRecovery, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
-import { followSlotOwners, isCluster, keySlot } from '../shared/cluster.js';
+import { allNodes, followSlotOwners, isCluster, keySlot } from '../shared/cluster.js';
 import { TopicPublish } from '../shared/topic-publish.js';
 import { operationError } from '../shared/errors.js';
 import { allOf, defineOptions, option, timerCeiling } from '../shared/options.js';
@@ -1349,14 +1349,14 @@ export function createCrdtCluster(client, options = {}) {
 	 * Cluster, where PUBLISH reports only the receiving node's. A subscriber
 	 * holds one connection to one node, a replica included, so the sum counts
 	 * it once; one that moves meanwhile can only be counted twice. Null when
-	 * a node does not answer within the sync window, as a command queued
-	 * while a node is offline may never be.
+	 * ioredis has no connection to a node, or a node does not answer within the
+	 * sync window, as a command queued while a node is offline may never be.
 	 * @returns {Promise<number | null>}
 	 */
 	async function countSubscribers() {
 		let nodes;
-		try { nodes = redis.nodes('all'); } catch { return null; }
-		if (!Array.isArray(nodes) || nodes.length === 0) return null;
+		try { nodes = allNodes(redis); } catch { return null; }
+		if (nodes === null) return null;
 		let timer = null;
 		const late = new Promise((resolve) => {
 			timer = setTimer(() => resolve(null), syncWindowMs);

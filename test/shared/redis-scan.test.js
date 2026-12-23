@@ -79,6 +79,7 @@ describe('scanAndUnlink', () => {
 						return deleted;
 					},
 					pipeline: unlinkPipeline,
+					async cluster() { return ''; },
 					_store: store,
 					_calls: calls
 				};

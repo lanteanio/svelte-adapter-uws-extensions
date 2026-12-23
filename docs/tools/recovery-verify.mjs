@@ -257,6 +257,16 @@ async function topology(redis) {
 	if (typeof redis.nodes !== 'function') return null;
 	return JSON.stringify((await redis.cluster('slots')).map(row => [row[0], row[1], row[2][2]]).sort((a,b) => a[0]-b[0]));
 }
+/**
+ * The masters of a Cluster. ioredis leaves out one it has no connection to, and
+ * its keys with it, so every owner in the slot map has to be in the list.
+ */
+function clusterMasters(redis) {
+	const masters = redis.nodes('master');
+	const known = new Set(masters.map(({ options }) => options?.host + ':' + options?.port));
+	if (!masters.length || redis.slots?.some(range => range?.length && !known.has(range[0]))) fail('incomplete_topology');
+	return masters;
+}
 /** Scan every Cluster master. Key metadata and member checks have explicit caps. */
 export async function verifyRedis(redis, config, remaining = () => {}) {
 	const result = section(), groups = new Map(), seen = new Set(), patterns = matchers(config);
@@ -264,8 +274,7 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
 	const read = async (command, ...args) => { remaining(); const value = await redis[command](...args); remaining(); return value; };
 	try {
 		remaining(); const before = await topology(redis); remaining();
-		const masters = typeof redis.nodes === 'function' ? redis.nodes('master') : [redis];
-		if (!masters.length) fail('incomplete_topology');
+		const masters = typeof redis.nodes === 'function' ? clusterMasters(redis) : [redis];
 		for (const node of masters) {
 			let cursor = '0';
 			do {

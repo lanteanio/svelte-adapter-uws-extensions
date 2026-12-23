@@ -66,6 +66,28 @@ Redis can lose the link between two nodes at any time during a failover, and a
 new master needs a moment to reach every other node. While a link is down Redis
 drops a `PUBLISH` for the clients of a node it is not linked to, whoever sends it.
 
+#### Work that has to reach every master
+
+On Redis Cluster these jobs go to each master in turn: `purgeUser()` of replay,
+presence, cursors and the rooms of `live.forget`, every `clear()`, `load()` and
+`delete()` of a function library, `migrateReplayToStream()`, and the index of the
+connection registry. ioredis lists only the masters it is connected to and learns
+of a new shard only when a command is redirected there. So each job first reads
+the slot map, and a master it names has to be connected. Jobs that start together
+share the read. While a master is missing, reads are at least a second apart.
+
+While a master has failed and no replica has taken over, or a new shard is still
+receiving its first slot, these calls reject and change nothing or only a part.
+Repeat them afterwards: an erasure that resolves has covered every master. The
+registry keeps the people it knows and completes its index with a later heartbeat.
+
+A job that scans keys also compares the slot owners before and after with
+`CLUSTER NODES`. If a slot moved meanwhile or is still moving, it scans every
+master a second time, so that it finds the keys that changed place. Only a slot
+that moves twice during one job can escape it. If the Redis user may not run the
+command (`+cluster|nodes`), every job scans twice. While slots are being moved,
+`clear()` can reject with a `MOVED` or `ASK` error. Repeat it.
+
 #### When a subscriber stops reconnecting
 
 If a connection closes or `retryStrategy` or `clusterRetryStrategy` gives

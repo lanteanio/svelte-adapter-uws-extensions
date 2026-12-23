@@ -45,8 +45,8 @@
 import { guardRedisConnection, reportRedisErrors } from '../shared/redis-connection.js';
 import { closeConnection } from '../shared/redis-subscriber.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
-import { clusterTag, execMultiSlot, firstCommandError, isCluster, needsClusterTag } from '../shared/cluster.js';
-import { escapeScanLiteral, scanAndUnlink, scanEach, scanNodes } from '../shared/redis-scan.js';
+import { allMasters, clusterTag, execMultiSlot, firstCommandError, isCluster, needsClusterTag } from '../shared/cluster.js';
+import { escapeScanLiteral, scanAndUnlink, scanEach } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
@@ -612,7 +612,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 		const token = randomUuid();
 		if (Number(await evalCached(redis, SEED_LEASE_SCRIPT, 1, seedKey, token, SEED_LEASE_MS)) !== 1) return;
 		const pattern = escapeScanLiteral(driverPrefix + client.key('replay:')) + '*';
-		const nodes = scanNodes(redis);
+		const nodes = await allMasters(redis);
 		for (let index = 0; index < nodes.length; index++) {
 			const node = nodes[index];
 			const name = nodeName(redis, node, index);

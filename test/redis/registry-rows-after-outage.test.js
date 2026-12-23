@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WS_SESSION_ID } from 'svelte-adapter-uws/testing';
 import { createConnectionRegistry } from '../../src/redis/registry.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
@@ -357,4 +357,106 @@ it.each(Array.from({ length: Number(process.env.ROWS_SEEDS || 40) }, (_, i) => [
 		}
 		expect({ sent: [...sent].sort(), online }, log.join('\n')).toEqual({ sent: connected, online: connected });
 	}
+});
+
+describe('a Cluster that lacks a master while a server reads its index', () => {
+	/** Two masters that share the double and own the users 'a...' and 'b...'. */
+	function clustered(s) {
+		const master = (port, first) => new Proxy(client.redis, { get(target, name) {
+			if (name === 'options') return { host: '10.0.0.1', port };
+			if (name === 'cluster') return async () => state.owners.map((slots, i) => 'id' + (i + 1) + ' 10.0.0.1:' + (i + 1) + '@1 ' + (i + 1 === port ? 'myself,' : '') + 'master - 0 0 1 connected ' + slots).join('\n');
+			if (name !== 'scan') return target[name];
+			return async (...args) => { const [cursor, keys] = await target.scan(...args); return [cursor, keys.filter(key => key.includes('conns:' + first))]; };
+		} });
+		const masters = [master(1, 'a'), master(2, 'b')];
+		const state = { listed: masters, reads: 0, refresh: () => {}, owners: ['0-8191', '8192-16383'] };
+		s.replace('nodes', () => state.listed);
+		s.replace('status', 'ready');
+		s.replace('slots', Array.from({ length: 16384 }, (_, slot) => ['10.0.0.1:' + (slot < 8192 ? 1 : 2)]));
+		s.replace('refreshSlotsCache', (callback) => { state.reads++; state.refresh(); callback(); });
+		return Object.assign(state, { masters });
+	}
+	async function people(...users) {
+		const home = server();
+		for (const userId of users) await home.open(tab('of ' + userId, userId));
+		return home;
+	}
+	const reached = async (s) => s.registry.sendTo({ room: 'r' }, 't', 'hello', 1);
+
+	it('keeps everybody after its subscriber came back, and reads again with the next heartbeat', async () => {
+		await people('a1', 'b1');
+		const s = server(), state = clustered(s);
+		await s.open(tab('none', null));
+		await flush();
+		expect(await reached(s)).toBe(2);
+		const restored = s.deaf();
+		await people('a2', 'b2');
+		state.listed = state.masters.slice(0, 1);
+		time += 1000;
+		await restored();
+		// 'a2' was read, 'b1' was not dropped.
+		expect(await reached(s)).toBe(3);
+		state.refresh = () => { state.listed = state.masters; };
+		time += 1000;
+		await s.tick();
+		await flush();
+		expect(await reached(s)).toBe(4);
+		// One for each scan.
+		expect(state.reads).toBe(3);
+	});
+
+	it.each([['starts', false], ['reconnects', true]])('finds a person whose slot moves to a master it has read when it %s', async (_label, again) => {
+		const s = server(), state = clustered(s);
+		await s.open(tab('none', null));
+		const restored = again && s.deaf();
+		await people('a1', 'b1');
+		const { scan } = state.masters[0];
+		let moved = false;
+		state.listed = state.masters.map((node, i) => new Proxy(node, { get(target, name) {
+			if (name !== 'scan') return target[name];
+			return async (...args) => {
+				if (i === 0) return moved ? client.redis.scan(...args) : scan(...args);
+				moved = true;
+				state.owners = ['0-8192', '8193-16383'];
+				return ['0', []];
+			};
+		} }));
+		const other = again ? s : server();
+		if (again) await restored();
+		else {
+			Object.assign(clustered(other), { listed: state.listed });
+			await other.open(tab('none', null));
+		}
+		await flush();
+		await flush();
+		expect(await reached(other)).toBe(2);
+	});
+
+	it('starts with everybody it can read', async () => {
+		await people('a1', 'b1');
+		const s = server(), state = clustered(s);
+		state.listed = state.masters.slice(0, 1);
+		await s.open(tab('none', null));
+		await flush();
+		expect(await reached(s)).toBe(1);
+		state.listed = state.masters;
+		await s.tick();
+		await flush();
+		expect(await reached(s)).toBe(2);
+	});
+
+	it('goes on with the other masters when one does not answer', async () => {
+		await people('a1', 'b1');
+		const s = server(), state = clustered(s);
+		const closed = async () => { throw new Error('Connection is closed.'); };
+		const dead = { options: state.masters[0].options, scan: closed, cluster: closed };
+		state.listed = [dead, state.masters[1]];
+		await s.open(tab('none', null));
+		await flush();
+		expect(await reached(s)).toBe(1);
+		state.listed = state.masters;
+		await s.tick();
+		await flush();
+		expect(await reached(s)).toBe(2);
+	});
 });

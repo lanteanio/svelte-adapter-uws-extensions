@@ -1,4 +1,4 @@
-import { execMultiSlot, firstCommandError, isCluster } from './cluster.js';
+import { execMultiSlot, firstCommandError, isCluster, visitMasters } from './cluster.js';
 import { ConnectionError } from './errors.js';
 
 /** Escape a literal key component for Redis SCAN MATCH. */
@@ -25,46 +25,10 @@ async function scanNodeBatches(node, pattern, onKeys) {
 }
 
 /**
- * The cluster-aware set of nodes a keyspace scan must cover. A keyless command
- * like `SCAN` routes to ONE randomly-sampled node on a `Redis.Cluster`, returns
- * a cursor meaningful only for that node, and silently omits keys owned by the
- * others - so a cluster scan must enumerate each master independently. On a
- * standalone the single connection is the only node.
- *
- * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
- * @returns {Array<import('ioredis').Redis>}
- */
-function scanTargets(redis) {
-	const nodes = isCluster(redis) ? /** @type {any} */ (redis).nodes('master') : [redis];
-	if (nodes.length === 0) throw new ConnectionError('redis', 'cluster has no known masters to scan');
-	return nodes;
-}
-
-// A newly created ioredis Cluster can have no master connections until its
-// first slot discovery. Use its normal command queue and connection policy.
-export async function initialTargets(redis) {
-	if (isCluster(redis) && ['wait', 'connecting', 'connect'].includes(redis.status) && !redis.nodes('master').length) {
-		await redis.ping();
-	}
-	return scanTargets(redis);
-}
-
-/**
- * The nodes a keyspace scan must cover, for a caller that drives the SCAN
- * cursor itself (to resume it later, for example). See scanTargets.
- *
- * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
- * @returns {Array<import('ioredis').Redis>}
- */
-export function scanNodes(redis) {
-	return scanTargets(redis);
-}
-
-/**
  * Collect every key matching `pattern` across the keyspace without modifying
  * anything - the read-only counterpart of `scanAndUnlink`. Same cluster-aware
- * enumeration (one SCAN per master). Returns the matched keys in no particular
- * order. Both the pattern and returned keys are relative to the driver's
+ * enumeration (one SCAN per master). Rejects while a master is missing. Returns
+ * each matched key once, in no particular order. Both the pattern and returned keys are relative to the driver's
  * keyPrefix, so the results can be passed directly to Redis commands.
  *
  * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
@@ -72,18 +36,19 @@ export function scanNodes(redis) {
  * @returns {Promise<string[]>}
  */
 export async function scanKeys(redis, pattern) {
-	const found = [];
+	const found = new Set();
 	const outer = redis.options?.keyPrefix || '';
 	await scanEach(redis, escapeScanLiteral(outer) + pattern, (keys) => {
-		for (const key of keys) found.push(withoutScanPrefix(key, outer));
+		for (const key of keys) found.add(withoutScanPrefix(key, outer));
 	});
-	return found;
+	return [...found];
 }
 
 /**
  * Visit every key matching `pattern` one SCAN batch at a time, across every
  * master on a Cluster, without collecting the whole match set in memory.
- * `onKeys` is awaited before the next batch is fetched.
+ * `onKeys` is awaited before the next batch is fetched. It can get a key twice,
+ * as with every SCAN.
  *
  * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
  * @param {string} pattern
@@ -91,9 +56,7 @@ export async function scanKeys(redis, pattern) {
  * @returns {Promise<void>}
  */
 export async function scanEach(redis, pattern, onKeys) {
-	for (const node of await initialTargets(redis)) {
-		await scanNodeBatches(node, pattern, onKeys);
-	}
+	await visitMasters(redis, (node) => scanNodeBatches(node, pattern, onKeys));
 }
 
 function withoutScanPrefix(key, prefix) {
@@ -130,9 +93,8 @@ async function unlinkBatch(node, keys, cluster) {
  * batched keys span hash slots - which they routinely do even within a
  * single node's slot range.
  *
- * Fix: explicitly enumerate master nodes when the client is a Cluster
- * (detected via `typeof redis.nodes === 'function'`, the canonical
- * Cluster API surface) and run an independent SCAN per master. UNLINK
+ * Fix: visit every master when the client is a Cluster and run an
+ * independent SCAN on each. UNLINK
  * one key at a time on Cluster to avoid CROSSSLOT; on standalone, batch
  * UNLINK is still safe and preserves the original throughput shape.
  *
@@ -142,15 +104,15 @@ async function unlinkBatch(node, keys, cluster) {
 export async function scanAndUnlink(redis, pattern) {
 	const cluster = isCluster(redis);
 	const outer = redis.options?.keyPrefix || '';
-	for (const node of await initialTargets(redis)) {
+	await visitMasters(redis, (node) => {
 		// SCAN returns physical keys. UNLINK applies the node connection's
 		// keyPrefix itself, which can differ from the Cluster router's prefix.
 		const nodePrefix = node.options?.keyPrefix || '';
-		await scanNodeBatches(node, escapeScanLiteral(outer) + pattern, async (keys) => {
+		return scanNodeBatches(node, escapeScanLiteral(outer) + pattern, async (keys) => {
 			if (nodePrefix) {
 				keys = keys.map(key => withoutScanPrefix(key, nodePrefix));
 			}
 			await unlinkBatch(node, keys, cluster);
 		});
-	}
+	});
 }

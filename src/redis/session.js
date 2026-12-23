@@ -33,7 +33,7 @@
 import { admittedBreaker, guardBreaker, observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
-import { execMultiSlot, firstCommandError, isCluster, clusterTopology } from '../shared/cluster.js';
+import { allMasters, clusterTopology, execMultiSlot, firstCommandError } from '../shared/cluster.js';
 import { MAX_REDIS_PIPELINE_COMMANDS } from '../shared/caps.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { renewCoverageWithoutGT } from '../shared/redis-coverage.js';
@@ -672,11 +672,12 @@ export function createDistributedSession(client, options = {}) {
 	// miss, are not sessions.
 	async function scanForLegacy() {
 		const started = monotonicNow();
-		const topology = await clusterTopology(redis);
+		const nodes = await allMasters(redis);
+		const topology = await clusterTopology(redis, nodes);
 		if (topology === null) return 'residue';
 		const outer = redis.options?.keyPrefix || '';
 		const pattern = escapeScanLiteral(outer + client.key(keyPrefix)) + '*';
-		for (const node of isCluster(redis) ? redis.nodes('master') : [redis]) {
+		for (const node of nodes) {
 			let cursor = '0';
 			do {
 				const [next, physicalKeys] = await node.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
@@ -694,7 +695,7 @@ export function createDistributedSession(client, options = {}) {
 				if (monotonicNow() - started > SCAN_BUDGET_MS) return 'residue';
 			} while (cursor !== '0');
 		}
-		return (await clusterTopology(redis)) === topology ? 'clean' : 'residue';
+		return (await clusterTopology(redis, nodes)) === topology ? 'clean' : 'residue';
 	}
 
 	// Values of single-key reads, in order; null for a key of another type.

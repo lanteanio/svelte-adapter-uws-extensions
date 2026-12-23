@@ -45,7 +45,7 @@ import {
 } from '../shared/runtime.js';
 import { assert } from '../shared/assert.js';
 import { createBusValidator } from '../shared/bus-validate.js';
-import { execMultiSlot, firstCommandError, coalescedByOwner, keySlot, followSlotOwners } from '../shared/cluster.js';
+import { execMultiSlot, firstCommandError, coalescedByOwner, keySlot, followSlotOwners, visitMasters } from '../shared/cluster.js';
 import { publishOnSlot } from '../shared/topic-publish.js';
 import { coalescedWork } from '../shared/coalesced-work.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -60,7 +60,7 @@ import {
 	MAX_REGISTRY_INDEX_VALUES_PER_KEY
 } from '../shared/caps.js';
 import { openSubscriber, closeConnection, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
-import { initialTargets, escapeScanLiteral } from '../shared/redis-scan.js';
+import { escapeScanLiteral } from '../shared/redis-scan.js';
 import { registrationHistory } from './registry-history.js';
 import { raceDeadline } from './_relay-queue.js';
 import { defineOptions, describeKind, option, interval, renewedLifetime, timerCeiling, wholeExpiry } from '../shared/options.js';
@@ -1524,13 +1524,22 @@ export function createConnectionRegistry(client, options) {
 
 	async function bootstrapIndex(reconcile) {
 		const pattern = userKeyPattern();
-		// Every master of a Cluster, also when this is the client's first command.
-		const targets = await initialTargets(redis);
+		/** @type {unknown} */
+		let failure = null;
 		const seen = new Set();
+		// A master that cannot be read does not hold up the others. The next
+		// heartbeat scans again.
+		async function scanAll(state) {
+			try {
+				await visitMasters(redis, async (node) => {
+					if (destroyed) return;
+					try { await bootstrapFromNode(node, pattern, seen, state); } catch (error) { failure ??= error; }
+				}, { partial: true });
+			} catch (error) { failure ??= error; }
+		}
 		if (!reconcile) {
-			for (const node of targets) {
-				await bootstrapFromNode(node, pattern, seen, null);
-			}
+			await scanAll(null);
+			if (failure) throw failure;
 			return;
 		}
 		// Reconcile into a fresh map without clearing the live index while SCAN
@@ -1547,15 +1556,13 @@ export function createConnectionRegistry(client, options) {
 		reconcileTouched = touched;
 		reconcileClosed = closed;
 		try {
-			for (const node of targets) {
-				await bootstrapFromNode(node, pattern, seen, state);
-			}
+			await scanAll(state);
 			if (destroyed) return;
 			for (const [userId, entry] of scanned) {
 				if (touched.has(userId) || closed.get(userId)?.has(entry.instanceId)) continue;
 				applyOpenEvent(userId, entry.instanceId, entry.attrs, true, entry.after);
 			}
-			if (!state.hadError) {
+			if (!state.hadError && !failure) {
 				for (const userId of priorRemote) {
 					if (scanned.has(userId) || touched.has(userId)) continue;
 					removeIndex(userId);

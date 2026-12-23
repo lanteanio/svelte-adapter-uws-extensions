@@ -219,6 +219,7 @@ describe('redis upgrade-bucket', () => {
 			client.redis.nodes = () => [];
 			await expect(bucket.clear()).rejects.toThrow('no known masters');
 			client.redis.nodes = () => [client.redis];
+			client.redis.cluster = async () => '';
 			await bucket.clear();
 			expect(await bucket.admit('one')).toBe(true);
 		});

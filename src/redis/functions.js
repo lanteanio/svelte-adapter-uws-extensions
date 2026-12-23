@@ -25,8 +25,7 @@ import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { parseRedisVersion } from '../shared/redis-version.js';
 import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
-import { isCluster } from '../shared/cluster.js';
-import { ConnectionError } from '../shared/errors.js';
+import { allMasters } from '../shared/cluster.js';
 import { defineOptions, option } from '../shared/options.js';
 
 const SHEBANG_RE = /^#!lua\s+name=(\S+)/;
@@ -34,13 +33,8 @@ const SHEBANG_RE = /^#!lua\s+name=(\S+)/;
 // FUNCTION LOAD / FUNCTION DELETE are keyless, so on a cluster ioredis sends
 // them to a single sampled node. A library must live on every master for an
 // FCALL (routed by its keys, or to any node when keyless) to resolve, so these
-// commands fan across all masters; on a standalone Redis this is the one client.
-function functionTargets(client) {
-	const redis = client.redis;
-	const nodes = isCluster(redis) ? /** @type {any} */ (redis).nodes('master') : [redis];
-	if (nodes.length === 0) throw new ConnectionError('redis', 'cluster has no known masters for function library management');
-	return nodes;
-}
+// commands fan across all masters, and fail while one is missing; on a
+// standalone Redis this is the one client.
 
 /**
  * @typedef {Object} FunctionLibraryOptions
@@ -114,7 +108,7 @@ export function createFunctionLibrary(client, code, options = {}) {
 		return pending;
 	}
 	async function onMasters(fn) {
-		const results = await Promise.allSettled(functionTargets(client).map(fn));
+		const results = await Promise.allSettled((await allMasters(client.redis)).map(fn));
 		const failed = results.find(result => result.status === 'rejected');
 		if (failed) throw failed.reason;
 		return results;

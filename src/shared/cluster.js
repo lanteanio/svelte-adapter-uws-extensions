@@ -3,6 +3,7 @@
  */
 
 import { MAX_REDIS_PIPELINE_COMMANDS, MAX_REDIS_INFLIGHT_BATCHES } from './caps.js';
+import { ConnectionError } from './errors.js';
 import { isCachedCommand } from './eval-cached.js';
 import { clearTimer, monotonicNow, setTimer } from './runtime.js';
 
@@ -18,6 +19,180 @@ export function isCluster(redis) {
 }
 
 const SLOT_READ_INTERVAL_MS = 1000;
+/** @type {WeakMap<object, { last: number, next: Promise<void> | null }>} */
+const slotReads = new WeakMap();
+function slotReadsOf(cluster) {
+	let reads = slotReads.get(cluster);
+	if (reads === undefined) slotReads.set(cluster, reads = { last: -Infinity, next: null });
+	return reads;
+}
+
+/**
+ * Read the slot map. All who ask before the read starts share it. One that is
+ * already under way can be older than the change its caller has to see.
+ * @param {any} cluster
+ * @param {boolean} [paced] - start at least a second after the last read, together with followSlotOwners
+ * @returns {Promise<void>}
+ */
+function readSlotMap(cluster, paced = true) {
+	const reads = slotReadsOf(cluster);
+	return reads.next ??= (async () => {
+		await null;
+		const wait = paced ? reads.last + SLOT_READ_INTERVAL_MS - monotonicNow() : 0;
+		if (wait > 0) await new Promise((resolve) => { setTimer(() => resolve(undefined), wait); });
+		// ioredis starts no second read beside its own.
+		while (cluster.isRefreshing) await new Promise((resolve) => { cluster.refreshSlotsCache(() => resolve(undefined)); });
+		reads.last = monotonicNow();
+		reads.next = null;
+		await new Promise((resolve, reject) => {
+			cluster.refreshSlotsCache((/** @type {unknown} */ error) => error ? reject(error) : resolve(undefined));
+		});
+	})();
+}
+
+/** With `clusterNodeRetryStrategy` ioredis goes on listing a node it has lost. */
+function isConnected(node) {
+	return node.status !== 'reconnecting' && node.status !== 'close' && node.status !== 'end';
+}
+
+/** The first node the slot map names, or the first master, without a connection in `nodes`. */
+function missingNode(cluster, nodes, replicas = false) {
+	if (!cluster.slots?.length) return null;
+	const known = new Set(nodes.filter(isConnected).map((node) => node.options?.host + ':' + node.options?.port));
+	// ioredis shares one array across the slots of a range.
+	let previous;
+	for (const range of cluster.slots) {
+		if (range === previous || !range) continue;
+		previous = range;
+		for (const address of replicas ? range : range.slice(0, 1)) if (!known.has(address)) return address;
+	}
+	return null;
+}
+
+/**
+ * The masters of a Cluster for work that has to reach all of them, or the
+ * client itself without a Cluster.
+ *
+ * ioredis lists the masters it has a connection to, as of the last slot map it
+ * read. A lost one is gone from the list until a command for one of its slots
+ * fails, and a shard that was added is not in it until a command is redirected
+ * there. A job would leave out their keys and report success. So the map is read
+ * first, and every master it names has to be in the list.
+ *
+ * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
+ * @param {boolean} [again] - the last map was not good enough
+ * @returns {Promise<{ nodes: import('ioredis').Redis[], missing: ConnectionError | null }>} `missing` if a master could not be found
+ */
+async function knownMasters(redis, again = false) {
+	if (!isCluster(redis)) return { nodes: [/** @type {any} */ (redis)], missing: null };
+	const cluster = /** @type {any} */ (redis);
+	// A new Cluster can have no master before its first slot discovery. Use its
+	// normal command queue and connection policy.
+	if (['wait', 'connecting', 'connect'].includes(cluster.status) && !cluster.nodes('master').length) await cluster.ping();
+	let missing = null;
+	if (typeof cluster.refreshSlotsCache === 'function') {
+		// Reading makes ioredis connect to a lost master again, so not at once each time.
+		const paced = again || missingNode(cluster, cluster.nodes('master')) !== null;
+		try { await readSlotMap(cluster, paced); } catch (error) { missing = new ConnectionError('redis', 'the cluster slot map could not be read', error); }
+	}
+	const nodes = cluster.nodes('master').filter(isConnected);
+	if (nodes.length === 0) throw missing ?? new ConnectionError('redis', 'cluster has no known masters');
+	const address = missingNode(cluster, nodes);
+	if (address !== null) missing = new ConnectionError('redis', 'no connection to the cluster master ' + address, missing?.cause);
+	return { nodes, missing };
+}
+
+/** Every master of a Cluster, or the client itself without one. Rejects while a master is missing. */
+export async function allMasters(redis) {
+	const { nodes, missing } = await knownMasters(redis);
+	if (missing !== null) throw missing;
+	return nodes;
+}
+
+const MASTER_LOOKS = 5;
+
+/**
+ * Call `visit` with every master of a Cluster in turn, for a scan that has to
+ * find every key, or with the client itself without a Cluster.
+ *
+ * A key whose slot moves from a master not yet visited to one already visited is
+ * in neither scan. So the slot owners are compared before and after, and unless
+ * nothing moved, every master is visited once more. A key that moves only once
+ * is then found by one of the two rounds, also while a slot is only partly moved.
+ * `visit` can therefore see a key twice.
+ *
+ * Rejects if a master cannot be reached, with `partial` after visiting the others.
+ *
+ * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
+ * @param {(node: import('ioredis').Redis) => Promise<void> | void} visit
+ * @param {{ partial?: boolean }} [options]
+ */
+export async function visitMasters(redis, visit, { partial = false } = {}) {
+	if (!isCluster(redis)) { await visit(/** @type {any} */ (redis)); return; }
+	for (let round = 1; ; round++) {
+		let nodes, missing, before;
+		for (let look = 1; ; look++) {
+			({ nodes, missing } = await knownMasters(redis, look > 1));
+			if (missing === null) {
+				try { before = await slotOwners(nodes); } catch (error) { missing = error; }
+			}
+			if (missing !== null || !before.stranger) break;
+			// The node that answered may not have heard of a new master yet, or the
+			// new master is still receiving its first slot.
+			if (look === MASTER_LOOKS) { missing = new ConnectionError('redis', 'the slot map does not name every cluster master yet'); break; }
+		}
+		if (missing !== null && !partial) throw missing;
+		for (const node of nodes) await visit(node);
+		if (missing !== null) throw missing;
+		if (round === 2 || before.owners !== null && before.owners === (await slotOwners(nodes)).owners) return;
+	}
+}
+
+/**
+ * Who owns which slot, as the masters `nodes` see it. A slot that is moving shows
+ * as such only on the two masters involved, so each one is asked. `owners` is null
+ * while a slot is moving or the masters disagree, and if the Redis user may not
+ * run CLUSTER NODES. `stranger`: one of them names a master that is not in `nodes`.
+ * @param {any[]} nodes
+ * @returns {Promise<{ owners: string | null, stranger: boolean }>}
+ */
+async function slotOwners(nodes) {
+	let views;
+	try { views = await Promise.all(nodes.map((node) => node.cluster('NODES'))); }
+	catch (error) {
+		if (error?.name === 'ReplyError') return { owners: null, stranger: false };
+		throw error;
+	}
+	const asked = new Set(), named = new Set();
+	for (const view of views) {
+		for (const fields of masterLines(view)) {
+			if (fields[2].includes('myself')) asked.add(fields[0]);
+			if (fields.length > 8) named.add(fields[0]);
+			for (const field of fields.slice(8)) {
+				// The other side of a moving slot is its owner, which has a line.
+				const moving = MOVING_SLOT.exec(field);
+				if (moving?.[1] === '>') named.add(moving[2]);
+			}
+		}
+	}
+	let stranger = false;
+	for (const id of named) stranger ||= !asked.has(id);
+	return { owners: ownersFingerprint(views), stranger };
+}
+
+/**
+ * Every node of a Cluster, or null while the slot map names one that ioredis
+ * does not list. The map is then read for the next call.
+ * @param {any} cluster
+ */
+export function allNodes(cluster) {
+	const nodes = cluster.nodes('all');
+	if (!Array.isArray(nodes) || nodes.length === 0) return null;
+	if (missingNode(cluster, nodes, true) === null) return nodes;
+	if (typeof cluster.refreshSlotsCache === 'function') readSlotMap(cluster).catch(() => {});
+	return null;
+}
+
 const followed = new WeakSet();
 /**
  * Make a Cluster client look up the slot owners again when it loses a node.
@@ -42,21 +217,22 @@ export function followSlotOwners(redis) {
 	followed.add(redis);
 	/** @type {any} */
 	let timer = null;
-	let lastRead = -Infinity;
+	const reads = slotReadsOf(cluster);
 	/** @type {Set<string>} */
 	const lost = new Set();
 	function readSoon() {
 		if (timer !== null || cluster.status !== 'ready') return;
-		timer = setTimer(read, Math.max(0, lastRead + SLOT_READ_INTERVAL_MS - monotonicNow()));
+		timer = setTimer(read, Math.max(0, reads.last + SLOT_READ_INTERVAL_MS - monotonicNow()));
 		timer?.unref?.();
 	}
 	function read() {
 		timer = null;
 		if (cluster.status !== 'ready') return;
-		lastRead = monotonicNow();
 		// A read already under way can have started before the loss, and ioredis starts no second one.
-		if (cluster.isRefreshing) readSoon();
-		else cluster.refreshSlotsCache((/** @type {unknown} */ error) => { if (error) readSoon(); else reopen(); });
+		if (cluster.isRefreshing) {
+			reads.last = monotonicNow();
+			readSoon();
+		} else readSlotMap(cluster).then(reopen, readSoon);
 	}
 	// ioredis opens a connection with the first command for it. If the map still
 	// names a lost master, open it now, also while the application sends nothing.
@@ -126,18 +302,30 @@ export function clusterTag(value, required) {
  * standalone server.
  *
  * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
+ * @param {import('ioredis').Redis[]} [nodes] - the masters from `allMasters`, if the caller has them
  * @returns {Promise<string | null>}
  */
-export async function clusterTopology(redis) {
+export async function clusterTopology(redis, nodes) {
 	if (!isCluster(redis)) return '';
-	const views = await Promise.all(/** @type {any} */ (redis).nodes('master').map((node) => node.cluster('NODES')));
+	return ownersFingerprint(await Promise.all((nodes ?? await allMasters(redis)).map((/** @type {any} */ node) => node.cluster('NODES'))));
+}
+
+/** A slot the master of a CLUSTER NODES line gives to or takes from the master with this id. */
+const MOVING_SLOT = /^\[\d+-([<>])-([^\]]+)\]$/;
+
+/** The lines of the masters in a CLUSTER NODES reply, as fields. Their slots start at the ninth. */
+function masterLines(view) {
+	return String(view).split('\n')
+		.map((line) => line.trim().split(' '))
+		.filter((fields) => fields.length >= 8 && fields[2].split(',').includes('master'));
+}
+
+function ownersFingerprint(views) {
 	let fingerprint;
 	for (const view of views) {
-		const text = String(view);
-		if (/\[\d+-[<>]-/.test(text)) return null;
-		const own = text.split('\n')
-			.map((line) => line.trim().split(' '))
-			.filter((fields) => fields.length >= 8 && fields[2].split(',').includes('master'))
+		const lines = masterLines(view);
+		if (lines.some((fields) => MOVING_SLOT.test(fields.at(-1)))) return null;
+		const own = lines
 			.map((fields) => fields[0] + ' ' + fields.slice(8).join(' '))
 			.sort()
 			.join('\n');

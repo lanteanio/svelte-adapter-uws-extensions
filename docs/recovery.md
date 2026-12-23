@@ -138,8 +138,9 @@ Redis ACL permitting the listed read commands. The PostgreSQL connection also
 enforces default_transaction_read_only and uses a READ ONLY transaction.
 The tool never constructs stores, migrates schema, refreshes TTLs, claims work
 or repairs data. Its connections have finite command and connection deadlines.
-Redis Cluster mode starts from the configured seed and scans every discovered
-primary; advertised endpoints must be reachable.
+Redis Cluster mode starts from the configured seed and scans every primary that
+owns slots. If one cannot be reached, the result is `complete: false` with the
+reason `incomplete_topology` or `backend_read_failed`.
 
 PostgreSQL checks table presence, column types, valid index leading columns,
 serial counters, replay sequence authority, dead-letter scope counts, alarm generation
@@ -195,8 +196,8 @@ families, and ambiguous hash roles, fail verification too.
 
 Exit 0 means every selected check completed and passed. Exit 1 means at least
 one failed or could not complete. complete: false and a bounded reason such as
-key_limit_reached, member_limit_reached, topology_changed or backend_read_failed
-never certify recovery. Raise a limit deliberately, resolve the reported
+key_limit_reached, member_limit_reached, topology_changed, incomplete_topology or
+backend_read_failed never certify recovery. Raise a limit deliberately, resolve the reported
 condition, and rerun against the same isolated restore.
 
 The key cap applies to distinct keys scanned under the client prefix, including

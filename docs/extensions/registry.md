@@ -90,7 +90,7 @@ Compare-and-delete on `close` removes a routing row only when its stored `instan
 
 A worker that missed `forget` checks the stamp when restoring a tab, on heartbeat and on subscriber reconnect. A fresh login also discards saved tabs from before the erasure. A delayed `forget` leaves newer tabs in their original opening order. If a tab is still waiting for its Redis transaction reply when the worker learns of an erasure, delivery to that tab stops until the reply proves it opened after the erasure. A closed tab cannot regain the route through a late reply.
 
-After resubscribing, a registry with `attributes` keeps routing through the current index while it scans Redis. It applies the scan results after the scan finishes, preserving live changes received in the meantime. A `close` that arrives during a scan discards only a row of the instance that sent it. Erasure checks compare the local socket and the indexed route separately, so a newer remote login stays reachable when an older local socket retires.
+After resubscribing, a registry with `attributes` keeps routing through the current index while it scans Redis. It applies the scan results after the scan finishes, preserving live changes received in the meantime. A `close` that arrives during a scan discards only a row of the instance that sent it. If a Cluster master cannot be read, the entries it holds stay as they are and the next heartbeat scans again. Erasure checks compare the local socket and the indexed route separately, so a newer remote login stays reachable when an older local socket retires.
 
 ### Options
 
