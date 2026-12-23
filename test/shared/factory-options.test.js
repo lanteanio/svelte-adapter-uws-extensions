@@ -58,6 +58,7 @@ import { createBusValidator } from '../../src/shared/bus-validate.js';
 import { createForgetStore } from '../../src/shared/forget-store.js';
 import { createAggregateGenerationStore } from '../../src/redis/aggregate-generations.js';
 import { capabilityCookie } from '../../src/capability-cookie.js';
+import { ioredis510 } from '../helpers/ioredis-version.js';
 import { createMetrics, wirePublishRateMetrics, wireClusterPublishRateMetrics } from '../../src/prometheus/index.js';
 
 const MAX = MAX_TIMER_INTERVAL_MS;
@@ -1052,6 +1053,9 @@ describe('a refused credential option names the kind of value, never the value',
 		const canary = 'canary-pw-7713';
 		const url = `redis://app:${canary}${char}rest@cache.internal:6379`;
 		const { thrown, text } = refusal(() => createRedisClient({ url, autoShutdown: false, options: { lazyConnect: true } }));
+		expect(text).not.toContain(canary);
+		// ioredis 5.10 accepts these addresses, so nothing is refused.
+		if (ioredis510) return expect(thrown).toBeUndefined();
 		expect(thrown).toBeInstanceOf(TypeError);
 		expect(thrown.code).toBeUndefined();
 		expect(thrown.message).toBe('redis: failed to create client (ERR_INVALID_URL); the url is not shown because it can carry a credential');
@@ -1063,7 +1067,6 @@ describe('a refused credential option names the kind of value, never the value',
 		expect(shown).not.toContain(canary);
 		expect(shown).not.toContain('rest@');
 		expect(shown).not.toContain('.internal');
-		expect(text).not.toContain(canary);
 	});
 
 	it.each(['#', '/', '?'])('createPgClient: a pool error refusing the connection string (%s in the password) does not carry it', async (char) => {

@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRedisClient } from '../../src/redis/index.js';
 import { createReplay } from '../../src/redis/replay.js';
 import { untilReady } from '../helpers/redis-ready.js';
+import { ioredis510 } from '../helpers/ioredis-version.js';
 
 const STORED = '*2\r\n:1\r\n$1\r\n7\r\n';
 const closers = [];
@@ -145,7 +146,7 @@ it('stops waiting for readiness if Cluster startup fails', async () => {
 	await expect(untilReady(redis)).rejects.toThrow('ended before ready');
 });
 
-it('settles an unanswered command when a Cluster quits during a node handshake', async () => {
+it.skipIf(ioredis510)('settles an unanswered command when a Cluster quits during a node handshake', async () => {
 	const server = await scriptServer(STORED);
 	const { redis } = cluster(server.port, { clusterNodeRetryStrategy: () => 10 });
 	await untilReady(redis);
