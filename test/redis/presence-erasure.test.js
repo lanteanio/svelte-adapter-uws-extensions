@@ -574,6 +574,24 @@ it('erases its own members of topics that have no trace left in Redis', async ()
 	expect(JSON.stringify(host.platform.published)).not.toContain('alice');
 });
 
+it.each(['leave', 'close'])('shows the departure of a held member whose returning tab goes again at once (%s)', async how => {
+	const host = worker({ grace: 5000 }), viewer = worker();
+	await host.join('bob');
+	await viewer.join('eve');
+	await host.join('alice', 'Old');
+	await host.tracker.purgeUser(null, 'alice');
+	const back = await host.join('alice', 'New');
+	await host.tracker.hooks.close(back, { platform: host.platform, code: 1006 });
+	expect([host, viewer].map(server => server.roster().alice?.name)).toEqual(['New', 'New']);
+	const ws = mockWs({ id: 'alice', name: 'New' });
+	const joining = host.tracker.join(ws, 'room', host.platform).catch(error => error);
+	if (how === 'leave') await host.tracker.leave(ws, host.platform, 'room');
+	else await host.tracker.hooks.close(ws, { platform: host.platform, code: 1000, leave: true });
+	await joining;
+	for (const server of [host, viewer]) expect(server.roster()).not.toHaveProperty('alice');
+	expect((await host.tracker.list('room')).map(user => user.id).sort()).toEqual(['bob', 'eve']);
+});
+
 it('ends a hold whose erasure announcement was missed', async () => {
 	const { peer: host, parked, ready } = delayed(announcesErasure, { grace: 60000 });
 	const alice = await host.join('alice');

@@ -1915,8 +1915,9 @@ export function createPresence(client, options = {}) {
 					} else repeatLater(leave);
 					if (released) await released;
 
-					// The reply of a join still under way is here before this one.
-					if (userGone === 1 || (userGone && prevEntry)) localDeparture(topic, key, data, joined ?? reservation.joined, platform, prevEntry?.fenceId ?? reservation.fenceId, userGone);
+					// The reply of a join still under way is here before this one. One
+					// that was never sent has left the membership of its hold.
+					if (userGone === 1 || (userGone && prevEntry)) localDeparture(topic, key, data, joined ?? reservation.joined ?? held?.joined, platform, prevEntry?.fenceId ?? reservation.fenceId, userGone);
 				} else {
 					counts.set(key, current - 1);
 					const topicData = localData.get(topic);
@@ -1973,7 +1974,7 @@ export function createPresence(client, options = {}) {
 			}
 		}
 
-		/** @type {Array<{ topic: string, key: string, data: Record<string, any>, owner: string, entry: any, joined?: number, reservation: any, fenceId?: string, incarnation?: string, heldOwner?: string, needsUnsub: boolean }>} */
+		/** @type {Array<{ topic: string, key: string, data: Record<string, any>, owner: string, entry: any, joined?: number, reservation: any, fenceId?: string, incarnation?: string, held?: any, needsUnsub: boolean }>} */
 		const pendingLeaves = [];
 		const pendingHolds = [];
 		const pendingUpdatedRelays = [];
@@ -2017,7 +2018,7 @@ export function createPresence(client, options = {}) {
 					}
 
 					if (hold) continue;
-					pendingLeaves.push({ topic, key, data, owner, entry, joined: entry?.joined ?? reservation.joined, reservation, fenceId: entry?.fenceId ?? reservation.fenceId, incarnation: entry?.relayClock?.incarnation, heldOwner: previous?.owner, needsUnsub });
+					pendingLeaves.push({ topic, key, data, owner, entry, joined: entry?.joined ?? reservation.joined, reservation, fenceId: entry?.fenceId ?? reservation.fenceId, incarnation: entry?.relayClock?.incarnation, held: previous, needsUnsub });
 				} else {
 					counts.set(key, current - 1);
 					const topicData = localData.get(topic);
@@ -2068,8 +2069,8 @@ export function createPresence(client, options = {}) {
 		// written before the process exits. Each script publishes its own
 		// leave event, so peers hear it without this instance reading replies.
 		const commands = [];
-		for (const { topic, key, data, owner, joined, incarnation, heldOwner } of pendingLeaves) {
-			const [script, ...args] = leaveCommand(topic, key, data, owner, joined, incarnation, retireHolds, heldOwner);
+		for (const { topic, key, data, owner, joined, incarnation, held } of pendingLeaves) {
+			const [script, ...args] = leaveCommand(topic, key, data, owner, joined, incarnation, retireHolds, held?.owner);
 			commands.push([evalCachedName(redis, script), ...args]);
 		}
 		const activeHolds = pendingHolds.filter((record) => heldMembers.get(record.topic)?.get(record.key) === record);
@@ -2118,13 +2119,13 @@ export function createPresence(client, options = {}) {
 		// Redis gave no answer, the user may still be present elsewhere, and a
 		// heartbeat asks again.
 		for (let i = 0; i < pendingLeaves.length; i++) {
-			const { topic, key, data, owner, entry, joined, reservation, fenceId, incarnation, heldOwner } = pendingLeaves[i];
+			const { topic, key, data, owner, entry, joined, reservation, fenceId, incarnation, held } = pendingLeaves[i];
 			if (!results || results[i][0]) {
-				repeatLater({ topic, key, data, owner, joined: joined ?? reservation.joined, incarnation, heldOwner, platform, fenceId: fenceId ?? reservation.fenceId }, results?.[i][0] ?? failure);
+				repeatLater({ topic, key, data, owner, joined: joined ?? reservation.joined, incarnation, heldOwner: held?.owner, platform, fenceId: fenceId ?? reservation.fenceId }, results?.[i][0] ?? failure);
 				continue;
 			}
 			const gone = results[i][1];
-			if (gone === 1 || (gone && entry)) localDeparture(topic, key, data, joined ?? reservation.joined, platform, fenceId ?? reservation.fenceId, gone);
+			if (gone === 1 || (gone && entry)) localDeparture(topic, key, data, joined ?? reservation.joined ?? held?.joined, platform, fenceId ?? reservation.fenceId, gone);
 		}
 		if (pendingUpdatedRelays.length > 0) await Promise.all(pendingUpdatedRelays);
 
