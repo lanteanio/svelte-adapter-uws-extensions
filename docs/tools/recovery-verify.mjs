@@ -52,6 +52,7 @@ export function validateConfig(config) {
 		if (Boolean(stores.tasks) !== Boolean(stores['task-receipts']) || Boolean(stores.tasks) !== Boolean(stores['task-pending'])) fail('incomplete_restore_group');
 		if (new Set(['dead-letter', 'dead-letter-erasure', 'dead-letter-tenants'].map(id => Boolean(stores[id]))).size !== 1) fail('incomplete_restore_group');
 		if (new Set(['alarms', 'alarm-generations', 'alarm-executions', 'alarm-counts', 'alarm-floors'].map(id => Boolean(stores[id]))).size !== 1) fail('incomplete_restore_group');
+		if (new Set(['forget-cluster', 'forget-cluster-requests', 'forget-cluster-documents'].map(id => Boolean(stores[id]))).size !== 1) fail('incomplete_restore_group');
 		if (new Set(Object.values(stores)).size !== Object.keys(stores).length) fail('overlapping_tables');
 	}
 	if (config.redis) {
@@ -125,6 +126,27 @@ export async function verifyPostgres(client, specs, remaining = () => {}) {
 						OR n.issued IS NULL OR n.issued < 1 OR n.issued > 340282366920938463463374607431768211455
 						OR m.oldest < 1 OR m.newest > n.issued) AS broken`);
 			check(result, 'aggregate-generations', 'issuance_authority', !resultRow.broken);
+		}
+		if (valid.has('forget-cluster')) {
+			remaining();
+			const [workers, requests, documents] = ['forget-cluster', 'forget-cluster-requests', 'forget-cluster-documents'].map(id => specs.find(item => item.id === id).table);
+			const { schemaFor } = await import('../../src/postgres/_schema.js');
+			const schema = schemaFor({ store: 'forget-cluster', table: workers.split('.').at(-1) });
+			const broken = async (table, relation) => (await query('SELECT EXISTS(SELECT 1 FROM ' + sqlName(table) + ' WHERE '
+				+ schema.tables[relation].checks.map(entry => '(' + entry.expression + ') IS NOT TRUE').join(' OR ') + ') AS broken')).rows[0].broken;
+			if (valid.has('schema-migrations')) {
+				// Readiness accepts a schema without ledger rows, but no other gap.
+				const { rows } = await query('SELECT store, version, checksum FROM ' + sqlName(specs.find(item => item.id === 'schema-migrations').table) + ' WHERE table_name=$1 ORDER BY version', [schema.table]);
+				check(result, 'forget-cluster', 'schema_versions', rows.length === 0 || rows.length === schema.versions.length
+					&& rows.every((row, i) => row.store === 'forget-cluster' && row.version === i + 1 && row.checksum === schema.versions[i].checksum));
+			}
+			if (valid.has('forget-cluster-requests')) {
+				check(result, 'forget-cluster-requests', 'request_states', !await broken(requests, 1));
+				// The store refuses a namespace whose requests lost their workers.
+				const orphaned = (await query('SELECT EXISTS(SELECT 1 FROM ' + sqlName(requests) + ' r LEFT JOIN ' + sqlName(workers) + ' w USING(namespace) WHERE w.namespace IS NULL) AS broken')).rows[0].broken;
+				check(result, 'forget-cluster', 'request_workers', !orphaned);
+			}
+			if (valid.has('forget-cluster-documents')) check(result, 'forget-cluster-documents', 'erasure_times', !await broken(documents, 2));
 		}
 		if (valid.has('tasks') && valid.has('task-pending')) {
 			remaining();

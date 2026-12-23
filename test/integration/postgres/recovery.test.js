@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import pg from 'pg';
 import { createPgClient, postgresMigrations } from '../../../src/postgres/index.js';
@@ -9,7 +9,7 @@ import { createJobQueue } from '../../../src/postgres/jobs.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
 import { createAggregateGenerationStore } from '../../../src/postgres/aggregate-generations.js';
-import { createForgetJobStore } from '../../../src/postgres/forget-jobs.js';
+import { createForgetClusterStore, createForgetJobStore } from '../../../src/postgres/forget-jobs.js';
 import { createDeadLetter } from '../../../src/postgres/dead-letter.js';
 import { createAlarmStore } from '../../../src/postgres/alarm-store.js';
 import { manifest, runVerification, postgresRecoveryConfig, connectPostgresRecovery } from '../../../docs/tools/recovery-verify.mjs';
@@ -43,6 +43,14 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 		erasures = createForgetJobStore(source);
 		await erasures.begin({ id: 'opaque-job', runId: 'owner', leaseMs: 60000, userId: 'private-erasure-user', userIdHash: 'private-hash', tenantId: 'acme', cascade: true, shared: ['durable'] });
 		await erasures.abandon({ id: 'opaque-job' });
+		const roster = { namespace: 'archive', workers: ['east', 'west'] }, incarnation = randomUUID();
+		const inbox = createForgetClusterStore(source, roster);
+		const request = { id: randomUUID(), origin: 'east', shared: [], run: { userId: 'private-cluster-user', tenantId: null, cascade: true } };
+		for (const worker of roster.workers) await inbox.join(worker, incarnation);
+		for (const id of [request.id, randomUUID()]) await inbox.begin('east', incarnation, { ...request, id });
+		const [, done] = await inbox.pending('east', incarnation, 2);
+		for (const worker of roster.workers) await inbox.record(worker, incarnation, done.id, { status: 'completed', rowsAffected: 1, surfaces: {} });
+		await inbox.markErased(['d'.repeat(43)], { at: 1, until: 2 });
 		const alarms = createAlarmStore(source); await alarms.ready();
 		await alarms.set('private-room', Date.now() + 60000, { alarmId: 'notify' }, await alarms.nextGeneration('private-room'));
 		const deletedGeneration = await alarms.nextGeneration('private-deleted');
@@ -82,11 +90,11 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 		}));
 		expect(report.ok, JSON.stringify(report)).toBe(true);
 		expect(Object.keys(report.postgres.observations)).toHaveLength(manifest.postgres.length);
-		const stores = ['replay', 'jobs', 'tasks', 'idempotency', 'dead-letter', 'alarm-store', 'forget-jobs', 'aggregate-generations'];
+		const stores = ['replay', 'jobs', 'tasks', 'idempotency', 'dead-letter', 'alarm-store', 'forget-jobs', 'forget-cluster', 'aggregate-generations'];
 		expect(Number(report.postgres.observations['schema-migrations'].rows)).toBe(stores.reduce((sum, store) => sum + postgresMigrations({ store }).length, 0));
 		expect(report.postgres.checks).toContainEqual({ scope: 'dead-letter', name: 'scope_counts', ok: true });
 		expect(report.postgres.checks).toContainEqual({ scope: 'alarms', name: 'execution_authority', ok: true });
-		expect(JSON.stringify(report)).not.toMatch(/private-room|private-payload|private-key|private-erasure-user|private-hash|private-aggregate/);
+		expect(JSON.stringify(report)).not.toMatch(/private-room|private-payload|private-key|private-erasure-user|private-cluster-user|private-hash|private-aggregate/);
 		await expect(reader.query('DELETE FROM svti_tasks')).rejects.toMatchObject({ code: '25006' });
 		const restored = createPgClient({ connectionString: connection('recovery_restored'), autoShutdown: false });
 		try {
@@ -125,6 +133,31 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 				expect(await restoredJobs.renew({ id: 'opaque-job', runId: 'owner', leaseMs: 1000 })).toBe('cancelled');
 				expect((await restoredJobs.get({ id: 'opaque-job' })).userIdHash).toBeNull();
 			} finally { restoredJobs.destroy(); }
+			const restoredInbox = createForgetClusterStore(restored, { ...roster, autoMigrate: false });
+			expect(await restoredInbox.pending('west', incarnation, 2)).toEqual([request]);
+			expect(await restoredInbox.erasure('d'.repeat(43))).toEqual({ at: 1, until: 2 });
+			// Everything that can be lost on its own, with the check that has to name it.
+			const failing = async () => (await runVerification(config, { postgres: reader })).postgres.checks.filter(item => !item.ok).map(item => item.scope + ' ' + item.name);
+			expect(await failing()).toEqual([]);
+			for (const [lose, restore, expected] of [
+				['ALTER TABLE svti_forget_cluster RENAME TO lost', 'ALTER TABLE lost RENAME TO svti_forget_cluster', ['forget-cluster table_present']],
+				['ALTER TABLE svti_forget_cluster_requests RENAME TO lost', 'ALTER TABLE lost RENAME TO svti_forget_cluster_requests', ['forget-cluster-requests table_present']],
+				['ALTER TABLE svti_forget_cluster_documents RENAME TO lost', 'ALTER TABLE lost RENAME TO svti_forget_cluster_documents', ['forget-cluster-documents table_present']],
+				['ALTER TABLE svti_forget_cluster_documents RENAME COLUMN stale_until TO lost', 'ALTER TABLE svti_forget_cluster_documents RENAME COLUMN lost TO stale_until', ['forget-cluster-documents column_types']],
+				["UPDATE svti_forget_cluster SET namespace='other'", "UPDATE svti_forget_cluster SET namespace='archive'", ['forget-cluster request_workers']],
+				["UPDATE svti_schema_migrations SET version=4 WHERE store='forget-cluster' AND version=3", "UPDATE svti_schema_migrations SET version=3 WHERE store='forget-cluster' AND version=4", ['forget-cluster schema_versions']],
+				["UPDATE svti_schema_migrations SET table_name='lost' WHERE store='forget-cluster' AND version=3", "UPDATE svti_schema_migrations SET table_name='svti_forget_cluster' WHERE table_name='lost'", ['forget-cluster schema_versions']],
+				["UPDATE svti_schema_migrations SET checksum='x' || checksum WHERE store='forget-cluster' AND version=1", "UPDATE svti_schema_migrations SET checksum=substr(checksum, 2) WHERE store='forget-cluster' AND version=1", ['forget-cluster schema_versions']],
+				// The store starts without any row of its own as well.
+				["UPDATE svti_schema_migrations SET table_name='lost' WHERE store='forget-cluster'", "UPDATE svti_schema_migrations SET table_name='svti_forget_cluster' WHERE table_name='lost'", []],
+				["ALTER TABLE svti_forget_cluster_requests DROP CONSTRAINT chk_svti_forget_cluster_state; UPDATE svti_forget_cluster_requests SET owed=NULL WHERE intent IS NOT NULL", "UPDATE svti_forget_cluster_requests SET owed='{east,west}' WHERE intent IS NOT NULL", ['forget-cluster-requests request_states']],
+				["ALTER TABLE svti_forget_cluster_documents DROP CONSTRAINT chk_svti_forget_cluster_documents; UPDATE svti_forget_cluster_documents SET erased_at=-1", 'UPDATE svti_forget_cluster_documents SET erased_at=1', ['forget-cluster-documents erasure_times']]
+			]) {
+				await restored.query(lose);
+				expect(await failing(), lose).toEqual(expected);
+				await restored.query(restore);
+			}
+			expect(await failing()).toEqual([]);
 			expect(report.postgres.checks).toContainEqual({ scope: 'alarms', name: 'retired_watermarks', ok: true });
 			expect(report.postgres.checks).toContainEqual({ scope: 'alarms', name: 'execution_counts', ok: true });
 			await restored.query('ALTER TABLE svti_alarms_executions DISABLE TRIGGER svti_alarms_count_insert');

@@ -18,6 +18,7 @@ describes upgrade and initialization behavior.
 | Redis replay | Sorted-set or stream buffer, sequence, epoch, last-use and producer idempotency keys for each topic, plus the topic registry and seed state | Restore a topic's epoch with its sequence. An absent epoch means zero. |
 | Jobs and tasks | Complete rows, serial sequences where used, ownership/fence state, and any application result cache | Stop old workers and reconcile effects that completed outside the database. |
 | Idempotency and sessions | Results/session records, expiry and erasure indexes | Reapply erasures and revocations newer than the backup; reconcile pending owners. |
+| Erasures on every worker | PostgreSQL `svti_forget_cluster`, `svti_forget_cluster_requests` and `svti_forget_cluster_documents` together; the Redis store of Realtime under its own namespace | Run erasures newer than the backup again before traffic resumes, or [pages from before them](extensions/erasure.md#erased-documents-and-open-pages) can bring documents back. Take the worker slots over from the stopped processes. |
 | Aggregate reset generations | PostgreSQL namespace counters, retained topic marks and migration ledger; Redis `aggregate-generation:{<namespace>}:counter` and `aggregate-generation:{<namespace>}:marks` | Restore together. Switch every worker to a fresh namespace if a restored counter or mark could predate acknowledged work. |
 | Alarms | Schedule, metadata and all retained generation authority; PostgreSQL also needs its migration ledger | Preserve watermarks for deleted and pending topics; reconcile executed callbacks before enabling due work. |
 | Dead letters | Records, ordered index, tenant accounting, ID authority and erasure tombstones; PostgreSQL `svti_dead_letter`, `svti_dead_letter_purges` and `svti_dead_letter_scopes` together | Reapply later erasures before redelivery; old writers must not resume without fence support. |
@@ -92,6 +93,7 @@ require `tasks`, `task-receipts` and `task-pending` together; alarms
 require the `alarms`, `alarm-generations` and `alarm-executions` tables together.
 The verifier derives the execution counts and retired generation floor table names
 from the alarm table, or accepts explicit `alarm-counts` and `alarm-floors` names.
+The PostgreSQL store for erasures on every worker requires `forget-cluster`, `forget-cluster-requests` and `forget-cluster-documents` together.
 Aggregate reset generations require `aggregate-generations` and `aggregate-marks` together on PostgreSQL, and the `aggregate-generations` family on Redis.
 Redis keyPrefix is the client prefix. The optional prefixes map replaces each
 family's store-level prefix, including empty strings.
@@ -155,6 +157,8 @@ Redis alarm restores also need the persistent retired-bucket floors. An older un
 all schedules are deleted. Legacy alarms without
 generation authority fail this package version's verification; use the matching
 pre-upgrade manifest when restoring an older artifact.
+
+For the erasures on every worker, `request_states` requires each request to be pending, completed or retired, `request_workers` a row of workers for each namespace that has requests, `erasure_times` valid times for each erased document, and `schema_versions` the complete migration history if the ledger is in the scope. Rows that a backup never contained cannot be noticed: compare the row counts under `observations` with the source. A database that never had the table of erased documents fails with `forget-cluster-documents table_present` and `forget-cluster schema_versions`: run `migrate(pg, { store: 'forget-cluster' })` first.
 
 For PostgreSQL tasks, `pending_triggers` checks the installed capacity triggers and their function definitions, and `pending_capacity` reconciles their counters against the restored rows.
 

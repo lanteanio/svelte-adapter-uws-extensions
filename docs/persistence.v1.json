@@ -435,6 +435,68 @@
 			"restoreGroup": "postgres-forget-jobs"
 		},
 		{
+			"id": "forget-cluster",
+			"table": "svti_forget_cluster",
+			"columns": {
+				"namespace": "text",
+				"roster": "text",
+				"owners": "text"
+			},
+			"indexColumns": [
+				[
+					"namespace"
+				]
+			],
+			"restoreGroup": "postgres-forget-cluster"
+		},
+		{
+			"id": "forget-cluster-requests",
+			"table": "svti_forget_cluster_requests",
+			"columns": {
+				"namespace": "text",
+				"id": "uuid",
+				"sequence": "bigint",
+				"origin": "text",
+				"intent": "text",
+				"receipts": "text",
+				"owed": "text[]",
+				"expires_at": "bigint"
+			},
+			"indexColumns": [
+				[
+					"namespace",
+					"id"
+				],
+				[
+					"namespace",
+					"sequence"
+				],
+				[
+					"namespace",
+					"expires_at"
+				]
+			],
+			"serialColumn": "sequence",
+			"restoreGroup": "postgres-forget-cluster"
+		},
+		{
+			"id": "forget-cluster-documents",
+			"table": "svti_forget_cluster_documents",
+			"columns": {
+				"namespace": "text",
+				"digest": "text",
+				"erased_at": "bigint",
+				"stale_until": "bigint"
+			},
+			"indexColumns": [
+				[
+					"namespace",
+					"digest"
+				]
+			],
+			"restoreGroup": "postgres-forget-cluster"
+		},
+		{
 			"id": "aggregate-generations",
 			"table": "svti_aggregate_generations",
 			"columns": {

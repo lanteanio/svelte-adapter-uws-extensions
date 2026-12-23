@@ -235,6 +235,15 @@ it('requires PostgreSQL aggregate counters and high-water marks together', () =>
 	}
 });
 
+it('requires the workers, requests and erased documents of the PostgreSQL cluster erasure together', () => {
+	const all = { 'forget-cluster': 'workers', 'forget-cluster-requests': 'requests', 'forget-cluster-documents': 'documents' };
+	expect(() => validateConfig({ schemaVersion: 1, postgres: { stores: all } })).not.toThrow();
+	for (const id of Object.keys(all)) {
+		const { [id]: _missing, ...stores } = all;
+		expect(() => validateConfig({ schemaVersion: 1, postgres: { stores } })).toThrow('incomplete_restore_group');
+	}
+});
+
 it('requires PostgreSQL alarm rows, retained generation authority and executions together', () => {
 	const all = { alarms: 'svti_alarms', 'alarm-generations': 'svti_alarms_generations', 'alarm-executions': 'svti_alarms_executions' };
 	expect(() => validateConfig({ schemaVersion: 1, postgres: { stores: all } })).not.toThrow();
