@@ -34,7 +34,7 @@ export function resumeExampleCase(page, createStore) {
 		});
 		vi.resetModules();
 		const { connect, on, ready } = await import('svelte-adapter-uws/client');
-		const client = connect({ url: server.wsUrl, reconnectDelay: 20 });
+		const client = connect({ url: server.wsUrl, reconnectInterval: 20 });
 		const stop = on(topic).subscribe(() => {});
 		onTestFinished(() => { stop(); client.close(); vi.unstubAllGlobals(); });
 		await ready();

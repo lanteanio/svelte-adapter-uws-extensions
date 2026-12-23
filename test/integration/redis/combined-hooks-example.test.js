@@ -47,7 +47,7 @@ it.runIf(nativeTestServer)('greets the room for an application message only, not
 	cleanups.push(() => vi.unstubAllGlobals());
 	const { connect, on } = await import('svelte-adapter-uws/client');
 	const { presence, presenceUpdate } = await import('svelte-adapter-uws/plugins/presence/client');
-	const connection = tracked(connect({ url: first.wsUrl, reconnectDelay: 20 }), 'close');
+	const connection = tracked(connect({ url: first.wsUrl, reconnectInterval: 20 }), 'close');
 	let roster = [];
 	cleanups.push(on('chat').subscribe(() => {}));
 	cleanups.push(presence('chat').subscribe(users => { roster = users; }));
