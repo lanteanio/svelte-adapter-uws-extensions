@@ -2,7 +2,7 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
-`createCrdtCluster` makes `svelte-realtime`'s `live.doc` / `live.map` / `live.array` documents work across a cluster. On a single process documents are correct without it; behind a load balancer two editors of one document land on different instances, and without coordination the instances never converge and each overwrites the others' persisted snapshot. Wire the coordinator onto the platform the same way as the other Redis plugins and the realtime layer detects it and routes through it automatically:
+`createCrdtCluster` makes `svelte-realtime`'s `live.doc` / `live.map` / `live.array` documents work across a cluster. With one server and one worker documents are correct without it; behind a load balancer, or on a single server with `CLUSTER_WORKERS` above 1, two editors of one document land on different instances, and without coordination the instances never converge and each overwrites the others' persisted snapshot. Wire the coordinator onto the platform the same way as the other Redis plugins and the realtime layer detects it and routes through it automatically:
 
 <!-- doc-code: ambient names="platform,redis" -->
 ```js

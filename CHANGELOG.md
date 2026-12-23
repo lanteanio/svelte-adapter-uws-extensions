@@ -243,6 +243,7 @@ links to individual options and examples.
 - The [distributed lock guide](docs/extensions/lock.md#errors) distinguishes direct acquisition timeouts from the error Realtime sends to clients.
 - The bus comparison and functions guide now give the supported Redis and Valkey versions for each feature.
 - PostgreSQL replay reports a full `maxInFlight` limit as a storage rejection. Availability-first delivery can send once without a sequence. A lost write acknowledgement still prevents fallback. The initial topic count no longer takes the last slot away from the first write.
+- The [smooth](docs/extensions/smooth.md) and [CRDT](docs/extensions/crdt.md) guides say that worker threads need the coordinator as separate servers do. Without it every worker runs its own copy of a `live.smooth` room.
 - The CRDT, smooth and failure handling guides separate relay limits, retry behavior and recovery steps.
 - The storage guides separate erasure rules, retention windows and replay recovery from normal reads and writes.
 - The presence guide lists Redis key families and update permissions in tables. Related guides separate subscription, delivery and diagnostic behavior.

@@ -2,7 +2,7 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
-`createSmoothCluster` makes `svelte-realtime`'s server-authoritative `live.smooth` entities (prediction / reconciliation) work across a cluster. On a single process they are correct without it; behind a load balancer the clients of one topic land on different instances, and without coordination each instance ticks its own authority - double-applying commands and double-firing one-shot events. Wire the coordinator onto the platform the same way as the other Redis plugins and the realtime layer detects it and routes through it automatically:
+`createSmoothCluster` makes `svelte-realtime`'s server-authoritative `live.smooth` entities (prediction / reconciliation) work across a cluster. With one server and one worker they are correct without it. Behind a load balancer the clients of one topic land on different instances, and without coordination each instance ticks its own authority, so players on different instances do not see each other and one-shot events fire twice. The same happens on a single server with `CLUSTER_WORKERS` above 1: every worker thread is an instance of its own and needs the coordinator. Wire the coordinator onto the platform the same way as the other Redis plugins and the realtime layer detects it and routes through it automatically:
 
 <!-- doc-code: ambient names="platform,redis" -->
 ```js
