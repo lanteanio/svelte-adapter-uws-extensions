@@ -181,6 +181,36 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 		expect(viewer.frames[0]).toEqual({ event: 'state', data: { alice: { id: 'alice', name: 'New' } } });
 	});
 
+	describe.each([undefined, 300])('from before the channel of the room was closed, with a throttle of %s ms', topicThrottle => {
+		const flushed = () => delay((topicThrottle ?? 16) + 50);
+
+		it('do not take off a member who came back on another server', async () => {
+			const [host, peer] = start({ topicThrottle });
+			const alice = await host.join('alice');
+			await flushed();
+			await host.leave(alice);
+			await peer.join('alice');
+			const viewer = await host.watch();
+			await flushed();
+			expect(viewer.roster).toEqual({ alice: { id: 'alice', name: 'alice' } });
+		});
+
+		it('do not bring back a member who has left on another server', async () => {
+			const [host, peer] = start({ topicThrottle });
+			const earlier = await host.watch();
+			const heard = host.gap.message(frame => frame.event === 'join');
+			const alice = await peer.join('alice');
+			await heard;
+			await host.leave(earlier);
+			await peer.leave(alice);
+			const viewer = await host.watch();
+			await flushed();
+			expect(viewer.roster).toEqual({});
+			await peer.join('bob');
+			await poll(() => viewer.roster).toEqual({ bob: { id: 'bob', name: 'bob' } });
+		});
+	});
+
 	it('that the subscriber missed come with the recovered roster', async () => {
 		const [host, peer] = start();
 		const gone = await peer.join('gone');

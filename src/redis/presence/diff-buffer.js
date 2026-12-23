@@ -244,6 +244,11 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		pendingDiffs.clear();
 	}
 
+	/** Forget what is buffered for a topic. */
+	function discardDiff(topic) {
+		pendingDiffs.delete(topic);
+	}
+
 	function dispose() {
 		pendingDiffs.clear();
 		if (diffFlushTimer !== null) {
@@ -253,5 +258,5 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		diffFlushPlatform = null;
 	}
 
-	return { bufferDiff, bufferUpdate, rememberTransient, rememberUnconfirmed, replaceWithState, flushPendingDiffs, dispose };
+	return { bufferDiff, bufferUpdate, rememberTransient, rememberUnconfirmed, replaceWithState, flushPendingDiffs, discardDiff, dispose };
 }

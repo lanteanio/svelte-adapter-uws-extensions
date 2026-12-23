@@ -158,7 +158,7 @@ function isValidPresencePayload(event, payload) {
  *   onRemoteMember?: (topic: string, event: string, payload: any) => boolean
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, cancelReconcile, heardAll = () => true, onEmpty, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, cancelReconcile, onSubscribed, heardAll = () => true, onEmpty, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
 	const topicHashKey = providedTopicHashKey || makeKeys(client).topicHashKey;
 	const eventPrefix = client.key('presence:events:');
 	const publicData = makePublicData(transientFields);
@@ -956,7 +956,9 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 				/** @type {{ overtaken: boolean, done: Promise<void> }} */
 				const record = { overtaken: false, done: /** @type {any} */ (null) };
 				record.done = Promise.resolve(sub.subscribe(ch)).then(() => {
-					if (!record.overtaken && subscriber === sub) subscribedChannels.add(ch);
+					if (record.overtaken || subscriber !== sub) return;
+					subscribedChannels.add(ch);
+					onSubscribed?.(topic);
 				}).finally(() => {
 					if (subscribing.get(ch) === record) subscribing.delete(ch);
 				});

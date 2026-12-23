@@ -309,7 +309,7 @@ export function createPresence(client, options = {}) {
 	// Per-topic diff coalescer; disposeDiffBuffer() is the clear()/destroy() teardown.
 	const {
 		bufferDiff: queueDiff, bufferUpdate: queueUpdate, rememberTransient, rememberUnconfirmed,
-		replaceWithState, flushPendingDiffs, dispose: disposeDiffBuffer
+		replaceWithState, flushPendingDiffs, discardDiff, dispose: disposeDiffBuffer
 	} = createDiffBuffer({
 		emit,
 		localData,
@@ -1093,6 +1093,11 @@ export function createPresence(client, options = {}) {
 		topicHashKey,
 		eventChannel,
 		reconcileTopic,
+		// Nobody here watched the room while its channel was closed. A diff left
+		// over from before would overwrite the roster of the first new viewer.
+		onSubscribed(topic) {
+			if (!localData.has(topic) && !syncCounts.has(topic)) discardDiff(topic);
+		},
 		cancelReconcile(topic) {
 			if (topic !== undefined) { restoring.delete(topic); return; }
 			restoring.clear();
