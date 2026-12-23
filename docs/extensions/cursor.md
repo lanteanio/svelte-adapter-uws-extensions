@@ -250,6 +250,11 @@ in distinct topics waiting, at least 512 and at most 4096; further ones are
 dropped. Leaving the room gives up its waiting request and a read that is
 under way.
 
+A request that arrives while `platform.subscribe(ws, topic)` still waits for a
+subscribe hook gets the outcome of that call. This needs an adapter that
+exports `afterServerGrant` from its `subscriptions` entry. With an older one
+the request is refused, and a page that only watches the room stays empty.
+
 Set `snapshotRateLimit: { cooldownMs, burst, refillPerSec }` to change any
 of the three. A zero cooldown leaves the socket budget in place. Direct
 calls to `snapshot()` are never delayed.

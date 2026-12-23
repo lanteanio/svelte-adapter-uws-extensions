@@ -68,7 +68,11 @@ import { removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectH
 import cursorPlugin from '#adapter-module/plugins/cursor';
 import subscriptions from '#adapter-module/subscriptions';
 const { createCursorWireCodec } = cursorPlugin;
-const { isSubscriptionSettled, observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } = subscriptions;
+const {
+	isSubscriptionSettled, observeSubscriptionRemovals, pendingSubscribe, releaseSubscription,
+	// An adapter without this export cannot say that a grant is running.
+	afterServerGrant = (_ws, _topic, serve) => serve()
+} = subscriptions;
 import { ERASE_FIELD, erasureReader, parseSnapshot, readSnapshot } from './cursor/erase.js';
 import { EVENTS } from './cursor/events.js';
 import { createRenewals } from './cursor/renewals.js';
@@ -2154,8 +2158,9 @@ export function createCursor(client, options = {}) {
 				// tab's subscribe-batch and skips the subscribe hook.
 				if (data.type === 'cursor-snapshot') {
 					// Fire-and-forget, so the rejection needs an owner here: an
-					// unhandled one terminates the worker.
-					observe(ws, data.topic, platform, true).catch(() => { /* snapshot is best-effort */ });
+					// unhandled one terminates the worker. The client asks once, so the
+					// request waits for a platform.subscribe that still runs.
+					afterServerGrant(ws, data.topic, () => observe(ws, data.topic, platform, true)).catch(() => { /* snapshot is best-effort */ });
 					return true;
 				}
 				// Client-reported viewport rect for culling. Routes ONLY to local
