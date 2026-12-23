@@ -208,16 +208,24 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		askConnections.clear();
 	}
 
-	function retireWriterConnection(conn, pipe) {
-		// A driver deadline only settles the command promise. Redis may still
-		// be executing WAIT and would hold subsequent writes on that socket.
-		// The write given up must not arrive behind the next one, while the
-		// other nodes of a Cluster finish theirs.
-		const node = isCluster(conn) ? nodeCarrying(conn, pipe) : conn;
-		if (node) {
-			resetSocket(node.stream);
-			if (node !== conn) closeConnection(node);
-		}
+	/**
+	 * A driver deadline only settles the command promise. Redis may still be
+	 * executing WAIT and would hold subsequent writes on that socket, and the
+	 * write given up must not arrive behind the next one.
+	 */
+	async function retireWriterConnection(conn, pipe) {
+		if (isCluster(conn)) {
+			// Only this node's connection goes. A fresh Cluster would hold up
+			// the writes to every other node until it has a slot map.
+			const node = nodeCarrying(conn, pipe);
+			if (node) {
+				resetSocket(node.stream);
+				closeConnection(node);
+			}
+			// The slot map brings the node back, or names its successor.
+			if (!await refreshSlots(conn, null) || own !== conn) return;
+			// No other node answered: start over from the startup nodes.
+		} else resetSocket(conn.stream);
 		if (own === conn) {
 			own = null;
 			leaveAskConnections();
@@ -274,6 +282,11 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 					maxRedirections: 0,
 					retryDelayOnFailover: 0,
 					retryDelayOnClusterDown: 0,
+					// ioredis asks a random master whether the Cluster is ready
+					// and sends nothing until it answers. One that hangs would
+					// hold up the writes to all others, and the client this one
+					// comes from has asked already.
+					...(shared.status === 'ready' && { enableReadyCheck: false }),
 					redisOptions: { ...shared.options?.redisOptions, ...connectionOptions }
 				});
 				sentByPrimary.clear();
@@ -459,6 +472,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		let pipe;
 		let sent = false;
 		let scripts;
+		let retired;
 		try {
 			conn = connection();
 			transport = conn;
@@ -497,12 +511,12 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			results = await pipe.exec();
 			if (batch[0].cancelled) return;
 			if (!Array.isArray(results)) throw new Error('the pipeline returned no replies');
-			if (commandDeadline(results.at(-1)?.[0])) retireWriterConnection(transport, pipe);
+			if (commandDeadline(results.at(-1)?.[0])) retired = retireWriterConnection(transport, pipe);
 			if (ask !== null) results = results.slice(1);
 			else if (!scripts) scripts = scriptsFor(conn, batch[0].slot);
 		} catch (err) {
 			if (batch[0].cancelled) return;
-			if (sent && commandDeadline(err)) retireWriterConnection(transport, pipe);
+			if (sent && commandDeadline(err)) retired = retireWriterConnection(transport, pipe);
 			// The slot map moved between grouping and sending; nothing was
 			// written, so group each write again on the new map.
 			if (onCluster && batch.length > 1 && messageOf(err) === SPLIT_PIPELINE) {
@@ -515,6 +529,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				return;
 			}
 			for (const write of batch) write.reject(err);
+			await retired;
 			return;
 		} finally {
 			if (sent) {
@@ -564,6 +579,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				// A failed refresh leaves the old map; the resend redirects again.
 			}
 		}
+		if (retired) await retired;
 		for (let i = again.length - 1; i >= 0; i--) enqueue(again[i], true);
 	}
 
@@ -669,11 +685,12 @@ function nodeCarrying(cluster, pipe) {
  * Refresh a Cluster client's slot map; wait briefly first unless the slot has
  * moved for good (MOVED).
  * @param {any} cluster
- * @param {any} err - the redirect, or null for a node this client has no connection to yet
+ * @param {any} err - the redirect, or null for a node this client has no connection to
+ * @returns {Promise<any>} the error when no node answered
  */
 async function refreshSlots(cluster, err) {
 	if (!/^MOVED\b/.test(messageOf(err))) await new Promise((resolve) => setTimer(resolve, MOVING_SLOT_RETRY_MS));
 	if (typeof cluster.refreshSlotsCache === 'function') {
-		await new Promise((resolve) => cluster.refreshSlotsCache(() => resolve(undefined)));
+		return new Promise((resolve) => cluster.refreshSlotsCache(resolve));
 	}
 }

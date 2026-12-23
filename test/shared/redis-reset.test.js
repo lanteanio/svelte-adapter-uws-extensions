@@ -382,21 +382,24 @@ describe.each(transports)('the connection of the replicated writer over $name', 
 		const keyIn = (low) => { for (let i = 0; ; i++) if ((keySlot('k' + i) < HALF) === low) return 'k' + i; };
 		const write = (writer, key) => writer.run(undefined, 'return 1', [key], ['1'], () => true).then((outcome) => outcome.waitError ?? 'OK', (error) => error);
 
-		async function setup(answerA, answerB) {
+		async function setup(answerA, answerB, enableReadyCheck = false) {
 			const servers = [];
 			const slots = (command) => (/^cluster slots$/i.test(command) ? array(servers.map((server, i) =>
 				array([':' + i * HALF + CRLF, ':' + (i * HALF + HALF - 1) + CRLF, array([bulk('127.0.0.1'), ':' + server.port + CRLF, bulk('id' + i)])]))) : undefined);
-			for (const answer of [answerA, answerB]) servers.push(await fakeRedis({ secure, answer: (command, socket) => slots(command) ?? answer(command, socket) }));
-			const client = createRedisClusterClient(new Redis.Cluster([{ host: '127.0.0.1', port: servers[0].port }], {
-				enableReadyCheck: false, redisOptions: tls
+			for (const answer of [answerA, answerB]) servers.push(await fakeRedis({ secure, answer(command, socket) {
+				const reply = answer(command, socket);
+				return reply === undefined ? slots(command) : reply;
+			} }));
+			const client = createRedisClusterClient(new Redis.Cluster(servers.map(({ port }) => ({ host: '127.0.0.1', port })), {
+				enableReadyCheck, redisOptions: tls
 			}), { autoShutdown: false });
 			cleanup.push(() => client.quit());
 			const writer = createReplicatedWriter(client, { minReplicas: 1, timeoutMs: -4500 });
 			cleanup.push(() => writer.destroy());
-			return { a: servers[0], b: servers[1], writer };
+			return { a: servers[0], b: servers[1], client, writer };
 		}
 
-		it('lets a healthy one finish what is in flight, then closes it', async () => {
+		it('leaves the healthy one alone', async () => {
 			let answer;
 			const { a, b, writer } = await setup(silent, (command, socket) => {
 				if (command.startsWith('eval')) return '+OK' + CRLF;
@@ -408,10 +411,62 @@ describe.each(transports)('the connection of the replicated writer over $name', 
 			const healthy = write(writer, keyIn(false));
 			expect(await hung).toBeInstanceOf(Error);
 			await vi.waitFor(() => expect(a.givenUp).toEqual(['ECONNRESET']));
-			expect(b.givenUp).toEqual([]);
 			answer();
 			expect(await healthy).toBe('OK');
-			await vi.waitFor(() => expect(b.givenUp).toEqual(['end']));
+			const opened = b.commands.filter((command) => command === 'info').length;
+			answer = null;
+			const next = write(writer, keyIn(false));
+			await vi.waitFor(() => expect(answer).toBeTypeOf('function'));
+			answer();
+			expect(await next).toBe('OK');
+			// The reader of the slot map does not send INFO.
+			expect(b.commands.filter((command) => command === 'info')).toHaveLength(opened);
+			expect(b.givenUp).toEqual([]);
+		});
+
+		it('writes on to the healthy one at once when the other stops answering', async () => {
+			let hangs = false;
+			const { a, writer } = await setup((command) => (hangs ? null : command.startsWith('wait') ? ':1' + CRLF : undefined),
+				(command) => (command.startsWith('wait') ? ':1' + CRLF : undefined), true);
+			expect(await write(writer, keyIn(true))).toBe('OK');
+			hangs = true;
+			// Whatever ioredis picks at random is the server that hangs.
+			vi.spyOn(Math, 'random').mockReturnValue(0);
+			expect(await write(writer, keyIn(true))).toBeInstanceOf(Error);
+			const late = new Promise((resolve) => setTimeout(resolve, 400, 'late'));
+			expect(await Promise.race([write(writer, keyIn(false)), late])).toBe('OK');
+			hangs = false;
+			await vi.waitFor(async () => expect(await write(writer, keyIn(true))).toBe('OK'), { timeout: 5000 });
+			expect(a.givenUp).toContain('ECONNRESET');
+		});
+
+		it('opens its connection for the healthy one while the other already hangs', async () => {
+			let hangs = false;
+			const wait = (command) => (command.startsWith('wait') ? ':1' + CRLF : undefined);
+			const { client, writer } = await setup((command) => (hangs ? null : wait(command)), wait, true);
+			await client.redis.set(keyIn(false), '1');
+			hangs = true;
+			vi.spyOn(Math, 'random').mockReturnValue(0);
+			// ioredis gives a node one second to tell the slot map.
+			const late = new Promise((resolve) => setTimeout(resolve, 1500, 'late'));
+			expect(await Promise.race([write(writer, keyIn(false)), late])).toBe('OK');
+		});
+
+		it('starts over from the startup nodes when no other one answers', async () => {
+			let hangs = false;
+			const wait = (command) => (hangs ? null : command.startsWith('wait') ? ':1' + CRLF : undefined);
+			const { a, b, client, writer } = await setup(wait, wait);
+			expect(await write(writer, keyIn(true))).toBe('OK');
+			expect(await write(writer, keyIn(false))).toBe('OK');
+			const duplicate = vi.spyOn(client.redis, 'duplicate');
+			hangs = true;
+			expect(await write(writer, keyIn(true))).toBeInstanceOf(Error);
+			await new Promise((resolve) => setTimeout(resolve, 2500));
+			hangs = false;
+			expect(await write(writer, keyIn(true))).toBe('OK');
+			expect(await write(writer, keyIn(false))).toBe('OK');
+			expect(duplicate).toHaveBeenCalledTimes(1);
+			expect([...a.givenUp, ...b.givenUp]).toContain('ECONNRESET');
 		});
 
 		it('resets each one whose own write misses its deadline', async () => {
