@@ -1106,9 +1106,11 @@ export function createPresence(client, options = {}) {
 		topicHashKey,
 		eventChannel,
 		reconcileTopic,
-		// Nobody here watched the room while its channel was closed. A diff left
-		// over from before would overwrite the roster of the first new viewer.
+		// Nobody here heard the room while its channel was closed. A roster read
+		// from before can lack changes, and a diff left over from before would
+		// overwrite the roster of the first new viewer.
 		onSubscribed(topic) {
+			hgetallInflight.delete(topicHashKey(topic));
 			if (!localData.has(topic) && !syncCounts.has(topic)) discardDiff(topic);
 		},
 		cancelReconcile(topic) {

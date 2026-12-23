@@ -211,6 +211,23 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 		});
 	});
 
+	it('that were missed while the channel of the room was closed are read again', async () => {
+		const [host, peer] = start();
+		const alice = await peer.join('alice');
+		await peer.join('bob');
+		const read = holdReply(host.client.redis, 'hgetall');
+		const given = host.open('carol');
+		const joining = host.tracker.join(given.ws, 'room', host.platform);
+		await read.arrived;
+		await host.leave(given);
+		await peer.leave(alice);
+		const viewing = host.watch();
+		await delay(50);
+		read.release();
+		await expect(joining).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		expect((await viewing).roster).toEqual({ bob: { id: 'bob', name: 'bob' } });
+	});
+
 	it('that the subscriber missed come with the recovered roster', async () => {
 		const [host, peer] = start();
 		const gone = await peer.join('gone');
