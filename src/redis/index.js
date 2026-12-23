@@ -11,6 +11,7 @@ import { registerClusterHealth, redisConnectionState } from '../shared/cluster-d
 import { isCluster } from '../shared/cluster.js';
 import { keepCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { closeConnection } from '../shared/redis-subscriber.js';
+import { domainToASCII } from 'node:url';
 import Redis from 'ioredis';
 import { ConnectionError, nameAndCodeOnly } from '../shared/errors.js';
 import { MAX_REDIS_DUPLICATES_PER_CLIENT } from '../shared/caps.js';
@@ -63,6 +64,39 @@ const validateOptions = defineOptions({
 	options: credential(option.object)
 });
 
+// ioredis reads the scheme of any other address as its host.
+const SCHEMES = { redis: 'redis:', valkey: 'redis:', tcp: 'redis:', rediss: 'rediss:', valkeys: 'rediss:' };
+
+/**
+ * The address in a form that ioredis 5.10 and newer versions read alike: 5.10
+ * finds another host in some valid addresses, and Node prints those with their
+ * password in a warning. Throws for no valid URL, as ioredis does from 5.11 on.
+ * A Unix socket path stays as it is, with or without `unix://`.
+ * @param {string} url
+ */
+function normalizeAddress(url) {
+	if (url.startsWith('/') && !url.startsWith('//')) return url;
+	const socket = /^\s*(?:unix|redis\+unix|file):\/\/(\/[^]*)$/i.exec(url);
+	if (socket) return socket[1].trim();
+	// A number alone is a port.
+	if (/^\s*\d+\s*$/.test(url)) return url.trim();
+	const [, scheme, rest] = /** @type {RegExpExecArray} */ (/^(?:([a-z][a-z0-9+.-]*):(?=\/\/))?([^]*)$/i.exec(url.trim()));
+	const protocol = scheme === undefined ? 'redis:' : SCHEMES[scheme.toLowerCase()];
+	if (!protocol) throw Object.assign(new TypeError('unsupported scheme'), { code: 'ERR_INVALID_URL_SCHEME' });
+	const relative = rest.startsWith('//');
+	const parsed = new URL(protocol + (relative ? '' : '//') + rest);
+	// Only http and the like have their host names converted to ASCII.
+	if (parsed.hostname.includes('%')) {
+		const name = decodeURIComponent(parsed.hostname);
+		// An encoded delimiter would cut the name short.
+		const host = /[#/?@:\\]/.test(name) ? '' : domainToASCII(name);
+		if (!host) throw Object.assign(new TypeError('Invalid URL'), { code: 'ERR_INVALID_URL' });
+		parsed.hostname = host;
+	}
+	// Without a scheme a path names a socket, and 5.10 takes `/` for one too.
+	return relative || parsed.pathname.length < 2 ? parsed.href : parsed.href.slice('redis://'.length);
+}
+
 /**
  * Create a Redis client.
  *
@@ -100,7 +134,7 @@ export function createRedisClient(options = {}) {
 
 	let redis;
 	try {
-		redis = new Redis(url, redisOpts);
+		redis = new Redis(normalizeAddress(url), redisOpts);
 	} catch (err) {
 		// No part of the url is shown, masked or not: a password holding an
 		// unencoded '#', '/' or '?' is what makes the parser refuse it, and it

@@ -19,7 +19,7 @@ export const redis = createRedisClient({
 
 | Option | Default | Description |
 |---|---|---|
-| `url` | `'redis://localhost:6379'` | Redis connection URL |
+| `url` | `'redis://localhost:6379'` | Address of the server: `redis://` (also as `valkey://` or `tcp://`), `rediss://` (also as `valkeys://`) for TLS, `host:port`, or the path of a Unix socket, also as `unix://`. Other schemes and invalid URLs are refused. Percent-encode `%`, `#`, `/` and `?` in a password |
 | `keyPrefix` | `''` | Prefix for extension keys and calls to `redis.key(k)`. |
 | `autoShutdown` | `true` | Disconnect on `sveltekit:shutdown` |
 | `options` | One retry; 5s deadlines | Override the [bounded Redis outage policy](../redis-outages.md). By default a sent command whose reply is lost on connection reset rejects with a typed connection error instead of being replayed. |

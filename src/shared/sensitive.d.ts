@@ -65,7 +65,7 @@ export const STRIP_MAX_NODES: number;
  * Redact the password segment of a connection URL so the URL is safe to
  * embed in log lines and error messages. Substitutes the userinfo
  * password with `***` and any `password=` / `pass=` / `pwd=` /
- * `sslpassword=` query-string value with `***`. Other URL bytes (scheme,
+ * `sslpassword=` / `sentinelPassword=` query-string value with `***`. Other URL bytes (scheme,
  * user, host, port, path, fragment, non-password query params) pass through
  * unchanged where their boundaries are unambiguous. Defensive
  * against non-string input so callers can pipe through arbitrary error
@@ -80,7 +80,7 @@ export const STRIP_MAX_NODES: number;
  *   without treating brackets inside a password as host syntax.
  * - **Query-string passwords** (`postgres://host/db?password=hunter2`).
  *   Case-insensitive match on decoded `password` / `pass` / `pwd` /
- *   `sslpassword` keys;
+ *   `sslpassword` / `sentinelPassword` keys;
  *   the value runs to the next `&` or `#`, or to the end of the string.
  * - **Redis addresses without a scheme.** Protocol-relative and bare hosts
  *   support userinfo and query passwords. An absolute Unix socket path

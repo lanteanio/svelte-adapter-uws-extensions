@@ -155,7 +155,7 @@ function decodeJsonEscapesOnce(text) {
 /** @param {string} rawKey */
 function isQueryPasswordKey(rawKey) {
 	const cleaned = rawKey.replace(/[\t\n\r]/g, '');
-	try { return /^(?:password|pass|pwd)$/i.test(decodeURIComponent(cleaned.replace(/\+/g, ' '))); }
+	try { return /^(?:password|pass|pwd|sslpassword|sentinelpassword)$/i.test(decodeURIComponent(cleaned.replace(/\+/g, ' '))); }
 	catch { return false; }
 }
 

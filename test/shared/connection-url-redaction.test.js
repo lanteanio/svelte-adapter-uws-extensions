@@ -156,6 +156,69 @@ describe('connection password delimiters', () => {
 		}
 	});
 
+	it('masks the options and the encoded colon the Redis driver reads', () => {
+		for (const [dsn, expected] of [
+			['redis://host/0?sentinelPassword=credential&db=2', 'redis://host/0?sentinelPassword=***&db=2'],
+			['/run/redis.sock?sentinel%50assword=credential', '/run/redis.sock?sentinel%50assword=***'],
+			// A user name in front of the host, without a scheme or a password.
+			['user@cache?password=credential&db=2', 'user@cache?password=***&db=2'],
+			['@10.0.0.1:6379/0?password=credential', '@10.0.0.1:6379/0?password=***'],
+			// ioredis 5.10 takes what follows as the password, 5.11 as part of the name.
+			['redis://user%3Acredential@host', 'redis://user%3A***@host'],
+			['%3acredential@cache/0', '%3a***@cache/0']
+		]) {
+			expect(redactConnectionUrl(dsn)).toBe(expected);
+			expect(redactConnectionUrl('connect to ' + dsn)).toBe('connect to ' + expected);
+			expect(redactConnectionUrl(JSON.stringify({ dsn }))).toBe(JSON.stringify({ dsn: expected }));
+		}
+		for (const other of ['ops@example.org', 'ratio 3%3A4 at noon', 'see https://example.org/a%3Ab?x=1', 'mail ops@example.org? yes',
+			'GET /login?next=https%3A%2F%2Fapp.example.org 500 for ann@example.org', 'ERR no such key user%3A42 requested by ann@example.org',
+			'GET /login?next=https%3A%2F%2Fapp.example.org%2Fhome&email=ann@example.org 404']) {
+			expect(redactConnectionUrl(other)).toBe(other);
+		}
+		// Far more ranges than a call can take as arguments.
+		expect(redactConnectionUrl('x%3Ay ' + 'a:b@c/ '.repeat(150_000))).not.toContain('a:b@');
+	});
+
+	it('hides every password a driver takes from a generated address', () => {
+		let state = 7;
+		const pick = list => {
+			state = (state + 0x6D2B79F5) | 0;
+			let t = Math.imul(state ^ (state >>> 15), 1 | state);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return list[((t ^ (t >>> 14)) >>> 0) % list.length];
+		};
+		const inside = ['', '', '@', ':', '%3A', '%40', '%', '[', ']', '\\', '"', ' ', '\t', '\n', '+', '&', '=', '#', '?', '/', '%2F', '|', '<', ',', ';', '\u00e4'];
+		let count = 0, taken = 0;
+		const secret = () => { const n = count++; return 'Qa' + n + 'z' + pick(inside) + pick(['', 'Qm' + n + 'z' + pick(inside)]) + 'Qe' + n + 'z'; };
+		const query = () => '?' + pick(['', 'db=0&', 'x=' + secret() + '&']) + pick(['password', 'sentinelPassword', 'sslpassword', 'pass%77ord', 'PASSWORD']) + '=' + secret() + pick(['', '&x=1', '#end']);
+		for (let i = 0; i < 3000; i++) {
+			count = 0;
+			const dsn = pick(['redis://', 'rediss://', 'REDIS://', 'postgres://', 'postgresql://', '//', '', '', '/run/x.sock'])
+				+ pick(['', 'user', 'us er', 'a@b']) + pick(['', ':', ':', ':', '%3A', '::']) + pick([secret(), secret(), ''])
+				+ pick(['@', '@', '@', '']) + pick(['host', '[::1]', '10.0.0.1', 'h_x']) + pick(['', ':6379', ':']) + pick(['', '/0', '/']) + pick(['', query()]);
+			let options;
+			try {
+				if (dsn.startsWith('postgres')) options = new pg.Client(dsn).connectionParameters;
+				else {
+					const { redis } = createRedisClient({ url: dsn, options: { lazyConnect: true }, autoShutdown: false });
+					options = redis.options;
+					redis.disconnect();
+				}
+			} catch { continue; }
+			const parts = [options.password, options.sentinelPassword].flatMap(value => String(value ?? '').match(/Q[ame]\d+z/g) ?? []);
+			// Left readable, so that ordinary text with an encoded colon stays as it is.
+			const prose = /^(?!\w+:\/\/|\/)[^:]*%3A.*\s.*@/i.test(dsn);
+			if (parts.length === 0 || prose) continue;
+			taken++;
+			for (const text of [dsn, 'connect to ' + dsn, 'connect to ' + dsn + ' failed for ann@example.org']) {
+				const shown = redactConnectionUrl(text);
+				expect(parts.filter(part => shown.includes(part)), text).toEqual([]);
+			}
+		}
+		expect(taken).toBeGreaterThan(700);
+	});
+
 	it('uses decoded parameter names and preserves valid JSON fields and escapes', () => {
 		for (const key of ['password', 'pass', 'pwd', '%70assword', 'pass%77ord', 'PASSWORD']) {
 			const dsn = `postgres://host/app?${key}=credential[tail&sslmode=require`;

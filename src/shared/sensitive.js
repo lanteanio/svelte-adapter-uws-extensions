@@ -185,8 +185,8 @@ const REDACT_MAX_JSON_DEPTH = 8;
 /**
  * Redact the password segment of a connection URL so the URL is safe to
  * embed in log lines and error messages. Substitutes the userinfo password
- * with `***` and any `password=` / `pass=` / `pwd=` / `sslpassword=` query-string value
- * with `***`. Other URL bytes (scheme, user, host, port, path, fragment,
+ * with `***` and any `password=` / `pass=` / `pwd=` / `sslpassword=` / `sentinelPassword=`
+ * query-string value with `***`. Other URL bytes (scheme, user, host, port, path, fragment,
  * non-password query params) pass through unchanged where boundaries are
  * unambiguous. Query passwords can consume trailing free text because drivers
  * accept whitespace inside them. Defensive against
@@ -202,8 +202,9 @@ const REDACT_MAX_JSON_DEPTH = 8;
  * - **IPv6 hosts** (`redis://:secret@[::1]:6379`). Host brackets are
  *   preserved, while raw brackets in userinfo remain credential bytes.
  * - **Query-string passwords** (`postgres://host/db?password=hunter2`).
- *   pg accepts `password` and `sslpassword` as connection parameters; redaction is
- *   case-insensitive and matches `password` / `pass` / `pwd` / `sslpassword`.
+ *   pg accepts `password` and `sslpassword` as connection parameters, ioredis
+ *   `password` and `sentinelPassword`; redaction is case-insensitive and
+ *   matches these as well as `pass` / `pwd`.
  * - **Every URL in the string, not just the first.** Callers pass whole
  *   error messages and whole stack traces, which routinely carry the DSN
  *   more than once; redacting only the first occurrence leaks the rest.
@@ -286,9 +287,11 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false, 
 
 	if (!url.includes('@') && !url.includes('?')) return url;
 	const ranges = collectRedactionRanges(url, addressField, false);
-	if (!rawOnly && /\\(?:\/|u002f)/i.test(url)) {
-		const extra = collectRedactionRanges(url, addressField, true);
-		if (extra.length > 0) ranges.push(...extra);
+	if (!rawOnly) {
+		const escaped = /\\(?:\/|u002f)/i.test(url);
+		if (escaped) for (const range of collectRedactionRanges(url, addressField, true)) ranges.push(range);
+		// ioredis 5.10 splits user and password at an encoded colon as well.
+		if (/%3a/i.test(url)) for (const range of collectRedactionRanges(url, addressField, escaped, true)) ranges.push(range);
 	}
 	if (ranges.length === 0) return url;
 	if (ranges.length > 1) ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
@@ -313,11 +316,12 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false, 
  * counts so redacted ranges map back to the original string cleanly.
  * @param {string} source
  * @param {boolean} unescapeSlashes
+ * @param {boolean} decodeColons - read `%3A` as a colon
  */
-function buildScan(source, unescapeSlashes) {
+function buildScan(source, unescapeSlashes, decodeColons) {
 	const needsStrip = /[\t\n\r]/.test(source);
 	const needsUnescape = unescapeSlashes && /\\(?:\/|u002f)/i.test(source);
-	if (!needsStrip && !needsUnescape) return { scan: source, offsets: null, controlCount: null };
+	if (!needsStrip && !needsUnescape && !decodeColons) return { scan: source, offsets: null, controlCount: null };
 	const offsets = [];
 	const controlCount = needsStrip ? [] : null;
 	const chars = [];
@@ -325,6 +329,13 @@ function buildScan(source, unescapeSlashes) {
 	for (let i = 0; i < source.length; i++) {
 		const code = source.charCodeAt(i);
 		if (code === 9 || code === 10 || code === 13) { skipped++; continue; }
+		if (decodeColons && code === 37 && /^3a$/i.test(source.slice(i + 1, i + 3))) {
+			chars.push(':');
+			offsets.push(i);
+			if (controlCount) controlCount.push(skipped);
+			i += 2;
+			continue;
+		}
 		if (needsUnescape && code === 92) {
 			// A diagnostic can contain JSON quoted inside more JSON without
 			// being a JSON document itself. Collapse the full escape run in
@@ -360,13 +371,14 @@ function buildScan(source, unescapeSlashes) {
  * @param {string} url
  * @param {boolean} addressField
  * @param {boolean} unescapeSlashes
+ * @param {boolean} [decodeColons]
  * @returns {Array<[number, number]>}
  */
-function collectRedactionRanges(url, addressField, unescapeSlashes) {
+function collectRedactionRanges(url, addressField, unescapeSlashes, decodeColons = false) {
 	// WHATWG parsing removes these controls even inside schemes and keys.
 	// Keep an offset map only when needed, so the output retains original
 	// non-credential text rather than normalizing a whole diagnostic.
-	const { scan, offsets, controlCount } = buildScan(url, unescapeSlashes);
+	const { scan, offsets, controlCount } = buildScan(url, unescapeSlashes, decodeColons);
 	if (!scan.includes('@') && !scan.includes('?')) return [];
 
 	// Collect ranges on the original scan before removing anything. A query
@@ -455,8 +467,17 @@ function collectRedactionRanges(url, addressField, unescapeSlashes) {
 			const label = !addressField && bare && /^(?:[\w.]*error|warning|failure|failed)$/i.test(name) &&
 				scan[start] === ' ' && wordBeforeAt > start &&
 				(separateAddress || (mailHost && /(?!\p{Default_Ignorable_Code_Point})[\p{L}\p{N}]/u.test(scan.slice(start, wordBeforeAt))));
-			if (scheme || relative || pgScheme || (lastHostAt >= start && !label)) {
-				if (bare) hide(i + 1, pgScheme ? lastAt : lastHostAt);
+			// Encoded colons are common in ordinary messages. Without a scheme such
+			// a password ends at the first space, and an encoded URL holds none.
+			let end = lastHostAt;
+			if (decodeColons && !addressField && bare && !pgScheme && url[offsets[i]] === '%') {
+				end = -1;
+				for (let j = /^%2f%2f/i.test(scan.slice(start, start + 6)) ? lastHostAt + 1 : start; j <= lastHostAt && !/\s/.test(scan[j]); j++) {
+					if (scan[j] === '@' && HOST_START.test(scan[j + 1] ?? '')) end = j;
+				}
+			}
+			if (scheme || relative || pgScheme || (end >= start && !label)) {
+				if (bare) hide(i + 1, pgScheme ? lastAt : end);
 				else if (lastAt >= start) {
 					const colon = scan.slice(start, lastAt).indexOf(':');
 					if (colon !== -1) hide(start + colon + 1, lastAt);
@@ -613,6 +634,8 @@ function hasBareQueryHost(scan, rawStarts, token, minStart, end) {
 			colonPos = p;
 			validPortAtColon = nonDigit >= slash;
 		}
+		// Whatever stands before an @ is the user of this host.
+		if (ch === '@' && p + 1 < slash && (badHostChar === slash || (badHostChar === colonPos && validPortAtColon))) return true;
 		if (ch === '/') slash = p;
 		if (ch < '0' || ch > '9') nonDigit = p;
 		if (':/?#@&= '.includes(ch)) badHostChar = p;
@@ -1031,7 +1054,7 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 
 /** @param {string} key */
 function isPasswordParameter(key) {
-	try { return /^(?:password|pass|pwd|sslpassword)$/i.test(decodeURIComponent(key.replace(/\+/g, ' '))); }
+	try { return /^(?:password|pass|pwd|sslpassword|sentinelpassword)$/i.test(decodeURIComponent(key.replace(/\+/g, ' '))); }
 	catch { return false; }
 }
 

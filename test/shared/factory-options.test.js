@@ -58,7 +58,6 @@ import { createBusValidator } from '../../src/shared/bus-validate.js';
 import { createForgetStore } from '../../src/shared/forget-store.js';
 import { createAggregateGenerationStore } from '../../src/redis/aggregate-generations.js';
 import { capabilityCookie } from '../../src/capability-cookie.js';
-import { ioredis510 } from '../helpers/ioredis-version.js';
 import { createMetrics, wirePublishRateMetrics, wireClusterPublishRateMetrics } from '../../src/prometheus/index.js';
 
 const MAX = MAX_TIMER_INTERVAL_MS;
@@ -1054,8 +1053,6 @@ describe('a refused credential option names the kind of value, never the value',
 		const url = `redis://app:${canary}${char}rest@cache.internal:6379`;
 		const { thrown, text } = refusal(() => createRedisClient({ url, autoShutdown: false, options: { lazyConnect: true } }));
 		expect(text).not.toContain(canary);
-		// ioredis 5.10 accepts these addresses, so nothing is refused.
-		if (ioredis510) return expect(thrown).toBeUndefined();
 		expect(thrown).toBeInstanceOf(TypeError);
 		expect(thrown.code).toBeUndefined();
 		expect(thrown.message).toBe('redis: failed to create client (ERR_INVALID_URL); the url is not shown because it can carry a credential');
@@ -1067,6 +1064,47 @@ describe('a refused credential option names the kind of value, never the value',
 		expect(shown).not.toContain(canary);
 		expect(shown).not.toContain('rest@');
 		expect(shown).not.toContain('.internal');
+	});
+
+	it.each(['#', '/', '?', '@', ':', '\\'])('createRedisClient: refuses an encoded %s in the host name', delimiter => {
+		const { thrown, text } = refusal(() => createRedisClient({ url: 'redis://cache' + encodeURIComponent(delimiter) + 'canary:6379', autoShutdown: false, options: { lazyConnect: true } }));
+		expect(thrown.message).toBe('redis: failed to create client (ERR_INVALID_URL); the url is not shown because it can carry a credential');
+		expect(text).not.toContain('canary');
+	});
+
+	it.each(['http://', 'redis+tls://', 'postgres://'])('createRedisClient: refuses the scheme %s without showing the address', scheme => {
+		const { thrown, text } = refusal(() => createRedisClient({ url: scheme + 'app:canary-pw-7713@cache.internal:6379', autoShutdown: false, options: { lazyConnect: true } }));
+		expect(thrown.message).toBe('redis: failed to create client (ERR_INVALID_URL_SCHEME); the url is not shown because it can carry a credential');
+		expect(text).not.toContain('canary');
+		expect(text).not.toContain('cache.internal');
+	});
+
+	it('createRedisClient: hands the driver an address that every supported version reads alike', () => {
+		for (const [url, expected] of [
+			['redis://app:back\\slash@cache:6380/2', { host: 'cache', port: 6380, username: 'app', password: 'back\\slash', db: 2 }],
+			['app:br[ack]et@cache:6380', { host: 'cache', port: 6380, username: 'app', password: 'br[ack]et' }],
+			['redis://app:pw@m\u00fcnchen.example:6390/2', { host: 'xn--mnchen-3ya.example', port: 6390, username: 'app', password: 'pw', db: 2 }],
+			['valkey://app:pw@cache:6380/2', { host: 'cache', port: 6380, username: 'app', password: 'pw', db: 2 }],
+			['tcp://10.0.0.1:6380', { host: '10.0.0.1', port: 6380 }],
+			['valkeys://cache:6380', { host: 'cache', port: 6380, tls: true }],
+			['REDISS://cache:6380', { host: 'cache', port: 6380, tls: true }],
+			['//cache:6380/2', { host: 'cache', port: 6380, db: 2 }],
+			['redis://cache:6380\n', { host: 'cache', port: 6380 }],
+			['cache:6380', { host: 'cache', port: 6380 }],
+			['[::1]:6380', { host: '::1', port: 6380 }],
+			['6380', { host: 'localhost', port: 6380 }],
+			['localhost:6380/', { host: 'localhost', port: 6380 }],
+			['localhost:6380/?db=1', { host: 'localhost', port: 6380, db: 1 }],
+			['app:pw@cache:6380', { host: 'cache', port: 6380, username: 'app', password: 'pw' }],
+			['unix:///run/redis.sock?db=3', { path: '/run/redis.sock', db: 3 }],
+			['redis+unix:///run/redis.sock', { path: '/run/redis.sock' }],
+			['/run/redis.sock?db=3', { path: '/run/redis.sock', db: 3 }]
+		]) {
+			const client = keep(createRedisClient({ url, autoShutdown: false, options: { lazyConnect: true } }));
+			expect(client.redis.options).toMatchObject(expected);
+			// ioredis 5.10 connects to a socket with this name.
+			expect(client.redis.options.path).not.toBe('/');
+		}
 	});
 
 	it.each(['#', '/', '?'])('createPgClient: a pool error refusing the connection string (%s in the password) does not carry it', async (char) => {

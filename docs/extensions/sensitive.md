@@ -37,7 +37,7 @@ JSON.stringify(safe);               // safe to serialize
 
 ## `redactConnectionUrl(url)` -- safe to embed in logs and errors
 
-Redacts the password segment of a connection URL so the URL is safe to include in error messages, structured log lines, or assertion context. Substitutes `:password@` userinfo and `password=` / `pass=` / `pwd=` / `sslpassword=` query params with `***`.
+Redacts the password segment of a connection URL so the URL is safe to include in error messages, structured log lines, or assertion context. Substitutes `:password@` userinfo and `password=` / `pass=` / `pwd=` / `sslpassword=` / `sentinelPassword=` query params with `***`.
 
 A query password runs to the next `&` or `#`; with neither after it, everything to the end of the input is replaced. A userinfo password runs from the first `:` after `://` to the last `@` before the next `/`, `?` or `#`, so when a URL with no path, query or fragment is followed by text containing an `@`, everything from that `:` to the last such `@` is removed, host and port included. Other bytes pass through unchanged, except that a JSON string that held a password is re-encoded.
 
@@ -47,7 +47,7 @@ The scanner also recognizes addresses without `://`, including Unix socket paths
 
 - **Passwords containing `@`** (`redis://user:p@ssword@host`) -- a first-`@` regex stops too early and leaks the password tail; the scan walks to the LAST `@` in the authority region.
 - **IPv6 hosts** (`redis://:secret@[::1]:6379`) -- host brackets are kept, and brackets inside a password count as password bytes, since drivers accept them there.
-- **Query-string passwords** (`postgres://host/db?password=hunter2`) -- pg accepts `password` and `sslpassword` as connection parameters; redaction matches `password`, `pass`, `pwd` and `sslpassword` case-insensitively, also when percent-encoded.
+- **Query-string passwords** (`postgres://host/db?password=hunter2`) -- pg accepts `password` and `sslpassword` as connection parameters, ioredis `password` and `sentinelPassword`; redaction matches these, `pass` and `pwd` case-insensitively, also when percent-encoded.
 
 ```js
 import { redactConnectionUrl } from 'svelte-adapter-uws-extensions/sensitive';
