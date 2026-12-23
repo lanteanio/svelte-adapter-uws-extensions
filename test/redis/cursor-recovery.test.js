@@ -241,7 +241,7 @@ describe('cursor relay recovery', () => {
 		} finally { renewals.stop(); }
 	});
 
-	it('keeps renewed membership independent of expired positions and rejects outdated join and roster generations', async () => {
+	it('keeps the last position of a renewed member and rejects outdated join and roster generations', async () => {
 		virtualClock();
 		const { cursor, client, platform } = setup({ ttlSeconds: 3 });
 		const watcher = mockWs({ id: 'watcher' });
@@ -255,7 +255,7 @@ describe('cursor relay recovery', () => {
 		platform.reset();
 		await cursor.snapshot(watcher, 'board', platform);
 		expect(platform.sent.filter(f => f.event === 'catalog').at(-1).data).toEqual([{ ...member, renew: true }]);
-		expect(platform.sent.filter(f => f.event === 'bulk').flatMap(f => f.data)).toEqual([]);
+		expect(platform.sent.filter(f => f.event === 'bulk').flatMap(f => f.data)).toEqual([{ key: member.key, data: { x: 5 } }]);
 		platform.reset();
 		await peer(client, 'join', { ...member, user: 'stale' }, 1);
 		await peer(client, 'roster', [member], [1]);
@@ -266,6 +266,96 @@ describe('cursor relay recovery', () => {
 		expect(platform.published.filter(f => f.event === 'join' || f.event === 'roster')).toEqual([]);
 		await peer(client, 'roster', [member], [3]);
 		expect(platform.published.filter(f => f.event === 'roster').map(f => f.data)).toEqual([[member]]);
+	});
+
+	it.each(['stays', 'comes back'])('shows a member who sits still at the last position to a visitor who %s, until the relay drops', async visitor => {
+		virtualClock();
+		const { cursor, client, platform, reconnect } = setup({ ttlSeconds: 1 });
+		if (visitor === 'stays') await cursor.attach(mockWs({ id: 'watcher' }), 'board', platform);
+		const visit = async () => {
+			const ws = mockWs({ id: 'visitor' });
+			platform.reset();
+			await cursor.attach(ws, 'board', platform);
+			const of = event => platform.sent.filter(f => f.event === event).flatMap(f => f.data);
+			const found = [of('catalog').map(member => member.key), of('bulk').map(position => position.data)];
+			await cursor.hooks.close(ws, { platform });
+			return found;
+		};
+		await visit();
+		const member = { key: 'peer:1', user: { id: 'peer' } };
+		await peer(client, 'join', { ...member, renew: true }, 1);
+		await peer(client, 'update', { key: member.key, data: { x: 5 } });
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(await visit()).toEqual([['peer:1'], [{ x: 5 }]]);
+
+		connections.at(-1).emit('close');
+		reconnect();
+		await flush();
+		if (visitor === 'comes back') expect(await visit()).toEqual([[], []]);
+		await peer(client, 'roster', [member], [1]);
+		expect(await visit()).toEqual([['peer:1'], []]);
+		await vi.advanceTimersByTimeAsync(1);
+		await peer(client, 'update', { key: member.key, data: { x: 6 } });
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(await visit()).toEqual([['peer:1'], [{ x: 6 }]]);
+		// Three renewals missed since the last one.
+		await vi.advanceTimersByTimeAsync(30_001);
+		expect(await visit()).toEqual([[], []]);
+	});
+
+	it('prefers the stored position after a gap', async () => {
+		virtualClock();
+		const { cursor, client, platform, reconnect } = setup();
+		const watcher = mockWs({ id: 'watcher' });
+		const positions = async () => {
+			platform.reset();
+			await cursor.snapshot(watcher, 'board', platform);
+			return platform.sent.filter(f => f.event === 'bulk').flatMap(f => f.data.map(position => position.data));
+		};
+		await cursor.attach(watcher, 'board', platform);
+		await peer(client, 'join', { key: 'peer:1', user: { id: 'peer' }, renew: true }, 1);
+		await peer(client, 'update', { key: 'peer:1', data: { x: 5 } });
+		connections.at(-1).emit('close');
+		// Nobody here heard the move to 7.
+		await client.redis.hset(client.key('cursor:{board}'), 'peer:1', JSON.stringify({ user: { id: 'peer' }, data: { x: 7 }, ts: Date.now() + 10, activation: 1, renew: true }));
+		await vi.advanceTimersByTimeAsync(10);
+		reconnect();
+		await flush();
+		expect(await positions()).toEqual([{ x: 7 }]);
+		await vi.advanceTimersByTimeAsync(1);
+		await peer(client, 'update', { key: 'peer:1', data: { x: 8 } });
+		expect(await positions()).toEqual([{ x: 8 }]);
+	});
+
+	it('prefers a stored position to one heard longer ago than the TTL', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup();
+		const watcher = mockWs({ id: 'watcher' });
+		await cursor.attach(watcher, 'board', platform);
+		await peer(client, 'join', { key: 'peer:1', user: { id: 'peer' }, renew: true }, 1);
+		await peer(client, 'update', { key: 'peer:1', data: { x: 5 } });
+		await vi.advanceTimersByTimeAsync(40_000);
+		// Stored, but the relay message of this move was lost.
+		await client.redis.hset(client.key('cursor:{board}'), 'peer:1', JSON.stringify({ user: { id: 'peer' }, data: { x: 7 }, ts: Date.now(), activation: 1, renew: true }));
+		platform.reset();
+		await cursor.snapshot(watcher, 'board', platform);
+		expect(platform.sent.filter(f => f.event === 'bulk').flatMap(f => f.data.map(position => position.data))).toEqual([{ x: 7 }]);
+	});
+
+	it('keeps no position of a room whose viewers left without a hook', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup();
+		let viewers = 1;
+		platform.subscribers = topic => topic === '__cursor:board' ? viewers : 0;
+		await cursor.attach(mockWs({ id: 'elsewhere' }), 'other', platform);
+		await peer(client, 'join', { key: 'peer:1', user: { id: 'peer' }, renew: true }, 1);
+		await peer(client, 'update', { key: 'peer:1', data: { x: 5 } });
+		viewers = 0;
+		await peer(client, 'update', { key: 'peer:1', data: { x: 7 } });
+		await vi.advanceTimersByTimeAsync(40_000);
+		platform.reset();
+		await cursor.attach(mockWs({ id: 'visitor' }), 'board', platform);
+		expect(platform.sent.filter(f => f.event === 'bulk').flatMap(f => f.data)).toEqual([]);
 	});
 
 	it('takes positions only from the current activation when the hash and live renewal are out of order', async () => {

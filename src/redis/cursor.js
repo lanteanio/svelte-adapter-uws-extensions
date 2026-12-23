@@ -828,7 +828,7 @@ export function createCursor(client, options = {}) {
 		// A read in flight may have missed these rows. A watcher that
 		// arrives now must not join it.
 		if (!watched && parsed.event === EVENTS.STORED) pendingReads.delete(parsed.topic);
-		if (!watched && !roster.follows(parsed.topic)) return;
+		if (!watched && !roster.follows(parsed.topic)) { roster.forget(parsed.topic); return; }
 		const payload = roster.record(parsed.topic, parsed.event, parsed.payload, parsed.activation);
 		if (!watched || (parsed.event === EVENTS.ROSTER && !payload.length)) return;
 		// Receiver-side coalescing for high-frequency cursor-position
@@ -896,7 +896,7 @@ export function createCursor(client, options = {}) {
 		mergeRoster: roster.merge,
 		invalidateRead: topic => pendingReads.delete(topic),
 		invalidateConfirmations: roster.invalidateConfirmations,
-		relayLost: roster.stopFollowing,
+		relayLost: roster.relayLost,
 		restoreLocal(platform, snapshots) {
 			for (const [topic, entries] of topics) for (const [key, entry] of entries) {
 				if (entry.removing || !snapshots.has(topic)) continue;

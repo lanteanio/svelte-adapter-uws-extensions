@@ -18,6 +18,8 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 	let disposed = false;
 	let version = 0;
 	let connectionEpoch = 0;
+	// When the relay was last lost. Later moves reached this worker without a gap.
+	let lostAt = -Infinity;
 
 	function confirmLater(minDelay = 1) {
 		if (disposed || confirming || confirmationTimer !== null || provisional.size === 0) return;
@@ -64,8 +66,7 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 		if (!inUse(topic)) drop(topic);
 	}
 	function drop(topic) {
-		live.delete(topic);
-		provisional.delete(topic);
+		if (live.delete(topic)) provisional.delete(topic);
 	}
 	function release(topic) {
 		unused.delete(topic);
@@ -194,7 +195,11 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 			const merged = { ...result.get(key), key };
 			if (entry.activation > merged.activation) delete merged.data;
 			if ('user' in entry) { merged.user = entry.user; merged.renew = entry.renew; }
-			if ('data' in entry && entry.dataAt >= liveCutoff) merged.data = entry.data;
+			// A position heard within the TTL and since the last gap is the newest
+			// one. Any other goes behind the stored position. Without a stored one
+			// a renewed member who sits still keeps it for as long as there is no gap.
+			const recent = entry.dataAt >= liveCutoff, unbroken = entry.dataAt > lostAt;
+			if ('data' in entry && (merged.data === undefined ? recent || (unbroken && entry.renew) : recent && unbroken)) merged.data = entry.data;
 			if ('user' in merged) result.set(key, merged);
 		}
 		// An overlay may expire while its confirming read is in flight.
@@ -230,5 +235,5 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 			if (!entry.removed && fresh(entry, current) && 'user' in entry) visit(topic, key, entry.user, entry.activation);
 		}
 	}
-	return { record, merge, visitKnown, invalidateConfirmations() { connectionEpoch++; }, stopFollowing() { for (const topic of [...unused.keys()]) forget(topic); }, activationOf: (topic, field) => live.get(topic)?.get(field)?.activation, release, follows: topic => unused.has(topic), clear, dispose() { disposed = true; clear(); } };
+	return { record, merge, visitKnown, invalidateConfirmations() { connectionEpoch++; }, relayLost() { lostAt = monotonicNow(); for (const topic of [...unused.keys()]) forget(topic); }, activationOf: (topic, field) => live.get(topic)?.get(field)?.activation, release, forget: drop, follows: topic => unused.has(topic), clear, dispose() { disposed = true; clear(); } };
 }

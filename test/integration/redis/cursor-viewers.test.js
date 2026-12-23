@@ -131,6 +131,23 @@ it.runIf(nativeTestServer).each([
 	expect(watching.relayed).toHaveLength(before);
 });
 
+it.runIf(nativeTestServer).each([true, false])('shows a page that comes back the cursor of somebody who sits still on another instance, binary %s', async binary => {
+	const prefix = 'inttest-cursor-viewers:' + randomUUID() + ':', options = { binary, ttlSeconds: 1 };
+	const watching = await serve(prefix, options), moving = await serve(prefix, options);
+	const before = await page(watching, true);
+	const mover = await join(moving, 'still', 7);
+	await expect.poll(before.drawn, WAIT).toEqual({ still: 7 });
+	before.leave();
+	before.connection.close();
+	await expect.poll(async () => (await moving.cursors.list(ROOM)).length, WAIT).toBe(0);
+	await new Promise(resolve => setTimeout(resolve, 1000));
+
+	const after = await page(watching, true);
+	await expect.poll(after.drawn, WAIT).toEqual({ still: 7 });
+	mover.move(8);
+	await expect.poll(after.drawn, WAIT).toEqual({ still: 8 });
+});
+
 it.runIf(nativeTestServer)('sends nothing to a viewer without a grant, also when it is withdrawn while Redis is read', async () => {
 	const prefix = 'inttest-cursor-viewers:' + randomUUID() + ':', options = { armed: true, binary: false };
 	const watching = await serve(prefix, options), moving = await serve(prefix, options);

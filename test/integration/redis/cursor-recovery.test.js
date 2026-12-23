@@ -76,6 +76,32 @@ describe('cursor recovery over Redis connections', () => {
 		expect(frameCount(remote)).toBeLessThan(24);
 	});
 
+	it('shows a cursor that has not moved for longer than the ttl to a visitor who comes back, until the relay drops', async () => {
+		const options = { ttlSeconds: 1 };
+		const a = track(admin, options), here = mockPlatform();
+		a.update(mockWs({ id: 'still' }), 'board', { x: 5 }, here);
+		await expect.poll(subscriberIds).toHaveLength(1);
+		const [own] = await subscriberIds();
+		const b = track(makeClient(), options), there = mockPlatform();
+		const visit = async () => {
+			const ws = mockWs({ id: 'visitor' });
+			there.reset();
+			await b.attach(ws, 'board', there);
+			const found = there.sent.filter(f => f.event === 'bulk').flatMap(f => f.data).map(position => position.data);
+			await b.hooks.close(ws, { platform: there });
+			return found;
+		};
+		await visit();
+		a.update(mockWs({ id: 'other' }), 'board', { x: 9 }, here);
+		await new Promise(resolve => setTimeout(resolve, 2500));
+		expect(await admin.redis.hlen(admin.key('cursor:{board}'))).toBe(0);
+		expect(await visit()).toEqual([{ x: 9 }]);
+
+		for (const { server, id } of await subscriberIds()) if (id !== own.id || server !== own.server) await server.call('CLIENT', 'KILL', 'ID', id);
+		await expect.poll(async () => (await subscriberIds()).length).toBe(2);
+		await expect.poll(visit).toEqual([]);
+	});
+
 	it('removes a departed peer after a lost REMOVE and a real subscriber reconnect', async () => {
 		const watcher = track(admin);
 		const watcherPlatform = mockPlatform();

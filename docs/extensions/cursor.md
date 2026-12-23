@@ -236,10 +236,15 @@ one position frame, whatever its size.
 
 An instance goes on following a room for about 90 seconds after its last
 local user has left. Someone who reloads the page then sees the others at
-once, also those who have not moved for longer than `ttlSeconds` and have no
-row in Redis any more. After that, beyond 4096 such rooms, or when its relay
-connection drops, the instance forgets the room. A visitor may then wait up to 30 seconds for a member who
-sits still.
+once with their last position, also those who have not moved for longer than
+`ttlSeconds` and have no row in Redis any more. After that, beyond 4096 such
+rooms, or when its relay connection drops, the instance forgets the room. For
+a member who sits still, a visitor may then wait up to 30 seconds, and the
+cursor comes with the next move. The same holds for an instance that did not
+follow the room before.
+
+A position from before a dropped relay connection may have changed since. The
+position in Redis replaces it, and without one it is shown for `ttlSeconds`.
 
 ### Snapshot requests
 
