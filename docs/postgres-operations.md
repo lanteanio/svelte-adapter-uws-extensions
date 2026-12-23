@@ -35,7 +35,11 @@ max_connections >= application + migrations + administration
 Streaming replication senders are limited by `max_wal_senders` instead.
 
 Leave headroom for a replica that reconnects before the server has noticed the
-old session's loss. Advisory election does not reduce the budget: every follower
+old session's loss. For an idle session that takes up to two minutes on the
+pools that `createPgClient()` creates, and by default about two hours on others. For a pool
+you hand in and for `createClient()` sessions set `tcp_keepalives_idle`,
+`tcp_keepalives_interval` and `tcp_keepalives_count` on the server or role, for
+example to 60, 10 and 3. See [after a query timeout](./postgres-support.md#after-a-query-timeout). Advisory election does not reduce the budget: every follower
 keeps its session to retry the lock.
 
 Behind PgBouncer the budget splits in two. Every application connection is a

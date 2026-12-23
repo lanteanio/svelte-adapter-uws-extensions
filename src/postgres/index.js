@@ -11,6 +11,7 @@ import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboar
 import pg from 'pg';
 import { registerPgLifecycle, settlePgWork } from './_client-lifecycle.js';
 import { createPoolOperations, isPgTimeout, replayAdmission, stripPreparedName } from './_pool-operations.js';
+import { createPoolClient } from './_pool-client.js';
 import { withTimeoutSignal } from './_timeout-signal.js';
 import { ConnectionError, TimeoutError, isNetworkFailure, nameAndCodeOnly } from '../shared/errors.js';
 import { redactConnectionUrl } from '../shared/sensitive.js';
@@ -107,6 +108,10 @@ export function createPgClient(opts) {
 			if (!Number.isSafeInteger(poolOptions[name]) || poolOptions[name] < 0 || poolOptions[name] > 2147483647) throw new TypeError('postgres: options.' + name + ' must be an integer between 0 and 2147483647');
 		}
 	}
+	const usedOptions = ownedPool ? poolOptions : externalPool.options;
+	const poolerIndicator = detectTransactionPooler(opts.connectionString, poolOptions)
+		?? detectTransactionPooler(usedOptions?.connectionString, usedOptions);
+	const preparedStatements = opts.preparedStatements !== false;
 	if (ownedPool && typeof poolOptions.onConnect === 'function' && poolOptions.connectionTimeoutMillis) {
 		// pg stops its connection timer before this hook. Rejecting the
 		// hook lets pg discard the connection and finish pool.end().
@@ -129,7 +134,6 @@ export function createPgClient(opts) {
 	// no auto-shutdown (the caller drives the lifecycle), but the option is
 	// still honored if explicitly set.
 	const autoShutdown = opts.autoShutdown !== undefined ? opts.autoShutdown !== false : ownedPool;
-	const preparedStatements = opts.preparedStatements !== false;
 
 	/** @type {number | null} */
 	let poolFailedAt = null;
@@ -153,7 +157,13 @@ export function createPgClient(opts) {
 		try {
 			pool = new Pool({
 				connectionString: opts.connectionString,
-				...poolOptions
+				...poolOptions,
+				// An application's own Client or socket closes the way it always
+				// did. Behind a transaction pooler a setting would stay on a
+				// server connection that others share.
+				...(!poolOptions.Client && !poolOptions.stream && {
+					Client: createPoolClient(!poolerIndicator && preparedStatements)
+				})
 			});
 		} catch (err) {
 			throw new TypeError('postgres: failed to create pool', { cause: nameAndCodeOnly(err) });
@@ -330,8 +340,6 @@ export function createPgClient(opts) {
 
 		end
 	};
-	const poolerIndicator = detectTransactionPooler(opts.connectionString, poolOptions)
-		?? detectTransactionPooler(pool.options?.connectionString, pool.options);
 	if (poolerIndicator) {
 		Object.defineProperty(api, POOLER_INDICATOR, { value: poolerIndicator, enumerable: false, configurable: false });
 	}

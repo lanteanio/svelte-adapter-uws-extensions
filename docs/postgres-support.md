@@ -63,7 +63,7 @@ This verifies the server floor, not schema readiness, migration privileges, pool
 | Setting | Default | Scope |
 | --- | --- | --- |
 | `options.connectionTimeoutMillis` | `10000` | Maximum wait for pool checkout or a new connection. On owned pools, an `onConnect` hook has this same limit starting when the hook runs. |
-| `options.query_timeout` | `30000` | Driver query read deadline after checkout. |
+| `options.query_timeout` | `30000` | Driver query read deadline after checkout. The statement [can have run](#after-a-query-timeout). |
 | `options.statement_timeout` | `30000` | PostgreSQL execution deadline per statement. |
 | `maxInFlight` | `100` | Total unsettled wrapper `query()` and `connect()` operations, including [reserved replay writes](replay-topics.md#waits). |
 
@@ -72,6 +72,53 @@ Each setting accepts `0` to disable its bound. Timeout values must be integers f
 Admission happens before entering the driver queue. Excess calls reject with a `ConnectionError` whose `code` is `PG_CAPACITY_EXCEEDED`. A task that is already running is the exception: the task runner may renew its lease, start its next attempt, store its outcome and read the outcome of a worker that took the task over at the limit, so each running task can add up to two operations. A wrapper you put around the client has to pass on the third argument of `query()` for this. Store and notification-bridge breakers leave dependency health unchanged for these local rejections and release a held half-open probe; they still count actual driver failures. A query holds admission through checkout and query settlement. `connect()` holds admission only until checkout settles; the caller then owns the lease and must release it. The driver's pool `max` still bounds checked-out connections. Direct calls through `client.pool`, acquired-client queries, and standalone `createClient()` sessions bypass wrapper admission. Owned timeout defaults also apply to standalone sessions.
 
 A supplied `pool` retains its original settings and lifecycle. Its default `maxInFlight` is `0`; opt into admission with `createPgClient({ pool, maxInFlight: 100 })`. Configure `connectionTimeoutMillis`, `query_timeout` and `statement_timeout` on the original `pg.Pool` before passing it in. `options` does not reconfigure that pool, and `end()` leaves that pool open. If a connection string is also supplied for `createClient()`, the standalone connection uses the supplied `options`. TCP keepalive defaults to enabled with a 30000 ms initial delay for standalone connections in both pool modes. Set `keepAlive: false` to disable it, or set `keepAliveInitialDelayMillis` to change the delay.
+
+### After a query timeout
+
+A statement that is rejected with `query timed out` can have run: PostgreSQL may
+have executed it before the deadline, with only the reply lost. After a timeout
+outside a transaction the owned pool resets the connection. What PostgreSQL had
+not received yet is dropped, so the statement cannot commit after a newer one
+that a new connection confirmed. It can still run later in these cases:
+
+- It had reached the database machine before the deadline.
+- A proxy in between, such as PgBouncer, a load balancer or a TLS tunnel,
+  delivers it late. So does the operating system after the server process was
+  killed.
+- The connection closes the ordinary way: a pool you hand in, your own `Client`
+  or `stream` option, the native driver, a Unix socket, a `createClient()`
+  session, a checkout you release without its error, and a checkout with pg's
+  `pipeline` option.
+
+For a write that must not go back, compare a version column:
+
+```sql
+UPDATE settings SET theme = 'dark', version = version + 1
+WHERE user_id = 42 AND version = 7;
+```
+
+Inside a transaction nothing is committed without a `COMMIT`. If the `COMMIT`
+itself times out, it can still arrive after a read that did not see the result.
+Repeat such work only with a unique or [idempotency key](extensions/idempotency.md),
+so that a second run changes nothing.
+
+The reset can get lost as well. PostgreSQL then keeps the session, with its
+connection slot and advisory locks, until TCP keepalive notices. New connections
+of an owned pool therefore set `tcp_keepalives_idle` to 60, `tcp_keepalives_interval`
+to 10 and `tcp_keepalives_count` to 3, which ends such a session within two
+minutes if it was idle. One that still has a reply to deliver stays until the
+operating system gives up on that reply, which takes about 15 minutes on Linux
+by default. Lower values of the server or role stay. If `options` names one of the
+three (`options: '-c tcp_keepalives_count=9'`), none is set. Your `onConnect` hook
+runs afterwards and can change them. This takes one round trip per new connection,
+within the limit of `connectionTimeoutMillis`. The settings are not sent over a
+Unix socket, to a pooler recognized by port `6432` or `6543`, its host name or
+`pgbouncer=true`, to an endpoint of Amazon RDS Proxy
+(`*.proxy-*.rds.amazonaws.com`), which would then
+[stop sharing the connection](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html),
+or with `preparedStatements: false`. Use that option if your proxy has a host name
+of its own. Other pools: see the
+[connection budget](postgres-operations.md#connection-budget).
 
 ### PgBouncer startup parameters
 

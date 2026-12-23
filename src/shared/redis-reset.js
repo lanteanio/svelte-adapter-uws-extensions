@@ -1,12 +1,5 @@
 /**
- * Closing a Redis connection that was given up, so that nothing it sent can
- * still arrive.
- *
- * end() and destroy() close a TCP connection in the orderly way: the operating
- * system keeps what Redis has not acknowledged and goes on sending it for
- * minutes. When packets were lost, a write the caller was told had failed is
- * then executed after a newer one that a new connection confirmed. A TCP reset
- * throws those bytes away instead.
+ * Resets Redis connections that were given up (see socket-reset.js).
  *
  * Node cannot reset a TLS socket, only the TCP socket below it, which ioredis
  * does not keep. tlsConnector() opens both and remembers which belong together.
@@ -16,6 +9,7 @@
 import { createConnection } from 'node:net';
 import { connect as connectTls, createSecureContext } from 'node:tls';
 import Redis from 'ioredis';
+import { resetSocket as reset } from './socket-reset.js';
 
 /** @type {WeakMap<object, import('node:net').Socket>} TLS socket -> the TCP socket it runs on */
 const tcpSockets = new WeakMap();
@@ -26,23 +20,12 @@ export function isSocketDeadline(error) {
 }
 
 /**
- * Reset `stream` if it can be, and leave it open if not: the caller closes it
- * afterwards the way it always did.
- *
- * After end() the reset fails, and no 'close' follows from which ioredis would
- * reconnect. Before the connection stands there is nothing to throw away.
+ * Reset the socket of a connection, or leave it open for the caller to close.
  *
  * @param {any} stream
  */
 export function resetSocket(stream) {
-	if (!stream || stream.destroyed || stream.connecting || stream.writableEnded) return;
-	try {
-		(tcpSockets.get(stream) ?? stream).resetAndDestroy();
-	} catch {
-		// A Unix socket, or a TLS socket this module did not open.
-		return;
-	}
-	stream.destroy();
+	reset(stream, tcpSockets.get(stream));
 }
 
 const watched = new WeakSet();

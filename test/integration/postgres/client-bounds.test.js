@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import pg from 'pg';
 import { createJobQueue } from '../../../src/postgres/jobs.js';
 import { createPgClient } from '../../../src/postgres/index.js';
@@ -24,6 +24,32 @@ describe('PostgreSQL pool bounds against the real driver', () => {
 			await dedicated.connect();
 			expect((await dedicated.query(sql)).rows).toEqual(expected);
 		} finally { await dedicated.end(); }
+	});
+
+	it('lets the server notice a lost client within two minutes, unless the application sets its own limits', async () => {
+		const settings = (client) => client.query("SELECT current_setting('tcp_keepalives_idle') AS idle, current_setting('tcp_keepalives_interval') AS interval, current_setting('tcp_keepalives_count') AS count").then((result) => result.rows[0]);
+		expect(await settings(create())).toEqual({ idle: '60', interval: '10', count: '3' });
+		const untouched = await settings(create({ preparedStatements: false }));
+		expect(await settings(create({ options: { options: '-c tcp_keepalives_idle=20 -c tcp_keepalives_count=9' } }))).toEqual({ idle: '20', interval: untouched.interval, count: '9' });
+		const own = create({ options: { onConnect: (connection) => connection.query('SET tcp_keepalives_idle = 300') } });
+		expect(await settings(own)).toEqual({ idle: '300', interval: '10', count: '3' });
+	});
+
+	it('sets what a Windows server reports as unknown, and leaves what its system does not have', async () => {
+		const client = create();
+		let statement;
+		const query = pg.Client.prototype.query;
+		const spy = vi.spyOn(pg.Client.prototype, 'query').mockImplementation(function (text, ...rest) {
+			if (typeof text === 'string' && text.includes('tcp_keepalives')) statement = text;
+			return query.call(this, text, ...rest);
+		});
+		try { await client.query('SELECT 1'); }
+		finally { spy.mockRestore(); }
+		const applied = async (reported) => (await client.query(statement.replace('current_setting(name)', "'" + reported + "'"))).rowCount;
+		expect(await applied(-1)).toBe(3);
+		expect(await applied(0)).toBe(0);
+		expect(await applied(7200)).toBe(3);
+		expect(await applied(1)).toBe(0);
 	});
 
 	it('sheds five excess writes in a healthy 105-call burst without opening the store breaker', async () => {
