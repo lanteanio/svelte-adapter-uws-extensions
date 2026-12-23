@@ -77,7 +77,11 @@ import { holdsOnClose } from '../shared/close-codes.js';
 import { addWsSubscription, hasWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { adapterModule } from '../shared/adapter.js';
 const { createPresenceWireCodec } = await adapterModule('plugins/presence', () => import('svelte-adapter-uws/plugins/presence'));
-const { pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
+const {
+	pendingSubscribe, releaseSubscription,
+	// An adapter without this export cannot say that a grant is running.
+	afterServerGrant = (_ws, _topic, serve) => serve()
+} = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, ERASE_MEMBER_SCRIPT, CONFIRM_MEMBER_SCRIPT, CHECK_ERASED_HOLD_SCRIPT, PUBLISH_MEMBER_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
@@ -3362,7 +3366,9 @@ export function createPresence(client, options = {}) {
 				// The client store asks for the roster on every open, because a
 				// tab that joined through an RPC saw no diff while it was away.
 				if (env && env.type === 'presence-snapshot' && typeof env.topic === 'string') {
-					syncRoster(ws, env.topic, platform, true).catch(() => { /* surfaced via breaker */ });
+					// It asks once, so it waits for a platform.subscribe that still runs.
+					// Never in sync(): a subscribe hook may call that for its own topic.
+					afterServerGrant(ws, env.topic, () => syncRoster(ws, env.topic, platform, true)).catch(() => { /* surfaced via breaker */ });
 					return true;
 				}
 				if (env && env.type === 'presence-update' && typeof env.topic === 'string' && env.fields && typeof env.fields === 'object') {
