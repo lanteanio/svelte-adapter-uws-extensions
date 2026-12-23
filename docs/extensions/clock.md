@@ -24,11 +24,29 @@ export const clock = createClusterClock(redis, {
 
 | Reading | What it is | Use it for |
 |---|---|---|
-| `clock.now()` | The robust local wall estimate: the median of the available sources {local wall, Redis-corrected, NTP-corrected}, clamped so a returned value never regresses. One wrong source cannot swing the median when three vote. | Local timestamps that must be robust and never step backward. |
-| `clock.consistent()` | The local wall clock corrected onto the shared Redis server clock, clamped non-decreasing. Every instance's `consistent()` converges to the same reference within round-trip error. | Cross-instance lease/expiry/window math - the property a per-instance `now()` cannot give. |
+| `clock.now()` | The robust wall estimate: the median of the available sources {local wall, Redis, NTP}, clamped so a returned value never regresses. One wrong source cannot swing the median when three vote. | Local timestamps that must be robust and never step backward. |
+| `clock.consistent()` | The shared Redis server clock, clamped non-decreasing. Every instance's `consistent()` converges to the same reference within round-trip error. | Cross-instance lease/expiry/window math - the property a per-instance `now()` cannot give. |
 | `clock.stamp()` | The event-timestamp authority. In leader mode only the leader assigns timestamps from its own clock; followers reproduce it through the shared reference (below). Without a leader: `consistent()`. | Ordering events published from many instances in one time domain. |
 
-The first sample runs at construction - the automatic startup drift check: a local clock more than `warnMs` (default 100 ms) off the Redis reference fires `onWarn` immediately, past `tripMs` (default 500 ms) fires `onTrip` and flips `tripped()`.
+The first sample runs at construction - the automatic startup drift check: a local clock more than `warnMs` (default 100 ms) off the Redis reference fires `onWarn` immediately, past `tripMs` (default 500 ms) fires `onTrip` and flips `tripped()`. Until that sample has landed, `ready()` is `false` and all three readings are the local wall clock.
+
+### When the server clock is set
+
+Between samples, the Redis and NTP times run on the server's monotonic clock, which nobody can set. When the wall clock of a server jumps, for example because the time service corrects it:
+
+| Reading | While NTP answers | Without NTP |
+|---|---|---|
+| `consistent()` | keeps the right time | keeps the right time |
+| `now()`, and `stamp()` on the leader | keep the right time: Redis and NTP outvote the wall clock | go to the middle between the wall clock and Redis, so half of the jump shows |
+| `stamp()` on a follower | follows the leader | follows the leader, after its next sample |
+
+If the NTP read of a sample fails, the column "Without NTP" applies until a later sample reads it again.
+
+Without NTP, `now()` and the leader's `stamp()` are half as wrong as the wall clock. When a clock that was ahead is put right, they stand still until the true time has caught up, because a reading never goes back. When it was behind, they are right at once. Configure [NTP](#ntp-third-source) if you use either of them.
+
+On Linux the monotonic clock does not count the time a machine was suspended, so the readings are behind right after it wakes up. A reading that finds the two clocks 100 ms or more further apart than at the last sample starts a new sample at once. Once that sample has landed, the readings are right again. One jump starts one sample; if it fails, the next one comes after `intervalMs`.
+
+`skew()`, `drift()`, `tripped()`, the callbacks and the gauges keep comparing the wall clock with Redis and NTP, so they report a wrong clock even while the readings are right.
 
 ### Leader-stamped timestamps
 
@@ -45,7 +63,7 @@ const clock = createClusterClock(redis, { leader });
 const ts = clock.stamp(); // leader-authoritative epoch ms on every instance
 ```
 
-The leader publishes its clock as an *offset relative to the shared Redis reference* (refreshed every sampling round, expiring after `leaderTtlMs`); a follower applies that offset to its own Redis-corrected reading - both sides compensate their network skew independently and meet at the reference, so no per-stamp round trip exists. A follower whose cached offset goes stale falls back to `consistent()`; a (re)elected leader stamps from its own clock immediately.
+The leader publishes its clock as an *offset relative to the shared Redis reference* (refreshed every sampling round, expiring after `leaderTtlMs`); a follower applies that offset to its own Redis time - both sides compensate their network skew independently and meet at the reference, so no per-stamp round trip exists. A follower whose cached offset goes stale falls back to `consistent()`; a (re)elected leader stamps from its own clock immediately.
 
 ### NTP third source
 

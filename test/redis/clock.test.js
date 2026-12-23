@@ -277,11 +277,12 @@ describe('cluster clock - leader stamping', () => {
 		await clock.stop();
 		expect(clock.stamp()).toBe(LOCAL_MS + 200); // fresh cache
 
-		// Moving the wall clock forward does not expire a fresh offset.
+		// The offset expires by the monotonic clock. Moving the wall clock
+		// forward neither expires it nor moves the stamp.
 		pinLocalClock(LOCAL_MS + 5_000, LOCAL_MS + 100);
-		expect(clock.stamp()).toBe(LOCAL_MS + 5_000 + 200);
+		expect(clock.stamp()).toBe(LOCAL_MS + 100 + 200);
 		pinLocalClock(LOCAL_MS + 6_000, LOCAL_MS + 1_001);
-		expect(clock.stamp()).toBe(LOCAL_MS + 6_000 - 300);
+		expect(clock.stamp()).toBe(LOCAL_MS + 1_001 - 300);
 	});
 
 	it.each([
@@ -363,6 +364,350 @@ describe('cluster clock - leader stamping', () => {
 		expect(skew).toBe(300);
 		expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.CLOCK_LEADER_OFFSET]);
 		expect(sink.records[0].attributes.error.message).toBe('get failed');
+	});
+});
+
+describe('cluster clock - a jump of the local clock', () => {
+	/**
+	 * A machine whose wall clock can be set and whose monotonic clock can stand
+	 * still. `ms` is the true time. Redis and NTP always know it.
+	 */
+	function machine({ wallError = 0 } = {}) {
+		const host = {
+			ms: LOCAL_MS,
+			wallError,
+			stoodStill: 0,
+			timeCalls: 0,
+			time: async () => { host.timeCalls++; return timeReplyFor(host.ms); },
+			ntp: { read: async () => host.ms }
+		};
+		setRuntimeEnv({
+			clock: {
+				wallEpoch: () => host.ms + host.wallError,
+				monotonic: () => host.ms - 7_000_000 - host.stoodStill
+			}
+		}, { force: true });
+		return host;
+	}
+
+	const errors = (clock, host) => [clock.now(), clock.consistent(), clock.stamp()].map((v) => v - host.ms);
+
+	/** Let a round against the in-memory Redis finish. */
+	async function settle() {
+		for (let i = 0; i < 50; i++) await Promise.resolve();
+	}
+
+	const roles = {
+		'without a leader': {},
+		'on the leader': { leader: { isLeader: () => true } },
+		'on a follower': { leader: { isLeader: () => false } }
+	};
+
+	const jumps = Object.keys(roles).flatMap((role) => [
+		[role, 'ahead by 20 s', 0, 20_000],
+		[role, 'back by 20 s', 0, -20_000],
+		[role, 'from 20 s behind to the right time', -20_000, 0],
+		[role, 'from 20 s ahead to the right time', 20_000, 0]
+	]);
+
+	it.each(jumps)('%s no reading moves when the wall clock is set %s', async (role, _label, before, after) => {
+		const host = machine({ wallError: before });
+		const clock = createClusterClock(
+			fakeClient(host.time, { set: async () => 'OK', get: async () => JSON.stringify({ o: 0 }) }),
+			{ samples: 1, immediate: false, ntp: host.ntp, ...roles[role] }
+		);
+		await clock.sample();
+		expect(errors(clock, host)).toEqual([0, 0, 0]);
+
+		host.wallError = after;
+		for (let i = 0; i < 40; i++) {
+			host.ms += 1;
+			expect(errors(clock, host)).toEqual([0, 0, 0]);
+			await settle();
+		}
+		await clock.stop();
+	});
+
+	it('the time a request takes is not added to the readings', async () => {
+		// With the wall clock far ahead, now() is the later one of Redis and NTP.
+		const host = machine({ wallError: 20_000 });
+		// The answer is written halfway through a round trip of 20 ms.
+		const roundTrip = (read) => async () => {
+			host.ms += 10;
+			const answer = await read();
+			host.ms += 10;
+			return answer;
+		};
+		const clock = createClusterClock(
+			fakeClient(roundTrip(host.time)),
+			{ samples: 3, immediate: false, ntp: { read: roundTrip(host.ntp.read) } }
+		);
+		await clock.sample();
+		expect(errors(clock, host)).toEqual([0, 0, 0]);
+		await clock.stop();
+	});
+
+	it('now() goes to the middle while NTP does not answer, and stands still only after a clock that was ahead', async () => {
+		for (const [wrongBy, afterwards] of [[20_000, 9_999], [-20_000, 0]]) {
+			const host = machine();
+			let ntpAnswers = true;
+			const clock = createClusterClock(fakeClient(host.time), {
+				samples: 1, immediate: false,
+				ntp: { read: async () => { if (!ntpAnswers) throw new Error('ntp down'); return host.ms; } }
+			});
+			await clock.sample();
+			ntpAnswers = false;
+			host.wallError = wrongBy;
+			const sink = captureRegistered();
+			try {
+				expect(errors(clock, host)).toEqual([0, 0, 0]);
+				await settle();
+				host.ms += 10_000;
+				expect(errors(clock, host)).toEqual([wrongBy / 2, 0, 0]);
+				host.wallError = 0;
+				host.ms += 1;
+				expect(errors(clock, host)).toEqual([afterwards, 0, 0]);
+				await settle();
+			} finally {
+				sink.stop();
+			}
+			ntpAnswers = true;
+			await clock.sample();
+			host.wallError = 20_000;
+			host.ms += 10_000;
+			expect(errors(clock, host)).toEqual([0, 0, 0]);
+			await clock.stop();
+		}
+	});
+
+	it('without NTP now() goes to the middle and consistent() stays', async () => {
+		const host = machine();
+		const clock = createClusterClock(fakeClient(host.time), { samples: 1, immediate: false });
+		await clock.sample();
+		host.wallError = 20_000;
+		expect(errors(clock, host)).toEqual([10_000, 0, 0]);
+		await clock.stop();
+	});
+
+	it('a leader and a follower on another machine agree before and after the leader clock is set', async () => {
+		const host = machine();
+		const store = new Map();
+		const redisCommands = {
+			set: async (key, value) => { store.set(key, value); return 'OK'; },
+			get: async (key) => store.get(key) ?? null
+		};
+		const options = { samples: 1, immediate: false, ntp: host.ntp };
+		const leader = createClusterClock(fakeClient(host.time, redisCommands), { ...options, leader: { isLeader: () => true } });
+		const follower = createClusterClock(fakeClient(host.time, redisCommands), { ...options, leader: { isLeader: () => false } });
+		await leader.sample();
+		await follower.sample();
+		const stamps = () => {
+			// The wall clock is wrong on the machine of the leader only.
+			const wrongBy = host.wallError;
+			const fromLeader = leader.stamp();
+			host.wallError = 0;
+			const fromFollower = follower.stamp();
+			host.wallError = wrongBy;
+			return [fromLeader - host.ms, fromFollower - host.ms];
+		};
+		expect(stamps()).toEqual([0, 0]);
+		for (const wrongBy of [20_000, -20_000]) {
+			host.ms += 10;
+			host.wallError = wrongBy;
+			expect(stamps()).toEqual([0, 0]);
+			await settle();
+			host.wallError = 0;
+			await follower.sample();
+			host.wallError = wrongBy;
+			host.ms += 10;
+			expect(stamps()).toEqual([0, 0]);
+		}
+		await leader.stop();
+		await follower.stop();
+	});
+
+	it.each([['now'], ['consistent'], ['stamp']])('%s() starts one sample when the clocks are 100 ms apart, not at 99', async (reading) => {
+		const host = machine();
+		const clock = createClusterClock(fakeClient(host.time), { samples: 1, immediate: false });
+		await clock.sample();
+		for (const apart of [99, -99]) {
+			host.wallError = apart;
+			clock[reading]();
+			expect(host.timeCalls).toBe(1);
+		}
+		let expected = 1;
+		for (const apart of [100, 0, -100]) {
+			host.wallError = apart;
+			for (let i = 0; i < 500; i++) clock[reading]();
+			expect(host.timeCalls).toBe(++expected);
+			await settle();
+			for (let i = 0; i < 500; i++) clock[reading]();
+			expect(host.timeCalls).toBe(expected);
+		}
+		await clock.stop();
+	});
+
+	it.each([
+		['refuses', () => Promise.reject(new Error('redis down'))],
+		['does not answer', () => new Promise(() => {})]
+	])('one jump starts one sample when Redis %s', async (_label, answer) => {
+		const host = machine();
+		let calls = 0;
+		let away = false;
+		const clock = createClusterClock(
+			fakeClient(() => { calls++; return away ? answer() : host.time(); }),
+			{ samples: 1, immediate: false, ntp: host.ntp }
+		);
+		await clock.sample();
+		away = true;
+		host.wallError = 20_000;
+		const sink = captureRegistered();
+		try {
+			for (let round = 0; round < 20; round++) {
+				host.ms += 1;
+				expect(errors(clock, host)).toEqual([0, 0, 0]);
+				await settle();
+			}
+		} finally {
+			sink.stop();
+		}
+		expect(calls).toBe(2);
+	});
+
+	it('a jump during a sample starts another one after it', async () => {
+		const host = machine();
+		let release;
+		let calls = 0;
+		const clock = createClusterClock(
+			fakeClient(async () => {
+				if (++calls === 1) await new Promise((resolve) => { release = resolve; });
+				return timeReplyFor(host.ms);
+			}),
+			{ samples: 1, ntp: host.ntp }
+		);
+		host.ms += 20_000;
+		host.stoodStill = 20_000;
+		clock.now();
+		expect(calls).toBe(1);
+		release();
+		await settle();
+		clock.consistent();
+		expect(calls).toBe(2);
+		await settle();
+		expect(errors(clock, host)).toEqual([0, 0, 0]);
+		expect(calls).toBe(2);
+		await clock.stop();
+	});
+
+	it('an older sample that finishes last does not keep its offsets', async () => {
+		const host = machine();
+		const answers = [];
+		const clock = createClusterClock(
+			fakeClient(() => new Promise((resolve) => { answers.push(resolve); })),
+			{ samples: 1, immediate: false }
+		);
+		const older = clock.sample();
+		const beforePause = timeReplyFor(host.ms);
+		host.ms += 20_000;
+		host.stoodStill = 20_000;
+		const newer = clock.sample();
+		answers[1](timeReplyFor(host.ms));
+		await newer;
+		answers[0](beforePause);
+		await older;
+		clock.consistent();
+		expect(answers).toHaveLength(3);
+		answers[2](timeReplyFor(host.ms));
+		await settle();
+		expect(clock.consistent()).toBe(host.ms);
+		await clock.stop();
+	});
+
+	it.each([[true], [false]])('all readings are right after one sample when the monotonic clock stood still (ntp: %s)', async (withNtp) => {
+		const host = machine();
+		const clock = createClusterClock(
+			fakeClient(host.time),
+			{ samples: 1, immediate: false, ntp: withNtp ? host.ntp : undefined }
+		);
+		await clock.sample();
+		clock.now();
+		host.ms += 20_000;
+		host.stoodStill = 20_000;
+		clock.now();
+		await settle();
+		expect(host.timeCalls).toBe(2);
+		expect(errors(clock, host)).toEqual([0, 0, 0]);
+		host.ms += 5;
+		expect(errors(clock, host)).toEqual([0, 0, 0]);
+		expect(host.timeCalls).toBe(2);
+		await clock.stop();
+	});
+
+	it('skew, gauges, callbacks and tripped() still report a wall clock that was set wrong', async () => {
+		const host = machine();
+		const metrics = createMetrics();
+		const events = [];
+		const clock = createClusterClock(fakeClient(host.time), {
+			samples: 1, immediate: false, ntp: host.ntp, metrics,
+			onSample: (ms) => events.push(['sample', ms]),
+			onTrip: (ms) => events.push(['trip', ms]),
+			onDrift: (d) => events.push(['drift', d])
+		});
+		await clock.sample();
+		expect(clock.tripped()).toBe(false);
+		host.wallError = 20_000;
+		clock.now();
+		await settle();
+		expect(clock.skew()).toBe(20_000);
+		expect(clock.drift()).toBe(20_000);
+		expect(clock.tripped()).toBe(true);
+		expect(events).toEqual([
+			['sample', 0],
+			['sample', 20_000],
+			['trip', 20_000],
+			['drift', { driftMs: 20_000, sources: { redis: 20_000, ntp: 20_000 } }]
+		]);
+		expect(metrics.serialize()).toContain('platform_clock_skew_ms 20000');
+		expect(metrics.serialize()).toContain('platform_clock_drift_ms 20000');
+		await clock.stop();
+	});
+
+	it('readings are whole milliseconds and hold when a sample moves them back a little', async () => {
+		const host = machine();
+		let redisError = 0.4;
+		const clock = createClusterClock(
+			fakeClient(async () => timeReplyFor(host.ms + redisError)),
+			{ samples: 1, immediate: false }
+		);
+		await clock.sample();
+		host.ms += 0.3;
+		const before = clock.consistent();
+		expect(Number.isInteger(before)).toBe(true);
+		expect(Number.isInteger(clock.now())).toBe(true);
+		redisError = -3;
+		await clock.sample();
+		const after = [];
+		for (let i = 0; i < 6; i++) {
+			after.push(clock.consistent() - before);
+			host.ms += 1;
+		}
+		expect(after).toEqual([0, 0, 0, 0, 1, 2]);
+		await clock.stop();
+	});
+
+	it('a clock that never sampled or is stopped starts no sample', async () => {
+		const host = machine();
+		const clock = createClusterClock(fakeClient(host.time), { samples: 1, immediate: false });
+		host.wallError = 20_000;
+		clock.now();
+		clock.consistent();
+		expect(host.timeCalls).toBe(0);
+		await clock.sample();
+		await clock.stop();
+		host.wallError = 0;
+		clock.now();
+		await settle();
+		expect(host.timeCalls).toBe(1);
 	});
 });
 

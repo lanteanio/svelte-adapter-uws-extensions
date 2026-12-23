@@ -3,11 +3,11 @@
  * cluster-consistent reading anchored on the shared Redis server clock, and an
  * optional leader-stamped timestamp authority for clustered event ordering.
  *
- * - `now()` - robust local wall estimate: the median of the available sources
- *   {local wall, Redis-corrected, NTP-corrected}, never regressing.
- * - `consistent()` - the local wall clock corrected onto the shared Redis
- *   server clock; every instance converges to the same reference within
- *   round-trip error.
+ * - `now()` - robust wall estimate: the median of the available sources
+ *   {local wall, Redis, NTP}, never regressing.
+ * - `consistent()` - the shared Redis server clock; every instance converges
+ *   to the same reference within round-trip error. Setting the local wall
+ *   clock does not move it.
  * - `stamp()` - leader-authoritative event timestamp when a leader handle is
  *   configured (the leader publishes its clock offset against the shared
  *   Redis reference; followers apply it to their own corrected reading,
@@ -84,9 +84,13 @@ export interface ClusterClockOptions<B extends BreakerObserver = CircuitBreaker>
 }
 
 export interface ClusterClock {
-	/** Fused multi-source wall clock, non-decreasing. Before the first sample: the seam wall clock. */
+	/**
+	 * Fused multi-source wall clock, non-decreasing. Before the first sample: the
+	 * local wall clock. With `ntp` a jump of the wall clock does not move it,
+	 * without `ntp` half of the jump shows.
+	 */
 	now(): number;
-	/** Cluster-consistent reading (Redis-anchored), non-decreasing. Before the first sample: falls back to now(). */
+	/** Cluster-consistent reading (Redis-anchored), non-decreasing. Before the first sample: the local wall clock. */
 	consistent(): number;
 	/** Leader-stamped event timestamp (leader mode), else consistent(). Non-decreasing. */
 	stamp(): number;
