@@ -26,11 +26,25 @@ The aggregate-vs-broadcast guidance from the [Redis replay section](redis-replay
 
 `resumeHook()` is available with identical semantics to the Redis backend, including per-topic reset detection; see [Session resumption](redis-replay.md#session-resumption-resumehook).
 
+```js
+// src/hooks.ws.js
+import { replay } from '#lib/server/replay.js';
+
+export function init({ platform }) {
+  // One server. With a Redis bus instead: platform.replay = replay, before the bus is activated.
+  platform.topicEpoch = () => undefined;
+}
+
+export const resume = replay.resumeHook();
+```
+
+Without the line in `init`, a page that subscribed before the store's first publish or recovery on this server keeps the adapter's epoch for the topic. It ignores the numbers of the store, so after an interruption it asks for nothing and gets no marker either, until it is loaded again. If you have an `init` already, put the line before its first `await`. In TypeScript write `() => undefined as never`, because the adapter declares a number.
+
 Each topic carries an epoch in an `epoch` column on the `svti_replay_seq` row: an opaque random 32-bit integer drawn whenever the seq space starts or resets (`clearTopic`, a publish creating the topic's row, or a server-side `read`/`currentEpoch` establishing a vacant generation adopted by the first publish), as on Redis.
 
 On resume the hook compares the client's presented epoch to the stored one: a match gap-fills, a mismatch (or an absent topic) emits a `rehydrate` event on `__replay:{topic}` with `{ epoch }` (or `{ epoch: null }` when no generation exists) so the client re-reads from scratch rather than being served the restarted numbering as if it continued the old one. A nonzero offset with an explicit matching epoch above the stored sequence counter (including a vacant generation at sequence 0) reports truncation. The compare is strictly additive - a topic the client presents no epoch for is always a match.
 
-Subscribe acknowledgements never read Postgres; attach `platform.replay = replay` when using a Redis bus, or set `platform.topicEpoch = () => undefined` without a bus so cold subscribers adopt the generation from the first live frame (see [Session resumption](redis-replay.md#session-resumption-resumehook)).
+Subscribe acknowledgements never read Postgres. The line in `init` lets cold subscribers adopt the generation from the first live frame.
 
 Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync).
 

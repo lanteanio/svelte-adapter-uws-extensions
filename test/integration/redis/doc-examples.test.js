@@ -14,6 +14,7 @@ import { createDistributedSession } from '../../../src/redis/session.js';
 import { loadDocExample } from '../../helpers/doc-example.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { nativeTestServer } from '../helpers/capabilities.js';
+import { resumeExampleCase } from '../helpers/resume-example.js';
 
 const WAIT = { timeout: 10_000 };
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -188,6 +189,8 @@ it.runIf(nativeTestServer)('registry: a user on another server confirms or stops
 	user.socket.close();
 	await expect.poll(() => here.registry.lookup('user-123'), WAIT).toBeNull();
 });
+
+resumeExampleCase('docs/extensions/redis-replay.md', () => createReplay(backend()));
 
 it.runIf(nativeTestServer)('replay: the custom resume hook fills the gap of a recovering subscribe', async () => {
 	const replay = createReplay(backend());

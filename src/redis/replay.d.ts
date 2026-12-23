@@ -400,6 +400,10 @@ export interface RedisReplayBuffer {
 	 * @example
 	 * ```js
 	 * const replay = createReplay(redis);
+	 * export function init({ platform }) {
+	 *   // One server. With a Redis bus instead: platform.replay = replay.
+	 *   platform.topicEpoch = () => undefined; // TypeScript: undefined as never
+	 * }
 	 * export const resume = replay.resumeHook();
 	 * ```
 	 */

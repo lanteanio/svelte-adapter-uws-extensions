@@ -95,7 +95,7 @@ export async function message(ws, { data, platform }) {
 
 ### Session resumption (`resumeHook`)
 
-The adapter calls the `resume` hook when a reconnecting client subscribes again and names the last sequence it saw of each topic (`lastSeenSeqs`). `resumeHook()` returns a hook function that drives gap-fill across every topic the client cared about, in one line:
+The adapter calls the `resume` hook when a reconnecting client subscribes again and names the last sequence it saw of each topic (`lastSeenSeqs`). `resumeHook()` returns a hook function that drives gap-fill across every topic the client cared about. It needs a second line, so that subscribers learn the epoch of the store:
 
 <!-- doc-code: ambient names="createReplay,redis" -->
 ```js
@@ -106,8 +106,16 @@ export const replay = createReplay(redis);
 ```js
 // src/hooks.ws.js
 import { replay } from '#lib/server/replay.js';
+
+export function init({ platform }) {
+  // One server. With a Redis bus instead: platform.replay = replay, before the bus is activated.
+  platform.topicEpoch = () => undefined;
+}
+
 export const resume = replay.resumeHook();
 ```
+
+Without the line in `init`, a page that subscribed before the store's first publish or recovery on this server keeps the adapter's epoch for the topic. It ignores the numbers of the store, so after an interruption it asks for nothing and gets no marker either, until it is loaded again. If you have an `init` already, put the line before its first `await`. In TypeScript write `() => undefined as never`, because the adapter declares a number.
 
 The returned hook accepts at most `MAX_RESUME_TOPICS` (10,000) own topics from the client's `lastSeenSeqs`, stops enumerating as soon as it detects overflow, and authorizes every accepted topic before any epoch-cache or store work. An oversized frame resumes only its accepted prefix, increments the label-free `replay_resume_topic_overflows_total` counter, and emits a throttled operator warning; client-controlled topic names never become metric labels. Postgres splits accepted epoch lookups into 1,000-topic query chunks. Per-topic buffer truncation detection still happens inside `replay()` - a client whose buffer rolled gets a `truncated` event on `__replay:{topic}` so it can do a full reload for that aggregate while other topics continue with incremental gap-fill.
 
@@ -119,7 +127,7 @@ Each topic carries an epoch in a shared `replay:epoch:{topic}` key, co-located w
 
 The client tracks the epoch it last saw per topic and presents it back on resume; the hook compares it to the stored one. On a match it gap-fills as above. On a mismatch it skips gap-fill for that topic and emits a `rehydrate` event on `__replay:{topic}` carrying `{ epoch }` (or `{ epoch: null }` when no generation exists in the store, such as a non-replay topic or immediately after `clear()`), telling the client to drop its stale offset and re-read from scratch rather than be served the new, lower seq numbering as if it continued the old one. If the client presents a nonzero offset with a matching epoch above the stored sequence counter (including a vacant generation at sequence 0), `replay()` reports truncation (`truncated` and `end` with `truncated: true`) instead of claiming the client is caught up.
 
-**Subscribe acknowledgements without store reads.** Neither Redis bus reads the replay store on subscribe, so a replay-store outage, slow store or open circuit breaker never rejects or blocks subscriptions. Attach `platform.replay = replay` on each worker before activating the bus. Initial `subscribed` acknowledgements then omit `epoch`, so the client adopts the stored generation from the first numbered live frame rather than locking onto a cold `0` or a stale cached value. Publishing through the store or running the resume hook also enables this on that worker. On reconnect, `resumeHook()` passes the store-confirmed generation (or omits `epoch` when absent) to the `subscribed` acknowledgement that follows on the same connection. Without a bus, set `platform.topicEpoch = () => undefined` before accepting cold subscribers; `resumeHook()` still supplies the confirmed generation on reconnect.
+**Subscribe acknowledgements without store reads.** Neither Redis bus reads the replay store on subscribe, so a replay-store outage, slow store or open circuit breaker never rejects or blocks subscriptions. Attach `platform.replay = replay` on each worker before activating the bus. Initial `subscribed` acknowledgements then omit `epoch`, so the client adopts the stored generation from the first numbered live frame rather than locking onto a cold `0` or a stale cached value. Publishing through the store or running the resume hook also enables this on that worker. On reconnect, `resumeHook()` passes the store-confirmed generation (or omits `epoch` when absent) to the `subscribed` acknowledgement that follows on the same connection. Without a bus, the `init` line of the example above does the same; `resumeHook()` still supplies the confirmed generation on reconnect.
 
 A worker that exports only `resume: replay.resumeHook()` recognizes a replay topic once it receives a stored publish from another worker, which both buses mark in the Redis envelope with six extra bytes (`"r":1`). An ordinary publish with an explicit `epoch`, for example from the adapter's in-process replay, is not marked and leaves the native generations of the platform alone. The receiver remembers up to 50,000 such topics; past that it omits the initial `epoch` for every topic of the worker. A topic it has not received yet is acknowledged with the native generation, so attach the store on receive-only workers too.
 

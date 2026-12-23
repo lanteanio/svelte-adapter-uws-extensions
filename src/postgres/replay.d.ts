@@ -322,6 +322,10 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * @example
 	 * ```js
 	 * const replay = createReplay(pg);
+	 * export function init({ platform }) {
+	 *   // One server. With a Redis bus instead: platform.replay = replay.
+	 *   platform.topicEpoch = () => undefined; // TypeScript: undefined as never
+	 * }
 	 * export const resume = replay.resumeHook();
 	 * ```
 	 */

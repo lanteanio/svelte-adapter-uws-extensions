@@ -3,6 +3,7 @@ import { replayGenerationCases } from '../../helpers/replay-generations.js';
 import { replayReconnectIntegrationCases } from '../helpers/replay-reconnect.js';
 import { nativeTestServer } from '../helpers/capabilities.js';
 import { checkBundledReplay } from '../helpers/replay-bundle.js';
+import { resumeExampleCase } from '../helpers/resume-example.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 /**
  * Integration tests for postgres/replay against a real Postgres 16 server.
@@ -33,6 +34,8 @@ describe('postgres replay (integration)', () => {
 		peer: createReplay(client, { table: TABLE, size: 5, cleanupInterval: 0 }),
 		createWithBreaker: (breaker) => createReplay(client, { table: TABLE, size: 5, cleanupInterval: 0, breaker, localFanoutOnStorageFailure: true })
 	}));
+
+	resumeExampleCase('docs/extensions/postgres-replay.md', () => replay);
 
 	it('raises the floor when caller-numbered history is erased', async () => {
 		const store = createReplay(client, { size: 5, table: TABLE, cleanupInterval: 0, forgetUserId: ({ data }) => data.user });
