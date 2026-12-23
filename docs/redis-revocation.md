@@ -31,9 +31,9 @@ export async function revokeAccess(identity, caller) {
 }
 ```
 
-Generate at least 32 cryptographically random secret bytes and distribute the same secret to all workers. The synchronous selector reads authenticated upgrade data. Returning null or undefined opts a socket out. A reason must be an adapter revocation token. Each matching socket receives close code 4403. The optional keep socket stays open on the origin so it can return a response. The application must restrict its remaining actions.
+Generate at least 32 cryptographically random secret bytes and distribute the same secret to all workers. The synchronous selector reads authenticated upgrade data. Returning null or undefined opts a socket out. A reason must be an adapter revocation token. Each matching socket receives close code 4403, and the client does not connect again. The optional keep socket stays open on the origin so it can return a response. The application must restrict its remaining actions.
 
-Awaiting `revoke` confirms local close requests and Redis acceptance. Its result counts local sockets. Other workers receive commands on their next poll or reconnect. If erasure requires synchronous access denial, invalidate credentials and gate subsequent operations before starting it. A disconnected worker refuses new authenticated opens until it has caught up. Anonymous opens continue. A delayed command still closes existing sockets.
+Awaiting `revoke` confirms local close requests and Redis acceptance. Its result counts local sockets. Other workers receive commands on their next poll or reconnect. If erasure requires synchronous access denial, invalidate credentials and gate subsequent operations before starting it. A disconnected worker refuses new authenticated opens [with a code to retry](#what-a-page-gets) until it has caught up. Anonymous opens continue. A delayed command still closes existing sockets.
 
 ## Signing in again
 
@@ -46,6 +46,38 @@ A worker other than the origin counts from the moment it has read the command, n
 Past `maxRecent` recorded identities, a worker refuses every identified connection whose upgrade was in flight at the last revocation it could not record, with the reason `policy`. On an adapter without `upgradeStartedAt()` in its `connection` entry, every upgrade counts as in flight, so the identity stays refused for the whole window.
 
 With `svelte-realtime`, `createRevocation` is a separate registry rather than a transport for `live.revoke` (`realtime({ revocation: { transport } })`): `live.revoke` supports user, session and tenant targets with `excludeSessionId` over a best-effort transport, whereas `createRevocation` revokes one identity per socket with durable stream catch-up, a window for upgrades in flight and a `keep` socket, so wiring both runs two registries that each close matching sockets with 4403.
+
+## What a page gets
+
+After 4403 the client stops for good. Only somebody who was revoked gets it, apart from the last two rows. After 1012 and 1013 the client connects again by itself, first after about 3 seconds, and passes your `upgrade` hook again.
+
+| State | Connections with an identity |
+| --- | --- |
+| The identity was revoked | 4403 with your reason. The client stops and sets its `revoked` store. |
+| The worker has not caught up: it just started, cannot reach Redis or retries a failed cleanup | New ones get 1013. Open ones stay. |
+| [Redis lost history](#when-redis-loses-history) | All get 1013, on every worker. |
+| `maxTracked` identities are tracked on the worker | A further identity gets 1013 until one has left. The log says so once, and again after a minute without a refusal ([message](errors.md#extensions-err-revocation-tracked-full)). |
+| `destroy()` was called, or another process took the `workerId` | Open ones get 1012, new ones 1013. |
+| More than `maxRecent` revocations inside the window | An upgrade that was in flight gets 4403 with `policy`. |
+| `key` throws, or returns something other than a string of 1 to 256 bytes | 4403 with `policy`. |
+
+Connections without an identity stay in all of them.
+
+## When Redis loses history
+
+Redis can come back without its last writes: after a restart from a snapshot or an append-only file with `everysec`, after a failover to a replica that was behind, or empty. It must not evict the four keys of a namespace either, because each eviction ends everybody's connection. Use `noeviction` or a `volatile-*` policy, as the keys have no expiry. The revocations it lost may include some that not every worker had read. A worker notices when the last entry it read or wrote, or its registration, is missing or different. Then all workers start anew, also those that noticed nothing:
+
+1. Each worker closes its connections with an identity with 1013, calls `releaseHeld` for every hold and logs [one line](errors.md#extensions-err-revocation-history-lost).
+2. It registers again and reads the revocations that Redis still has.
+3. The clients come back and pass your `upgrade` hook. An upgrade that began before the new registration gets 1013 too, because its hook may have read a session that has ended since. On an adapter without `upgradeStartedAt()`, all upgrades are refused like this for `windowMs`.
+
+From then on only your `upgrade` hook keeps out somebody whose revocation is gone. So end the session in your store before you call `revoke`, and read the authoritative session in the hook.
+
+An entry that cannot be read, for example one written by hand, closes every worker with 1013 until you delete the four keys. Then all workers start anew. A restart alone does not help.
+
+A loss stays unnoticed when no running process had read or written the lost revocation. That takes a worker that stops right after `revoke`, before any other worker has polled. Call `revoke` in a process that keeps running.
+
+A server that still runs 0.6.0-next.66 does not start anew. It ends its identified connections with 4403 and refuses new ones until you restart it.
 
 ## Erasure and revocation
 
@@ -75,7 +107,7 @@ recover with a replacement using the same `workerId`.
 
 To release presence holds, pass a synchronous `releaseHeld(identity)` that releases matching holds in this worker's rooms. Call the registry close hook after presence has processed close. Set `holdWindowMs` at least as long as the longest local hold and provide `heldIdentities()` when holds may survive restart or predate the hook. This callback enumerates locally held raw identities within `maxTracked`. Redis sees only namespace-scoped HMACs. Both callbacks must tolerate repeated delivery.
 
-Use a durable Redis configuration and a stable unique `workerId` for every worker slot. A restarted slot reads the revocations still inside their window again. A previous owner that detects replacement closes its tracked sockets. Finish draining a retiring worker and await `destroy()` to close remaining tracked identities and retire the slot. A crash leaves its slot available for recovery using the same id. Retiring a slot while it still has application-owned presence holds requires application cleanup.
+Use a durable Redis configuration and a stable unique `workerId` for every worker slot. A restarted slot reads the revocations still inside their window again. A previous owner that detects replacement closes its tracked sockets with 1012 and `ready()` rejects with `closed`. Of two processes with one id, the one that first registered later stays. The clock of Redis decides. If history is lost and that clock is set back while both are running, the older process can stay, and the newer one has to be restarted. Finish draining a retiring worker and await `destroy()` to close remaining tracked identities with 1012 and retire the slot. A crash leaves its slot available for recovery using the same id. Retiring a slot while it still has application-owned presence holds requires application cleanup.
 
 Size `maxEvents` for both the peak rate over `windowMs` and the longest expected worker outage. A full stream whose oldest event is still needed refuses a new revocation with `stream_capacity`. Retry after readers catch up and the window elapses. Size `maxWorkers` for registered slots and `maxTracked` for each worker's live and held identities. Workers sharing a namespace must use the same secret, window, worker limit and stream limit. Drain and migrate to a fresh namespace when changing these settings. A transport error can follow a committed append. Retry with the same reason and keep socket, and handle repeated presence cleanup.
 

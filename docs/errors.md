@@ -141,6 +141,8 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-CRDT-SUBSCRIBER](#extensions-err-crdt-subscriber) | `redis.crdt.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.subscriber.failed severity=error] The CRDT relay subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-CRDT-HANDLER](#extensions-err-crdt-handler) | `redis.crdt.handler.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.handler.failed severity=error] A CRDT relay message handler threw; the relay listener stays active.` |
 | [EXTENSIONS-ERR-CRDT-VERSION](#extensions-err-crdt-version) | `redis.crdt.version.mismatch` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.version.mismatch severity=warn] The CRDT relay dropped a frame from an incompatible peer.` |
+| [EXTENSIONS-ERR-REVOCATION-HISTORY-LOST](#extensions-err-revocation-history-lost) | `redis.revocation.history.lost` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.revocation event=redis.revocation.history.lost severity=warn] Redis lost revocation history, so this server ends its identified connections and starts anew.` |
+| [EXTENSIONS-ERR-REVOCATION-TRACKED-FULL](#extensions-err-revocation-tracked-full) | `redis.revocation.tracked.full` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.revocation event=redis.revocation.tracked.full severity=warn] This server already tracks as many identities as maxTracked allows and refuses further ones.` |
 | [EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION](#extensions-err-aggregate-generation-connection) | `redis.aggregate-generations.connection.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.aggregate-generations event=redis.aggregate-generations.connection.failed severity=error] The aggregate generation store connection reported an error.` |
 | [EXTENSIONS-ERR-SMOOTH-SUBSCRIBER](#extensions-err-smooth-subscriber) | `redis.smooth.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.subscriber.failed severity=error] The smooth relay subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-SMOOTH-HANDLER](#extensions-err-smooth-handler) | `redis.smooth.handler.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.handler.failed severity=error] A smooth relay message handler threw; the relay listener stays active.` |
@@ -1598,6 +1600,30 @@ The adapter ships its own reference for its runtime at
 - **Next action:** Stop all workers, deploy the same version on every instance and check that replicas agree before accepting new edits.
 - **Runtime help:** `docs/errors.md#extensions-err-crdt-version`
 - **Runtime sources:** [src/redis/crdt.js](../src/redis/crdt.js)
+
+<a id="extensions-err-revocation-history-lost"></a>
+## `EXTENSIONS-ERR-REVOCATION-HISTORY-LOST`
+
+- **Code/event:** `redis.revocation.history.lost`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.revocation event=redis.revocation.history.lost severity=warn] Redis lost revocation history, so this server ends its identified connections and starts anew.`
+- **Cause:** Redis no longer has the last revocation this server read or wrote, or its registration. Redis restarted without its latest writes, failed over to a replica that was behind, or keys of the namespace were removed. The attribute reason says what was missing: registration_missing also means that another server noticed first.
+- **Consequence:** Every connection with an identity on every server closes with 1013 and its holds are released. Only your upgrade hook now keeps out somebody whose revocation is gone. Reported once until the server has caught up.
+- **Automatic recovery:** The server registers again and reads the revocations Redis still has. The clients reconnect by themselves and pass the upgrade hook.
+- **Next action:** Check the persistence and replication of Redis. If a server keeps refusing connections afterwards, an entry of the stream cannot be read: delete the four keys of the namespace, and all servers start anew.
+- **Runtime help:** `docs/errors.md#extensions-err-revocation-history-lost`
+- **Runtime sources:** [src/redis/revocation.js](../src/redis/revocation.js)
+
+<a id="extensions-err-revocation-tracked-full"></a>
+## `EXTENSIONS-ERR-REVOCATION-TRACKED-FULL`
+
+- **Code/event:** `redis.revocation.tracked.full`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.revocation event=redis.revocation.tracked.full severity=warn] This server already tracks as many identities as maxTracked allows and refuses further ones.`
+- **Cause:** More different identities are connected to this server, or held after a disconnect, than the maxTracked option of its revocation registry allows. Every value that key() returns counts, also one your app gives to guests.
+- **Consequence:** Further identities close with 1013 until a tracked one has left. Tracked identities and connections without an identity are not affected. Reported for the first refusal, and again after a minute without any.
+- **Automatic recovery:** The clients retry by themselves and get in when there is room.
+- **Next action:** Raise maxTracked above the number of identities one server holds, or return null from key() for visitors you never revoke.
+- **Runtime help:** `docs/errors.md#extensions-err-revocation-tracked-full`
+- **Runtime sources:** [src/redis/revocation.js](../src/redis/revocation.js)
 
 <a id="extensions-err-aggregate-generation-connection"></a>
 ## `EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION`

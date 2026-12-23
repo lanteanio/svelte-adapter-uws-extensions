@@ -7,12 +7,18 @@ import { synchronous } from '../shared/callbacks.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { holdsOnClose } from '../shared/close-codes.js';
+import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { clearTimer, monotonicNow, processMonotonicNow, randomUuid, setTimer } from '../shared/runtime.js';
 import { REVOCATIONS } from './_revocation-delivery.js';
 
 const MAX_TIMER = 2147483647;
 const MAX_SEQUENCE = Number.MAX_SAFE_INTEGER;
 const POLICY = 'policy';
+// The client connects again after either of them. Only 1012 may hold presence.
+const TRY_AGAIN = 1013, RESTART = 1012;
+const FULL_STREAK_MS = 60000;
+const NOTHING = Object.freeze({ sequence: 0, at: '', origin: '' });
 
 export { RevocationError };
 
@@ -48,22 +54,34 @@ export function createRevocation(client, options) {
 		.update(JSON.stringify(['revocation-v1', client.redis.options?.keyPrefix ?? '', namespaceKey, kind, value])).digest('base64url');
 	const worker = digest('worker', workerId), owner = randomUuid();
 	const signature = digest('configuration', [windowMs, maxWorkers, maxEvents]);
-	const rows = new Map(), enrolled = new WeakMap();
+	const rows = new Map(), enrolled = new Map();
 	const recent = new Map(), pending = new Map();
 	// A synchronous close hook can remove the last socket before releaseHeld
 	// fails. Retain the local identity for that retry. The stream cannot trim
 	// unacknowledged records, so at most maxEvents can be outstanding.
 	const retries = new Map();
 	let scanned = 0;
-	let currentRegistry, inOpen, closing, predecessor, retirement;
-	let attemptedRegistration = false, registrationUncertain = false;
+	let currentRegistry, inOpen, closing;
+	// When this process claimed its worker slot. It keeps the time when it
+	// registers again, so of two processes the one that came later stays.
+	let since = 0, attemptedRegistration = false;
+	// The newest entry this worker has read or written. Redis compares it on
+	// every call, because a lost entry's number is used again.
+	let tip = NOTHING;
+	// When a worker last removed all registrations, as far as this one knows.
+	let knownLoss = 0, latestLoss = 0;
+	let generation = 0, unfinished = false, lossReported = false, lossReason;
+	let registeredAt = Infinity, refuseUntimedUntil = 0, fullAt = -Infinity;
 	let earliestExpiry = Infinity, refuseUnknownUntil = 0, refuseUnknownAt = 0, pendingOverflow = 0, pendingOverflowAt = 0, acknowledged = 0;
 	let admitted = false, registered = false, cold = true, stopped = false, destroyed = false;
-	let timer, flight, transportEpoch = 0, previouslyAcknowledged = 0;
+	let timer, flight, transportEpoch = 0, previouslyAcknowledged = 0, replayed = 0;
 	// `at` is when this worker learned of the revocation. The hook of an upgrade
 	// that started later could already see the session was gone. One without the
 	// instant, as on an adapter that does not record it, counts as in flight.
 	const inFlight = at => !(inOpen.started > at);
+	// The hook of an upgrade that is older than the registration may have read a
+	// session whose revocation Redis lost before this worker could read it.
+	const olderThanRegistration = now => inOpen.started === undefined ? now < refuseUntimedUntil : inFlight(registeredAt);
 	function remember(id, reason, until, now, at = processMonotonicNow()) {
 		if (until <= now) return;
 		const known = recent.get(id);
@@ -106,6 +124,12 @@ export function createRevocation(client, options) {
 		} catch { throw new RevocationError('release_failed'); }
 	}
 
+	function postpone(message) {
+		inOpen.code = TRY_AGAIN;
+		inOpen.denial = message;
+		return null;
+	}
+
 	// All normal opens share the same adapter registry. Once a registry closes
 	// sockets it only handles those existing sockets' lifecycle. New sockets
 	// use the Redis-derived fence, including its original deadline, and join
@@ -117,14 +141,19 @@ export function createRevocation(client, options) {
 				const raw = key(data);
 				if (raw == null) return raw;
 				if (raw && typeof raw.then === 'function') { Promise.resolve(raw).catch(() => {}); throw new RevocationError('invalid_identity'); }
-				if (!validIdentity(raw) || !admitted || stopped) throw new RevocationError('admission_unavailable');
+				if (!validIdentity(raw)) throw new RevocationError('invalid_identity');
 				const id = digest('identity', raw), now = monotonicNow(), pin = pending.get(id), fence = recent.get(id);
 				if (pin && inFlight(pin.at)) inOpen.denial = pin.reason;
 				else if (fence && now < fence.until && inFlight(fence.at)) inOpen.denial = fence.reason;
+				else if (!admitted || olderThanRegistration(now)) return postpone('Revocation state unavailable');
 				else if ((pendingOverflow && inFlight(pendingOverflowAt)) || (now < refuseUnknownUntil && inFlight(refuseUnknownAt))) inOpen.denial = POLICY;
 				if (inOpen.denial) return null;
 				if (fence && now >= fence.until) recent.delete(id);
-				if (!rows.has(id) && rows.size >= maxTracked) throw new RevocationError('worker_capacity');
+				if (!rows.has(id) && rows.size >= maxTracked) {
+					if (now - fullAt >= FULL_STREAK_MS) emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REVOCATION_TRACKED_FULL, { attributes: { maxTracked } });
+					fullAt = now;
+					return postpone('Too many identities');
+				}
 				inOpen.identity = { id, raw };
 				return id;
 			},
@@ -162,7 +191,7 @@ export function createRevocation(client, options) {
 		try {
 			const allowed = registry.hooks.open(ws);
 			if (frame.denial) {
-				try { ws.end(REVOCATION_CLOSE_CODE, frame.denial); } catch { /* already closed */ }
+				try { ws.end(frame.code ?? REVOCATION_CLOSE_CODE, frame.denial); } catch { /* already closed */ }
 				return false;
 			}
 			if (allowed && frame.identity) {
@@ -194,7 +223,8 @@ export function createRevocation(client, options) {
 			const count = row.registries.get(registry);
 			if (count > 1) row.registries.set(registry, count - 1);
 			else row.registries.delete(registry);
-			if (!stopped && !destroyed && releaseHeld && holdsOnClose(ctx)) {
+			const tracked = rows.get(id) === row;
+			if (tracked && releaseHeld && holdsOnClose(ctx)) {
 				if (row.timer) clearTimer(row.timer);
 				row.timer = setTimer(() => {
 					row.timer = null;
@@ -202,7 +232,9 @@ export function createRevocation(client, options) {
 				}, holdWindowMs);
 				row.timer?.unref?.();
 			}
-			if (!row.sockets && !row.timer) rows.delete(id);
+			if (tracked && !row.sockets && !row.timer) rows.delete(id);
+			// dismiss() released the hold before this connection was gone.
+			if (!tracked && holdsOnClose(ctx)) release(id, row.raw);
 		}
 	}
 
@@ -210,17 +242,81 @@ export function createRevocation(client, options) {
 	async function command(op, ...args) {
 		let reply;
 		try {
-			reply = await evalCached(client.redis, REVOCATIONS, keys.length, ...keys, op, worker, owner, signature, ...args);
+			reply = await evalCached(client.redis, REVOCATIONS, keys.length, ...keys, op, worker, owner, signature,
+				since, tip.sequence, tip.at, tip.origin, knownLoss, ...args);
 		} catch { throw new RevocationError('transport_unavailable'); }
-		if (reply?.[0] !== 'ok') throw new RevocationError(errors.has(reply?.[0]) ? reply[0] : 'history_gap');
-		return reply;
+		if (reply?.[0] === 'ok') return reply;
+		const code = errors.has(reply?.[0]) ? reply[0] : 'history_gap';
+		lossReason = code === 'history_gap' ? reply?.[1] : code;
+		latestLoss = Math.max(latestLoss, Number(reply?.[2] ?? 0));
+		throw new RevocationError(code);
 	}
-	function revokeTracked() {
-		let failed = false;
-		for (const id of [...rows.keys()]) {
-			try { apply(id, POLICY); } catch { failed = true; }
+	// End every identified connection with a code its client comes back from, and
+	// release the holds. What fails stays tracked for the next call.
+	function dismiss(code, message) {
+		let failure;
+		const attempt = (work, code) => {
+			try { work(); return true; }
+			catch (error) { failure ??= code ? new RevocationError(code) : error; return false; }
+		};
+		// Whoever was revoked still gets the revocation, not this code.
+		for (const [sequence, { id, reason, raw }] of retries) {
+			attempt(() => { applyDelivery(id, reason, raw); retries.delete(sequence); });
 		}
-		if (failed) throw new RevocationError('close_failed');
+		const revoked = new Set([...retries.values()].map(({ id }) => id));
+		const tracked = [...rows].filter(([id]) => !revoked.has(id)), stuck = new Set();
+		currentRegistry = undefined;
+		for (const [ws, { id, row, registry }] of [...enrolled]) {
+			// A registry that left its row has already ended its sockets.
+			if (revoked.has(id) || !row.registries.has(registry)) continue;
+			attempt(() => {
+				try { ws.end(code, message); }
+				catch (error) {
+					if (!enrolled.has(ws)) return;
+					stuck.add(row);
+					throw error;
+				}
+			}, 'close_failed');
+		}
+		for (const [id, row] of tracked) {
+			if (!attempt(() => release(id, row.raw), 'close_failed')) rows.set(id, row);
+			else if (!stuck.has(row)) {
+				if (row.timer) clearTimer(row.timer);
+				row.timer = null;
+				row.registries.clear();
+				if (rows.get(id) === row) rows.delete(id);
+			}
+		}
+		if (unfinished && releaseHeld && heldIdentities) attempt(() => {
+			// Releasing changes what the callback lists, so collect first.
+			const held = [];
+			for (const identity of heldIdentities()) {
+				if (held.length === maxTracked || !validIdentity(identity)) throw new RevocationError('release_failed');
+				held.push(identity);
+			}
+			for (const identity of held) release(undefined, identity);
+		}, 'release_failed');
+		if (failure) throw failure;
+	}
+	function stop() {
+		stopped = true;
+		admitted = false;
+		dismiss(RESTART, 'Worker replaced');
+	}
+	// Redis no longer has what this worker read or registered. Which revocations
+	// are gone is unknown, so nobody stays connected on what was known before.
+	function startAnew() {
+		if (lossReason !== 'successor_retired') {
+			if (!lossReported) emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REVOCATION_HISTORY_LOST, { attributes: { reason: lossReason } });
+			lossReported = true;
+		}
+		generation++;
+		unfinished = true;
+		registered = false;
+		cold = true;
+		tip = NOTHING;
+		knownLoss = latestLoss;
+		scanned = acknowledged = 0;
 	}
 	function applyDelivery(id, reason, raw) {
 		if (reason) apply(id, reason, undefined, raw);
@@ -228,26 +324,22 @@ export function createRevocation(client, options) {
 	}
 	async function read() {
 		const epoch = transportEpoch;
+		if (unfinished) {
+			dismiss(TRY_AGAIN, 'Revocation history lost');
+			unfinished = false;
+		}
 		if (!registered) {
-			if (predecessor === undefined) [, predecessor, retirement] = await command('observe');
-			// Compare against the owner observed before the first registration.
-			// A lost reply can be retried by our nonce, never by fencing its successor.
-			for (;;) {
-				attemptedRegistration = true;
-				let registration;
-				try { registration = await command('register', maxWorkers, predecessor, retirement); }
-				catch (error) {
-					if (error.code === 'transport_unavailable') registrationUncertain = true;
-					throw error;
-				}
-				if (registration[1] !== 'changed') {
-					previouslyAcknowledged = Number(registration[1]);
-					registered = true;
-					break;
-				}
-				if (registrationUncertain) throw new RevocationError('worker_replaced');
-				retirement = registration[2];
-			}
+			// The time is claimed once, before the first attempt: a retry after a
+			// lost reply cannot replace a process that came in between.
+			since ||= Number((await command('observe'))[1]);
+			attemptedRegistration = true;
+			const registration = await command('register', maxWorkers);
+			previouslyAcknowledged = Number(registration[1]);
+			knownLoss = latestLoss = Number(registration[2] ?? 0);
+			replayed = Number(registration[3] ?? 0);
+			registered = true;
+			registeredAt = processMonotonicNow();
+			if (generation) refuseUntimedUntil = monotonicNow() + windowMs;
 		}
 		let through = MAX_SEQUENCE, deliveryError;
 		let retrying = retries.size > 0;
@@ -272,17 +364,27 @@ export function createRevocation(client, options) {
 				for (const [seq, record] of retries) deliver(seq, record.id, record.reason, record.raw);
 				retrying = false;
 			}
-			let sequence = Math.max(Number(from), scanned);
+			let sequence = Math.max(Number(from), scanned), newest = tip, unchanged = true;
 			for (const [streamId, fields] of entries) {
 				sequence++;
 				const [atName, at, digestName, id, reasonName, reason, originName, origin] = fields;
 				if (streamId !== sequence + '-0' || fields.length !== 8 || atName !== 'at' || !/^\d+$/.test(at) ||
 					digestName !== 'identity' || !/^[\w-]{43}$/.test(id) || reasonName !== 'reason' || !REVOCATION_REASONS.includes(reason) ||
-					originName !== 'origin' || !origin) throw new RevocationError('history_gap');
+					originName !== 'origin' || !origin) {
+					lossReason = 'entry_unreadable';
+					throw new RevocationError('history_gap');
+				}
+				newest = { sequence, at, origin };
+				if (sequence === tip.sequence) unchanged = at === tip.at && origin === tip.origin;
 				// Origin already applied the operation synchronously using its exact
 				// keep socket. The process nonce changes on restart.
 				const remaining = Number(at) + windowMs - Number(now);
-				remember(id, reason, observed + remaining, observed, origin === owner ? pending.get(id)?.at : undefined);
+				// The session of an entry older than the registration had ended by then,
+				// so an upgrade that started since could see it. What this worker knew
+				// before it started anew keeps its instant.
+				let learned = origin === owner ? pending.get(id)?.at : undefined;
+				if (cold && sequence <= replayed) learned ??= recent.get(id)?.at ?? registeredAt;
+				remember(id, reason, observed + remaining, observed, learned);
 				if (origin !== owner) {
 					if (!cold || remaining > 0) deliver(sequence, id, reason, rows.get(id)?.raw);
 					else if (sequence > previouslyAcknowledged) deliver(sequence, id, undefined, undefined);
@@ -292,7 +394,11 @@ export function createRevocation(client, options) {
 			// Retries are inserted in stream order, and a failed retry keeps
 			// its position. Only a contiguous successful prefix can be trimmed.
 			const settled = retries.size ? retries.keys().next().value - 1 : sequence;
-			if (settled !== Number(from)) await command('ack', from, settled);
+			// Before the ack, whose reply may never come: a position without its entry
+			// would miss that the number is used again. An own entry that came back
+			// different stays, so that the ack finds the loss.
+			if (unchanged && newest.sequence > tip.sequence) tip = newest;
+			if (entries.length || settled !== Number(from)) await command('ack', settled);
 			acknowledged = settled;
 			if (sequence >= through) break;
 			if (!entries.length) throw new RevocationError('history_gap');
@@ -301,20 +407,24 @@ export function createRevocation(client, options) {
 		cold = false;
 		if (epoch !== transportEpoch) throw new RevocationError('transport_unavailable');
 		admitted = !stopped;
+		lossReported = false;
 	}
-	function failRead(error) {
-		admitted = false;
-		if (!stopped && (error.code === 'history_gap' || error.code === 'worker_replaced')) {
-			stopped = true;
-			revokeTracked();
+	async function run() {
+		for (let again = true; ; again = false) {
+			try { return await read(); }
+			catch (error) {
+				admitted = false;
+				if (stopped) throw error;
+				if (error.code === 'worker_replaced') stop();
+				if (!registered || (error.code !== 'history_gap' && error.code !== 'configuration_mismatch')) throw error;
+				startAnew();
+				if (!again) throw error;
+			}
 		}
 	}
 	function ready() {
 		if (stopped) return Promise.reject(new RevocationError('closed'));
-		flight ??= read().catch(error => {
-			failRead(error);
-			throw error;
-		}).finally(() => { flight = undefined; });
+		flight ??= run().finally(() => { flight = undefined; });
 		return flight;
 	}
 	function schedule() {
@@ -348,14 +458,23 @@ export function createRevocation(client, options) {
 			try {
 				let count, localFailure;
 				try { count = apply(id, reason, keep, identity); } catch (error) { localFailure = error; }
-				await ready();
-				let receipt;
-				try { receipt = await command('append', maxEvents, windowMs, id, reason); }
-				catch (error) {
-					if (error.code !== 'stream_capacity') failRead(error);
-					throw error;
+				for (let again = true; ; again = false) {
+					await ready();
+					const from = generation;
+					try {
+						const [, sequence, time] = await command('append', maxEvents, windowMs, id, reason);
+						if (generation === from && sequence > tip.sequence) tip = { sequence, at: time, origin: owner };
+						while (generation === from && acknowledged < sequence) await ready();
+						if (generation === from) break;
+						throw new RevocationError('history_gap');
+					} catch (error) {
+						if (error.code === 'worker_replaced' && !stopped) stop();
+						if (error.code !== 'stream_capacity') admitted = false;
+						// History was lost around the append. The worker starts anew and
+						// appends once more, because the entry may be gone as well.
+						if (!again || error.code !== 'history_gap') throw error;
+					}
 				}
-				while (acknowledged < Number(receipt[1])) await ready();
 				if (localFailure) throw localFailure;
 				return count;
 			} finally {
@@ -383,15 +502,11 @@ export function createRevocation(client, options) {
 			}
 			try {
 				await flight?.catch(() => {});
-				revokeTracked();
-				// A synchronous close may have removed the last row before its
-				// hold was released. Preserve the cursor if shutdown cannot finish.
-				for (const [sequence, { id, reason, raw }] of retries) {
-					applyDelivery(id, reason, raw);
-					retries.delete(sequence);
-				}
+				// Preserve the cursor if shutdown cannot finish.
+				dismiss(RESTART, 'Server restarting');
 				if (attemptedRegistration) {
-					try { await command('retire'); } catch (error) { if (error.code !== 'worker_replaced') throw error; }
+					try { await command('retire'); }
+					catch (error) { if (error.code !== 'worker_replaced' && error.code !== 'history_gap') throw error; }
 				}
 				clearRowTimers();
 				rows.clear();

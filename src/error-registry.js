@@ -147,6 +147,8 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	CRDT_SUBSCRIBER: 'EXTENSIONS-ERR-CRDT-SUBSCRIBER',
 	CRDT_HANDLER: 'EXTENSIONS-ERR-CRDT-HANDLER',
 	CRDT_VERSION: 'EXTENSIONS-ERR-CRDT-VERSION',
+	REVOCATION_HISTORY_LOST: 'EXTENSIONS-ERR-REVOCATION-HISTORY-LOST',
+	REVOCATION_TRACKED_FULL: 'EXTENSIONS-ERR-REVOCATION-TRACKED-FULL',
 	AGGREGATE_GENERATION_CONNECTION: 'EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION',
 	CRDT_SUBSCRIBE: 'EXTENSIONS-ERR-CRDT-SUBSCRIBE',
 	SMOOTH_SUBSCRIBE: 'EXTENSIONS-ERR-SMOOTH-SUBSCRIBE',
@@ -1381,6 +1383,26 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'Compatible frames still pass. Redis does not replay dropped frames.',
 		nextAction: 'Stop all workers, deploy the same version on every instance and check that replicas agree before accepting new edits.',
 		sources: ['src/redis/crdt.js'], anchor: 'extensions-err-crdt-version'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.REVOCATION_HISTORY_LOST,
+		event: 'redis.revocation.history.lost', component: 'runtime.redis.revocation', severity: 'warn',
+		problemPrefix: 'Redis lost revocation history, so this server ends its identified connections and starts anew.',
+		cause: 'Redis no longer has the last revocation this server read or wrote, or its registration. Redis restarted without its latest writes, failed over to a replica that was behind, or keys of the namespace were removed. The attribute reason says what was missing: registration_missing also means that another server noticed first.',
+		consequence: 'Every connection with an identity on every server closes with 1013 and its holds are released. Only your upgrade hook now keeps out somebody whose revocation is gone. Reported once until the server has caught up.',
+		automaticRecovery: 'The server registers again and reads the revocations Redis still has. The clients reconnect by themselves and pass the upgrade hook.',
+		nextAction: 'Check the persistence and replication of Redis. If a server keeps refusing connections afterwards, an entry of the stream cannot be read: delete the four keys of the namespace, and all servers start anew.',
+		sources: ['src/redis/revocation.js'], anchor: 'extensions-err-revocation-history-lost'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.REVOCATION_TRACKED_FULL,
+		event: 'redis.revocation.tracked.full', component: 'runtime.redis.revocation', severity: 'warn',
+		problemPrefix: 'This server already tracks as many identities as maxTracked allows and refuses further ones.',
+		cause: 'More different identities are connected to this server, or held after a disconnect, than the maxTracked option of its revocation registry allows. Every value that key() returns counts, also one your app gives to guests.',
+		consequence: 'Further identities close with 1013 until a tracked one has left. Tracked identities and connections without an identity are not affected. Reported for the first refusal, and again after a minute without any.',
+		automaticRecovery: 'The clients retry by themselves and get in when there is room.',
+		nextAction: 'Raise maxTracked above the number of identities one server holds, or return null from key() for visitors you never revoke.',
+		sources: ['src/redis/revocation.js'], anchor: 'extensions-err-revocation-tracked-full'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.AGGREGATE_GENERATION_CONNECTION,

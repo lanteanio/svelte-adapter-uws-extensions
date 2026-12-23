@@ -36,7 +36,7 @@ async function setup() {
 			close(ws, ctx) { registry.hooks.close(ws, ctx); }
 		} });
 		cleanups.push(() => server.close());
-		return { registry, url: server.wsUrl };
+		return { registry, client, url: server.wsUrl };
 	}
 	const servers = await Promise.all([start('a'), start('b')]);
 	return { sessions, held, servers };
@@ -76,4 +76,30 @@ it.runIf(nativeTestServer && connection.upgradeStartedAt)('lets a user sign in a
 	expect(await Promise.all(servers.map(({ url }) => connect(url, 'old').outcome))).toEqual([401, 401]);
 	await Promise.all(servers.map(({ registry }) => registry.ready()));
 	expect(back.map(({ ws }) => ws.readyState)).toEqual(Array(4).fill(WebSocket.OPEN));
+});
+
+it.runIf(nativeTestServer && connection.upgradeStartedAt)('lets everybody back in after Redis lost its history and after a planned stop', async () => {
+	const { sessions, held, servers } = await setup();
+	for (const name of ['person', 'other']) sessions.set(name, name);
+	const closes = peers => Promise.all(peers.map(({ ws }) => once(ws, 'close').then(([code]) => code)));
+	const live = servers.flatMap(({ url }) => ['person', 'other'].map(session => connect(url, session)));
+	expect(await Promise.all(live.map(peer => peer.outcome))).toEqual(Array(4).fill('ready'));
+	const waiting = servers.map(({ url }) => connect(url, 'person', true));
+	await expect.poll(() => held.length).toBe(2);
+
+	const departures = closes(live), { client } = servers[0];
+	const keys = await Promise.all(['events', 'readers', 'owners', 'configuration'].map(async name =>
+		client.redis.del(client.key('revocation:{' + Buffer.from('"default"').toString('base64url') + '}') + ':' + name)));
+	expect(keys).toEqual([0, 1, 1, 1]);
+	expect(await departures).toEqual(Array(4).fill(1013));
+	await Promise.all(servers.map(({ registry }) => registry.ready()));
+	for (const release of held) release();
+	expect(await Promise.all(waiting.map(peer => peer.outcome))).toEqual(Array(2).fill([1013, 'Revocation state unavailable']));
+
+	const back = servers.map(({ url }) => connect(url, 'other'));
+	expect(await Promise.all(back.map(peer => peer.outcome))).toEqual(['ready', 'ready']);
+	const stopped = closes(back.slice(0, 1));
+	await servers[0].registry.destroy();
+	expect(await stopped).toEqual([1012]);
+	expect(back[1].ws.readyState).toBe(WebSocket.OPEN);
 });
