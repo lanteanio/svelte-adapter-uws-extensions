@@ -131,6 +131,19 @@ with `sourceGap: true` and [skips it or loads its data again](../../MIGRATION.md
 This also covers a page opened after
 `activate()` rejected and before the first successful LISTEN.
 
+The server accepts connections while an `init` that awaits other setup has
+not activated the bridge yet. In `'all'` mode the first LISTEN then sends the
+notice for the application topics those connections hold at that moment,
+as far as `gapTopics` names them too, whether it is a list, a filter or a
+provider of its own list. If nobody had subscribed there is no notice, and a
+client that subscribes afterwards has missed nothing. A platform without
+`sendTo` cannot list its connections and sends none.
+
+This applies to a bridge activated while no other one listens on the worker, to
+every one activated before `init` has finished, and to one that you deactivate
+and activate again. A new bridge added while another one listens, such as one
+per tenant, sends none. Activate it before the clients it serves can subscribe.
+
 In the default `'all'` mode, only the affected worker sends notices
 (`relay: false`). Each application topic gets one notice if it appears
 in either of two lists. Topics starting with `__` never get notices.

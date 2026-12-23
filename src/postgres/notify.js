@@ -544,6 +544,7 @@ export function createNotifyBridge(client, options) {
 				if (!current(entry)) { await closeEntry(entry); if (entry.failed) throw entry.failureError; return; }
 				entry.listening = true;
 				if (recovering) gaps.recovered('reconnect');
+				else gaps.started();
 			}
 			if (current(entry)) {
 				admittedBreaker(b, cancelAdmission)?.success();
@@ -685,6 +686,7 @@ export function createNotifyBridge(client, options) {
 				return;
 			}
 			active = true;
+			gaps.activating(platform);
 			const epoch = ++generation;
 			try { await runFlight(); }
 			catch (error) {

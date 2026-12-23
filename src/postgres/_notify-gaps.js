@@ -1,6 +1,7 @@
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { applicationTopic, localGapTopics } from '../shared/gap-topics.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { countedOn, startsOn } from '../shared/late-start.js';
 import { GAP_EVENT, GAP_HOLD_MS, GAP_MIN_SPACING_MS, GAP_MAX_JITTER_MS } from '../shared/source-gap.js';
 import { clearImmediateTimer, clearTimer, monotonicNow, setImmediateTimer, setTimer } from '../shared/runtime.js';
 
@@ -71,6 +72,12 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 	let lastRoundAt = -Infinity;
 	let round = null;
 	let cancelTimer = null;
+	// Whether connections could count on this bridge when it was activated, and
+	// whether it is listed as running since (see late-start.js).
+	let starts = null;
+	let ranOn = null;
+	let counted = false;
+	let up = false;
 
 	function detach() {
 		if (worker && --worker.count === 0) worker.pending = null;
@@ -146,9 +153,11 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 		}
 		job.scanning = true;
 		job.options = Object.freeze({ seq: false, relay: false, jitterMs: reloadWindow(target) });
-		if (Array.isArray(catalog)) return load(job, attempt);
+		if (Array.isArray(catalog) && !job.late) return load(job, attempt);
 
 		const topics = [...owed];
+		// Whoever subscribed after LISTEN first succeeded missed nothing.
+		if (job.late) return load(job, attempt, topics);
 		const local = localGapTopics(target, SOURCE, capabilities, SLICE);
 		function scan() {
 			try {
@@ -171,10 +180,13 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 	async function load(job, attempt, local) {
 		if (job !== round || !platform()) return;
 		try {
-			let topics = catalog ?? local;
+			let topics = local ?? catalog;
 			if (typeof catalog === 'function') topics = advisory ? await catalog() : await catalog(local);
 			if (job !== round) return;
 			if (!Array.isArray(topics)) throw new TypeError('notify bridge: gapTopics provider must return an array');
+			// A provider can name topics of its own, as after a lost connection.
+			// Nobody missed anything on those after a late start.
+			if (job.late) topics = topics.filter((topic) => owed.has(topic));
 			job.scanning = false;
 			offer(job, topics, 0, 1, new Set());
 		} catch {
@@ -190,6 +202,16 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 		}
 	}
 
+	function listed(running) {
+		if (starts === null || up === running) return;
+		up = running;
+		if (running) ranOn = starts;
+		starts.up += running ? 1 : -1;
+	}
+	function recovered(reason, late = false) {
+		begin({ data: Object.freeze({ source: SOURCE, reason }), sent: new Set(), options: RELAY, late });
+	}
+
 	function begin(job) {
 		cancel();
 		round = job;
@@ -203,11 +225,38 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 			remember(observed, topic, MAX_OBSERVED);
 		},
 		recovered(reason) {
+			listed(true);
 			if (Array.isArray(catalog) && !catalog.length) return;
 			// Pin each recovery's history before live traffic can evict it.
 			// A further loss interrupts delivery but still owes these topics.
 			for (const topic of observed) remember(owed, topic, MAX_OWED);
-			begin({ data: Object.freeze({ source: SOURCE, reason }), sent: new Set(), options: RELAY });
+			recovered(reason);
+		},
+		/** The bridge begins its activation on `target`. */
+		activating(target) {
+			listed(false);
+			starts = startsOn(target, SOURCE);
+			counted = countedOn(target, starts, ranOn);
+		},
+		/**
+		 * The first LISTEN succeeded. Connections that subscribed before it
+		 * may have missed notifications on the topics they hold right now.
+		 */
+		started() {
+			listed(true);
+			if (!counted) return;
+			const fixed = Array.isArray(catalog) ? new Set(catalog) : null;
+			if (fixed?.size === 0) return;
+			let swept = false;
+			try {
+				for (const entry of localGapTopics(platform(), SOURCE, capabilities, SLICE)) {
+					if (entry === null || fixed && !fixed.has(entry[0])) continue;
+					// Too many to keep: read the connections when the round is due.
+					if (owed.size === MAX_OWED) { swept = true; break; }
+					owed.add(entry[0]);
+				}
+			} catch { /* a custom platform that cannot list connections */ }
+			if (owed.size) recovered('reconnect', !swept);
 		},
 		retarget(target) {
 			detach();
@@ -221,7 +270,7 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 			}
 		},
 		cancel,
-		stop() { cancel(); detach(); },
-		clear() { cancel(); detach(); observed.clear(); owed.clear(); lastRoundAt = -Infinity; }
+		stop() { cancel(); detach(); listed(false); },
+		clear() { cancel(); detach(); listed(false); observed.clear(); owed.clear(); lastRoundAt = -Infinity; }
 	};
 }

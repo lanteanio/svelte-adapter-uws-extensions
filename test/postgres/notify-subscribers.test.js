@@ -56,11 +56,11 @@ async function reconnect() {
 }
 
 it('lists connections only on recovery and includes native subscriptions known from earlier notifications', async () => {
+	await start({ allowSystemTopics: true });
 	const scan = vi.spyOn(platform, 'sendTo');
 	const ws = await connect('orders:seen', 'orders:first', '__private');
 	await connect('orders:first', 'other');
 	ws.subscribe('orders:native');
-	await start({ allowSystemTopics: true });
 	await change('orders:seen');
 	await change('orders:native');
 	await change('__private');
@@ -79,18 +79,18 @@ it('lists connections only on recovery and includes native subscriptions known f
 
 it.each([[1, 1000], [1537, 1537], [5000, 2000]])('sizes the reload window for %i open connections even on single-viewer topics', async (connections, jitterMs) => {
 	platform.connections = connections;
-	await connect('orders:one');
 	await start();
+	await connect('orders:one');
 	await change('orders:one');
 	await reconnect();
 	expect(notices().map(item => item.options.jitterMs)).toEqual([jitterMs]);
 });
 
 it('passes distinct application topics to the filter and publishes only valid returned topics once', async () => {
-	await connect('orders:a', 'prices', '__private');
-	await connect('orders:a', 'orders:b');
 	const provider = vi.fn(async topics => [...topics.filter(topic => topic.startsWith('orders:')), 'orders:a', '__internal', null]);
 	await start({ gapTopics: provider });
+	await connect('orders:a', 'prices', '__private');
+	await connect('orders:a', 'orders:b');
 	await reconnect();
 	expect(provider).toHaveBeenCalledExactlyOnceWith(['orders:a', 'prices', 'orders:b']);
 	expect(notified()).toEqual(['orders:a', 'orders:b']);
@@ -170,8 +170,8 @@ it.each([
 	['an empty list', [], []],
 	['a provider without parameters', () => ['orders:a'], ['orders:a']]
 ])('honors %s even with other subscribed and observed topics', async (_, gapTopics, expected) => {
-	await connect('orders:a', 'other');
 	await start({ gapTopics });
+	await connect('orders:a', 'other');
 	await change('other');
 	await reconnect();
 	expect(notified()).toEqual(expected);
@@ -194,8 +194,8 @@ it('calls an advisory provider without arguments and relays its catalog without 
 
 it('honors a custom contract without sendTo even when the object has that method', async () => {
 	const scan = vi.spyOn(platform, 'sendTo');
-	await connect('held', 'observed');
 	await start({ platformContract: mockPlatformContractWithout('sendTo') });
+	await connect('held', 'observed');
 	await change('observed');
 	await reconnect();
 	expect(scan).not.toHaveBeenCalled();
@@ -212,9 +212,9 @@ it('retains the observed fallback when a custom connection scan throws', async (
 });
 
 it('can list connections when the custom contract omits native subscriber counts', async () => {
+	await start({ platformContract: mockPlatformContractWithout('subscribers') });
 	await connect('held', '__sys');
 	await connect('held', 'also');
-	await start({ platformContract: mockPlatformContractWithout('subscribers') });
 	await reconnect();
 	expect(notified()).toEqual(['also', 'held']);
 });
@@ -229,11 +229,11 @@ it('recovers after a startup refusal before a connection exists', async () => {
 });
 
 it('coalesces five reconnects, rescans after the last and waits ten seconds between rounds', async () => {
-	const scan = vi.spyOn(platform, 'sendTo');
 	const times = [];
 	const receive = platform.deliverReceived;
-	await connect('orders:a');
 	await start();
+	const scan = vi.spyOn(platform, 'sendTo');
+	await connect('orders:a');
 	await change('orders:a');
 	platform.deliverReceived = (...args) => { times.push(Date.now()); return receive(...args); };
 	await reconnect();
@@ -281,8 +281,8 @@ it('retains the deadline and rescans when activating a fresh bus wrapper', async
 it('rescans a replacement platform and drops the stale provider result', async () => {
 	const pending = Promise.withResolvers();
 	const provider = vi.fn(topics => topics).mockReturnValueOnce(pending.promise);
-	await connect('previous');
 	await start({ gapTopics: provider });
+	await connect('previous');
 	await reconnect();
 	expect(provider).toHaveBeenCalledExactlyOnceWith(['previous']);
 	const old = platform;
@@ -374,11 +374,11 @@ it('shares successful notices across recovering channels only on the same platfo
 });
 
 it('keeps a later channel loss separate and releases the hold when only one bridge remains', async () => {
-	await connect('orders');
 	await start();
 	const other = createNotifyBridge(db, { channel: 'second', reconnectInterval: 10 });
 	try {
 		await other.activate(platform);
+		await connect('orders');
 		await reconnect();
 		await vi.advanceTimersByTimeAsync(1100);
 		expect(notified()).toEqual(['orders']);
@@ -394,8 +394,8 @@ it('keeps a later channel loss separate and releases the hold when only one brid
 
 it('does not share a pending notice with a different platform after reactivation', async () => {
 	const old = platform;
-	await connect('orders');
 	await start();
+	await connect('orders');
 	const other = createNotifyBridge(db, { channel: 'second', reconnectInterval: 10 });
 	try {
 		await other.activate(old);
@@ -412,8 +412,8 @@ it('does not share a pending notice with a different platform after reactivation
 });
 
 it('does not send a pending round while disconnected or after shutdown', async () => {
-	await connect('orders:a');
 	await start({ reconnectInterval: 20000 });
+	await connect('orders:a');
 	listener()._emit('end');
 	await vi.advanceTimersByTimeAsync(20010);
 	expect(notified()).toEqual(['orders:a']);
@@ -430,9 +430,9 @@ it('does not send a pending round while disconnected or after shutdown', async (
 });
 
 it('cancels the delayed scan on deactivate', async () => {
+	await start();
 	const scan = vi.spyOn(platform, 'sendTo');
 	await connect('orders:a');
-	await start();
 	await reconnect();
 	await reconnect();
 	await bridge.deactivate();
@@ -442,9 +442,9 @@ it('cancels the delayed scan on deactivate', async () => {
 });
 
 it('yields while listing many subscriptions and cancels the rest of the scan on shutdown', async () => {
-	await connect(...Array.from({ length: 400 }, (_, i) => 'orders:' + i));
 	const provider = vi.fn(topics => topics);
 	await start({ gapTopics: provider });
+	await connect(...Array.from({ length: 400 }, (_, i) => 'orders:' + i));
 	const counts = vi.spyOn(platform, 'subscribers');
 	listener()._emit('end');
 	await vi.advanceTimersByTimeAsync(11);
@@ -470,8 +470,8 @@ it('does not cap held subscriptions at the size of the forwarding history', asyn
 
 it('cancels the remaining offers on shutdown between slices', async () => {
 	const topics = Array.from({ length: 400 }, (_, i) => 'orders:' + i);
-	await connect(...topics);
 	await start({ gapTopics: topics });
+	await connect(...topics);
 	listener()._emit('end');
 	await vi.advanceTimersByTimeAsync(11);
 	const sent = notices().length;
@@ -485,8 +485,8 @@ it('cancels the remaining offers on shutdown between slices', async () => {
 it('discards a late filter result from an earlier connection', async () => {
 	const pending = Promise.withResolvers();
 	const provider = vi.fn(topics => topics).mockReturnValueOnce(pending.promise);
-	await connect('orders:a');
 	await start({ gapTopics: provider });
+	await connect('orders:a');
 	await reconnect();
 	await reconnect();
 	pending.resolve(['old']);
@@ -538,8 +538,8 @@ it('does not leak worker state or delay sibling bridges when activation rejects 
 		platform.publish = origPublish;
 	}
 	// A sibling bridge on the same platform stays sole worker (no 1000 ms hold).
-	await connect('orders:solo');
 	await start();
+	await connect('orders:solo');
 	await reconnect();
 	expect(notified()).toEqual(['orders:solo']);
 });
@@ -571,21 +571,19 @@ it('does not retry unsubscribed local topics or notify late subscribers, while r
 	expect(receive.mock.calls.filter(call => call[0] === 'orders:busy')).toHaveLength(1);
 });
 
-it('does not send a reconnect notice on initial LISTEN after deactivate and reactivate', async () => {
-	await connect('orders:a');
+it('notifies only the topics held when LISTEN resumes after a deactivation', async () => {
 	await start();
+	await connect('orders:a');
+	await change('orders:forwarded');
 	await bridge.deactivate();
 	await bridge.activate(platform);
+	await connect('orders:late');
 	await vi.advanceTimersByTimeAsync(5000);
-	expect(notices()).toEqual([]);
-	await reconnect();
 	expect(notified()).toEqual(['orders:a']);
 });
 
 it('does not rescan, re-invoke gapTopics, or reset refusal attempts when retargeted mid-offer', async () => {
 	const topics = Array.from({ length: 300 }, (_, i) => 'orders:' + i);
-	await connect(...topics);
-	const scan = vi.spyOn(platform, 'sendTo');
 	const provider = vi.fn(list => list);
 	const origReceive = platform.deliverReceived;
 	const receive = vi.spyOn(platform, 'deliverReceived').mockImplementation((topic, event, data, options) => {
@@ -593,6 +591,8 @@ it('does not rescan, re-invoke gapTopics, or reset refusal attempts when retarge
 		return origReceive.call(platform, topic, event, data, options);
 	});
 	await start({ gapTopics: provider });
+	const scan = vi.spyOn(platform, 'sendTo');
+	await connect(...topics);
 	listener()._emit('end');
 	await vi.advanceTimersByTimeAsync(14);
 	expect(receive.mock.calls.length).toBeGreaterThan(1);
@@ -603,4 +603,129 @@ it('does not rescan, re-invoke gapTopics, or reset refusal attempts when retarge
 	expect(provider).toHaveBeenCalledTimes(1);
 	expect(receive.mock.calls.filter(call => call[0] === 'orders:0')).toHaveLength(5);
 	expect(notified()).toEqual(topics.slice(1).sort());
+});
+
+it('notifies clients that subscribed before the first LISTEN once, on the topics they held then', async () => {
+	await connect('orders:a', 'orders:b', '__private');
+	await connect('orders:a');
+	await start({ allowSystemTopics: true });
+	await connect('orders:late');
+	await vi.advanceTimersByTimeAsync(30000);
+	expect(notified()).toEqual(['orders:a', 'orders:b']);
+	for (const notice of notices()) {
+		expect(notice.data).toEqual({ source: 'postgres-notify', reason: 'reconnect' });
+		expect(notice.options).toEqual({ relay: false, seq: false, jitterMs: 1000 });
+	}
+});
+
+it('sends nothing after the first LISTEN when no connection held an application topic', async () => {
+	await connect('__private');
+	await start({ gapTopics: ['orders:a'] });
+	await connect('orders:a', 'orders:late');
+	await vi.advanceTimersByTimeAsync(30000);
+	expect(notices()).toEqual([]);
+});
+
+it.each([
+	['a filter', topics => topics.filter(topic => topic !== 'other'), ['orders:a']],
+	['a fixed list', ['orders:a', 'orders:nobody'], ['orders:a']],
+	['a provider of its own list', async () => ['orders:a', 'orders:nobody'], ['orders:a']],
+	['an empty list', [], []]
+])('applies %s to the topics held at the first LISTEN', async (_, gapTopics, expected) => {
+	await connect('orders:a', 'other');
+	await start({ gapTopics });
+	await connect('orders:nobody');
+	await vi.advanceTimersByTimeAsync(30000);
+	expect(notified()).toEqual(expected);
+});
+
+it('still owes the topics of the first LISTEN when the connection drops before the notices go out', async () => {
+	await connect('orders:a');
+	await start();
+	listener()._emit('end');
+	expect(notices()).toEqual([]);
+	await vi.advanceTimersByTimeAsync(30000);
+	expect(notified()).toEqual(['orders:a']);
+});
+
+it('reads the connections when the round is due if they hold too many topics to keep', async () => {
+	const topics = Array.from({ length: 16385 }, (_, i) => 'orders:' + i);
+	await connect(...topics);
+	await start();
+	await vi.advanceTimersByTimeAsync(30000);
+	expect(notified()).toEqual(topics.sort());
+});
+
+it('starts on a platform that fails to list its connections', async () => {
+	await connect('orders:a');
+	platform.sendTo = () => { throw new Error('unavailable'); };
+	await start();
+	await change('orders:b');
+	await vi.advanceTimersByTimeAsync(30000);
+	expect(platform.published.map(item => item.event)).toEqual(['created']);
+});
+
+it('leaves everybody alone when a bridge is added while another one listens', async () => {
+	const others = [];
+	try {
+		await connect('tenant-0');
+		await start();
+		for (let i = 1; i < 4; i++) {
+			await vi.advanceTimersByTimeAsync(10000);
+			await connect('tenant-' + i);
+			const other = createNotifyBridge(db, { channel: 'tenant_' + i, reconnectInterval: 10 });
+			others.push(other);
+			// As in a message hook: each connection has its own copy.
+			await other.activate(Object.create(platform));
+		}
+		await vi.advanceTimersByTimeAsync(30000);
+		expect(notified()).toEqual(['tenant-0']);
+	} finally { await Promise.all(others.map((other) => other.deactivate())); }
+});
+
+it('notifies for every bridge that starts during init, and for one that replaces a closed one', async () => {
+	platform.ready = false;
+	await connect('orders:a');
+	await start();
+	await vi.advanceTimersByTimeAsync(5000);
+	const other = createNotifyBridge(db, { channel: 'second', reconnectInterval: 10 });
+	try {
+		await other.activate(platform);
+		platform.ready = true;
+		await vi.advanceTimersByTimeAsync(20000);
+		expect(notified()).toEqual(['orders:a', 'orders:a']);
+	} finally { await other.deactivate(); }
+	await bridge.deactivate();
+	await start();
+	await vi.advanceTimersByTimeAsync(20000);
+	expect(notices()).toHaveLength(3);
+});
+
+it('notifies once when a bridge is closed and activated again while another one listens', async () => {
+	await start();
+	const other = createNotifyBridge(db, { channel: 'second', reconnectInterval: 10 });
+	try {
+		await other.activate(platform);
+		await connect('orders:a');
+		for (let runs = 1; runs < 4; runs++) {
+			await bridge.deactivate();
+			await bridge.activate(Object.create(platform));
+			await vi.advanceTimersByTimeAsync(20000);
+			expect(notified()).toEqual(Array(runs).fill('orders:a'));
+		}
+	} finally { await other.deactivate(); }
+});
+
+it.each([true, false])('still notifies when one of two bridges that start together is closed at once (the first: %s)', async (first) => {
+	platform.ready = false;
+	await connect('orders:a');
+	await start();
+	const other = createNotifyBridge(db, { channel: 'second', reconnectInterval: 10 });
+	try {
+		await other.activate(platform);
+		await vi.advanceTimersByTimeAsync(500);
+		await (first ? bridge : other).deactivate();
+		await vi.advanceTimersByTimeAsync(20000);
+		expect(notified()).toEqual(['orders:a']);
+	} finally { await other.deactivate(); }
 });

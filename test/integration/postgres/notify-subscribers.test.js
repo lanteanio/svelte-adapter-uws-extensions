@@ -273,3 +273,20 @@ it.runIf(nativeTestServer)('reloads an open page on the first successful LISTEN 
 	expect(page.gaps[0].data).toEqual({ source: 'postgres-notify', reason: 'reconnect' });
 	expect(page.ids).toEqual([1]);
 });
+
+it.runIf(nativeTestServer)('reloads a page that subscribed before the first LISTEN, but none that comes later', async () => {
+	const a = await worker();
+	const early = await openPage(a.server, 'early');
+	await db.query("INSERT INTO orders(customer) VALUES ('early')");
+	expect(early.ids).toEqual([]);
+	await a.activate();
+	const late = await openPage(a.server, 'late');
+	await expect.poll(() => early.gaps.length, wait).toBe(1);
+	await Promise.all(early.loads);
+	expect(early.ids).toEqual([1]);
+	await db.query("INSERT INTO orders(customer) VALUES ('early'), ('late')");
+	await expect.poll(() => [early.ids, late.ids], wait).toEqual([[1, 2], [3]]);
+	const topics = a.receive.mock.calls.filter(call => call[1] === '__realtime.gap').map(call => call[0]);
+	expect(topics).toEqual(['orders:early']);
+	expect(late.gaps).toEqual([]);
+});

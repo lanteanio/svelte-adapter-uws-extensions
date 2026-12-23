@@ -29,7 +29,8 @@ export type NotifyBridgeOptions = NotifyBridgeSettings & (
 		 * forwarded topics at each recovery. Pending rounds retain up to
 		 * 16384 distinct forwarded topics through subsequent traffic and
 		 * further recoveries. Without sendTo only the forwarding history is
-		 * available.
+		 * available. A first LISTEN without an earlier failure covers just
+		 * the topics that connections already hold at that moment.
 		 *
 		 * An array replaces the default. A provider receives the deduplicated
 		 * union of both lists and can filter it or return its own list.
