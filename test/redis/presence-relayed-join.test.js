@@ -10,6 +10,33 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 const withoutFields = (_channel, raw, send) => JSON.parse(raw).event === 'fields' ? Promise.resolve(0) : send();
 
 describe('presence relayed joins', () => {
+	it('ask Redis once about the member of a transient change that nothing was heard of', async () => {
+		const client = mockRedisClient(), options = { binary: false, transient: ['typing'] };
+		const a = createPresence(client, options), b = createPresence(client, options), pa = mockPlatform(), pb = mockPlatform();
+		const alice = mockWs({ id: 'alice' }), bob = mockWs({ id: 'bob' });
+		const reads = vi.spyOn(client.redis, 'hget'), scripts = vi.spyOn(client.redis, 'eval');
+		const pending = () => reads.mock.calls.filter(([key]) => key === client.key('presence:pending:{room}')).length;
+		const typed = key => { b.flushDiffs(); return pb.published.filter(frame => frame.event === 'diff' && frame.data.updates?.[key]).map(frame => frame.data.updates[key].typing); };
+		try {
+			await a.join(alice, 'room', pa);
+			await b.sync(mockWs({}), 'room', pb);
+			await a.join(bob, 'room', pa);
+			b.flushDiffs();
+			scripts.mockClear();
+			// Its join was heard.
+			await a.update(bob, 'room', { typing: 1 }, pa);
+			expect(pending()).toBe(0);
+			// Several changes share the question.
+			await Promise.all([1, 2].map(typing => a.update(alice, 'room', { typing }, pa)));
+			await vi.waitFor(() => expect(typed('alice')).toEqual([2]));
+			await a.update(alice, 'room', { typing: 3 }, pa);
+			expect(typed('alice')).toEqual([2, 3]);
+			expect(typed('bob')).toEqual([1]);
+			expect(pending()).toBe(1);
+			expect(scripts).not.toHaveBeenCalled();
+		} finally { a.destroy(); b.destroy(); }
+	});
+
 	it.each([0, 5000])('and updates are announced by the script that stores them, as an event of their own would be (grace %s)', async grace => {
 		vi.useFakeTimers();
 		/** Every event peers get while users join, change their name, return after an erasure and leave. */

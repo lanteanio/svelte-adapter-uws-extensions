@@ -70,7 +70,7 @@ import { coalescedWork } from '../shared/coalesced-work.js';
 import { MAX_PROJECTION_DEPTH, exceedsDepth } from '../shared/sensitive-names.js';
 import { withBreaker } from '../shared/breaker.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
-import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS, MAX_PRESENCE_RECENT_ERASURES, MAX_PRESENCE_UNANSWERED_LEAVES } from '../shared/caps.js';
+import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS, MAX_PRESENCE_RECENT_ERASURES, MAX_PRESENCE_UNANSWERED_LEAVES, MAX_PRESENCE_MEMBER_CHECKS } from '../shared/caps.js';
 import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
@@ -438,7 +438,13 @@ export function createPresence(client, options = {}) {
 	// that stamp even when neither the join nor its issuer was seen here.
 	// Keep only the newest stamp per member, including for observer-only rooms.
 	const recentMemberships = new Map();
+	// What was heard of a member counts from the last time this worker started
+	// to listen: it can have missed the end of an earlier membership.
+	let heard = 0, listeningSince = 0;
+	/** @type {Map<string, number>} */
+	const channelSince = new Map();
 	function storeMembership(id, record) {
+		record.heard = heard;
 		recentMemberships.delete(id);
 		if (recentMemberships.size >= MAX_PRESENCE_RECENT_ERASURES) recentMemberships.delete(recentMemberships.keys().next().value);
 		recentMemberships.set(id, record);
@@ -502,7 +508,44 @@ export function createPresence(client, options = {}) {
 		if (joined < prior.joined || (prior.ended && !prior.reopens)) return false;
 		if (leaving || prior.ended) storeMembership(id, { ...prior, ended: leaving, legacyClosed: true, reopens: false, incarnation: named ? incarnation : prior.incarnation, until });
 		else if (named) prior.incarnation ??= incarnation;
+		prior.heard = heard;
 		return true;
+	}
+	/** Whether this worker has heard of the membership and would have heard its end. */
+	function knowsMembership(topic, id, joined) {
+		const member = recentMemberships.get(id);
+		return member !== undefined && !member.ended && member.joined === joined && member.until > monotonicNow() &&
+			member.heard >= listeningSince && member.heard >= (channelSince.get(topic) ?? Infinity);
+	}
+
+	/**
+	 * An event without a revision is not checked where it is sent. One that names
+	 * a membership unknown here can be older than an erasure this worker did not
+	 * hear of, so ask Redis once. The next event of the member needs no answer.
+	 * @type {Map<string, any>}
+	 */
+	const unknownMembers = new Map();
+	async function checkMembership(topic, id, payload) {
+		const waiting = unknownMembers.get(id);
+		if (waiting?.joined === payload.joined) {
+			waiting.transient = { ...waiting.transient, ...payload.transient };
+			waiting.durable = { ...waiting.durable, ...payload.durable };
+			return;
+		}
+		if (unknownMembers.size >= MAX_PRESENCE_MEMBER_CHECKS) return;
+		unknownMembers.set(id, payload);
+		const since = channelSince.get(topic), listening = listeningSince;
+		const { key, joined, incarnation } = payload;
+		try {
+			const pending = pendingHashKey(topic);
+			const row = await withBreaker(b, () => usesReplicaReads(redis)
+				? evalCached(redis, "return redis.call('HGET', KEYS[1], ARGV[1])", 1, pending, key)
+				: redis.hget(pending, key));
+			if (destroyed || since === undefined || channelSince.get(topic) !== since || listeningSince !== listening) return;
+			if (!row?.includes('"epoch":' + JSON.stringify(incarnation))) return;
+			if (acceptMembership(topic, key, joined, false, false, id, incarnation)) subscriberCtx.receive(topic, INTERNAL_EVENTS.FIELDS, payload);
+		} catch { /* the member's next event asks again */ }
+		finally { if (unknownMembers.get(id) === payload) unknownMembers.delete(id); }
 	}
 
 	/**
@@ -1190,11 +1233,13 @@ export function createPresence(client, options = {}) {
 		onSubscribed(topic) {
 			hgetallInflight.delete(topicHashKey(topic));
 			if (!localData.has(topic) && !syncCounts.has(topic)) discardDiff(topic);
+			channelSince.set(topic, ++heard);
 		},
 		cancelReconcile(topic) {
 			if (topic !== undefined) { restoring.delete(topic); return; }
 			restoring.clear();
 			gaps++;
+			listeningSince = ++heard;
 		},
 		onEmpty(topic, platform) {
 			restoring.delete(topic);
@@ -1208,7 +1253,11 @@ export function createPresence(client, options = {}) {
 		onRemoteMember,
 		heardAll: entry => entry.gaps === gaps
 	});
-	const { subscribeToTopic, unsubscribeFromTopic } = subscriberCtx;
+	const { subscribeToTopic } = subscriberCtx;
+	function unsubscribeFromTopic(topic) {
+		channelSince.delete(topic);
+		return subscriberCtx.unsubscribeFromTopic(topic);
+	}
 
 	// Observers whose sync() is subscribing a topic's event channel and has
 	// not counted itself in syncCounts yet. A join counts itself in
@@ -1431,6 +1480,10 @@ export function createPresence(client, options = {}) {
 		}
 		const id = fingerprint(topic, key);
 		const identity = event === INTERNAL_EVENTS.JOIN || event === INTERNAL_EVENTS.UPDATED;
+		if (event === INTERNAL_EVENTS.FIELDS && incarnation && joined !== undefined && payload.revision === undefined && !localData.get(topic)?.has(key) && !knowsMembership(topic, id, joined)) {
+			void checkMembership(topic, id, payload);
+			return false;
+		}
 		if (!acceptMembership(topic, key, joined, leaving, false, id, incarnation, identity)) return false;
 		if (record !== undefined) record.entry = null;
 		// A join that still waits for its reply has no entry yet and takes what
@@ -1600,12 +1653,13 @@ export function createPresence(client, options = {}) {
 
 	// The membership can have ended since Redis answered the write that this event
 	// tells of. A worker that subscribed later does not know that it ended.
+	// Transient changes are frequent and leave the check to that worker.
 	async function publishEvent(topic, event, payload) {
 		const msg = encodeEvent(topic, event, payload);
 		if (!msg) return;
 		const { key, incarnation } = payload;
 		try {
-			if (!incarnation || event === INTERNAL_EVENTS.LEAVE) return void await publishOnTopicSlot(topic, msg);
+			if (!incarnation || event === INTERNAL_EVENTS.LEAVE || (event === INTERNAL_EVENTS.FIELDS && !payload.revision)) return void await publishOnTopicSlot(topic, msg);
 			const send = () => evalCached(redis, PUBLISH_MEMBER_SCRIPT, 1, pendingHashKey(topic), key,
 				'"epoch":' + JSON.stringify(incarnation), eventChannel(topic), msg);
 			if (await send() === -1 && await confirmMember(topic, key, payload)) await send();
@@ -3333,6 +3387,7 @@ export function createPresence(client, options = {}) {
 				erasures.clear();
 				erasureCounts.clear();
 				recentMemberships.clear();
+				channelSince.clear();
 
 				for (const [ws, connTopics] of wsTopics) {
 					for (const topic of connTopics.keys()) {
@@ -3378,6 +3433,7 @@ export function createPresence(client, options = {}) {
 			erasures.clear();
 			erasureCounts.clear();
 			recentMemberships.clear();
+			channelSince.clear();
 			heartbeatTick.stop();
 			if (heartbeatTimer !== null) {
 				clearIntervalTimer(heartbeatTimer);

@@ -336,8 +336,8 @@ stamp or a name, are ignored after a known departure for the same time.
 **Lost rows.** Missing rows without a receipt are not a departure. After a
 Redis restart without persistence, an outage longer than `ttlSeconds` or
 another instance's `clear()`, connected members keep their place and their
-subscription. The next successful heartbeat, or an earlier field change of
-the member, writes their rows back, durable fields included. Until then `list()` and new snapshots can lack them. A grace
+subscription. The next successful heartbeat, or an earlier durable field
+change of the member, writes their rows back, durable fields included. Until then `list()` and new snapshots can lack them. A grace
 hold Redis never recorded still ends with its timer and announces the leave.
 
 ### Field-level updates

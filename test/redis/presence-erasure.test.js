@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPresence } from '../../src/redis/presence.js';
-import { FINALIZE_JOIN_SCRIPT, PUBLISH_MEMBER_SCRIPT, UPDATE_SCRIPT } from '../../src/redis/presence/lua.js';
+import { FINALIZE_JOIN_SCRIPT, UPDATE_SCRIPT } from '../../src/redis/presence/lua.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -238,7 +238,7 @@ it('orders cluster announcements with the leave script on the roster slot', asyn
 	await host.tracker.update(ws, 'room', { color: 'red' }, host.platform);
 	await host.tracker.update(ws, 'room', { typing: true }, host.platform);
 	const relays = evaluated.mock.calls.filter(([, , ...args]) => args.includes(client.key('presence:events:room')));
-	expect(relays.map(([script]) => script)).toEqual([FINALIZE_JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, UPDATE_SCRIPT, PUBLISH_MEMBER_SCRIPT]);
+	expect(relays.map(([script]) => script)).toEqual([FINALIZE_JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, UPDATE_SCRIPT, "return redis.call('PUBLISH', ARGV[1], ARGV[2])"]);
 	for (const [, count, ...args] of relays) for (const key of args.slice(0, count)) expect(key).toContain('{room}');
 	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Renamed', color: 'red', typing: true });
 	await host.tracker.leave(ws, host.platform);

@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it } from 'vitest';
-import { CONFIRM_MEMBER_SCRIPT, FINALIZE_JOIN_SCRIPT, JOIN_SCRIPT, PUBLISH_MEMBER_SCRIPT, RESTORE_IDENTITY_SCRIPT, ROLLBACK_JOIN_SCRIPT, UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
+import { CONFIRM_MEMBER_SCRIPT, FINALIZE_JOIN_SCRIPT, JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, ROLLBACK_JOIN_SCRIPT, UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { RESUME_MEMBERSHIP_SCRIPT } from '../../../src/redis/presence/lease.js';
 import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { createPresence } from '../../../src/redis/presence.js';
-import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+import { createBackendClient, isClusterBackend, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 import { subscriberGap } from '../helpers/subscriber-gap.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -18,6 +18,11 @@ const cleanups = [];
 /** Hold the next call of a script before Redis runs it, or only its reply. */
 function hold({ redis }, script, part) {
 	return holdCommand(redis, evalCachedName(redis, script), part);
+}
+
+/** Hold the next event that a server publishes on its own, before Redis gets it. */
+function holdEvent({ redis }) {
+	return holdCommand(redis, isClusterBackend() ? evalCachedName(redis, "return redis.call('PUBLISH', ARGV[1], ARGV[2])") : 'publish');
 }
 
 function holdCommand(redis, name, part) {
@@ -87,7 +92,11 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 					await tracker.join(ws, 'room', platform);
 					return ws;
 				},
-				watch: () => tracker.sync(mockWs({}), 'room', platform),
+				async watch() {
+					const ws = mockWs({});
+					this.close = () => tracker.leave(ws, platform);
+					await tracker.sync(ws, 'room', platform);
+				},
 				leave: ws => tracker.leave(ws, platform),
 				update: (ws, fields) => tracker.update(ws, 'room', fields, platform),
 				platform,
@@ -573,10 +582,10 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		expect(await a.tracker.list('room')).toContainEqual({ id: 'alice', name: 'New' });
 	});
 
-	it('is not announced once the member is gone', async () => {
+	it('is not shown once the member is gone', async () => {
 		const { servers: [a, b] } = start(2, { transient: ['typing'] });
 		const alice = await a.join('Alice');
-		const announcing = hold(a, PUBLISH_MEMBER_SCRIPT, 'call');
+		const announcing = holdEvent(a);
 		const updating = a.update(alice, { typing: true });
 		await announcing.arrived;
 		await a.leave(alice);
@@ -621,27 +630,34 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		// The second change waits for the same rows and keeps its place.
 		await Promise.all([a.update(alice, { [name]: 'first' }), a.update(alice, { [name]: 'second' })]);
 		await poll(() => seen()[name]).toBe('second');
+		// Only a stored change writes the row back.
 		const users = await a.tracker.list('room');
-		expect(users.sort((x, y) => x.id < y.id ? -1 : 1)).toEqual([{ id: 'alice', name: 'Alice', ...(name === 'color' ? { color: 'second' } : {}) }, { id: 'bob', name: 'Bob' }]);
+		expect(users.sort((x, y) => x.id < y.id ? -1 : 1)).toEqual([...(name === 'color' ? [{ id: 'alice', name: 'Alice', color: 'second' }] : []), { id: 'bob', name: 'Bob' }]);
 	});
 
-	it('is not announced for an erased member whose server missed the erasure', async () => {
+	it.each(['a room opened since', 'a room open before', 'a missed erasure'])('is not shown for an erased member whose server missed the erasure, by a server with %s', async role => {
 		const { servers: [b, c, a], gaps } = start(3, { gap: true, transient: ['typing'] });
+		if (role !== 'a room opened since') await c.watch();
 		const alice = await a.join('Alice');
 		await b.join('Bob', 'bob');
-		const announcing = hold(a, PUBLISH_MEMBER_SCRIPT, 'call');
+		if (role !== 'a room opened since') await poll(() => c.name()).toBe('Alice');
+		if (role === 'a room open before') await c.close();
+		c.platform.reset();
+		const announcing = holdEvent(a);
 		const updating = a.update(alice, { typing: true });
 		await announcing.arrived;
 		await gaps[2].reconnect(async () => {
-			await b.tracker.purgeUser(null, 'alice');
-			await c.watch();
+			const erase = () => b.tracker.purgeUser(null, 'alice');
+			if (role === 'a missed erasure') await gaps[1].reconnect(erase);
+			else {
+				await erase();
+				await c.watch();
+			}
 			announcing.release();
 			await updating;
-			expect(a.tracker.metrics().totalOnline).toBe(0);
 		});
 		await b.join('Carol', 'carol');
 		await poll(() => c.name('carol')).toBe('Carol');
-		expect(JSON.stringify(c.platform.published)).not.toContain('Alice');
 		expect(JSON.stringify(c.platform.published)).not.toContain('typing');
 	});
 
