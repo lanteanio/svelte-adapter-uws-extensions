@@ -490,8 +490,13 @@ export function createRateLimit(client, options) {
 	const SCRIPT_VERSION = budget === 'principal' ? 'v2' : 'v1';
 	// A shared tenant allowance must not collide with an unscoped principal
 	// whose key happens to equal the tenant id. Keep both budget layouts apart.
+	// The limits are part of the key too: a bucket holds one balance and one
+	// window end, so limiters with different limits would refill each other.
+	// The same limiter on another server or on HTTP has equal limits and still
+	// shares its buckets.
 	const bucketPrefix = SCRIPT_VERSION + ':' + (budget === 'tenant'
-		? mode.infix.slice(0, -1) + '-tenant:' : mode.infix);
+		? mode.infix.slice(0, -1) + '-tenant:' : mode.infix) +
+		points + '/' + interval + '/' + blockDuration + ':';
 
 	// The adapter freezes attribution before the open hook. Cache both the
 	// attributed and unattributed answers to avoid a second native read per call.
@@ -784,7 +789,7 @@ export function createRateLimit(client, options) {
 			await clearBan(redis, b, bk);
 		},
 
-		// With no argument, clear this budget/refill mode across all scopes.
+		// With no argument, clear this limiter's buckets across all scopes.
 		// A tenant selects only its tuple prefix in principal mode.
 		async clear(tenantId) {
 			if (arguments.length > 1) {

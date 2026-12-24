@@ -825,17 +825,15 @@ slice stops counting after `staleAfter`.
 
 **Symptom.** Existing allowances or bans for callers whose custom `keyBy` returned `null` or `undefined` start fresh after upgrading; passing `undefined` as `key`, a non-number (including `null` or a string) as `duration`, a non-finite/non-positive/overflowing `duration`, an object/function/symbol as `key`, or extra positional arguments to `reset`, `ban`, `unban`, or `clear` rejects with a `TypeError`, `RangeError`, or `Error`. Redis checks the deadline against its own clock before storing a ban.
 
-**Action.** Inventory active bans before the rollout and reapply them to the new keys after upgrading. Check admin calls for invalid or missing arguments.
+**Action.** [List active bans](#rate-limiters-keep-their-buckets-under-their-own-limits) before the rollout and reapply them to the new keys after upgrading. Check admin calls for invalid or missing arguments.
 
-`createRateLimit` now keys the shared no-key bucket as `[tenantId, null]` and `createCompositeRateLimit` encodes it as a lone `\0` while prefixing NUL-leading string keys with `\0\0`, replacing the old `'\0no-key'` sentinel so no string key can collide with it. Keyless allowances and bans start fresh, as do the single limiter's literal `'\0no-key'` bucket and composite buckets for NUL-leading strings. Ordinary string buckets retain their storage keys. During a rolling upgrade from 0.6.0-next.65, the literal key `__conn:<number>` can still share a Redis bucket with a connection on an older worker. In the composite limiter, literal `'null'` and `'undefined'` can still share buckets with keyless calls on an older worker. Those counters and bans follow the existing Redis expiry even after the last older worker stops writing them. Reapply active bans after upgrading with `ban(null, duration, tenant?)` (or `ban(dimension, null, duration, tenant?)`) for keyless calls, or pass the corresponding string to ban a literal bucket. Pass `keyBy(ws) ?? null` when forwarding a `keyBy` result to `reset`, `ban`, or `unban`, and pass `undefined` explicitly as `duration` before `tenant` when requesting the default ban duration for a tenant-scoped call.
+`createRateLimit` now keys the shared no-key bucket as `[tenantId, null]` and `createCompositeRateLimit` encodes it as a lone `\0` while prefixing NUL-leading string keys with `\0\0`, replacing the old `'\0no-key'` sentinel so no string key can collide with it. Reapply active bans after upgrading with `ban(null, duration, tenant?)` (or `ban(dimension, null, duration, tenant?)`) for keyless calls, or pass the corresponding string to ban a literal bucket. Pass `keyBy(ws) ?? null` when forwarding a `keyBy` result to `reset`, `ban`, or `unban`, and pass `undefined` explicitly as `duration` before `tenant` when requesting the default ban duration for a tenant-scoped call.
 
 Composite rate limiters and single limiters using `budget: 'tenant'` now
-encode lone UTF-16 surrogates separately from well-formed Unicode. A single
-limiter keeps well-formed tenant IDs unchanged and prefixes the JSON encoding
-of a malformed ID with a NUL byte. Only malformed IDs start fresh. Previously
-merged counters and bans remain under the literal replacement character
-(U+FFFD), where Redis stored them. Reapply active bans for the affected IDs
-after upgrading every worker.
+encode lone UTF-16 surrogates separately from well-formed Unicode, which Redis
+stored as the replacement character (U+FFFD). A single limiter keeps well-formed
+tenant IDs unchanged and prefixes the JSON encoding of a malformed ID with a NUL
+byte. Reapply active bans for the affected IDs after upgrading every worker.
 
 ### Rate-limit principal identities use version-2 tuples
 
@@ -850,8 +848,9 @@ under `v2:ratelimit:`, `v2:ratelimits:` and `v2:ratelimitg:`. The `v1:` keys
 joined tenant and key with NUL and sent them as raw UTF-8, so an unscoped key
 containing NUL could share a tenant principal's bucket, and keys that differed
 only in lone UTF-16 surrogates shared one. Old buckets cannot be translated,
-because the tenant and key cannot be recovered from them. This tuple change
-only affects principal buckets.
+because the tenant and key cannot be recovered from them. The tuple only
+affects principal buckets; [the limits in the key](#rate-limiters-keep-their-buckets-under-their-own-limits)
+affect every bucket.
 
 **Action.** Grant `v2:ratelimit:*`, `v2:ratelimits:*` and `v2:ratelimitg:*`
 under the client prefix, and keep `v1:ratelimit-control:*` plus the exact key
@@ -868,6 +867,47 @@ one), leaving the string at `v1:ratelimit:emergency`. `clear`, `reset` and
 `purgeUser` only touch `v2:` buckets. When restoring from a backup, restore the
 `v2:` buckets with their original expiry and leave the `v1:` principal hashes
 out.
+
+### Rate limiters keep their buckets under their own limits
+
+**Symptom.** Every allowance of `createRateLimit` and
+`createCompositeRateLimit` starts full once after the upgrade and earlier bans
+no longer apply, also with `budget: 'tenant'`, for composite dimensions, and
+when you come from 0.6.0-next.66. A script or admin page that calls `ban`,
+`unban`, `reset`, `clear` or `purgeUser` on a limiter built with other limits
+than the app's no longer reaches the app's buckets. While old and new instances
+run together each group meters its own budget, so a caller can be admitted up to
+twice the allowance, and a ban placed on one side does not hold on the other.
+
+**Why.** The key now holds `points/interval/blockDuration`, for example
+`v2:ratelimit:5/900000/0:[null,"203.0.113.7"]`, and a composite dimension is
+kept as `name:points/interval/blockDuration`. Two limiters with different limits
+on one client used to count in one bucket, so the shorter window refilled the
+longer one. An old bucket does not say which limiter it belonged to, so its
+state is not carried over.
+
+**Action.** List the bans that are running before you stop the old instances:
+
+```js
+// list-bans.mjs - prints the key of every banned bucket and the seconds left.
+// On Redis Cluster, run it once for each master.
+import Redis from 'ioredis';
+
+const redis = new Redis(process.env.REDIS_URL);
+for await (const keys of redis.scanStream({ match: '*v[12]:ratelimit*', type: 'hash' })) {
+	for (const key of keys) {
+		const left = Number(await redis.hget(key, 'bannedUntil')) - Date.now();
+		if (left > 0) console.log(JSON.stringify(key), Math.ceil(left / 1000));
+	}
+}
+await redis.quit();
+```
+
+Once every instance runs the new version, place the ones you still need again
+with `ban(key, duration, tenant?)` on a limiter that has the app's limits. Call
+`clear()` and `purgeUser` on each limiter they should reach, and register each
+one with your [erasure store](./docs/extensions/erasure.md). The ACL patterns above
+still match. Old buckets are never read and expire by their TTL.
 
 ### The rate-limit emergency factor moved to its own key
 

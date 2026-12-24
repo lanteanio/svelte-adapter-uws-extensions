@@ -2,7 +2,7 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
-Redis-backed counterpart to the core `createRateLimit` plugin, using an atomic Lua script. Await `consume` instead of reading the synchronous core result; the shared limiter also exposes `peek`. Rate limits are enforced across all server instances with exactly one Redis roundtrip per `consume()` call. `budget: 'tenant'` shares the allowance across a tenant's principals; the default is `'principal'`. Principal buckets live under `v2:` keys holding a JSON `[tenantId or null, key]` tuple, so two tenants, or a tenant and the unscoped space, never share a bucket even when a key contains NUL; upgrading resets principal allowances and bans ([migration guide](../../MIGRATION.md#rate-limit-principal-identities-use-version-2-tuples)). See [tenant namespaces, weighted costs and configured caps](../tenancy.md).
+Redis-backed counterpart to the core `createRateLimit` plugin, using an atomic Lua script. Await `consume` instead of reading the synchronous core result; the shared limiter also exposes `peek`. Rate limits are enforced across all server instances with exactly one Redis roundtrip per `consume()` call. `budget: 'tenant'` shares the allowance across a tenant's principals; the default is `'principal'`. Principal buckets live under `v2:` keys holding the limiter's `points/interval/blockDuration` and a JSON `[tenantId or null, key]` tuple, so two tenants, or a tenant and the unscoped space, never share a bucket even when a key contains NUL; upgrading resets all allowances and bans ([migration guide](../../MIGRATION.md#rate-limiters-keep-their-buckets-under-their-own-limits)). See [tenant namespaces, weighted costs and configured caps](../tenancy.md).
 
 > **Authorization:** rate limiting is anti-abuse, not authorization. Identity-based access checks still live in your handler. The two layers compose: gate auth first, then meter. See [Authorize every extension call](../operations/authorization.md).
 
@@ -86,7 +86,15 @@ All methods are asynchronous. Socket and explicit-key checks return the same `{ 
 | `reset(key, tenant?)` | Clear a principal bucket, or the tenant aggregate selected by `tenant`. For principal buckets, pass `null` to `reset`, `ban` or `unban` to address the shared no-key bucket. Pass `keyBy(ws) ?? null` when forwarding a custom key. |
 | `ban(key, duration?, tenant?)` | Manually ban a principal bucket or tenant aggregate. Supply a positive finite duration in milliseconds or pass `undefined` for the default. Redis checks the deadline on its own clock. A call that needs this check rejects with a storage or breaker error if Redis cannot answer. An unseen bucket starts with no allowance. |
 | `unban(key, tenant?)` | Remove the corresponding ban |
-| `clear(tenant?)` | Reset this budget/refill mode, optionally just one tenant |
+| `clear(tenant?)` | Reset the buckets of this limiter (its limits, budget and refill mode), optionally just one tenant |
+
+### Several limiters on one client
+
+A limiter keeps its buckets under its own `points`, `interval` and `blockDuration`. Limiters that differ in one of the three never share a bucket, a ban, a `reset` or a `clear()`, even for the same caller. Limiters with the same three values do share, which is what makes one limit hold on every server and on HTTP next to the WebSocket.
+
+Two limits that serve different purposes but have the same three values therefore count together: the caller is refused earlier, and a `reset` after a successful login also refills the other one. Keep them apart by changing one value slightly, for example `interval: 60001`, or by creating one of them on a client with its own `keyPrefix`, which opens another Redis connection.
+
+Changing one of the three values starts new budgets, and bans placed under the old values no longer apply. Keep a ban that has to outlive such a change in your own user data and check it before the limiter.
 
 ### Refill modes
 
@@ -180,7 +188,7 @@ if (!allowed) {
 
 - **All or nothing.** A request is admitted only when EVERY dimension has budget, and consumes from all of them atomically - or from none, so a deny never skews the other counters. The verdict names the tripped dimension (declaration order decides when several would trip) and `remaining` reports every dimension's balance.
 - **`keyBy` is required per dimension** - each dimension must count along its own axis; there is no shared default that could silently collapse the composite into one budget checked N times. A constant key such as `() => 'send-message'` is one budget shared by all users: a single user can spend it for everyone. A function's result is keyed as `createRateLimit` keys it: a number by its string form, `undefined` and `null` in one no-key bucket of the dimension, and an object, function or symbol makes `consume()` and `peek()` reject. Visitors without a `userId` therefore share one budget, and one of them can spend it for the others. If signed-out visitors can reach the check, give them a key too, for example ``userId ?? `ip:${remoteAddress}` ``.
-- **Per-dimension `blockDuration`** auto-bans just the dimension that tripped. `reset`, `ban` and `unban` take the dimension name first and apply the same principal-key and duration rules as the single limiter. `clear(tenant?)` scopes to one tenant's space. `clear()` with no argument clears every tenant. A tenant id must be a string without NUL or glob metacharacters.
+- **Per-dimension `blockDuration`** auto-bans just the dimension that tripped. `reset`, `ban` and `unban` take the dimension name first and apply the same principal-key and duration rules as the single limiter. `clear(tenant?)` empties this limiter's dimensions in one tenant's space. `clear()` with no argument does so for every tenant. A dimension is kept under its name and its limits, so two composite limiters that name a dimension alike but limit it differently count separately. A tenant id must be a string without NUL or glob metacharacters.
 - **`peek(ws, cost?)`** is the read-only companion: it reports the same `{ allowed, tripped, remaining, resetMs }` a `consume` would return, checking every dimension without writing to any bucket or moving a counter (the tripped dimension is named without consuming anywhere).
 - **Redis Cluster:** every dimension key for a check shares one hash tag (per tenant), which is what makes the multi-key script legal - and means one tenant's composite buckets live on one shard. That is the standard trade for atomic multi-scope limiting; size budgets so a single hot tenant's check rate fits one shard.
 - The emergency factor above scales every dimension, and `localFloorOnStorageFailure: true` gives the same all-or-nothing verdicts on in-process buckets while the store is down. Composite dimensions are fixed-window; per-dimension `refill` modes are not offered (use single-dimension `createRateLimit` with `refill` where a smooth mode matters).

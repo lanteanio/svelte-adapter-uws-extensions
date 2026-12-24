@@ -37,6 +37,11 @@ export type RateLimitKey = string | number | bigint | boolean | null | undefined
  */
 export type RateLimitAdminKey = string | number | bigint | boolean | null;
 
+/**
+ * A limiter keeps its buckets under its own `points`, `interval` and
+ * `blockDuration`. Limiters on one client share allowances, bans, `reset` and
+ * `clear` only when all three are equal.
+ */
 export interface RedisRateLimitOptions {
 	/** In-memory-only bucket limit. Redis ignores a positive integer and warns once. Invalid values throw at construction. */
 	maxBuckets?: number;
@@ -92,7 +97,7 @@ export interface RedisRateLimitOptions {
 	 * shares one allowance across all principals of a tenant; consume/peek require
 	 * a non-empty tenant id from the resolver or adapter attribution. reset/ban/unban
 	 * select the tenant's aggregate by their tenant argument and ignore their key.
-	 * Budget modes use separate Redis key spaces; clear only affects this mode.
+	 * Budget modes use separate Redis key spaces; clear only affects this limiter.
 	 * @default 'principal'
 	 */
 	budget?: 'principal' | 'tenant';
@@ -222,7 +227,7 @@ export interface RedisRateLimiter {
 	 * a `TypeError`.
 	 */
 	unban(key: RateLimitAdminKey, tenant?: string | null): Promise<void>;
-	/** Reset all state, or only one tenant's buckets when a tenant id is given. */
+	/** Reset the buckets of this limiter, or only one tenant's when a tenant id is given. */
 	clear(tenant?: string | null): Promise<void>;
 	/** The fleet-wide emergency scale surface (shared across every limiter on this client). */
 	emergency: RateLimitEmergency;
@@ -240,7 +245,11 @@ export function createRateLimit(client: RedisClient, options: RedisRateLimitOpti
  */
 export function createRateLimitEmergency(client: RedisClient): RateLimitEmergency;
 
-/** One dimension of a composite rate limit. */
+/**
+ * One dimension of a composite rate limit. Its buckets are kept under its name
+ * and its limits, so limiters that name a dimension alike but limit it
+ * differently count separately.
+ */
 export interface CompositeDimension {
 	/** Budget per interval for this dimension. Positive integer. */
 	points: number;
@@ -343,7 +352,7 @@ export interface CompositeRateLimiter {
 	 * with a `TypeError`.
 	 */
 	unban(dimension: string, key: RateLimitAdminKey, tenant?: string | null): Promise<void>;
-	/** Clear buckets (one tenant's hash-tag space, or the whole composite key space). */
+	/** Clear the buckets of this limiter's dimensions, for one tenant or for all of them. */
 	clear(tenant?: string | null): Promise<void>;
 	/** The fleet-wide emergency scale surface (the same shared key the single-dimension limiter reads). */
 	emergency: RateLimitEmergency;
