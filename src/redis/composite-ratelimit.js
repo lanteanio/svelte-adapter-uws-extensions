@@ -42,6 +42,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { defineOptions, option } from '../shared/options.js';
+import { clientBucketKey } from '../shared/client-ip.js';
 import {
 	customKeyPrincipal,
 	encodeEscapedKey,
@@ -436,7 +437,7 @@ export function createCompositeRateLimit(client, options) {
 		}
 		const ud = typeof ws.getUserData === 'function' ? ws.getUserData() : null;
 		const raw = ud ? String(ud.remoteAddress || ud.ip || ud.address || 'unknown') : 'unknown';
-		return encodeEscapedKey(raw);
+		return encodeEscapedKey(clientBucketKey(raw));
 	}
 
 	// One hash tag per (tenant) check groups every dimension key onto one
@@ -468,9 +469,10 @@ export function createCompositeRateLimit(client, options) {
 	}
 	function adminDimBucketKey(tenantId, dimName, key, op) {
 		const tag = tagFor(tenantId, 'passed to ' + op);
-		const { slot } = dimList.find((x) => x.name === dimName);
+		const { slot, keyBy } = dimList.find((x) => x.name === dimName);
+		// With keyBy 'ip' an address names the bucket its client is charged to.
 		const principal = typeof key === 'string'
-			? key
+			? (keyBy === 'ip' ? clientBucketKey(key) : key)
 			: customKeyPrincipal(key, `redis composite ratelimit: ${op} takes a key that is`);
 		return dimBucketKey(tag, slot, encodeEscapedKey(principal));
 	}

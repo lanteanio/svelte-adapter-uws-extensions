@@ -10,7 +10,7 @@ The adapter already ships an in-process per-IP limiter and a concurrent-upgrade 
 
 ## Per-IP upgrade limits
 
-`createUpgradeBucket` (`svelte-adapter-uws-extensions/redis/upgrade-bucket`) shares one upgrade budget per IP across all workers. It uses the [rate limiter](ratelimit.md)'s atomic fixed-window script with a one-minute window. The [circuit breaker](breaker.md) **fails open** during a Redis outage so clients can still connect.
+`createUpgradeBucket` (`svelte-adapter-uws-extensions/redis/upgrade-bucket`) shares one upgrade budget per IP across all workers. It and `createLocalUpgradeBucket` count a visitor with IPv6 by the /64 network (a 6to4 address by its /48), as the adapter's built-in limit does. It uses the [rate limiter](ratelimit.md)'s atomic fixed-window script with a one-minute window. The [circuit breaker](breaker.md) **fails open** during a Redis outage so clients can still connect.
 
 ```js
 // src/lib/server/upgrade-bucket.js

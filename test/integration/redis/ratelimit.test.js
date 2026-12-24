@@ -210,6 +210,27 @@ describe('redis ratelimit (integration)', () => {
 		for (const ws of sockets) expect((await long.peek(ws)).remaining).toEqual({ ip: 1, user: 7 });
 	});
 
+	it('counts the addresses of one IPv6 network as one client at every limit per address', async () => {
+		const limits = { points: 5, interval: 60000 };
+		const single = createRateLimit(client, limits);
+		const composite = createCompositeRateLimit(client, { dimensions: {
+			ip: { ...limits, keyBy: 'ip' }, all: { points: 1000, interval: 60000, keyBy: () => 'all' }
+		} });
+		const bucket = createUpgradeBucket(client, { perMinute: 5 });
+		const doors = [
+			async ip => (await single.consume(fakeWs({ ip }))).allowed,
+			async ip => (await composite.consume(fakeWs({ ip }))).allowed,
+			ip => bucket.admit(ip)
+		];
+		const count = async (admit, addresses) => (await Promise.all(addresses.map(admit))).filter(Boolean).length;
+		for (const admit of doors) {
+			expect(await count(admit, Array.from({ length: 40 }, (_, i) => '2001:db8:1:2::' + (i + 1).toString(16)))).toBe(5);
+			expect(await count(admit, Array.from({ length: 40 }, (_, i) => '192.0.2.' + (i + 100)))).toBe(40);
+		}
+		await single.reset('[2001:db8:1:2:ffff::1]:443');
+		expect((await single.peek(fakeWs({ ip: '2001:db8:1:2::9' }))).remaining).toBe(4);
+	});
+
 	it('keeps generated connection and application keys in separate namespaces', async () => {
 		const keyBy = ws => ws.getUserData().key;
 		const base = { points: 2, interval: 60000 };

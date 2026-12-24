@@ -909,6 +909,22 @@ with `ban(key, duration, tenant?)` on a limiter that has the app's limits. Call
 one with your [erasure store](./docs/extensions/erasure.md). The ACL patterns above
 still match. Old buckets are never read and expire by their TTL.
 
+### Limits per address count IPv6 by network
+
+**Symptom.** Visitors with IPv6 that share a /64, for example an office, share
+one budget of a limiter with `keyBy: 'ip'` (the default) and one ban, and one
+upgrade budget. `ban(address)`, `unban` and `reset` act on the whole network.
+
+**Why.** One line or server holds 2^64 addresses, so a limit per IPv6 address
+held nobody back. A global address now counts as its /64 and a 6to4 address as
+its /48, as in the adapter's built-in limits. IPv4 is unchanged.
+
+**Action.** Raise a limit that is too small for a whole office, or count by user
+id. On a trusted network, `keyBy: (ws) => ws.getUserData().remoteAddress` counts
+single addresses as before. If you pass explicit keys that are not addresses but
+read like one (`feed::42`) to a limiter with `keyBy: 'ip'`, give it a `keyBy`
+function. See [IPv6 visitors](./docs/extensions/ratelimit.md#ipv6-visitors).
+
 ### The rate-limit emergency factor moved to its own key
 
 **Symptom.** A Redis ACL that permits only `v1:ratelimit:*` refuses

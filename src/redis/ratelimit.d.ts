@@ -66,6 +66,10 @@ export interface RedisRateLimitOptions {
 	 * an explicit keyBy. The limiter logs a one-shot warning the first time it denies on a
 	 * loopback/private key while ADDRESS_HEADER is unset.
 	 *
+	 * An IPv6 address counts as its /64 network (6to4: /48), as in the adapter's built-in limits.
+	 * `consumeKey`, `peekKey`, `reset`, `ban` and `unban` apply the same rule to a key that is an
+	 * address. Keys of a `keyBy` function are used as they are.
+	 *
 	 * In 'connection' mode each WebSocket object gets its own bucket, as in the in-memory limiter,
 	 * and the bucket is scoped to the process that owns the socket. Its Redis key carries an
 	 * identity drawn once per `createRateLimit` call, so a connection never shares an allowance or

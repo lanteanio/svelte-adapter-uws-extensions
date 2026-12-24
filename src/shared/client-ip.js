@@ -17,6 +17,18 @@
  * @module svelte-adapter-uws-extensions/shared/client-ip
  */
 
+import { parseIpLiteral } from './address.js';
+
+// Longer than any address. An ADDRESS_HEADER value can be client text of any
+// length, and this runs on every upgrade.
+const MAX_ADDRESS_LEN = 128;
+
+// Parsing an IPv6 address takes about 2 us and a limiter asks once for every
+// message, so the last answers are kept. Emptied when full.
+const MAX_REMEMBERED = 1024;
+/** @type {Map<string, string>} */
+const remembered = new Map();
+
 /**
  * Classify a dotted-quad IPv4 string as loopback / private / link-local /
  * unspecified. Returns false for any routable (public) address or malformed
@@ -110,4 +122,80 @@ export function isAddressHeaderConfigured(env = process.env) {
 		}
 	}
 	return false;
+}
+
+/**
+ * The bucket one client address counts in: the rule of the adapter's
+ * built-in upgrade and preflight limits, kept equal to it.
+ *
+ * A global IPv6 address counts as its /64 and a 6to4 address as its /48: that
+ * is the smallest block a line or a server is given, and every address in it
+ * is the same client. IPv4 (also IPv4-mapped IPv6, in any spelling) keeps
+ * its dotted quad. NAT64, Teredo, link-local, zone-qualified and zero-prefix
+ * addresses keep their full canonical form, because unrelated clients share
+ * those prefixes. Brackets and a valid port are dropped. A value that is not
+ * an address literal, or too long to be one, is returned unchanged.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+export function clientBucketKey(value) {
+	if (value.length > MAX_ADDRESS_LEN) return value;
+	// Fast exit for bare IPv4 and opaque non-address tokens that carry neither
+	// a colon (port / IPv6 separator) nor a leading bracket.
+	if (value.indexOf(':') === -1 && value.charCodeAt(0) !== 91) return value;
+
+	let key = remembered.get(value);
+	if (key === undefined) {
+		key = foldToPrefix(value);
+		if (remembered.size >= MAX_REMEMBERED) remembered.clear();
+		remembered.set(value, key);
+	}
+	return key;
+}
+
+/**
+ * @param {string} value
+ * @returns {string}
+ */
+function foldToPrefix(value) {
+	const parsed = parseIpLiteral(value, true);
+	if (parsed === null) return value;
+
+	// IPv4 (including `a.b.c.d:port` and all IPv4-mapped IPv6 forms):
+	// canonical dotted quad without port or brackets.
+	if (parsed.family === 4) return parsed.canonical;
+
+	// Zone-qualified IPv6 (`fe80::1%eth0`, `[fe80::1%eth0]:54321`,
+	// `2001:db8:1:2::1%eth0`): keep canonical address + zone without port or
+	// brackets, and never fold into a global /64 bucket.
+	if (parsed.zone !== '') return parsed.canonical;
+
+	const h = parsed.hextets;
+
+	// A zero /64 (`::1`, `::`, IPv4-compatible forms) is not a routed
+	// allocation prefix; keep the full canonical address (port/brackets stripped).
+	if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0) return parsed.canonical;
+
+	// Prefixes where the /64 is SHARED BY UNRELATED CLIENTS, so folding merges
+	// people who have nothing to do with each other:
+	//
+	// - NAT64 (`64:ff9b::/32`, RFC 6052 + the RFC 8215 local-use range): a
+	//   server behind a translator sees EVERY IPv4 client as `64:ff9b::a.b.c.d`,
+	//   so one bucket would hold the entire translated IPv4 internet and ten
+	//   upgrades would lock out every IPv4 user of that deployment.
+	// - Teredo (`2001::/32`): the /64 identifies the relay, not the host.
+	// - Link-local (`fe80::/10`): one /64 for an entire LAN.
+	//
+	// Keep the full canonical address (port/brackets stripped) instead of /64.
+	if (h[0] === 0x64 && h[1] === 0xff9b) return parsed.canonical;
+	if (h[0] === 0x2001 && h[1] === 0) return parsed.canonical;
+	if ((h[0] & 0xffc0) === 0xfe80) return parsed.canonical;
+
+	// 6to4 gives one site `2002:V4ADDR::/48`. Folding only the ordinary /64
+	// leaves that site 65,536 independently metered subnet buckets.
+	if (h[0] === 0x2002) {
+		return `${h[0].toString(16)}:${h[1].toString(16)}:${h[2].toString(16)}::`;
+	}
+	return `${h[0].toString(16)}:${h[1].toString(16)}:${h[2].toString(16)}:${h[3].toString(16)}::`;
 }

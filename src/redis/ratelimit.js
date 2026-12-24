@@ -16,7 +16,7 @@ const { attribution } = await adapterModule('connection', () => import('svelte-a
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
-import { isPrivateOrLoopbackAddress, isAddressHeaderConfigured } from '../shared/client-ip.js';
+import { clientBucketKey, isPrivateOrLoopbackAddress, isAddressHeaderConfigured } from '../shared/client-ip.js';
 import { monotonicNow, randomBytes } from '../shared/runtime.js';
 import {
 	CONSUME_SCRIPT,
@@ -580,7 +580,8 @@ export function createRateLimit(client, options) {
 	 * In 'ip' mode (default), uses `userData.remoteAddress` which the core
 	 * adapter v0.4.0+ resolves via ADDRESS_HEADER/XFF_DEPTH - so this is
 	 * the real client IP when behind a proxy, not the raw socket address.
-	 * Falls back to `ip`, `address`, then 'unknown'.
+	 * Falls back to `ip`, `address`, then 'unknown'. An IPv6 address counts as
+	 * its network (see clientBucketKey).
 	 */
 	function resolveKey(ws) {
 		if (typeof keyBy === 'function') {
@@ -589,7 +590,7 @@ export function createRateLimit(client, options) {
 		}
 		const ud = typeof ws.getUserData === 'function' ? ws.getUserData() : null;
 		if (ud) {
-			return String(ud.remoteAddress || ud.ip || ud.address || 'unknown');
+			return clientBucketKey(String(ud.remoteAddress || ud.ip || ud.address || 'unknown'));
 		}
 		return 'unknown';
 	}
@@ -648,8 +649,9 @@ export function createRateLimit(client, options) {
 			}
 			return tenantBucketKey(scope);
 		}
+		// With keyBy 'ip' an address names the bucket its client is charged to.
 		const principal = typeof key === 'string'
-			? key
+			? (keyBy === 'ip' ? clientBucketKey(key) : key)
 			: customKeyPrincipal(key, `redis ratelimit: ${op} takes a key that is`);
 		return principalBucketKey(scope, principal);
 	}
