@@ -104,6 +104,42 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 		expect(h['j:u2']).toBe('2');
 	});
 
+	it('erases an untenanted id that reads like a tenant member under its own key in a shared room', async () => {
+		// In '@s/hall' tenant b's user 'ann' is '@t/b/ann', and the untenanted
+		// user who chose the id '@t/b/ann' is '__auth_@t/b/ann'.
+		const ann = '@t/b/ann';
+		const named = '__auth_@t/b/ann';
+		await seedOwnerRoom('@s/hall', { o: ann, q: 2, ['j:' + ann]: 1, ['n:' + ann]: 1, ['j:' + named]: 2, ['n:' + named]: 1 });
+		for (const topic of ['@s/hall', '\0cursors:@s/hall']) {
+			await redis.hset('__live-presence:' + topic, 'c:' + ann, '1', 'd:' + ann, '{}', 'c:' + named, '1', 'd:' + named, '{}');
+		}
+		// Outside shared rooms an untenanted id is stored as it is.
+		await seedOwnerRoom('lobby', { o: 'u2', q: 2, 'j:u2': 1, 'n:u2': 1, ['j:' + ann]: 2, ['n:' + ann]: 1 });
+		const store = createForgetStore({}, { redis });
+
+		const res = await store.purgeUser(null, '@t/b/ann');
+		expect(res.ownerSuccessions).toEqual([]);
+		expect(res.rowsAffected).toEqual({ roomOwners: 2, presenceRoster: 4 });
+		const hall = await redis.hgetall('__live-room-owner:@s/hall');
+		expect(hall.o).toBe(ann);
+		expect(hall['j:' + ann]).toBe('1');
+		expect(hall['j:' + named]).toBeUndefined();
+		for (const topic of ['@s/hall', '\0cursors:@s/hall']) {
+			expect(Object.keys(await redis.hgetall('__live-presence:' + topic)).sort()).toEqual(['c:' + ann, 'd:' + ann]);
+		}
+		expect((await redis.hgetall('__live-room-owner:lobby'))['j:' + ann]).toBeUndefined();
+	});
+
+	it('erases an ordinary untenanted id from a shared room under the id itself', async () => {
+		await seedOwnerRoom('@s/hall', { o: 'bob', q: 2, 'j:bob': 1, 'n:bob': 1, 'j:@t/b/ann': 2, 'n:@t/b/ann': 1 });
+		await redis.hset('__live-presence:@s/hall', 'c:bob', '1', 'd:bob', '{}', 'c:@t/b/ann', '1', 'd:@t/b/ann', '{}');
+		const store = createForgetStore({}, { redis });
+
+		const res = await store.purgeUser(null, 'bob');
+		expect(res.ownerSuccessions).toEqual([{ topic: '@s/hall', owner: '@t/b/ann', reason: 'succeeded' }]);
+		expect(Object.keys(await redis.hgetall('__live-presence:@s/hall')).sort()).toEqual(['c:@t/b/ann', 'd:@t/b/ann']);
+	});
+
 	it('breaks a join-seq tie lexicographically, mirroring the realtime leave script', async () => {
 		await seedOwnerRoom('room1', { o: 'u1', q: 2, 'j:u1': 1, 'j:b': 2, 'j:a': 2, 'n:u1': 1, 'n:b': 1, 'n:a': 1 });
 		const store = createForgetStore({}, { redis });

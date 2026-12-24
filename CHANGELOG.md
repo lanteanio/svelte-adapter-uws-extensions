@@ -63,6 +63,7 @@ links to individual options and examples.
 
 ### Security
 
+- `createForgetStore` finds an untenanted user whose id starts with `@` in the shared rooms of svelte-realtime. The owner role and the presence entry of such a user stayed there after `live.forget`, and a tenant's member could be removed instead. Repeat earlier erasures of such ids.
 - The [failure limiter recipe](docs/extensions/ratelimit.md#spend-only-on-failure-a-recipe) starts `blockDuration` once the budget is spent. The previous recipe never did, so a client could keep failing at the full rate, for example 10 passwords every second. The composite example gives each user an action budget instead of one that a single user could spend for everyone. Check your code if you copied either.
 - A client can no longer stop every PostgreSQL store that shares a circuit breaker by sending values the database refuses. Nonfatal SQLSTATE class 22 errors are not counted as failures, and a refused probe leaves the next call free to test recovery. See [which errors count](docs/extensions/breaker.md#setup).
 - PostgreSQL task dispatch and recovery report tracing-provider failures as sweep errors and retry on the next tick instead of escaping the timer.

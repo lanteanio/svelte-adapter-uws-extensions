@@ -113,6 +113,22 @@ describe('createForgetStore cluster owner eviction (integration)', () => {
 		expect(await redis.ttl('__live-room-owner:other')).toBe(-1);
 	});
 
+	it('finds an untenanted id that starts with @ under its escaped name in a shared room', async () => {
+		// Tenant b's user 'ann', and the untenanted user who chose that name.
+		const ann = '@t/b/ann', named = '__auth_@t/b/ann';
+		await seedOwnerRoom('@s/hall', { o: named, q: 3, ['j:' + named]: 1, ['j:' + ann]: 2, 'j:bob': 3 });
+		for (const family of families.slice(1)) {
+			for (const member of [ann, named, 'bob']) await redis.hset(family + '@s/hall', 'c:' + member, '1', 'd:' + member, '{}');
+		}
+		const members = async (family) => (await redis.hkeys(family + '@s/hall')).filter((f) => /^[jc]:/.test(f)).map((f) => f.slice(2)).sort();
+
+		const res = await store.purgeUser(null, '@t/b/ann');
+		expect(res.ownerSuccessions).toEqual([{ topic: '@s/hall', owner: ann, reason: 'succeeded' }]);
+		for (const family of families) expect(await members(family)).toEqual([ann, 'bob']);
+		await store.purgeUser(null, 'bob');
+		for (const family of families) expect(await members(family)).toEqual([ann]);
+	});
+
 	it('ignores corrupt sequence values and preserves similarly named tenant scopes', async () => {
 		const topic = '@t/acme.com:eu/room';
 		const sibling = '@t/acme.com:eu2/room';
