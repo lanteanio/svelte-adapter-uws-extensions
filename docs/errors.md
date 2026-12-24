@@ -100,6 +100,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-REGISTRY-INDEX-BUCKET](#extensions-err-registry-index-bucket) | `redis.registry.index-bucket.large` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.registry event=redis.registry.index-bucket.large severity=warn] A registry secondary-index bucket is very large and keeps growing.` |
 | [EXTENSIONS-ERR-REGISTRY-USER-INDEX](#extensions-err-registry-user-index) | `redis.registry.user-index.large` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.registry event=redis.registry.user-index.large severity=warn] The cluster-wide registry user index is very large and keeps growing.` |
 | [EXTENSIONS-ERR-REGISTRY-ID-INVALID](#extensions-err-registry-id-invalid) | `redis.registry.id.invalid` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.registry event=redis.registry.id.invalid severity=warn] A connection registry option returned a value that cannot be an id, so nothing was registered for it. Return a string.` |
+| [EXTENSIONS-ERR-SESSION-UPGRADE-ANSWER](#extensions-err-session-upgrade-answer) | `redis.session.upgrade-answer.empty` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.session event=redis.session.upgrade-answer.empty severity=error] The upgrade hook given to withHooks() returned a value that names no user, so the connection was refused with 401.` |
 | [EXTENSIONS-ERR-RELAY-EXPIRED](#extensions-err-relay-expired) | `redis.relay.expired` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.relay event=redis.relay.expired severity=warn] Queued Redis relays expired before submission.` |
 | [EXTENSIONS-ERR-PUBSUB-RELAY-BURST](#extensions-err-pubsub-relay-burst) | `redis.pubsub.relay-batch.burst` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.relay-batch.burst severity=warn] The Redis relay queue refused a new envelope at its retained entry or byte bound.` |
 | [EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED](#extensions-err-pubsub-system-channel-refused) | `redis.pubsub.system-channel.refused` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.system-channel.refused severity=warn] A connection was not subscribed to the bus's systemChannel, so it gets no degraded or recovered events.` |
@@ -1092,6 +1093,18 @@ The adapter ships its own reference for its runtime at
 - **Next action:** Return the text of the id, for example String(user._id) for a MongoDB ObjectId. A finite number or bigint is registered as its text; null, undefined, an empty string and false mean that the connection has no id.
 - **Runtime help:** `docs/errors.md#extensions-err-registry-id-invalid`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
+
+<a id="extensions-err-session-upgrade-answer"></a>
+## `EXTENSIONS-ERR-SESSION-UPGRADE-ANSWER`
+
+- **Code/event:** `redis.session.upgrade-answer.empty`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.session event=redis.session.upgrade-answer.empty severity=error] The upgrade hook given to withHooks() returned a value that names no user, so the connection was refused with 401.`
+- **Cause:** The hook answered null, undefined, 0, NaN or an empty string, bare or as the user data of upgradeResponse(). Those are the answers of a lookup that found nobody. The message names the type of the answer.
+- **Consequence:** The client cannot open its WebSocket, and no session is loaded for it. Reported at most once a minute for each withHooks() call.
+- **Automatic recovery:** None. The client retries by reconnecting, which runs the hook again.
+- **Next action:** Return an object to accept, {} for a visitor without user data, and false to refuse.
+- **Runtime help:** `docs/errors.md#extensions-err-session-upgrade-answer`
+- **Runtime sources:** [src/redis/session.js](../src/redis/session.js)
 
 <a id="extensions-err-relay-expired"></a>
 ## `EXTENSIONS-ERR-RELAY-EXPIRED`

@@ -8,8 +8,12 @@ export type { ForgetIdentity };
 
 /**
  * The subset of the adapter `hooks.ws` handler that `withHooks` composes with.
- * Your `upgrade` runs first (returning `false` rejects the connection and skips
- * the session load); your `close` runs after the session is persisted.
+ * Your `upgrade` runs first; your `close` runs after the session is persisted.
+ *
+ * Returning `false` from `upgrade` rejects the connection and skips the session
+ * load. So do `null`, `undefined`, `0`, `NaN` and `''`, bare or as the user data
+ * of `upgradeResponse()`, because they are what a lookup that found nobody
+ * answers. Return `{}` to accept without data of your own.
  */
 export interface SessionWsHooks {
 	upgrade?(ctx: UpgradeContext): unknown;

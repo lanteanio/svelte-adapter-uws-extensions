@@ -7,6 +7,8 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createDistributedSession } from '../../src/redis/session.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { setOperationalEventSink } from '../../src/shared/diagnostic.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 
 describe('redis distributed session', () => {
 	let client;
@@ -433,6 +435,53 @@ describe('redis distributed session', () => {
 			expect(result).toBe(false);
 			expect(getCalls).toBe(0);                  // never even read the session
 			client.redis.get = realGet;
+		});
+
+		it.each([
+			['null', () => null], ['undefined', () => undefined], ['nothing', () => {}], ['0', () => 0], ['NaN', () => NaN], ['an empty string', () => ''],
+			['a promise of null', async () => null], ['null inside upgradeResponse()', () => upgradeResponse(null, { 'x-session-view': 'none' })]
+		])('%s from the app upgrade rejects like false and skips the session load', async (_name, appUpgrade) => {
+			const s = createDistributedSession(client, idOpts);
+			const token = await s.create({ userId: 1 });
+			let getCalls = 0;
+			const realGet = client.redis.get.bind(client.redis);
+			client.redis.get = async (k) => { getCalls++; return realGet(k); };
+			const { upgrade } = s.withHooks({ upgrade: appUpgrade });
+			expect(await upgrade(ctxWith(token))).toBe(false);
+			expect(getCalls).toBe(0);
+			client.redis.get = realGet;
+		});
+
+		it('names an empty answer of the app upgrade once a minute and stays quiet for false', async () => {
+			const records = [];
+			const restore = setOperationalEventSink(record => records.push(record));
+			let now = 0;
+			setRuntimeEnv({ clock: { monotonic: () => now } });
+			try {
+				let answer = false;
+				const { upgrade } = createDistributedSession(client, idOpts).withHooks({ upgrade: () => answer });
+				await upgrade(ctxWith('t'));
+				expect(records).toEqual([]);
+				for (answer of [undefined, null, 0]) await upgrade(ctxWith('t'));
+				expect(records).toHaveLength(1);
+				expect(records[0]).toMatchObject({ event: 'redis.session.upgrade-answer.empty', severity: 'error' });
+				expect(records[0].message).toContain('It returned undefined');
+				expect(records[0].message).toContain('{} for a visitor without user data');
+				now = 60_000;
+				await upgrade(ctxWith('t'));
+				expect(records).toHaveLength(2);
+				expect(records[1].message).toContain('It returned the number 0');
+			} finally {
+				resetRuntimeEnv();
+				restore();
+			}
+		});
+
+		it.each([['true', true], ['a number', 1], ['text', 'text']])('%s from the app upgrade reaches the adapter as it is', async (_name, answer) => {
+			const s = createDistributedSession(client, idOpts);
+			const token = await s.create({ userId: 1 });
+			const { upgrade } = s.withHooks({ upgrade: () => answer });
+			expect(await upgrade(ctxWith(token))).toBe(answer);
 		});
 
 		it('persists mutations on close; a later connection sees them', async () => {

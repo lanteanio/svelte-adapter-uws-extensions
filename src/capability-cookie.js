@@ -198,6 +198,7 @@ function appendSetCookie(response, value) {
  * export function upgrade({ headers }) {
  *   const required = (platform?.protection ?? 'normal') !== 'normal';
  *   if (!cap.verify(headers.cookie, { required })) return false;
+ *   return {};
  * }
  * ```
  */

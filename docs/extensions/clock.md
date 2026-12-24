@@ -91,6 +91,7 @@ export function init(ctx) {
 
 export function upgrade() {
   if (platform && !admission.shouldAccept('upgrades', platform)) return false;
+  return {}; // an object accepts; returning nothing refuses
 }
 ```
 
