@@ -87,6 +87,21 @@ const CURSOR_CONTROL_PREFIX = '\0cursors:';
 // apply, so the purge never shortens or removes a live room's TTL contract.
 const OWNER_TTL_SEC = 3600;
 
+/**
+ * The name a user's entries carry in the rooms of a topic. A shared room
+ * (`@s/<topic>`) holds members of several tenants, and the realtime layer names
+ * a tenant's member there `@t/<tenantId>/<id>`. It therefore stores an
+ * untenanted id that starts with `@` as `__auth_<id>` in shared rooms, so the
+ * untenanted id `@t/acme/1` is not user `1` of tenant `acme`.
+ * @param {string | null} tenantId
+ * @param {string} topic
+ * @param {string} userId
+ * @returns {string}
+ */
+function roomMember(tenantId, topic, userId) {
+	return tenantId === null && userId.startsWith('@') && topic.startsWith('@s/') ? '__auth_' + userId : userId;
+}
+
 // Force-evict one user from one room-owner hash, atomically. Removes the
 // user's membership fields unconditionally; when the user holds the owner
 // role, picks the successor exactly like the realtime leave transition (the
@@ -258,7 +273,7 @@ async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 	const touchedTopics = new Set();
 	let touched = 0;
 	const settled = await mapBounded(rooms, PURGE_CONCURRENCY, async ({ key, topic }) => {
-		const res = await evalCached(redis, OWNER_FORGET_EVICT_SCRIPT, 1, key, userId, String(OWNER_TTL_SEC));
+		const res = await evalCached(redis, OWNER_FORGET_EVICT_SCRIPT, 1, key, roomMember(tenantId, topic, userId), String(OWNER_TTL_SEC));
 		return { res, topic };
 	});
 	for (const s of settled) {
@@ -308,9 +323,10 @@ async function purgePresenceRoster(redis, keyPrefix, tenantId, userId) {
 	const presenceTopics = [];
 	const cursorTopics = [];
 	let removed = 0;
-	const settled = await mapBounded(rosters, PURGE_CONCURRENCY, ({ key }) =>
-		redis.hdel(key, 'c:' + userId, 'd:' + userId)
-	);
+	const settled = await mapBounded(rosters, PURGE_CONCURRENCY, ({ key, topic }) => {
+		const member = roomMember(tenantId, topic, userId);
+		return redis.hdel(key, 'c:' + member, 'd:' + member);
+	});
 	for (let i = 0; i < settled.length; i++) {
 		const s = settled[i];
 		if (s.status === 'rejected') { failures.push(s.reason); continue; }
