@@ -639,7 +639,7 @@ Same API as the core `createPresence` plugin, but backed by Redis hashes. Presen
 
 **Requires Redis 7.4+.** Uses the per-field hash TTL primitive (`HEXPIRE` family) so staleness is enforced atomically by Redis rather than by an application-side cleanup script. `createPresence` runs `INFO server` on first use and throws on older servers; fall back to the in-memory `createPresence` from `svelte-adapter-uws/plugins/presence` for single-instance deployments on older Redis.
 
-> **Authorization:** gate topic-subscribe in your handler. A client's `presence-snapshot` message and a subscribe to `__presence:{topic}` run your subscribe hook for `{topic}` through `platform.checkSubscribe` before the client sees who is there; a denial or an error refuses it. A connection that already joined or watches the room is not asked again. A connection the hook allows can watch a room without joining it, so deny the topic if only members may see who is there. While your hook answers this question, `presence.join` and `presence.hooks.subscribe` for that connection and topic do nothing, so asking adds nobody to the list. Your own `join` and `sync` calls are not checked. The `select` callback only chooses which fields of `ws.getUserData()` to publish; it does not gate identity. See [Authorization model](#authorization-model).
+> **Authorization:** gate topic-subscribe in your handler. A client's `presence-snapshot` message and a subscribe to `__presence:{topic}` run your subscribe hook for `{topic}` through `platform.checkSubscribe` before the client sees who is there; a denial or an error refuses it. A connection that already joined or watches the room is not asked again. A connection the hook allows can watch a room without joining it, so deny the topic if only members may see who is there. While your hook answers this question, `presence.join`, `presence.sync` and `cursors.attach` for that connection and topic do nothing, so asking lets nobody in. Your own `join` and `sync` calls are not checked. The `select` callback only chooses which fields of `ws.getUserData()` to publish; it does not gate identity. See [Authorization model](#authorization-model).
 
 #### Wire shape
 
@@ -1106,7 +1106,7 @@ Out of the box the broadcast path is a 60Hz world-state tick: each topic emits a
 
 Hash entries have a TTL so stale cursors from crashed instances get cleaned up automatically.
 
-> **Authorization:** cursors broadcast whatever trusted server code publishes to whoever is subscribed. Gate topic-subscribe and topic-publish in your handler. `cursors.hooks.message` does not check who sends a `cursor` or `cursor-snapshot` frame. See [Authorization model](#authorization-model).
+> **Authorization:** cursors broadcast whatever trusted server code publishes to whoever is subscribed. Gate topic-subscribe and topic-publish in your handler. `cursors.hooks.message` does not check who sends a `cursor` or `cursor-snapshot` frame. If you turn on the adapter's `allowSystemTopicSubscribe`, `cursors.hooks.subscribe` asks your subscribe hook about `{topic}` before a client gets `__cursor:{topic}`; return its result from your own hook. See [Authorization model](#authorization-model).
 
 #### Setup
 
@@ -1137,6 +1137,8 @@ export function leaveBoard(ws, { topic, platform }) {
   cursors.detach(ws, topic, platform);          // unsubscribes (only needed if the user stays connected)
 }
 ```
+
+The hook reads the position from `data`, where the `move(topic, data)` of the adapter puts it.
 
 ```js
 // src/hooks.ws.js

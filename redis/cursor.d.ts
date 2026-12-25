@@ -185,11 +185,12 @@ export interface RedisCursorTracker {
 	 * `{ type: 'cursor-snapshot', topic }` messages.
 	 * `close` removes the connection's cursors from all topics.
 	 *
-	 * `subscribe` is a no-op under current adapters: the adapter's wire-level
-	 * `__`-prefix gate denies any inbound `__cursor:*` subscribe frame, so
-	 * this hook never fires. Kept for backward source-compat; new code should
-	 * call `tracker.attach(ws, topic, platform)` from the app's "join room"
-	 * RPC instead.
+	 * `subscribe` only fires with the adapter's `allowSystemTopicSubscribe`;
+	 * without it the adapter denies every `__cursor:*` subscribe frame. It asks
+	 * your subscribe hook about the room through `platform.checkSubscribe` and
+	 * resolves to the denial, so return its result from your own hook. New code
+	 * should call `tracker.attach(ws, topic, platform)` from the app's "join
+	 * room" RPC instead.
 	 *
 	 * @example
 	 * ```js
@@ -198,7 +199,7 @@ export interface RedisCursorTracker {
 	 * ```
 	 */
 	hooks: {
-		subscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<void> | void;
+		subscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<string | void> | void;
 		message(ws: any, ctx: { data: any; platform: Platform }): void;
 		close(ws: any, ctx: { platform: Platform }): Promise<void>;
 	};

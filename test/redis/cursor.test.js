@@ -484,6 +484,26 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
+		it('hooks.subscribe refuses __cursor:{topic} when the check denies, throws or is missing', async () => {
+			const denials = { staff: 'FORBIDDEN', off: false, custom: 'NOT_A_MEMBER' };
+			platform.checkSubscribe = async (_ws, topic) => {
+				if (topic === 'broken') throw new Error('rule failed');
+				return denials[topic] ?? null;
+			};
+			cursors.update(mockWs({ id: 'member' }), 'staff', { x: 5 }, platform);
+			const ws = mockWs({ id: 'outsider' });
+			const subscribe = (topic, p = platform) => cursors.hooks.subscribe(ws, '__cursor:' + topic, { platform: p });
+			expect(await subscribe('staff')).toBe('FORBIDDEN');
+			expect(await subscribe('off')).toBe('FORBIDDEN');
+			expect(await subscribe('broken')).toBe('FORBIDDEN');
+			expect(await subscribe('custom')).toBe('NOT_A_MEMBER');
+			expect(await subscribe('lobby', { ...platform, checkSubscribe: undefined })).toBe('FORBIDDEN');
+			expect(await subscribe('')).toBe('INVALID_TOPIC');
+			expect(await subscribe('__cursor:lobby')).toBe('INVALID_TOPIC');
+			expect(platform.sent).toEqual([]);
+			expect(await subscribe('lobby')).toBeUndefined();
+		});
+
 		it('hooks.message dev-warns once when called with raw ArrayBuffer (canonical onUnhandled-bug shape)', () => {
 			const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			try {

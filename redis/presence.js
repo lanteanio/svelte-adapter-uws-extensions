@@ -44,9 +44,9 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { stripInternal, createSensitiveWarner } from '../shared/sensitive.js';
 import { scanAndUnlink } from '../shared/redis-scan.js';
+import { checkWatch, inWatchCheck } from '../shared/watch-check.js';
 import { withBreaker } from '../shared/breaker.js';
 import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS } from '../shared/caps.js';
 import { WsClosedError } from '../shared/errors.js';
@@ -302,19 +302,6 @@ export function createPresence(client, options = {}) {
 	 * @type {Map<any, Set<string>>}
 	 */
 	const syncObservers = new Map();
-
-	/**
-	 * Set while the application's subscribe hook answers whether `ws` may watch
-	 * `topic`. The scope is the hook's own call chain, so a real subscribe for
-	 * the same socket and topic still joins while an answer is pending.
-	 * @type {AsyncLocalStorage<{ ws: any, topic: string }>}
-	 */
-	const observerCheck = new AsyncLocalStorage();
-
-	function inObserverCheck(ws, topic) {
-		const check = observerCheck.getStore();
-		return check !== undefined && check.ws === ws && check.topic === topic;
-	}
 
 	/**
 	 * Per-topic refcount for sync-only observers.
@@ -697,17 +684,6 @@ export function createPresence(client, options = {}) {
 		await redis.publish(ch, msg).catch(() => {});
 	}
 
-	/** Ask the application's rule for `topic`. Resolves to null or to the denial. */
-	async function authorizeObserver(ws, topic, platform) {
-		if (!platform || typeof platform.checkSubscribe !== 'function') return 'FORBIDDEN';
-		try {
-			const denial = await observerCheck.run({ ws, topic }, () => platform.checkSubscribe(ws, topic));
-			return denial === false ? 'FORBIDDEN' : denial || null;
-		} catch {
-			return 'FORBIDDEN';
-		}
-	}
-
 	/**
 	 * Full undo of a staged join. Rolls back local state, reverts the Redis
 	 * state to its pre-join shape (full leave if this was the first local
@@ -1071,7 +1047,7 @@ export function createPresence(client, options = {}) {
 			if (topic.startsWith('__')) return;
 			// The subscribe hook is being asked whether this socket may watch the
 			// topic. Watching does not make it a member.
-			if (inObserverCheck(ws, topic)) return;
+			if (inWatchCheck(ws, topic)) return;
 
 			let connTopics = wsTopics.get(ws);
 			if (connTopics && connTopics.has(topic)) return;
@@ -1305,6 +1281,7 @@ export function createPresence(client, options = {}) {
 		},
 
 		async sync(ws, topic, platform) {
+			if (inWatchCheck(ws, topic)) return;
 			b?.guard();
 			try {
 				await subscribeToTopic(topic, platform);
@@ -1453,8 +1430,8 @@ export function createPresence(client, options = {}) {
 					if (realTopic.length === 0 || realTopic.startsWith('__')) return 'INVALID_TOPIC';
 					// A subscribe hook that calls this for its own topic would ask
 					// itself forever. The check that called it decides.
-					if (inObserverCheck(ws, realTopic)) return;
-					const denial = await authorizeObserver(ws, realTopic, platform);
+					if (inWatchCheck(ws, realTopic)) return;
+					const denial = await checkWatch(ws, realTopic, platform);
 					if (denial) return denial;
 					await tracker.sync(ws, realTopic, platform);
 					return;
@@ -1489,7 +1466,7 @@ export function createPresence(client, options = {}) {
 							if (isAdmitted(ws, topic)) platform.send(ws, '__presence:' + topic, 'state', state);
 							return;
 						}
-						if (await authorizeObserver(ws, topic, platform)) return;
+						if (await checkWatch(ws, topic, platform)) return;
 						await tracker.sync(ws, topic, platform);
 					})().catch(() => { /* surfaced via breaker */ });
 				}

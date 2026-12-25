@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createRedisClient } from '../../../redis/index.js';
 import { createCursor } from '../../../redis/cursor.js';
+import { createPresence } from '../../../redis/presence.js';
 import { nativeServer, upgradeById } from '../helpers/native-server.js';
 
 const url = process.env.INTEGRATION_REDIS_URL;
@@ -44,6 +45,22 @@ describe('cursor attach on real servers', () => {
 		instances.push(instance);
 		return instance;
 	}
+
+	/** Servers whose clients may subscribe to `__cursor:` topics themselves. */
+	async function startOpen(hook) {
+		const client = createRedisClient({ url, keyPrefix, autoShutdown: false });
+		const cursor = createCursor(client, { select: ({ id }) => ({ id }) });
+		const server = await nativeServer({
+			upgrade: upgradeById,
+			subscribe: (ws, topic, ctx) => hook(cursor, ws, topic, ctx),
+			message: (ws, { msg, platform }) => cursor.hooks.message(ws, { data: msg, platform })
+		}, { allowSystemTopicSubscribe: true });
+		const instance = { client, cursor, server };
+		instances.push(instance);
+		return instance;
+	}
+
+	const subscribe = (topic, ref = 1) => ({ type: 'subscribe', topic, ref });
 
 	async function listening({ client }) {
 		const [, count] = await client.redis.pubsub('NUMSUB', client.key('cursor:events'));
@@ -134,6 +151,93 @@ describe('cursor attach on real servers', () => {
 		cursor.detach(viewer.ws, 'canvas', server.platform);
 		expect(viewer.ws.isSubscribed('__cursor:canvas')).toBe(false);
 		expect(server.platform.unsubscribe(viewer.ws, '__cursor:canvas')).toBe(false);
+	});
+
+	it('asks the rule of the room before a client gets __cursor:{topic}', async () => {
+		const rule = (cursor, ws, topic, ctx) => topic === 'canvas' ? false : cursor.hooks.subscribe(ws, topic, ctx);
+		const [a, b] = [await startOpen(rule), await startOpen(rule)];
+		const mover = await a.server.connect('mover');
+		await a.cursor.attach(mover.ws, 'canvas', a.server.platform);
+		mover.send(move('canvas', 1));
+		await vi.waitFor(async () => expect(await b.cursor.list('canvas')).toHaveLength(1));
+
+		const outsider = await b.server.connect('outsider');
+		outsider.send(subscribe('__cursor:canvas'));
+		await outsider.until({ type: 'subscribe-denied', topic: '__cursor:canvas', reason: 'FORBIDDEN' });
+
+		// The server itself let this one in, so the rule is not asked again.
+		const guest = await b.server.connect('guest');
+		await b.cursor.attach(guest.ws, 'canvas', b.server.platform);
+		guest.send(subscribe('__cursor:canvas'));
+		await guest.until({ type: 'subscribed', topic: '__cursor:canvas' });
+		mover.send(move('canvas', 2));
+		await vi.waitFor(() => expect(xs(guest)).toContain(2));
+		expect(outsider.of('__cursor:canvas').filter((frame) => frame.event)).toEqual([]);
+	});
+
+	it('refuses a connection that is detached while its own subscribe waits', async () => {
+		const b = await startOpen((cursor, ws, topic, ctx) => topic === 'canvas' ? false : cursor.hooks.subscribe(ws, topic, ctx));
+		const guest = await b.server.connect('guest');
+		await b.cursor.attach(guest.ws, 'canvas', b.server.platform);
+		const list = b.cursor.list;
+		b.cursor.list = async (topic) => {
+			const cursors = await list(topic);
+			b.cursor.detach(guest.ws, topic, b.server.platform);
+			return cursors;
+		};
+		guest.send(subscribe('__cursor:canvas'));
+		await guest.until({ type: 'subscribe-denied', topic: '__cursor:canvas', reason: 'FORBIDDEN' });
+		expect(guest.ws.isSubscribed('__cursor:canvas')).toBe(false);
+	});
+
+	it('lets a client go that closes while its rule is asked', async () => {
+		let release, asked;
+		const answer = new Promise((resolve) => { release = resolve; });
+		const b = await startOpen(async (cursor, ws, topic, ctx) => {
+			if (topic !== 'canvas') return asked = cursor.hooks.subscribe(ws, topic, ctx);
+			await answer;
+		});
+		const guest = await b.server.connect('guest');
+		guest.send(subscribe('__cursor:canvas'));
+		await vi.waitFor(() => expect(asked).toBeDefined());
+		guest.ws.close();
+		release();
+		await expect(asked).resolves.toBeUndefined();
+	});
+
+	it('shows the moves of another instance to a client that subscribes to __cursor:{topic} itself', async () => {
+		const [a, b] = [await start(), await startOpen((cursor, ...args) => cursor.hooks.subscribe(...args))];
+		const viewer = await b.server.connect('viewer');
+		viewer.send(subscribe('__cursor:canvas'));
+		await viewer.until({ type: 'subscribed', topic: '__cursor:canvas' });
+		const mover = await a.server.connect('mover');
+		await a.attach(mover, 'canvas');
+		mover.send(move('canvas', 17));
+		await vi.waitFor(() => expect(xs(viewer)).toEqual([17]));
+	});
+
+	it('answers a hook that joins presence and opens the cursors of its own topic, and lists nobody who only watches', async () => {
+		let presence;
+		const topics = [];
+		const b = await startOpen(async (cursor, ws, topic, ctx) => {
+			topics.push(topic);
+			await presence.hooks.subscribe(ws, topic, ctx);
+			return cursor.hooks.subscribe(ws, topic.startsWith('__') ? topic : '__cursor:' + topic, ctx);
+		});
+		presence = createPresence(b.client, { key: 'id' });
+		try {
+			const watcher = await b.server.connect('watcher');
+			watcher.send(subscribe('__cursor:canvas'));
+			await watcher.until({ type: 'subscribed', topic: '__cursor:canvas' });
+			expect(topics).toEqual(['__cursor:canvas', 'canvas']);
+			expect(await presence.count('canvas')).toBe(0);
+
+			watcher.send(subscribe('canvas', 2));
+			await watcher.until({ type: 'subscribed', topic: 'canvas' });
+			expect(await presence.count('canvas')).toBe(1);
+		} finally {
+			presence.destroy();
+		}
 	});
 
 	it('works on its own instance while Redis refuses the subscription, and listens once it is allowed', async () => {

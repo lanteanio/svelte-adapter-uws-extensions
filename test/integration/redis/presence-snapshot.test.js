@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createRedisClient } from '../../../redis/index.js';
+import { createCursor } from '../../../redis/cursor.js';
 import { createPresence } from '../../../redis/presence.js';
 import { nativeServer, upgradeById } from '../helpers/native-server.js';
 
@@ -77,6 +78,44 @@ describe('presence snapshot frames on a real server', () => {
 		await watcher.until({ topic: '__presence:room', event: 'state', data: {} });
 		await new Promise((resolve) => setTimeout(resolve, 60));
 		expect(await presence.count('room')).toBe(0);
+	});
+
+	it('lists a socket that only watches in no other tracker the hook joins either', async () => {
+		const staff = createPresence(client, { key: 'id' });
+		try {
+			await start(async (ws, topic, ctx) => {
+				await presence.hooks.subscribe(ws, topic, ctx);
+				await staff.join(ws, topic, ctx.platform);
+			});
+			const watcher = await server.connect('watcher');
+			watcher.send(snapshot('room'));
+			await watcher.until({ topic: '__presence:room', event: 'state', data: {} });
+			expect(await staff.count('room')).toBe(0);
+		} finally {
+			staff.destroy();
+		}
+	});
+
+	it('lets a hook that attaches cursors and opens the list admit nobody while it is asked', async () => {
+		const cursors = createCursor(client);
+		try {
+			await start(async (ws, topic, { platform }) => {
+				await cursors.attach(ws, topic, platform);
+				await presence.sync(ws, topic, platform);
+				return topic === 'lobby' ? undefined : false;
+			});
+			const watcher = await server.connect('watcher');
+			watcher.send(snapshot('staff'));
+			watcher.send(snapshot('lobby'));
+			await watcher.until({ topic: '__presence:lobby', event: 'state', data: {} });
+			expect(watcher.of('__presence:staff')).toEqual([]);
+			expect(watcher.of('__presence:lobby', 'state')).toHaveLength(1);
+			for (const topic of ['__presence:staff', '__cursor:staff', '__cursor:lobby']) {
+				expect(watcher.ws.isSubscribed(topic)).toBe(false);
+			}
+		} finally {
+			cursors.destroy();
+		}
 	});
 
 	it('does not let a member back in that leaves while its list is read', async () => {

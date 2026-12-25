@@ -12,10 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - **`presence.hooks` asks your subscribe hook before it shows a room's members.** A client's request for the member list was not checked before. Now `platform.checkSubscribe(ws, topic)` decides, and an error counts as a refusal. A connection that already joined or watches the room is not asked again, and asking never adds anybody to the list. **What to do:** return `false` from your subscribe hook for rooms a user must not see. If the hook refuses a room whose member list a client should still get, call `presence.sync(ws, topic, platform)` or `presence.join()` on the server. Your own calls to these methods are not checked.
+- **`cursors.hooks.subscribe` asks your subscribe hook before a client gets the cursors of a room.** This concerns only apps that turned on the adapter's `allowSystemTopicSubscribe`. A connection that `cursors.attach()` has let in is not asked again. **What to do:** return `false` from your subscribe hook for rooms a user must not see, and return the result of `cursors.hooks.subscribe` if you wrap it.
 
 ### Fixed
 
-- A connection that only watches receives the cursors of other instances. `cursors.attach()` now starts the shared Redis subscription; before, an instance listened only after one of its own clients had moved.
+- A connection that only watches receives the cursors of other instances. `cursors.attach()` now starts the shared Redis subscription; before, an instance listened only after one of its own clients had moved. The same holds for a client that subscribes to `__cursor:{topic}` itself.
 - `cursors.detach()` ends the subscription that `cursors.attach()` made. The connection kept receiving every cursor of the topic until it closed.
 - A member that leaves a room while its member list is being read no longer gets the later joins and leaves.
 

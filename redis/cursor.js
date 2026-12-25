@@ -41,6 +41,7 @@ import { scanAndUnlink } from '../shared/redis-scan.js';
 import { MAX_CURSOR_WS, MAX_CURSOR_TOPICS } from '../shared/caps.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { WsClosedError } from '../shared/errors.js';
+import { checkWatch, inWatchCheck } from '../shared/watch-check.js';
 
 export { WsClosedError };
 
@@ -790,9 +791,35 @@ export function createCursor(client, options = {}) {
 		}
 	}
 
+	/**
+	 * A client's own subscribe to `__cursor:{topic}`, which only gets here with
+	 * the adapter's `allowSystemTopicSubscribe`. The rule of the room decides.
+	 */
+	async function watch(ws, topic, platform) {
+		if (topic.length === 0 || topic.startsWith('__')) return 'INVALID_TOPIC';
+		// A subscribe hook that calls this for its own topic would ask itself
+		// forever. The check that called it decides.
+		if (inWatchCheck(ws, topic)) return;
+		// The server already let an attached connection in.
+		const attached = hasCursorMembership(ws, topic);
+		if (!attached) {
+			const denial = await checkWatch(ws, topic, platform);
+			if (denial) return denial;
+		}
+		// As in attach(): a watcher needs the moves of the other instances.
+		ensureSubscriber(platform);
+		if (subscriberReady) await subscriberReady;
+		const cursors = await tracker.list(topic);
+		// Detached while this waited: nobody asked the rule for this one.
+		if (attached && !hasCursorMembership(ws, topic)) return 'FORBIDDEN';
+		sendCursors(ws, topic, cursors, platform);
+	}
+
 	/** @type {RedisCursorTracker} */
 	const tracker = {
 		async attach(ws, topic, platform) {
+			// The subscribe hook is only being asked. Asking lets nobody in.
+			if (inWatchCheck(ws, topic)) return;
 			// Raw `ws.subscribe` (uWS-native) NOT `platform.subscribe`. As of
 			// adapter 0.5.5 `platform.subscribe` swallows uWS's "closed
 			// websocket" throw and returns the same `null` sentinel it returns
@@ -1125,10 +1152,7 @@ export function createCursor(client, options = {}) {
 
 		hooks: {
 			subscribe(ws, topic, { platform }) {
-				if (topic.startsWith('__cursor:')) {
-					const realTopic = topic.slice('__cursor:'.length);
-					return tracker.snapshot(ws, realTopic, platform);
-				}
+				if (topic.startsWith('__cursor:')) return watch(ws, topic.slice('__cursor:'.length), platform);
 			},
 			message(ws, { data, platform }) {
 				if (data && data.type === 'cursor' && data.topic && typeof data.topic === 'string' && data.data !== undefined) {
