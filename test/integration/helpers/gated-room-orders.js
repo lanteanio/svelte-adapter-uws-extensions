@@ -5,7 +5,8 @@
 //
 // The server side is the hook for `gated-` topics in membership-orders.test.js. It
 // joins presence and, in a `-cursors` room, attaches the cursors, before its check
-// or after it, and waits for a `gate` message. `standing` lists the calls that wait.
+// or after it, and waits for a `gate` message. `standing` lists the calls that wait
+// for one, and counts all that are not done.
 // The adapter has the same helper for its own presence and cursors.
 
 /** Seeded, so a failing order can be run again. */

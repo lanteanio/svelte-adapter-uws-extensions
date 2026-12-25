@@ -34,14 +34,17 @@ describe.runIf(nativeTestServer && hashFieldTtl && globalThis[HOOK_RUNS])('Redis
 	let calls = 0, order = { early: false, limited: false };
 	/** The hook call whose attach() runs the hook once more. */
 	const inside = new AsyncLocalStorage();
-	async function subscribe(ws, topic, ctx) {
-		if (!topic.startsWith('gated-')) return;
+	/** Hooks and calls of attach() that are not done: one can wait for Redis or for its turn. */
+	let running = 0;
+	const run = async (work) => { running++; try { return await work(); } finally { running--; } };
+	const subscribe = (ws, topic, ctx) => topic.startsWith('gated-') ? run(() => decide(ws, topic, ctx)) : undefined;
+	async function decide(ws, topic, ctx) {
 		const call = { id: ++calls, topic, early: order.early, inside: inside.getStore(), check: ctx.authorizationOnly === true };
 		if (order.limited && !call.check && call.inside === undefined) return 'RATE_LIMITED';
 		const setUp = async () => {
 			const answer = topic.includes('-direct') && !call.check ? await presence.join(ws, topic, ctx.platform) : await presence.hooks.subscribe(ws, topic, ctx);
 			if (topic.includes('-cursors') && !call.check) {
-				const attached = inside.run(call.id, () => cursors.attach(ws, topic, ctx.platform));
+				const attached = run(() => inside.run(call.id, () => cursors.attach(ws, topic, ctx.platform)));
 				if (topic.includes('-loose')) attached.catch(() => {});
 				else await attached;
 			}
@@ -78,7 +81,7 @@ describe.runIf(nativeTestServer && hashFieldTtl && globalThis[HOOK_RUNS])('Redis
 				});
 				const rooms = await Promise.all((env.topics ?? [env.topic]).map(standing));
 				platform.send(ws, 'audit', 'standing', {
-					id: env.id, waiting: gate.length, calls: gate.map((waiting) => waiting.call), ...(env.topics ? { rooms } : rooms[0])
+					id: env.id, waiting: running, calls: gate.map((waiting) => waiting.call), ...(env.topics ? { rooms } : rooms[0])
 				});
 			}, SETTLE_MS);
 		}
