@@ -350,10 +350,12 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
-		it('detach unsubscribes the connection from __cursor:{topic}', () => {
+		it('detach unsubscribes the connection from __cursor:{topic}', async () => {
 			const ws = mockWs({ id: '1' });
+			await cursors.attach(ws, 'canvas', platform);
 			cursors.detach(ws, 'canvas', platform);
 
+			expect(ws.isSubscribed('__cursor:canvas')).toBe(false);
 			expect(platform.unsubscribed).toEqual([{ ws, topic: '__cursor:canvas' }]);
 		});
 

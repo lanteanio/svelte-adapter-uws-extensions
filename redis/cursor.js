@@ -828,9 +828,11 @@ export function createCursor(client, options = {}) {
 		},
 
 		detach(ws, topic, platform) {
-			try {
-				platform.unsubscribe(ws, '__cursor:' + topic);
-			} catch { /* closed */ }
+			const tap = '__cursor:' + topic;
+			try { platform.unsubscribe(ws, tap); } catch { /* closed */ }
+			// The platform releases only what it subscribed itself, and
+			// attach() subscribes the socket directly.
+			try { ws.unsubscribe(tap); } catch { /* closed */ }
 		},
 
 		update(ws, topic, data, platform) {

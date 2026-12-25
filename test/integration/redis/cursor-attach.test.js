@@ -29,7 +29,7 @@ describe('cursor attach on real servers', () => {
 		await instance.client.quit();
 	}
 
-	async function start(redisOptions) {
+	async function start(redisOptions, serverOptions) {
 		const client = createRedisClient({ url, keyPrefix, autoShutdown: false, options: redisOptions });
 		const cursor = createCursor(client, { select: ({ id }) => ({ id }) });
 		const server = await nativeServer({
@@ -39,7 +39,7 @@ describe('cursor attach on real servers', () => {
 				else cursor.hooks.message(ws, { data: msg, platform });
 			},
 			close: cursor.hooks.close
-		});
+		}, serverOptions);
 		const instance = { client, cursor, server, attach: (user, topic) => cursor.attach(user.ws, topic, server.platform) };
 		instances.push(instance);
 		return instance;
@@ -96,18 +96,52 @@ describe('cursor attach on real servers', () => {
 
 		const viewer = await b.server.connect('viewer');
 		const attaching = b.attach(viewer, 'canvas');
-		viewer.ws.unsubscribe('__cursor:canvas');
+		b.cursor.detach(viewer.ws, 'canvas', b.server.platform);
 		await attaching;
 		await drain(viewer);
 		expect(viewer.of('__cursor:canvas')).toEqual([]);
 	});
 
 	it('settles when the client closes while attach waits', async () => {
-		const { attach, server } = await start();
+		const { attach, cursor, server } = await start();
 		const viewer = await server.connect('viewer');
 		const attaching = attach(viewer, 'canvas');
 		viewer.ws.close();
 		await expect(attaching).resolves.toBeUndefined();
+		expect(() => cursor.detach(viewer.ws, 'canvas', server.platform)).not.toThrow();
+	});
+
+	it('releases a detached connection, leaves its neighbour alone and lets it attach again', async () => {
+		const { attach, cursor, server } = await start();
+		const [mover, leaver] = [await server.connect('mover'), await server.connect('leaver')];
+		await attach(mover, 'canvas');
+		await attach(leaver, 'canvas');
+		mover.send(move('canvas', 1));
+		await vi.waitFor(() => expect(xs(leaver)).toEqual([1]));
+
+		cursor.detach(leaver.ws, 'canvas', server.platform);
+		expect(leaver.ws.isSubscribed('__cursor:canvas')).toBe(false);
+		cursor.detach(leaver.ws, 'canvas', server.platform);
+		leaver.send(move('canvas', 99));
+		await drain(leaver);
+		mover.send(move('canvas', 2));
+		await vi.waitFor(() => expect(xs(mover)).toEqual([1, 2]));
+		await drain(leaver);
+		expect(xs(leaver)).toEqual([1]);
+
+		await attach(leaver, 'canvas');
+		mover.send(move('canvas', 3));
+		await vi.waitFor(() => expect(xs(leaver)).toContain(3));
+	});
+
+	it('also releases a subscription that the client made itself', async () => {
+		const { cursor, server } = await start(undefined, { allowSystemTopicSubscribe: true });
+		const viewer = await server.connect('viewer');
+		viewer.send({ type: 'subscribe', topic: '__cursor:canvas', ref: 1 });
+		await viewer.until({ type: 'subscribed', topic: '__cursor:canvas' });
+		cursor.detach(viewer.ws, 'canvas', server.platform);
+		expect(viewer.ws.isSubscribed('__cursor:canvas')).toBe(false);
+		expect(server.platform.unsubscribe(viewer.ws, '__cursor:canvas')).toBe(false);
 	});
 
 	it('works on its own instance while Redis refuses the subscription, and listens once it is allowed', async () => {

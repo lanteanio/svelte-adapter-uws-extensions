@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A connection that only watches receives the cursors of other instances. `cursors.attach()` now starts the shared Redis subscription; before, an instance listened only after one of its own clients had moved.
+- `cursors.detach()` ends the subscription that `cursors.attach()` made. The connection kept receiving every cursor of the topic until it closed.
 
 ## [0.5.11] - 2026-10-20
 
