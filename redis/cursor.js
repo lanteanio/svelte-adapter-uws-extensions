@@ -778,6 +778,18 @@ export function createCursor(client, options = {}) {
 		return true;
 	}
 
+	function sendCursors(ws, topic, cursors, platform) {
+		if (cursors.length === 0) return;
+		const catalog = cursors.map((c) => ({ key: c.key, user: c.user }));
+		const positions = cursors.map((c) => ({ key: c.key, data: c.data }));
+		try {
+			platform.send(ws, '__cursor:' + topic, EVENTS.CATALOG, catalog);
+			platform.send(ws, '__cursor:' + topic, EVENTS.BULK, positions);
+		} catch {
+			// WebSocket closed before send
+		}
+	}
+
 	/** @type {RedisCursorTracker} */
 	const tracker = {
 		async attach(ws, topic, platform) {
@@ -800,10 +812,19 @@ export function createCursor(client, options = {}) {
 				mAttachesAborted?.inc({ topic: mt(topic), reason: 'ws_closed' });
 				throw new WsClosedError('cursor.attach', topic);
 			}
-			// snapshot() itself swallows ws-closed during platform.send (the
-			// state is already committed; clients recover via the next bulk
-			// frame). Intentional asymmetry with subscribe failure above.
-			await tracker.snapshot(ws, topic, platform);
+			// A connection that only watches needs the moves of the other
+			// instances too. Listen before reading, so that no move falls
+			// between the two. A failed subscription is retried by the next
+			// attach or update; until then the topic works on this instance.
+			ensureSubscriber(platform);
+			if (subscriberReady) await subscriberReady;
+			const cursors = await tracker.list(topic);
+			// The connection may have been detached while this waited.
+			if (!hasCursorMembership(ws, topic)) return;
+			// A close during the send is swallowed (the state is already
+			// committed; clients recover via the next bulk frame). Intentional
+			// asymmetry with subscribe failure above.
+			sendCursors(ws, topic, cursors, platform);
 		},
 
 		detach(ws, topic, platform) {
@@ -976,16 +997,7 @@ export function createCursor(client, options = {}) {
 		},
 
 		async snapshot(ws, topic, platform) {
-			const cursors = await this.list(topic);
-			if (cursors.length === 0) return;
-			const catalog = cursors.map((c) => ({ key: c.key, user: c.user }));
-			const positions = cursors.map((c) => ({ key: c.key, data: c.data }));
-			try {
-				platform.send(ws, '__cursor:' + topic, EVENTS.CATALOG, catalog);
-				platform.send(ws, '__cursor:' + topic, EVENTS.BULK, positions);
-			} catch {
-				// WebSocket closed before send
-			}
+			sendCursors(ws, topic, await this.list(topic), platform);
 		},
 
 		async list(topic) {

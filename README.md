@@ -1123,7 +1123,7 @@ export const cursors = createCursor(redis, {
 
 #### Usage
 
-Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive those frames only if the extension has subscribed them server-side - the adapter's wire-level `__`-prefix gate intentionally denies client-sent `__cursor:` subscribe frames. Call `cursors.attach(ws, topic, platform)` from your authorized "join room" RPC (mirroring `presence.join`). Attach each replacement socket after a reconnect before routing its cursor frames; update and snapshot messages from unattached sockets are ignored.
+Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive those frames only if the extension has subscribed them server-side - the adapter's wire-level `__`-prefix gate intentionally denies client-sent `__cursor:` subscribe frames. Call `cursors.attach(ws, topic, platform)` from your authorized "join room" RPC (mirroring `presence.join`). Make that call again whenever the client reconnects, for example each time the adapter's `status` store turns to `open`: the new connection is not attached yet, and `cursors.hooks.message` ignores its moves and snapshot requests until it is.
 
 ```js
 // src/lib/server/rpc.js (or wherever you handle joinBoard / leaveBoard)
@@ -1171,7 +1171,7 @@ export function close(ws, { platform }) {
 
 | Method | Description |
 |---|---|
-| `attach(ws, topic, platform)` | Opt the connection into receiving cursor updates for `topic` (subscribes to `__cursor:{topic}` server-side and sends a snapshot). Required for any client to see cursor frames. |
+| `attach(ws, topic, platform)` | Opt the connection into receiving cursor updates for `topic`, from this instance and from the others (subscribes to `__cursor:{topic}` server-side and sends a snapshot). Required for any client to see cursor frames. |
 | `detach(ws, topic, platform)` | Stop the connection from receiving updates for `topic`. Only needed for explicit leave; uWS handles disconnect cleanup. |
 | `update(ws, topic, data, platform)` | Broadcast cursor position (throttled per user per topic) |
 | `remove(ws, platform, topic?)` | Remove from a specific topic, or all topics if omitted |
