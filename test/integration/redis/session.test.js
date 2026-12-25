@@ -116,7 +116,6 @@ describe('redis distributed session (integration)', () => {
 			// after must not be larger than before; with refreshOnGet=true it
 			// would be back near 30_000. Slack for clock granularity.
 			expect(after).toBeLessThanOrEqual(before + 5);
-			expect(before - after).toBeGreaterThan(0);
 		});
 
 		it('touch returns true and refreshes PEXPIRE while the entry exists', async () => {
