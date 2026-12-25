@@ -3185,6 +3185,93 @@ describe('redis presence - wire presence-snapshot rate limiting', () => {
 		}
 	});
 
+	describe('repeated joins', () => {
+		const later = (ms) => new Promise((r) => setTimeout(r, ms));
+		const enter = (ws, topic = 'room', on = presence) => on.hooks.subscribe(ws, topic, { platform });
+		const exit = (ws, topic = 'room', on = presence) => on.hooks.unsubscribe(ws, topic, { platform });
+		const rosters = (ws) => platform.sent.filter((s) => s.ws === ws && s.event === 'state').length;
+
+		it('joins at once the first time and after the cooldown, and in between when it is over', async () => {
+			const ws = mockWs({ id: 'a' });
+			await enter(ws);
+			expect(rosters(ws)).toBe(1);
+			await exit(ws);
+			const publish = vi.spyOn(client.redis, 'publish');
+			const second = enter(ws);
+			await later(20);
+			expect([rosters(ws), await presence.count('room'), publish.mock.calls.length]).toEqual([1, 0, 0]);
+			mono += 250;
+			await second;
+			expect([rosters(ws), await presence.count('room')]).toEqual([2, 1]);
+			mono += 250;
+			await exit(ws);
+			await enter(ws);
+			expect(rosters(ws)).toBe(3);
+		});
+
+		it('asks Redis for nothing when the client is gone before its turn', async () => {
+			for (const end of ['unsubscribe', 'leave', 'leave one topic', 'close', 'clear']) {
+				const ws = mockWs({ id: 'a' });
+				await enter(ws);
+				await exit(ws);
+				const publish = vi.spyOn(client.redis, 'publish');
+				const second = enter(ws);
+				if (end === 'unsubscribe') await exit(ws);
+				else if (end === 'leave') await presence.leave(ws, platform);
+				else if (end === 'leave one topic') await presence.leave(ws, platform, 'room');
+				else if (end === 'close') await presence.hooks.close(ws, { platform, code: 1006 });
+				else await presence.clear();
+				await second;
+				mono += 1000;
+				await later(20);
+				expect([rosters(ws), await presence.count('room')], end).toEqual([1, 0]);
+				if (end !== 'clear') expect(publish, end).not.toHaveBeenCalled();
+				publish.mockRestore();
+			}
+		});
+
+		it('joins every topic a connection may hold at once, and a repeated subscribe of a member costs nothing', async () => {
+			const limited = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, maxTopicsPerConnection: 30, snapshotRateLimit: { burst: 1 } });
+			try {
+				const ws = mockWs({ id: 'a' });
+				for (let round = 0; round < 3; round++) await Promise.all(Array.from({ length: 30 }, (_, i) => enter(ws, 'many-' + i, limited)));
+				expect(await limited.count('many-29')).toBe(1);
+				expect(rosters(ws)).toBe(30);
+			} finally {
+				limited.destroy();
+			}
+		});
+
+		it('keeps every join immediate with false, and a direct join always', async () => {
+			const unlimited = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, snapshotRateLimit: false });
+			try {
+				const ws = mockWs({ id: 'a' });
+				for (let i = 0; i < 5; i++) {
+					await enter(ws, 'open', unlimited);
+					await exit(ws, 'open', unlimited);
+					await presence.join(ws, 'direct', platform);
+					await presence.leave(ws, platform, 'direct');
+				}
+				expect(rosters(ws)).toBe(10);
+			} finally {
+				unlimited.destroy();
+			}
+		});
+
+		it('paces a subscribe to the tap like a snapshot request', async () => {
+			const ws = mockWs({ id: 'viewer' });
+			expect(await enter(ws, '__presence:room')).toBeUndefined();
+			expect(rosters(ws)).toBe(1);
+			await exit(ws, '__presence:room');
+			const second = enter(ws, '__presence:room');
+			await later(20);
+			expect(rosters(ws)).toBe(1);
+			mono += 250;
+			expect(await second).toBeUndefined();
+			expect(rosters(ws)).toBe(2);
+		});
+	});
+
 	it('validates snapshotRateLimit options and allows disabling with false', async () => {
 		expect(() => createPresence(client, { snapshotRateLimit: { burst: 0 } })).toThrow(/burst/);
 		expect(() => createPresence(client, { snapshotRateLimit: { cooldownMs: -1 } })).toThrow(/cooldownMs/);

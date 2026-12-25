@@ -77,7 +77,7 @@ import { holdsOnClose } from '../shared/close-codes.js';
 import { addWsSubscription, hasWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { adapterModule } from '../shared/adapter.js';
 const { createPresenceWireCodec } = await adapterModule('plugins/presence', () => import('svelte-adapter-uws/plugins/presence'));
-const { pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
+const { observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, ERASE_MEMBER_SCRIPT, CONFIRM_MEMBER_SCRIPT, CHECK_ERASED_HOLD_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
@@ -238,7 +238,7 @@ export function createPresence(client, options = {}) {
 		emit, emitTo, instanceId, redis, keyspaceNotifications, maxEnvelopeBytes, ensureRedis74, b, mt,
 		mJoins, mJoinsAborted, mLeaves, mHeartbeats, mTotalOnline, mHeartbeatLatency,
 		mKeyspaceCleanups, mDiffFrames, mDiffCoalesced, mSelfPreserveActive, mSelfPreserveHeld,
-		mSelfPreserveActivations, selfPreservation, snapshots, wsTopics, localCounts,
+		mSelfPreserveActivations, selfPreservation, snapshots, joins, wsTopics, localCounts,
 		localData, syncObservers, syncCounts, topicHashKey, userHashKey, pendingHashKey, leaseHashKey, eventChannel,
 		readRoster, hgetallInflight
 	} = ctx;
@@ -1661,6 +1661,7 @@ export function createPresence(client, options = {}) {
 	 */
 	async function leaveAll(ws, platform, graceful = false, retireHolds = !graceful) {
 		snapshots?.close(ws);
+		joins?.close(ws);
 		// Step 1: synchronous cleanup of all local state before any async
 		// work. Prevents the heartbeat from refreshing dead entries and
 		// lets concurrent join() calls detect the closed ws via wsTopics.
@@ -2473,6 +2474,37 @@ export function createPresence(client, options = {}) {
 			}
 	}
 
+	/**
+	 * Join for a client's subscribe. Each join sends the whole roster, writes to
+	 * Redis and tells every instance, and so does the leave, so a client that
+	 * leaves and joins in turn waits its cooldown out before Redis is asked.
+	 * Leaving the topic, losing it or closing the socket cancels the wait, and
+	 * then nobody hears of that join.
+	 * @param {any} ws
+	 * @param {string} topic
+	 * @param {any} platform
+	 * @param {string} [wireTopic] - the name the connection holds the topic under
+	 */
+	async function joinFromClient(ws, topic, platform, wireTopic = topic) {
+		const connTopics = wsTopics.get(ws);
+		// These joins do nothing, so they cost nothing.
+		const idle = topic.startsWith('__') || (connTopics && (connTopics.has(topic) || connTopics.size >= maxTopicsPerConnection));
+		const wait = idle ? undefined : joins?.request(ws, topic);
+		if (wait === false) return;
+		if (wait) {
+			let lost = false;
+			const stop = observeSubscriptionRemovals(ws, (removed) => {
+				if (removed !== wireTopic) return;
+				lost = true;
+				joins.cancel(ws, topic);
+			});
+			const admitted = await wait;
+			stop?.();
+			if (!admitted || lost) return;
+		}
+		await tracker.join(ws, topic, platform);
+	}
+
 	/** @type {RedisPresenceTracker} */
 	const tracker = {
 		join(ws, topic, platform) {
@@ -2489,7 +2521,10 @@ export function createPresence(client, options = {}) {
 		},
 
 		async leave(ws, platform, topic) {
-			if (topic !== undefined) return leaveTopic(ws, platform, topic);
+			if (topic !== undefined) {
+				joins?.cancel(ws, topic);
+				return leaveTopic(ws, platform, topic);
+			}
 			return leaveAll(ws, platform);
 		},
 
@@ -2878,6 +2913,7 @@ export function createPresence(client, options = {}) {
 		async clear() {
 			clearing++;
 			snapshots?.clear();
+			joins?.clear();
 			try {
 				const releases = [];
 				for (const ws of syncing.keys()) {
@@ -2929,6 +2965,7 @@ export function createPresence(client, options = {}) {
 			refreshTopics.stop();
 			destroyed = true;
 			snapshots?.clear();
+			joins?.clear();
 			for (const ws of syncing.keys()) cancelSyncs(ws);
 			hgetallInflight.clear();
 			restoring.clear();
@@ -2958,7 +2995,7 @@ export function createPresence(client, options = {}) {
 		// over the topic decision and disarm the server-grant gate. It still
 		// refuses a `__presence:` subscribe it cannot authorize.
 		hooks: markSideEffectHooks({
-			async subscribe(ws, topic, { platform, authorizationOnly }) {
+			async subscribe(ws, topic, { platform, authorizationOnly, wireTopic }) {
 				if (topic.startsWith('__presence:')) {
 					const realTopic = topic.slice('__presence:'.length);
 					// A name presence never tracks has no roster to observe;
@@ -2969,9 +3006,9 @@ export function createPresence(client, options = {}) {
 					// not `false` or a string as ALLOW, so swallowing it would
 					// withhold the roster while still subscribing the socket
 					// to the tap channel and feeding it every later diff.
-					return await syncRoster(ws, realTopic, platform);
+					return await syncRoster(ws, realTopic, platform, true);
 				}
-				if (!authorizationOnly) await tracker.join(ws, topic, platform);
+				if (!authorizationOnly) await joinFromClient(ws, topic, platform, wireTopic);
 			},
 			message(ws, { data, msg, platform }) {
 				let env = msg && typeof msg === 'object' ? msg : null;

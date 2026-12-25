@@ -18,6 +18,7 @@ export const SNAPSHOT_RATE_LIMIT_KEYS = new Set(['cooldownMs', 'burst', 'refillP
 /**
  * @typedef {{
  *   request(ws: any, topic: string): false | Promise<boolean> | undefined,
+ *   cancel(ws: any, topic: string): void,
  *   close(ws: any): void,
  *   clear(): void
  * }} SnapshotRateLimit
@@ -28,20 +29,22 @@ export const SNAPSHOT_RATE_LIMIT_KEYS = new Set(['cooldownMs', 'burst', 'refillP
  *
  * @param {string} label - Factory error prefix (e.g. `'redis presence'`).
  * @param {boolean | { cooldownMs?: number, burst?: number, refillPerSec?: number }} [option]
+ * @param {number} [minBurst] - The burst is never smaller than this.
  * @returns {SnapshotRateLimit | null} null when the option is `false`
  */
-export function createSnapshotRateLimit(label, option) {
+export function createSnapshotRateLimit(label, option, minBurst = 1) {
 	if (option === false) return null;
 	if (option !== undefined && option !== true && (!option || typeof option !== 'object' || Array.isArray(option))) {
 		throw new Error(`${label}: snapshotRateLimit must be a boolean or an object`);
 	}
 	const settings = option === true ? undefined : option;
 	const cooldownMs = settings?.cooldownMs ?? 250;
-	const burst = settings?.burst ?? 240;
+	let burst = settings?.burst ?? 240;
 	const refillPerSec = settings?.refillPerSec ?? 40;
 	if (!Number.isFinite(cooldownMs) || cooldownMs < 0) throw new Error(`${label}: snapshotRateLimit.cooldownMs must be a non-negative finite number`);
 	timerCeiling()(`${label}: snapshotRateLimit.cooldownMs`, cooldownMs);
 	if (!Number.isSafeInteger(burst) || burst < 1) throw new Error(`${label}: snapshotRateLimit.burst must be a positive integer`);
+	burst = Math.max(burst, minBurst);
 	if (!Number.isFinite(refillPerSec) || refillPerSec <= 0) throw new Error(`${label}: snapshotRateLimit.refillPerSec must be a positive number`);
 
 	const capacity = Math.min(4096, Math.max(512, burst * 2));
@@ -132,6 +135,15 @@ export function createSnapshotRateLimit(label, option) {
 				bucket.waiting.set(topic, resolve);
 				schedule(bucket, now, wait);
 			});
+		},
+		/** Drop the waiting request for one topic; the others keep their turn. */
+		cancel(ws, topic) {
+			const bucket = sockets.get(ws);
+			const resolve = bucket?.waiting.get(topic);
+			if (!resolve) return;
+			if (bucket.waiting.size === 1) return cancel(bucket);
+			bucket.waiting.delete(topic);
+			resolve(false);
 		},
 		close(ws) {
 			const bucket = sockets.get(ws);

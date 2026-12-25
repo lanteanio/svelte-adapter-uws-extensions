@@ -179,7 +179,13 @@ export interface RedisPresenceOptions {
 	 * `40`/sec) so a reconnect across many rooms passes immediately.
 	 * Requests inside the cooldown share one later refresh, and a flood
 	 * waits in a bounded queue instead of reaching Redis.
+	 * A wire subscribe to `__presence:<topic>` counts as such a request.
 	 * Set `false` to disable.
+	 *
+	 * Joins through `hooks.subscribe` have a second budget with the same
+	 * settings, whose burst is at least `maxTopicsPerConnection`. A client that
+	 * leaves a topic and joins it again within the cooldown joins when the
+	 * cooldown ends.
 	 * @default { cooldownMs: 250, burst: 240, refillPerSec: 40 }
 	 */
 	snapshotRateLimit?: boolean | {
@@ -383,7 +389,8 @@ export interface RedisPresenceTracker {
 	/**
 	 * Ready-made WebSocket hooks for zero-config presence.
 	 *
-	 * `subscribe` joins regular topics and observes `__presence:*` topics.
+	 * `subscribe` joins regular topics and observes `__presence:*` topics,
+	 * both under `snapshotRateLimit`.
 	 * An `authorizationOnly` check does neither, but a tap check still
 	 * enforces the underlying room grant.
 	 * `message` serves the client's `presence-snapshot` and `presence-update`
@@ -415,7 +422,7 @@ export interface RedisPresenceTracker {
 	 * ```
 	 */
 	hooks: {
-		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform; authorizationOnly?: boolean }): Promise<string | undefined>;
+		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform; authorizationOnly?: boolean; wireTopic?: string }): Promise<string | undefined>;
 		message(ws: WebSocket<any>, ctx: { data: any; msg?: any; platform: Platform }): true | undefined;
 		unsubscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<void>;
 		/**

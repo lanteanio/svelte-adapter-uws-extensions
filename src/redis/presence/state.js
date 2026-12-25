@@ -192,6 +192,10 @@ export function createPresenceState(client, options = {}) {
 	}
 
 	const snapshots = createSnapshotRateLimit('redis presence', options.snapshotRateLimit);
+	// Joins of the subscribe hook have a budget of their own, so a page that joins
+	// its rooms still gets the snapshots of its stores. It holds every room that a
+	// connection may join, so a reconnect never waits.
+	const joins = createSnapshotRateLimit('redis presence', options.snapshotRateLimit, maxTopicsPerConnection);
 
 	const instanceId = randomBytes(8).toString('hex');
 	const redis = client.redis;
@@ -359,6 +363,7 @@ export function createPresenceState(client, options = {}) {
 		mSelfPreserveActivations,
 		selfPreservation,
 		snapshots,
+		joins,
 		wsTopics,
 		localCounts,
 		localData,
