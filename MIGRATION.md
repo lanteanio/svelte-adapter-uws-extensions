@@ -1850,6 +1850,20 @@ able to write to it.
 **Action.** Catch `err.code === 'SUBSCRIBE_DENIED'` in the join-room RPC that
 calls `attach`.
 
+### `cursor.attach()` runs your `subscribe` hook
+
+**Symptom.** A `subscribe` hook that calls `cursor.attach()`, next to
+`presence.join()`, runs twice for one subscribe frame.
+
+**Why.** `attach()` asks the adapter whether the connection may have the topic,
+and the adapter runs your `subscribe` hook to answer. A hook that calls
+`attach()` for the topic it is deciding is entered a second time by that
+check. The call inside that second run returns at once, and the first call
+grants the cursor channel when the hook has answered.
+
+**Action.** Keep what the hook does safe to run twice, or call `attach` from
+the join-room RPC instead of the hook.
+
 ### `devAssert` throws outside production
 
 **Symptom.** `Error: extensions devAssert: <message>` from a `devAssert` call
