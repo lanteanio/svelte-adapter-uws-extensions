@@ -682,9 +682,8 @@ describeUWS('cursor subscriptions on the adapter test server', () => {
 		const auth = c.parkRoom();
 		const answer = c.subscribe('__cursor:board');
 		await auth.entered;
-		// An accounted registry entry whose native membership went away.
-		addWsSubscription(c.ws, '__cursor:board');
-		c.ws.unsubscribe('__cursor:board');
+		// An accounted registry entry that no native membership backs.
+		c.ws.getUserData()[WS_SUBSCRIPTIONS].add('__cursor:board');
 		c.cursor.hooks.message(c.ws, { data: { type: 'cursor', topic: 'board', data: { x: 1, y: 0 } }, platform: c.server.platform });
 		expect(c.ws.getUserData()[WS_SUBSCRIPTIONS].has('__cursor:board')).toBe(false);
 		auth.release();

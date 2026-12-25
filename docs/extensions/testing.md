@@ -71,7 +71,7 @@ describe('rate limiting', () => {
 | Export | What it mocks | Supports |
 |---|---|---|
 | `mockRedisClient(prefix?, options?)` | `createRedisClient()` | Strings, hashes, sorted sets, pub/sub, pipelines, scan, Lua and Redis Functions with `fengari@0.1.5`, optional cluster multi-slot modeling and deterministic command fault injection (`READONLY`, `OOM`, `NOSCRIPT`, `DISCONNECT`) |
-| `mockPlatform({ sockets }?)` | Platform API | Seed live mock sockets so `sendTo()` and plugin-installed subscriptions follow the adapter's membership rules. Records publishes and sends and refuses names and values the adapter cannot serialize. |
+| `mockPlatform({ sockets }?)` | Platform API | Seed live mock sockets so `sendTo()` and plugin-installed subscriptions follow the adapter's membership rules. Records publishes and sends and refuses names, values and codec versions the adapter refuses. It never calls the policy of `authorizeDelivery()` or the observer of `observeDelivery()`. Read them from `deliveryAuthorization` and `deliveryObserver`. |
 | `mockWs(userData?)` | uWS WebSocket | Tracks subscriptions. Sends, fragments and pings report success. No other peers receive `publish()`, which returns false. The remote address is 127.0.0.1 with port 0. Both `end()` and `close()` close the socket. |
 | `mockPgClient(options?)` | `createPgClient()` | SQL parsing for replay, idempotency, tasks, jobs, advisory locks, LISTEN/NOTIFY, and optional deterministic query fault injection (`40001`, `40P01`, `DISCONNECT`, `57P01`, `57P03`) |
 

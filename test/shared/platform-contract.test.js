@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { createGroup } from 'svelte-adapter-uws/plugins/groups';
 import {
 	definePlatformContract,
 	INVALID_PLATFORM_CONTRACT,
@@ -16,6 +17,7 @@ import { mockPgClient } from '../helpers/mock-pg.js';
 import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
+import { hiddenMembers } from '../helpers/wrap-surface.js';
 
 let uWS;
 try { uWS = (await import('svelte-adapter-uws/internal/native')).default; } catch { uWS = null; }
@@ -383,6 +385,77 @@ describe('platform capability activation contracts', () => {
 			const known = Object.hasOwn(TEST_PLATFORM_CONTRACT.members, 'ready');
 			expect(during).toEqual(known ? [false, false] : [undefined, undefined]);
 			expect(wrapped.ready).toBe(known ? true : undefined);
+		});
+
+		it.each([['standard', createPubSubBus], ['sharded', createShardedBus]])('the %s bus hides nothing of a running server that is not listed', async (_name, factory) => {
+			const server = await createTestServer({ handler: {} });
+			cleanups.push(() => server.close());
+			const wrapped = factory(mockRedisClient('pc-hidden:'), { platformContract: TEST_PLATFORM_CONTRACT }).wrap(server.platform);
+			expect(hiddenMembers(server.platform, wrapped)).toEqual([]);
+			// The check itself: a new member of either kind is reported.
+			server.platform.unheardOf = () => {};
+			server.platform[Symbol.for('adapter-uws.platform.unheard-of')] = () => {};
+			expect(hiddenMembers(server.platform, wrapped)).toEqual(['unheardOf', 'adapter-uws.platform.unheard-of']);
+		});
+
+		// The adapter tells a page's own join from one of server code by a mark on
+		// the platform of the subscribe hook. Without it the page never leaves.
+		it.each([['standard', createPubSubBus], ['sharded', createShardedBus]])('a page that joined a group on the platform of the %s bus can leave it', async (_name, factory) => {
+			const bus = factory(mockRedisClient('pc-group:'), { platformContract: TEST_PLATFORM_CONTRACT });
+			const group = createGroup('lobby');
+			const server = await createTestServer({ handler: {
+				subscribe(ws, topic, { platform }) { return group.join(ws, bus.wrap(platform)) ? undefined : false; },
+				unsubscribe(ws, topic, { platform }) { group.leave(ws, platform); }
+			} });
+			cleanups.push(() => server.close());
+			const client = new WebSocket(server.wsUrl);
+			cleanups.push(() => client.close());
+			await new Promise((resolve) => { client.addEventListener('open', resolve, { once: true }); });
+			client.send(JSON.stringify({ type: 'subscribe', topic: '__group:lobby', ref: 1 }));
+			await vi.waitFor(() => expect(group.count()).toBe(1));
+			client.send(JSON.stringify({ type: 'unsubscribe', topic: '__group:lobby' }));
+			await vi.waitFor(() => expect(group.count()).toBe(0));
+		});
+
+		it.runIf(Object.hasOwn(TEST_PLATFORM_CONTRACT.members, 'observeDelivery')).each([
+			['standard', createPubSubBus], ['sharded', createShardedBus]
+		])('an observer installed through the %s bus is asked about what is published here and what the bus brings', async (_name, factory) => {
+			const redis = mockRedisClient('pc-observed:');
+			const options = { platformContract: TEST_PLATFORM_CONTRACT, systemChannel: null };
+			const bus = factory(redis, options);
+			const peer = factory(redis, options);
+			let socket;
+			const server = await createTestServer({ handler: { open(ws) { socket = ws; } } });
+			cleanups.push(() => server.close());
+			const frames = [];
+			const client = new WebSocket(server.wsUrl);
+			client.addEventListener('message', (message) => { frames.push(JSON.parse(message.data)); });
+			cleanups.push(() => client.close());
+			await vi.waitFor(() => expect(socket).toBeDefined());
+			await bus.activate(server.platform);
+			cleanups.push(() => bus.deactivate(), () => peer.deactivate());
+			const wrapped = bus.wrap(server.platform);
+			await wrapped.subscribe(socket, 'metered');
+			if (bus.follow) await bus.follow('metered');
+
+			const asked = [];
+			const stop = wrapped.observeDelivery(({ topic, event, recipients }) => {
+				asked.push([topic, event, recipients]);
+				return event !== 'refused';
+			});
+			expect(() => server.platform.observeDelivery(() => {})).toThrow('already installed');
+			const remote = peer.wrap(mockPlatform());
+			wrapped.publish('metered', 'here', 1);
+			wrapped.publish('metered', 'refused', 2);
+			remote.publish('metered', 'there', 3);
+			remote.publishBatched([{ topic: 'metered', event: 'batched', data: 4 }, { topic: 'metered', event: 'refused', data: 5 }]);
+			await vi.waitFor(() => expect(asked).toHaveLength(5));
+			expect(asked).toEqual([['here'], ['refused'], ['there'], ['batched'], ['refused']].map(([event]) => ['metered', event, 1]));
+			stop();
+			wrapped.prepareSend('metered', 'prepared', 6)(socket);
+			const seen = () => frames.flatMap(frame => frame.type === 'batch' ? frame.events : [frame]).filter(frame => frame.topic === 'metered').map(frame => frame.event);
+			await vi.waitFor(() => expect(seen()).toEqual(['here', 'there', 'batched', 'prepared']));
+			expect(asked).toHaveLength(5);
 		});
 	});
 });

@@ -50,6 +50,7 @@ import { openSubscriber, closeConnection, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORIN
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { addWsSubscription, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
+import { passSlots } from '../shared/platform-slots.js';
 import { WRAPPED_PLATFORM, answerAcks, markReplayPlatform, wrapTopicEpoch } from '../shared/topic-generation.js';
 import { defineOptions, option } from '../shared/options.js';
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
@@ -1510,6 +1511,7 @@ export function createPubSubBus(client, options = {}) {
 					return result;
 				} : undefined,
 				sendWire: typeof platform.sendWire === 'function' ? platform.sendWire.bind(platform) : undefined,
+				prepareSend: typeof platform.prepareSend === 'function' ? platform.prepareSend.bind(platform) : undefined,
 				// Register a shared/stateful codec by capability on THIS instance.
 				// Stores the codec object locally (so an inbound shared relay can
 				// re-encode binary without the codec crossing the bus) AND forwards to
@@ -1572,6 +1574,9 @@ export function createPubSubBus(client, options = {}) {
 				authorizeWireSubscribe: typeof platform.authorizeWireSubscribe === 'function' ? platform.authorizeWireSubscribe.bind(platform) : undefined,
 				// Preserve capability detection and the source platform receiver.
 				authorizeDelivery: typeof platform.authorizeDelivery === 'function' ? platform.authorizeDelivery.bind(platform) : undefined,
+				// Asked on this worker about what is published here and what the bus
+				// delivers here. A refused event is still relayed.
+				observeDelivery: typeof platform.observeDelivery === 'function' ? platform.observeDelivery.bind(platform) : undefined,
 				adviseReconnect: typeof platform.adviseReconnect === 'function' ? platform.adviseReconnect.bind(platform) : undefined,
 				bumpTopicEpoch: typeof platform.bumpTopicEpoch === 'function' ? platform.bumpTopicEpoch.bind(platform) : undefined,
 				diagnostic: typeof platform.diagnostic === 'function' ? platform.diagnostic.bind(platform) : undefined,
@@ -1646,6 +1651,7 @@ export function createPubSubBus(client, options = {}) {
 				wrapped.relayCoalesced = relayCoalescedTraced;
 				if (wrapped.publishWire) wrapped.publishWire = publishWireTraced;
 			}
+			passSlots(platform, wrapped);
 			return wrapped;
 		},
 

@@ -65,6 +65,11 @@ const MEMBERS = {
 	request: { call: (p, ws, t, e, d) => p.request(ws, e, d) },
 	requestTopic: { call: (p, ws, t, e, d) => p.requestTopic(t, e, d) }
 };
+if (Object.hasOwn(TEST_PLATFORM_CONTRACT.members, 'prepareSend')) {
+	const twice = (ws, send) => [send(ws), send(ws)];
+	MEMBERS.prepareSend = { call: (p, ws, t, e, d) => twice(ws, p.prepareSend(t, e, d)) };
+	MEMBERS['prepareSend with a codec'] = { call: (p, ws, t, e, d) => twice(ws, p.prepareSend(t, e, d, codec)) };
+}
 
 /** Values with no JSON form, and their neighbours that have one. Built per call: one of them counts its own serializations. */
 function refusalCases() {
@@ -295,9 +300,11 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		const before = delivered;
 		const real = await sample(server.platform, serverWs);
 		await drained();
-		expect(real).toEqual({ native: [1, 0], tracked: [1, 1, true], game: 1, replies: 1 });
+		const simulated = await sample(platform, mockWsOpen);
+		expect(simulated).toEqual({ native: [1, 1], tracked: [1, 1, true], game: 1, replies: 1 });
+		// Older adapters leave a socket out of the walk that only called ws.subscribe().
+		expect([simulated, { ...simulated, native: [1, 0] }]).toContainEqual(real);
 		expect(delivered - before).toBe(3);
-		expect(await sample(platform, mockWsOpen)).toEqual(real);
 		expect(platform.subscribers('tracked-membership')).toBe(0);
 		expect(server.platform.subscribers('tracked-membership')).toBe(0);
 	});
@@ -495,8 +502,6 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 				for (const fn of [
 					() => ws.subscribe('checked'),
 					() => ws.subscribe('checked'),
-					() => ws.isSubscribed('checked'),
-					() => ws.getTopics().includes('checked'),
 					() => ws.getBufferedAmount(),
 					() => ws.send('hi'),
 					() => { let calls = 0; const result = ws.cork(() => { calls++; }); return [result === ws, calls]; },
@@ -517,9 +522,6 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 					() => p.publishWire('room-sub', 'x', 1, codec),
 					() => p.publishWire('room-sub', 'x', 1, codec, { excludeWs: ws }),
 					() => p.publishWire('room-sub', 'x', 1, codec, Object.create({ excludeWs: ws })),
-					() => p.publishWire('room-sub', 'x', 1, null),
-					() => p.publishWireBatch('room-sub', 'x', [], null),
-					() => p.publishWireBatch('room-sub', 'x', [{ data: 1 }], null),
 					() => p.publishWireBatch('room-sub', 'x', [{ data: 1 }], codec),
 					() => p.publishWireBatch('empty-sub', 'x', [{ data: 1 }], codec),
 					() => p.batch([{ topic: 'room-sub', event: 'a', data: 1 }, { topic: 'empty-sub', event: 'b', data: 2 }]),
@@ -531,19 +533,13 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 					() => p.unsubscribe(ws, 'room-sub'),
 					() => p.subscribers('room-sub'),
 					() => p.grantPublish(ws, 'bad"topic'),
-					() => p.grantPublish(ws, 'room-sub'),
-					() => p.publishGrant(ws),
-					() => p.revokePublish(ws),
-					() => p.revokePublish(ws),
 					() => p.checkSubscribe(ws, 'bad"topic'),
 					() => p.checkSubscribe(ws, 'room-sub'),
 					() => p.request(ws, 'ping', { ok: true }),
 					() => p.request(ws, 'bad', 10n),
 					() => p.send(ws, ROOM, 'x', 1),
 					() => p.sendWire(ws, ROOM, 'x', 2, codec),
-					() => p.sendWire(ws, ROOM, 'x', 2, null),
 					() => p.sendWireBatch(ws, ROOM, 'x', [{ data: 1 }, { data: 2 }], codec),
-					() => p.sendWireBatch(ws, ROOM, 'x', [{ data: 1 }], null),
 					() => p.sendCoalesced(ws, { key: 'k', topic: ROOM, event: 'x', data: 3 }),
 					() => p.sendCoalesced(ws, { key: 'bad', topic: ROOM, event: 'x', data: Symbol('no JSON') })
 				]) {
@@ -551,6 +547,21 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 				}
 				return observations;
 			}
+			// What the adapter answers differently on a closed socket since it has
+			// prepareSend: two reads name themselves, and a grant is refused.
+			async function sampleRevised(p, ws) {
+				const observations = [];
+				for (const fn of [
+					() => ws.isSubscribed('checked'),
+					() => ws.getTopics().includes('checked'),
+					() => p.grantPublish(ws, 'room-sub'),
+					() => p.publishGrant(ws),
+					() => p.revokePublish(ws),
+					() => p.revokePublish(ws)
+				]) observations.push(await outcomeOf(fn));
+				return observations;
+			}
+			const revised = Object.hasOwn(TEST_PLATFORM_CONTRACT.members, 'prepareSend');
 			// The topics an observer check answers for, and the aborts it counts.
 			async function observe(p, ws) {
 				const before = p.closedWsAborts;
@@ -559,6 +570,21 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 				return { verdicts, aborts: p.closedWsAborts - before };
 			}
 			expect(await sample(platform, mock)).toEqual(await sample(local.platform, real));
+			expect(await sampleRevised(platform, mock)).toEqual(await sampleRevised(local.platform, real));
+			// Without a codec the mock refuses every wire call. Older adapters
+			// refuse only those that come to read it.
+			for (const call of [
+				p => p.publishWire('room-sub', 'x', 1, null),
+				p => p.publishWireBatch('room-sub', 'x', [], null),
+				p => p.publishWireBatch('room-sub', 'x', [{ data: 1 }], null),
+				(p, ws) => p.sendWire(ws, ROOM, 'x', 2, null),
+				(p, ws) => p.sendWireBatch(ws, ROOM, 'x', [{ data: 1 }], null)
+			]) {
+				const refused = await outcomeOf(() => call(platform, mock));
+				expect(refused).toMatchObject({ ended: 'threw', type: 'TypeError' });
+				const answered = await outcomeOf(() => call(local.platform, real));
+				if (revised) expect(answered).toEqual(refused);
+			}
 			// Subscribe a topic before closing to test closed-socket held vs unheld branches.
 			expect(await outcomeOf(() => platform.subscribe(mock, 'held-before-close'))).toEqual(
 				await outcomeOf(() => local.platform.subscribe(real, 'held-before-close'))
@@ -572,6 +598,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 			const invalid = (p, ws) => p.sendCoalesced(ws, { key: 'first', topic: ROOM, event: 'x', data: Symbol('invalid') });
 			expect(await outcomeOf(() => invalid(platform, mock))).toEqual(await outcomeOf(() => invalid(local.platform, real)));
 			expect(await sample(platform, mock)).toEqual(await sample(local.platform, real));
+			if (revised) expect(await sampleRevised(platform, mock)).toEqual(await sampleRevised(local.platform, real));
 			expect(await outcomeOf(() => platform.subscribe(mock, 'held-before-close'))).toEqual(
 				await outcomeOf(() => local.platform.subscribe(real, 'held-before-close'))
 			);
@@ -588,12 +615,33 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 			local.platform.authorizeWireSubscribe('strict');
 			expect(await observe(platform, mock)).toEqual(refused);
 			expect([refused, { verdicts: [null, 'FORBIDDEN'], aborts: 0 }]).toContainEqual(await observe(local.platform, real));
-			// Open sample recorded 5 sends (send + sendWire + 2 in sendWireBatch + 1 in null-wire sendWireBatch);
+			// Open sample recorded 4 sends (send + sendWire + 2 in sendWireBatch);
 			// closed sample added none. Open sample recorded 2 requests (requestTopic + request); closed added none.
-			expect(platform.sent).toHaveLength(5);
+			expect(platform.sent).toHaveLength(4);
 			expect(platform.sentCoalesced).toHaveLength(1);
 			expect(platform.requested).toHaveLength(2);
 		} finally { wsClient.close(); await local.close(); }
+	});
+
+	it.runIf(Object.hasOwn(TEST_PLATFORM_CONTRACT.members, 'prepareSend'))('refuses the codec versions the adapter refuses, wherever a codec is given', async () => {
+		const calls = {
+			registerWireCodec: (p, ws, wire) => p.registerWireCodec(wire),
+			'registerWireCodec with a prefix': (p, ws, wire) => p.registerWireCodec('version:', wire),
+			publishWire: (p, ws, wire) => p.publishWire('version:a', 'x', 1, wire),
+			publishWireBatch: (p, ws, wire) => p.publishWireBatch('version:a', 'x', [{ data: 1 }], wire),
+			sendWire: (p, ws, wire) => p.sendWire(ws, 'version:a', 'x', 1, wire),
+			sendWireBatch: (p, ws, wire) => p.sendWireBatch(ws, 'version:a', 'x', [{ data: 1 }], wire),
+			deliverReceived: (p, ws, wire) => p.deliverReceived('version:a', 'x', 1, { wire }),
+			prepareSend: (p, ws, wire) => p.prepareSend('version:a', 'x', 1, wire)(ws)
+		};
+		const [mock, peer] = [mockPlatform(), mockWs()];
+		for (const [name, call] of Object.entries(calls)) {
+			for (const schemaVersion of [undefined, null, 0, 1, 127, 128, 255, -1, 1.5, NaN, false, '1']) {
+				const wire = { capability: 'version.codec', schemaVersion, encode: () => null };
+				const adapter = await outcomeOf(() => call(server.platform, serverWs, wire));
+				expect(await outcomeOf(() => call(mock, peer, wire)), name + ' ' + String(schemaVersion)).toEqual(adapter);
+			}
+		}
 	});
 
 	it('captures the batch sequence and callback before reading the next options getter', () => {
@@ -701,8 +749,8 @@ describe('mockWs', () => {
 		const CLOSED = 'Invalid access of closed uWS.WebSocket/SSLWebSocket.';
 		expect(() => ws.subscribe('other')).toThrow(CLOSED);
 		expect(() => ws.unsubscribe('room')).toThrow(CLOSED);
-		expect(() => ws.isSubscribed('room')).toThrow(CLOSED);
-		expect(() => ws.getTopics()).toThrow(CLOSED);
+		expect(() => ws.isSubscribed('room')).toThrow('ws.isSubscribed() was called after the connection closed.');
+		expect(() => ws.getTopics()).toThrow('ws.getTopics() was called after the connection closed.');
 		expect(() => ws.send('hi')).toThrow(CLOSED);
 		for (const method of [
 			'end', 'ping', 'publish', 'sendFirstFragment', 'sendFragment', 'sendLastFragment',
@@ -795,6 +843,57 @@ describe('mockPlatform.authorizeDelivery', () => {
 		const p = mockPlatform();
 		expect(() => p.authorizeDelivery(...args)).toThrow(new TypeError(message));
 		expect(p.deliveryAuthorization).toBeNull();
+	});
+});
+
+describe('mockPlatform.observeDelivery', () => {
+	it('keeps one observer until it is removed, as the adapter does', () => {
+		const p = mockPlatform();
+		const observer = () => {};
+		const stop = p.observeDelivery(observer);
+		expect(p.deliveryObserver).toBe(observer);
+		expect(() => p.observeDelivery(() => {})).toThrow(new Error('A delivery observer is already installed'));
+		p.publish('room', 'x', 1);
+		stop();
+		expect(p.deliveryObserver).toBeNull();
+		// An earlier installation cannot remove a later one, also of the same function.
+		p.observeDelivery(observer);
+		stop();
+		expect(p.deliveryObserver).toBe(observer);
+		p.reset();
+		expect(p.deliveryObserver).toBeNull();
+		expect(() => p.observeDelivery()).toThrow(new TypeError('observeDelivery requires a function'));
+	});
+});
+
+describe('mockPlatform.prepareSend', () => {
+	it('records each send as send() and sendWire() do and serializes the value for the first one only', () => {
+		const p = mockPlatform();
+		const [first, second, closed] = [mockWs(), mockWs(), mockWs()];
+		closed.close();
+		let runs = 0;
+		const data = { toJSON() { runs++; return { id: 1 }; } };
+		for (const [wire, options] of [[undefined, undefined], [undefined, { seq: 7 }], [codec, undefined], [codec, { seq: 8, compress: true }]]) {
+			p.reset();
+			for (const ws of [first, second]) wire ? p.sendWire(ws, 'room', 'x', data, wire, options) : p.send(ws, 'room', 'x', data, options);
+			const expected = p.sent.slice();
+			p.reset();
+			runs = 0;
+			const send = p.prepareSend('room', 'x', data, wire, options);
+			expect(runs).toBe(0);
+			expect([send(first), send(second), send(closed)]).toEqual([1, 1, 2]);
+			expect(runs).toBe(1);
+			expect(p.sent).toEqual(expected);
+		}
+	});
+
+	it('refuses its options when it is called and the value with the first send', () => {
+		const p = mockPlatform();
+		expect(() => p.prepareSend('room', 'x', 1, null, { seq: true })).toThrow(TypeError);
+		expect(() => p.prepareSend('room', 'x', 1, { ...codec, schemaVersion: 128 })).toThrow(RangeError);
+		const send = p.prepareSend('room', 'x', 1n);
+		expect(() => send(mockWs())).toThrow(TypeError);
+		expect(p.sent).toEqual([]);
 	});
 });
 

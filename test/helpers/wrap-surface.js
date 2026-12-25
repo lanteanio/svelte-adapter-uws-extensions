@@ -17,6 +17,43 @@ export const PROVIDED_ANYWAY = Object.freeze({
 	traceContext: 'reads null'
 });
 
+/**
+ * What an adapter keeps on its platform besides the contract and a bus wrap
+ * leaves out, and why. Symbols are named by their description. Anything else
+ * that turns up there has to be passed on by both wraps or get a line here.
+ */
+export const LEFT_OUT = Object.freeze({
+	relayPublishWire: 'how the adapter delivers a wire frame of a sibling worker',
+	'adapter-uws.platform.revoked-unsubscribe': 'read from the connection\'s own platform',
+	'adapter-uws.platform.release-membership': 'read from the connection\'s own platform',
+	'adapter-uws.platform.cohort-join': 'read from the connection\'s own platform',
+	'adapter-uws.platform.cohort-leave': 'read from the connection\'s own platform',
+	'svelte-adapter-uws.platform.cursor-move-dispatch': 'read from the connection\'s own platform',
+	'adapter-uws.platform.replay-authority': 'the in-memory replay buffer binds to the server its frame reaches',
+	'adapter-uws.platform.sync-topic-epoch': 'the in-memory replay buffer binds to the server its frame reaches'
+});
+
+/**
+ * The names on `platform` that are not in the adapter contract, that `wrapped`
+ * does not pass on, and that LEFT_OUT does not explain. The controls of the
+ * adapter's test server start with two underscores and are not counted.
+ *
+ * @param {any} platform
+ * @param {any} wrapped
+ * @returns {string[]}
+ */
+export function hiddenMembers(platform, wrapped) {
+	const hidden = new Set();
+	for (let object = platform; object && object !== Object.prototype; object = Object.getPrototypeOf(object)) {
+		for (const key of Reflect.ownKeys(object)) {
+			const name = typeof key === 'symbol' ? key.description ?? '' : key;
+			if (FORWARDED.includes(key) || name.startsWith('__') || Object.hasOwn(LEFT_OUT, name)) continue;
+			if (platform[key] !== undefined && wrapped[key] === undefined) hidden.add(name);
+		}
+	}
+	return [...hidden];
+}
+
 /** Every member of the installed adapter contract participates in the drift gate. */
 export const FORWARDED = PLATFORM_KEYS;
 

@@ -15,8 +15,11 @@ export function mockWs(userData = {}) {
 	const topics = new Set();
 	if (!userData[WS_SUBSCRIPTIONS]) userData[WS_SUBSCRIPTIONS] = new Set();
 	let closed = false;
-	function assertOpen() {
-		if (closed) throw new Error('Invalid access of closed uWS.WebSocket/SSLWebSocket.');
+	function assertOpen(read) {
+		if (!closed) return;
+		throw new Error(read
+			? 'ws.' + read + '() was called after the connection closed. In the close hook, read ctx.subscriptions instead.'
+			: 'Invalid access of closed uWS.WebSocket/SSLWebSocket.');
 	}
 	function topicName(topic) {
 		if (typeof topic === 'string') return topic;
@@ -28,8 +31,8 @@ export function mockWs(userData = {}) {
 		getUserData: () => userData,
 		subscribe: (topic) => { assertOpen(); topics.add(topicName(topic)); return true; },
 		unsubscribe: (topic) => { assertOpen(); return topics.delete(topicName(topic)); },
-		isSubscribed: (topic) => { assertOpen(); return topics.has(topicName(topic)); },
-		getTopics: () => { assertOpen(); return [...topics]; },
+		isSubscribed: (topic) => { assertOpen('isSubscribed'); return topics.has(topicName(topic)); },
+		getTopics: () => { assertOpen('getTopics'); return [...topics]; },
 		send: sent,
 		ping: sent,
 		sendFirstFragment: sent,

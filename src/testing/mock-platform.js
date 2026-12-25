@@ -69,6 +69,11 @@ function assertJsonData(data) {
 	}
 }
 
+/** @param {any} version - of a codec, which can leave it out */
+function assertCodecVersion(version) {
+	if ((version & 127) !== (version ?? 0)) throw new RangeError('schemaVersion must be an integer from 0 through 127');
+}
+
 function assertNativeTopic(topic) {
 	if (typeof topic !== 'string' && !isArrayBuffer(topic) && !ArrayBuffer.isView(topic)) {
 		throw new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
@@ -145,6 +150,8 @@ export function mockPlatform({ sockets } = {}) {
 	const connected = new Set(sockets);
 	let strictWireSubscribe = false;
 	let customMetrics = false;
+	/** @type {object | null} */
+	let observation = null;
 	// Each wire call forwards its verified value with a fresh options object.
 	// A spy may make other calls before forwarding the original arguments.
 	const serializedValues = new WeakMap();
@@ -171,9 +178,10 @@ export function mockPlatform({ sockets } = {}) {
 			fn(ws, ud);
 		}
 	}
+	// A socket receives a topic by a tracked subscription or by ws.subscribe().
 	function walkSubscribers(topic, fn) {
 		walkConnections((ws, ud) => {
-			if (ud?.[WS_SUBSCRIPTIONS]?.has(topic)) fn(ws, ud);
+			if (ud?.[WS_SUBSCRIPTIONS]?.has(topic) || (typeof topic === 'string' && typeof ws.isSubscribed === 'function' && ws.isSubscribed(topic))) fn(ws, ud);
 		});
 	}
 	function forEachLiveSubscriber(topic, fn) {
@@ -188,9 +196,13 @@ export function mockPlatform({ sockets } = {}) {
 		});
 		return found;
 	}
-	function recordSend(ws, topic, event, data, options) {
+	/** @param {{ serialized: boolean }} [prepared] - of a prepared send: its value is serialized for the first connection only */
+	function recordSend(ws, topic, event, data, options, prepared) {
 		assertEnvelopeNames(topic, event);
-		assertJsonData(data);
+		if (!prepared?.serialized) {
+			assertJsonData(data);
+			if (prepared) prepared.serialized = true;
+		}
 		if (typeof ws?.getUserData === 'function') {
 			try { ws.getUserData(); } catch { p.closedWsAborts++; return 2; }
 		}
@@ -214,6 +226,7 @@ export function mockPlatform({ sockets } = {}) {
 		sentCoalesced: [],
 		relayedCoalesced: [],
 		deliveryAuthorization: null,
+		deliveryObserver: null,
 		requested: [],
 		subscribed: [],
 		unsubscribed: [],
@@ -361,7 +374,9 @@ export function mockPlatform({ sockets } = {}) {
 		},
 		grantPublish(ws, topic) {
 			if (!isValidWireTopic(topic, true)) return false;
-			try { ws.getUserData(); } catch { p.closedWsAborts++; return false; }
+			let open = !ws._closed;
+			try { ws.getUserData(); } catch { open = false; }
+			if (!open) { p.closedWsAborts++; return false; }
 			grants.set(ws, topic);
 			return true;
 		},
@@ -531,11 +546,10 @@ export function mockPlatform({ sockets } = {}) {
 		// Binary methods record their logical JSON fallback; no native encoder runs here.
 		publishWire(topic, event, data, wire, options) {
 			const serialized = takeSerialized(options, data);
+			assertCodecVersion(wire.schemaVersion);
 			assertNativeTopic(topic);
 			assertEnvelopeNames(topic, event);
 			if (!serialized) assertJsonData(data);
-			void wire.state;
-			void wire.capability;
 			const { seq, compress, excludeWs, ...otherOptions } = options ?? {};
 			if (seq !== undefined) otherOptions.seq = seq;
 			if (excludeWs !== undefined) otherOptions.excludeWs = excludeWs;
@@ -547,6 +561,7 @@ export function mockPlatform({ sockets } = {}) {
 		// Every entry's value is read and serialized before the first is
 		// recorded, so a batch with one refused value records none.
 		publishWireBatch(topic, event, entries, wire, options) {
+			assertCodecVersion(wire.schemaVersion);
 			const opts = options == null ? options : {
 				seq: options.seq, relay: options.relay, compress: options.compress, excludeWs: options.excludeWs
 			};
@@ -561,7 +576,6 @@ export function mockPlatform({ sockets } = {}) {
 				data: entry.data, excludeWs: entry.excludeWs, seq: batchEntrySequence(entry.seq, index)
 			}));
 			assertEnvelopeNames(topic, event);
-			void wire.capability;
 			for (const entry of captured) assertJsonData(entry.data);
 			let delivered = false;
 			let committed = 0;
@@ -593,18 +607,19 @@ export function mockPlatform({ sockets } = {}) {
 			return delivered;
 		},
 		sendWire(ws, topic, event, data, wire, options) {
+			assertCodecVersion(wire.schemaVersion);
 			const { seq, compress, ...recorded } = options ?? {};
 			assertSendSequence(seq);
 			if (typeof ws?.getUserData === 'function') {
 				try { ws.getUserData(); } catch { p.closedWsAborts++; return 2; }
 			}
-			void wire.schemaVersion;
 			if (seq !== undefined) recorded.seq = seq;
 			return p.send(ws, topic, event, data, { ...recorded, compress: compress === true });
 		},
 		// Entries are sent one by one, as the adapter sends them to a connection
 		// without the codec: the entries ahead of a refused value are recorded.
 		sendWireBatch(ws, topic, event, entries, wire, options) {
+			assertCodecVersion(wire.schemaVersion);
 			if (!Array.isArray(entries) || entries.length === 0) return 1;
 			if (typeof ws?.getUserData === 'function') {
 				try { ws.getUserData(); } catch { p.closedWsAborts++; return 2; }
@@ -618,7 +633,9 @@ export function mockPlatform({ sockets } = {}) {
 			for (const entry of entries) result = recordSend(ws, topic, event, entry.data, recorded);
 			return result;
 		},
-		registerWireCodec() {},
+		registerWireCodec(prefix, wire) {
+			assertCodecVersion((typeof prefix === 'string' ? wire : prefix)?.schemaVersion);
+		},
 		requestTopic(topic, event, data, options) {
 			const targets = [];
 			forEachLiveSubscriber(topic, (ws) => { targets.push(ws); });
@@ -631,6 +648,15 @@ export function mockPlatform({ sockets } = {}) {
 		send(ws, topic, event, data, options) {
 			assertSendSequence(options?.seq);
 			return recordSend(ws, topic, event, data, options);
+		},
+		// The options are read here, the names and the value when the first
+		// connection gets the message.
+		prepareSend(topic, event, data, wire, options) {
+			if (wire != null) assertCodecVersion(wire.schemaVersion);
+			assertSendSequence(options?.seq);
+			const recorded = wire != null ? { ...options, compress: options?.compress === true } : options && { ...options };
+			const prepared = { serialized: false };
+			return (ws) => recordSend(ws, topic, event, data, recorded, prepared);
 		},
 		// The mock has no backpressure, so the value is serialized by the call
 		// that set it, and the adapter throws to that caller: the error
@@ -687,6 +713,17 @@ export function mockPlatform({ sockets } = {}) {
 				throw new TypeError('Invalid authorizeDelivery timeoutMs');
 			}
 			p.deliveryAuthorization = { callback, options };
+		},
+		// One observer at a time, as on the adapter. Recorded and never called,
+		// like the policy above.
+		observeDelivery(observer) {
+			if (typeof observer !== 'function') throw new TypeError('observeDelivery requires a function');
+			if (observation !== null) throw new Error('A delivery observer is already installed');
+			const own = observation = {};
+			p.deliveryObserver = observer;
+			return () => {
+				if (observation === own) observation = p.deliveryObserver = null;
+			};
 		},
 		// A UUID, distinct per mock, as each adapter process has its own. A
 		// plain field, so a test can reassign it to stand for another process,
@@ -890,6 +927,7 @@ export function mockPlatform({ sockets } = {}) {
 			p.sentCoalesced.length = 0;
 			p.relayedCoalesced.length = 0;
 			p.deliveryAuthorization = null;
+			observation = p.deliveryObserver = null;
 			p.requested.length = 0;
 			p.subscribed.length = 0;
 			p.unsubscribed.length = 0;

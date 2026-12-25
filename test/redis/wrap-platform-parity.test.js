@@ -130,6 +130,41 @@ describe('Platform parity: bus wraps expose every adapter Platform member', () =
 		expect(wrapped.ready).toBeUndefined();
 	});
 
+	it.each([['pubsub', createPubSubBus], ['sharded', createShardedBus]])('%s wrap passes prepareSend and observeDelivery to the platform, or has neither', (_name, create) => {
+		const platform = mockPlatform();
+		const calls = [];
+		const answers = { prepareSend: () => 1, observeDelivery: () => {} };
+		for (const member of Object.keys(answers)) {
+			platform[member] = function (...args) { calls.push([member, this === platform, args]); return answers[member]; };
+		}
+		const wrapped = create(mockRedisClient('test:')).wrap(platform);
+		const codec = { capability: 'c', schemaVersion: 1, encode: () => null };
+		const observer = () => {};
+		expect(wrapped.prepareSend('room', 'x', { id: 1 }, codec, { seq: 4 })).toBe(answers.prepareSend);
+		expect(wrapped.observeDelivery(observer)).toBe(answers.observeDelivery);
+		expect(calls).toEqual([
+			['prepareSend', true, ['room', 'x', { id: 1 }, codec, { seq: 4 }]],
+			['observeDelivery', true, [observer]]
+		]);
+
+		delete platform.prepareSend;
+		delete platform.observeDelivery;
+		const older = create(mockRedisClient('test:')).wrap(platform);
+		expect([older.prepareSend, older.observeDelivery]).toEqual([undefined, undefined]);
+	});
+
+	it.each([['pubsub', createPubSubBus], ['sharded', createShardedBus]])('%s wrap passes on what the adapter offers under a symbol', (_name, create) => {
+		const platform = mockPlatform();
+		const bus = create(mockRedisClient('test:'));
+		for (const name of ['relay-watch', 'send-burst', 'page-joins']) {
+			const slot = Symbol.for('adapter-uws.platform.' + name);
+			expect(slot in bus.wrap(platform), name).toBe(false);
+			// A platform made for one connection or hook inherits them.
+			platform[slot] = () => {};
+			expect(bus.wrap(Object.create(platform))[slot], name).toBe(platform[slot]);
+		}
+	});
+
 	it('pubsub wrap forwards now / monotonic / random as live getters', () => {
 		// The adapter projects its injectable clock and RNG onto the Platform
 		// (`now` / `monotonic` functions, `random` object) from the runtime

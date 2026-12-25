@@ -395,7 +395,9 @@ from shared configuration is a positive integer.
 
 **Symptom.** `npm ERR! ERESOLVE unable to resolve dependency tree` (or a peer
 warning under `--legacy-peer-deps`) naming `svelte-adapter-uws`, at install
-time. On an older adapter that slipped past the peer check, `import` of
+time. With a newer adapter than this release knows, the server does not start:
+`Platform activation failed for svelte-adapter-uws (worker): ... missing
+function`. On an older adapter that slipped past the peer check, `import` of
 `svelte-adapter-uws-extensions/admission` fails with
 `ERR_PACKAGE_PATH_NOT_EXPORTED` for `svelte-adapter-uws/observability`.
 

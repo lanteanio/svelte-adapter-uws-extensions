@@ -91,6 +91,13 @@ Forward the incoming `data` unchanged to the adapter.
 For batches, resolve each entry's data separately. Use the same bus that
 wrapped the platform, including during nested publications.
 
+### Metering deliveries
+
+An observer installed with `platform.observeDelivery`, on the wrapped platform
+or on the one below it, is asked on its own worker: about events published
+there and about events the bus brings from other instances. An event it
+refuses is still sent to the other instances. Install one on every worker.
+
 ### Multi-worker adapters
 
 Both buses reach the other workers of a process through Redis, as they reach other instances. The wrapped platform exposes the adapter's `platform.processId` when it has one, and the buses drop incoming envelopes stamped with this process's id. A multi-worker adapter refuses a publish that would draw its per-worker sequence counter, so pass `{ seq: false }` for volatile events or the seq an ordered source allocated. See [worker and process delivery](../worker-delivery.md) for batching, oversized envelopes, replay and the presence, cursor and groups modules.
@@ -157,7 +164,7 @@ See [Notifying clients of degradation](../operations/failure-handling.md#notifyi
 
 | Method | Description |
 |---|---|
-| `bus.wrap(platform)` | Returns a new Platform whose `publish()`, `batch()`, and `publishBatched()` send to Redis + local. Other Platform members (`send`, `sendCoalesced`, `request`, `pressure`, `ready`, etc.) pass through unchanged, and a method the platform does not have is `undefined` on the wrapped platform too. App-stashed convention slots (`platform.replay` for svelte-realtime's auto-replay routing) are forwarded as live getters so framework discovery survives the wrap on the cron seam |
+| `bus.wrap(platform)` | Returns a new Platform whose `publish()`, `batch()`, and `publishBatched()` send to Redis + local. Other Platform members (`send`, `prepareSend`, `sendCoalesced`, `request`, `observeDelivery`, `pressure`, `ready`, etc.) pass through unchanged, and a method the platform does not have is `undefined` on the wrapped platform too. App-stashed convention slots (`platform.replay` for svelte-realtime's auto-replay routing) are forwarded as live getters so framework discovery survives the wrap on the cron seam |
 | `bus.hooks` | Ready-made WebSocket hooks. `open(ws, ctx)` activates the Redis subscriber (idempotent) AND subscribes `ws` to the bus's `systemChannel` so `degraded` / `recovered` events are delivered. That server-side tracked subscribe bypasses application authorization and charges the adapter's registry, cap, codec cohort and subscription counter; on a bus with a `breaker` a refusal is reported once as `EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED`. When the bus cannot activate (Redis refuses the SUBSCRIBE, or the breaker is open) the hook still resolves and the connection stays open with local delivery; the failure is reported once per failure streak as `EXTENSIONS-ERR-PUBSUB-SUBSCRIBE`. Destructure for one-line `hooks.ws.js` wiring: `export const { open } = bus.hooks;` |
 | `bus.activate(platform)` | Start the Redis subscriber (idempotent; overlapping calls share one activation). Rejects when the activation fails, which the bus then retries until `deactivate()`: on a timer that backs off from 1 to 30 seconds, on the next call, and as soon as its breaker admits a probe or recovers. Equivalent to the subscriber half of `bus.hooks.open`; prefer `bus.hooks.open` for new code |
 | `bus.deactivate()` | Cancel any pending activation, [drain queued relays and send final gap notices](../relay-metrics.md) within a deadline, then close the old subscriber |

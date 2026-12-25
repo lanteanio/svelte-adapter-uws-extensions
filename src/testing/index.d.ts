@@ -143,6 +143,8 @@ interface MockPlatformState {
 	relayedCoalesced: Array<{ topic: string; event: string; data?: unknown; coalesceKey: string }>;
 	/** The installed `authorizeDelivery()` policy as `{ callback, options }`, or `null`. A second install throws, as on the adapter; `reset()` clears it. The mock delivers nothing, so it never calls the policy. */
 	deliveryAuthorization: { callback: any; options?: any } | null;
+	/** The installed `observeDelivery()` callback, or `null`. A second install throws, as on the adapter; the returned function and `reset()` clear it. The mock delivers nothing, so it never calls the observer. */
+	deliveryObserver: ((delivery: { topic: string; event: string; data: unknown; recipients: number }) => unknown) | null;
 	/** A UUID, distinct per mock. Writable, so a test can give two mocks one process id, as sibling workers share one. */
 	processId: string;
 	/** All `subscribe()` calls recorded as `{ ws, topic }`. Resolves `null` (allow) on valid topics, `'INVALID_TOPIC'` or `'RATE_LIMITED'` when refused. */
@@ -222,7 +224,7 @@ interface MockPlatformState {
 		increment(amount?: number, options?: any): boolean;
 		decrement(amount?: number, options?: any): boolean;
 	};
-	/** Clear recorded call logs, per-topic sequence counters, delivery authorization, and wire-subscribe authorization state. */
+	/** Clear recorded call logs, per-topic sequence counters, delivery authorization, the delivery observer, and wire-subscribe authorization state. */
 	reset(): void;
 }
 
