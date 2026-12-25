@@ -49,6 +49,18 @@ whether the socket may see the room, so it must not take a seat. Leaving in
 `unsubscribe` frees the seat while the socket stays connected; a second
 `leave` on close does nothing.
 
+### Ready-made hooks
+
+When clients subscribe to the group's own topic `__group:lobby`, export its hooks instead:
+
+```js
+// src/hooks.ws.js
+import { lobby } from '#lib/server/lobby.js';
+export const { subscribe, unsubscribe, close } = lobby.hooks;
+```
+
+Every join sends the whole member list to the client, and the join and the leave go to every member and instance. A client that leaves the group and subscribes to it again within 250 ms therefore joins when that time is over, and nobody hears of the join when it leaves before that. Such a subscribe is refused with `RATE_LIMITED`. A first subscribe is never held back, a refused one starts no wait, and a member that subscribes again is sent nothing. A direct `join()` is not paced, so prefer `onJoin` and the ready-made hooks to a join in a hook of your own.
+
 ### Options
 
 | Option | Default | Description |
@@ -58,7 +70,7 @@ whether the socket may see the room, so it must not take a seat. Leaving in
 | `memberTtl` | `120` | Member entry TTL in seconds. |
 | `closedRetentionMs` | Permanent | Keep the closure for at least this long after closing. Across handles the longest requested deadline wins, including permanent closure. Use a unique name per room lifetime. Retire admission before closing and drain live handles on every worker before the deadline. |
 | `onJoin` | - | Synchronous admission decision, called before the join |
-| `onLeave` | - | Called after a member leaves |
+| `onLeave` | - | Called after a member leaves, not for a visitor whom `onJoin` let in but who never became one |
 | `onFull`, `onClose` | - | `onFull` receives the requested role on capacity refusal. `onClose` runs when the group closes. |
 
 ### API

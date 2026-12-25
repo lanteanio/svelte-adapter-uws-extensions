@@ -90,3 +90,21 @@ it('refuses settings it cannot apply and turns off for false only', () => {
 	expect(createSnapshotRateLimit('redis cursor', false)).toBeNull();
 	for (const option of [undefined, true, {}, { cooldownMs: 0 }]) expect(createSnapshotRateLimit('redis cursor', option)).toBeTruthy();
 });
+
+it('shares one turn between requests that ask for it, and starts no wait after an unserved one', async () => {
+	const limit = createSnapshotRateLimit('redis group', { cooldownMs: 100 });
+	const socket = {}, answers = [];
+	expect(limit.request(socket, 'room', true)).toBeUndefined();
+	for (let i = 0; i < 3; i++) {
+		await vi.advanceTimersByTimeAsync(20);
+		limit.request(socket, 'room', true).then(ok => answers.push([ok, Date.now()]));
+	}
+	await vi.advanceTimersByTimeAsync(40);
+	expect(answers).toEqual([[true, 100], [true, 100], [true, 100]]);
+	limit.unserved(socket, 'room');
+	expect(limit.request(socket, 'room', true)).toBeUndefined();
+	const both = [limit.request(socket, 'room', true), limit.request(socket, 'room', true)];
+	limit.cancel(socket, 'room');
+	expect(await Promise.all(both)).toEqual([false, false]);
+	expect(vi.getTimerCount()).toBe(0);
+});

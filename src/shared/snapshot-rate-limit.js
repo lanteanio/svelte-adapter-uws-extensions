@@ -19,6 +19,7 @@ export const SNAPSHOT_RATE_LIMIT_KEYS = new Set(['cooldownMs', 'burst', 'refillP
  * @typedef {{
  *   request(ws: any, topic: string, shared?: boolean): false | Promise<boolean> | undefined,
  *   cancel(ws: any, topic: string): void,
+ *   unserved(ws: any, topic: string): void,
  *   close(ws: any): void,
  *   clear(): void
  * }} SnapshotRateLimit
@@ -146,6 +147,14 @@ export function createSnapshotRateLimit(label, option, minBurst = 1) {
 			if (bucket.waiting.size === 1) return cancel(bucket);
 			bucket.waiting.delete(topic);
 			turn.resolve(false);
+		},
+		/**
+		 * A request that could run did not send anything, so its topic has
+		 * nothing to cool down from. The token stays spent, which bounds them.
+		 */
+		unserved(ws, topic) {
+			const bucket = sockets.get(ws);
+			if (bucket?.topics.delete(topic) && bucket.waiting.has(topic)) schedule(bucket, monotonicNow(), 0);
 		},
 		close(ws) {
 			const bucket = sockets.get(ws);

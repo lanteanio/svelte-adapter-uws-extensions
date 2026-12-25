@@ -873,6 +873,62 @@ describe('redis groups', () => {
 			expect(await group.count()).toBe(1);
 		});
 
+		it('hooks.subscribe holds back a client that leaves and joins in turn', async () => {
+			const ws = mockWs();
+			const enter = () => group.hooks.subscribe(ws, '__group:lobby', { platform });
+			const exit = () => group.hooks.unsubscribe(ws, '__group:lobby', { platform });
+			const lists = () => platform.sent.filter((s) => s.ws === ws && s.event === 'members').length;
+			const announced = () => platform.published.filter((p) => p.event === 'join' || p.event === 'leave').length;
+
+			expect(await enter()).toBeUndefined();
+			for (let i = 0; i < 20; i++) expect(await enter()).toBeUndefined();
+			await exit();
+			expect([lists(), announced()]).toEqual([1, 2]);
+
+			// Gone before its turn: nobody hears of it.
+			const gone = [enter(), enter()];
+			await exit();
+			expect(await Promise.all(gone)).toEqual(['RATE_LIMITED', 'RATE_LIMITED']);
+			expect([lists(), announced()]).toEqual([1, 2]);
+
+			const started = Date.now();
+			const back = [enter(), enter()];
+			await new Promise((r) => setTimeout(r, 20));
+			expect(lists()).toBe(1);
+			expect(await Promise.all(back)).toEqual([undefined, undefined]);
+			expect(Date.now() - started).toBeLessThan(1000);
+			expect([lists(), announced(), await group.count()]).toEqual([2, 3, 1]);
+		});
+
+		it('hooks.subscribe gives up the wait on close and destroy, and a direct join never waits', async () => {
+			for (const end of ['close', 'destroy']) {
+				const g = createGroup(client, end);
+				const ws = mockWs(), topic = '__group:' + end;
+				await g.hooks.subscribe(ws, topic, { platform });
+				await g.leave(ws, platform);
+				await g.join(ws, platform);
+				await g.leave(ws, platform);
+				const waiting = g.hooks.subscribe(ws, topic, { platform });
+				if (end === 'close') await g.hooks.close(ws, { platform }); else g.destroy();
+				expect(await waiting).toBe('RATE_LIMITED');
+				expect(await g.count()).toBe(0);
+				g.destroy();
+			}
+		});
+
+		it('hooks.subscribe lets a refused client ask again at once', async () => {
+			let open = false;
+			const g = createGroup(client, 'door', { onJoin: () => open ? undefined : false });
+			const ws = mockWs();
+			const ask = () => g.hooks.subscribe(ws, '__group:door', { platform });
+			expect(await ask()).toBe(false);
+			open = true;
+			const started = Date.now();
+			expect(await ask()).toBeUndefined();
+			expect(Date.now() - started).toBeLessThan(200);
+			g.destroy();
+		});
+
 		it('hooks.subscribe ignores unrelated topics', async () => {
 			const ws = mockWs();
 			await group.hooks.subscribe(ws, 'other-topic', { platform });
