@@ -1044,6 +1044,27 @@ export function createPresence(client, options = {}) {
 		throw new WsClosedError('presence.join', topic);
 	}
 
+	/** The list as clients get it. The caller asks the breaker first. */
+	async function readState(topic) {
+		let all;
+		try {
+			all = await coalesceHgetall(topic);
+			b?.success();
+		} catch (err) {
+			b?.failure(err);
+			throw err;
+		}
+		/** @type {Record<string, Record<string, any>>} */
+		const state = {};
+		for (const [userKey, entry] of parseEntries(all)) state[userKey] = entry.data;
+		return state;
+	}
+
+	/** Whether the server let this socket in already, as a member or a watcher. */
+	function isAdmitted(ws, topic) {
+		return Boolean(wsTopics.get(ws)?.has(topic) || syncObservers.get(ws)?.has(topic));
+	}
+
 	/** @type {RedisPresenceTracker} */
 	const tracker = {
 		async join(ws, topic, platform) {
@@ -1291,21 +1312,8 @@ export function createPresence(client, options = {}) {
 				b?.failure(err);
 				throw err;
 			}
-			let all;
-			try {
-				all = await coalesceHgetall(topic);
-				b?.success();
-			} catch (err) {
-				b?.failure(err);
-				throw err;
-			}
+			const state = await readState(topic);
 			const presenceTopic = '__presence:' + topic;
-			const entries = parseEntries(all);
-			/** @type {Record<string, Record<string, any>>} */
-			const state = {};
-			for (const [userKey, entry] of entries) {
-				state[userKey] = entry.data;
-			}
 
 			let topics = syncObservers.get(ws);
 			if (!topics) {
@@ -1473,9 +1481,15 @@ export function createPresence(client, options = {}) {
 					const topic = data.topic;
 					if (topic.length === 0 || topic.startsWith('__')) return;
 					(async () => {
-						// The server already let a joined or watching socket in.
-						const admitted = wsTopics.get(ws)?.has(topic) || syncObservers.get(ws)?.has(topic);
-						if (!admitted && await authorizeObserver(ws, topic, platform)) return;
+						if (isAdmitted(ws, topic)) {
+							// It has the changes already and only needs the list. No new
+							// watcher, so a leave that overtakes the read stays a leave.
+							b?.guard();
+							const state = await readState(topic);
+							if (isAdmitted(ws, topic)) platform.send(ws, '__presence:' + topic, 'state', state);
+							return;
+						}
+						if (await authorizeObserver(ws, topic, platform)) return;
 						await tracker.sync(ws, topic, platform);
 					})().catch(() => { /* surfaced via breaker */ });
 				}

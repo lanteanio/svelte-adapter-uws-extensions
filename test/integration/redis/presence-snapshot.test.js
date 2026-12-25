@@ -79,6 +79,43 @@ describe('presence snapshot frames on a real server', () => {
 		expect(await presence.count('room')).toBe(0);
 	});
 
+	it('does not let a member back in that leaves while its list is read', async () => {
+		await start(() => false);
+		const member = await server.connect('member');
+		await presence.join(member.ws, 'staff', server.platform);
+		const read = client.redis.hgetall;
+		const left = new Promise((resolve) => {
+			client.redis.hgetall = async function (...args) {
+				const all = await read.apply(this, args);
+				await presence.leave(member.ws, server.platform, 'staff');
+				setTimeout(resolve, 50);
+				return all;
+			};
+		});
+		member.send(snapshot('staff'));
+		await left;
+		client.redis.hgetall = read;
+		expect(member.ws.isSubscribed('__presence:staff')).toBe(false);
+		expect(member.of('__presence:staff', 'state')).toHaveLength(1);
+	});
+
+	it('releases the room when the client closes while the hook is asked', async () => {
+		let release;
+		const answer = new Promise((resolve) => { release = resolve; });
+		const hook = vi.fn(() => answer);
+		await start(hook);
+		const synced = vi.spyOn(presence, 'sync');
+		const watcher = await server.connect('watcher');
+		watcher.send(snapshot('room'));
+		await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(1));
+		watcher.ws.close();
+		release();
+		await vi.waitFor(() => expect(synced).toHaveBeenCalledTimes(1));
+		await synced.mock.results[0].value;
+		const [, listening] = await client.redis.pubsub('NUMSUB', client.key('presence:events:room'));
+		expect(Number(listening)).toBe(0);
+	});
+
 	it('sends nothing for a room the hook refuses, unless the server itself let the socket in', async () => {
 		await start((_ws, topic) => topic === 'lobby' ? undefined : false);
 		const member = await server.connect('member');
