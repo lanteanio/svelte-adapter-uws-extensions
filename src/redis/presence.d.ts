@@ -179,7 +179,13 @@ export interface RedisPresenceOptions {
 	 * `40`/sec) so a reconnect across many rooms passes immediately.
 	 * Requests inside the cooldown share one later refresh, and a flood
 	 * waits in a bounded queue instead of reaching Redis.
+	 * A wire subscribe to `__presence:<topic>` counts as such a request.
 	 * Set `false` to disable.
+	 *
+	 * Joins through `hooks.subscribe` have a second budget with the same
+	 * settings, whose burst is at least `maxTopicsPerConnection`. A client that
+	 * leaves a topic and joins it again within the cooldown joins when the
+	 * cooldown ends.
 	 * @default { cooldownMs: 250, burst: 240, refillPerSec: 40 }
 	 */
 	snapshotRateLimit?: boolean | {
@@ -383,7 +389,8 @@ export interface RedisPresenceTracker {
 	/**
 	 * Ready-made WebSocket hooks for zero-config presence.
 	 *
-	 * `subscribe` joins regular topics and observes `__presence:*` topics.
+	 * `subscribe` joins regular topics and observes `__presence:*` topics,
+	 * both under `snapshotRateLimit`.
 	 * An `authorizationOnly` check does neither, but a tap check still
 	 * enforces the underlying room grant.
 	 * `message` serves the client's `presence-snapshot` and `presence-update`
@@ -395,11 +402,12 @@ export interface RedisPresenceTracker {
 	 * `subscribe` resolves to the platform's denial reason on a `__presence:*`
 	 * topic the caller may not observe, to `'INVALID_TOPIC'` when the topic
 	 * after the prefix is empty, `__`-prefixed, or contains a double quote, a
-	 * backslash or a control character, and to `undefined` otherwise. Wrapping
-	 * it means RETURNING that value: the adapter reads anything that is not
-	 * `false` or a string as ALLOW, so swallowing it withholds the roster
-	 * while still subscribing the socket to the tap channel and feeding it
-	 * every later diff.
+	 * backslash or a control character, to `'RATE_LIMITED'` when a join of a
+	 * regular topic did not get its turn or lost the topic before it was done,
+	 * and to `undefined` otherwise. Wrapping it means RETURNING that value:
+	 * the adapter reads anything that is not `false` or a string as ALLOW, so
+	 * swallowing it withholds the roster while still subscribing the socket to
+	 * the topic or to the tap channel, which feeds it every later diff.
 	 *
 	 * `subscribe` is marked as a plugin side effect, so exporting it as-is
 	 * does not count as the app taking over the topic decision: with
@@ -415,7 +423,7 @@ export interface RedisPresenceTracker {
 	 * ```
 	 */
 	hooks: {
-		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform; authorizationOnly?: boolean }): Promise<string | undefined>;
+		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform; authorizationOnly?: boolean; wireTopic?: string }): Promise<string | undefined>;
 		message(ws: WebSocket<any>, ctx: { data: any; msg?: any; platform: Platform }): true | undefined;
 		unsubscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<void>;
 		/**

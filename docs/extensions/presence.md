@@ -171,7 +171,7 @@ export const { subscribe, message, unsubscribe, close } = presence.hooks;
 | `transient` | `[]` | Dynamic field names (set via `update()`) broadcast live but NEVER persisted to Redis and NEVER included in the `state` snapshot or heartbeat roster. A (re)joining or swept-then-readded client never inherits a stale value (e.g. a disconnected typer). Durable `update()` fields not listed here persist and ride the snapshot. See [Field-level updates](#field-level-updates). |
 | `keyspaceNotifications` | `false` | Subscribe to the server's `__keyevent@*__:del`. When a per-topic presence hash is removed (its last field's TTL lapsed - the instance-died scenario), this instance's local subscribers receive an empty `state` event. See [Keyspace cleanup mode](#keyspace-cleanup-mode). |
 | `binary` | `true` | Send presence frames as compact binary `0x03` frames to clients that negotiated `presence.protocol:1`, and the identical JSON frames to everyone else, as the adapter's presence plugin does. `false` forces JSON for every client. |
-| `snapshotRateLimit` | `{ cooldownMs: 250, burst: 240, refillPerSec: 40 }` | Pace the snapshot requests of the client store per socket. `false` turns it off. See [Snapshot requests](#snapshot-requests). |
+| `snapshotRateLimit` | `{ cooldownMs: 250, burst: 240, refillPerSec: 40 }` | Pace the snapshot requests of the client store and [repeated joins](#repeated-joins) per socket. `false` turns it off. See [Snapshot requests](#snapshot-requests). |
 | `consistencyAuditIntervalMs` | `5000` | Interval in ms (`0` up to 2147483647) for the per-instance consistency auditor, a slow unref'd background check that this instance's per-topic member-count map and local reverse index agree on their distinct-user cardinality. Never runs on the hot path. A desync logs and counts under `redis.presence.local-index-desync` (soft); only one that persists across two consecutive audits of the same bounded window escalates to a deferred process restart. Set `0` to disable entirely; a negative or non-number value throws. |
 
 ### API
@@ -225,11 +225,31 @@ so a reconnect to 100 rooms loads them all right away. The same topic is
 served at most every 250 ms: if a store remounts sooner, its requests share
 one pending refresh with the latest state. A socket can have twice the burst
 in distinct topics waiting, at least 512 and at most 4096; further ones are
-dropped. Leaving the room gives up its waiting request.
+dropped. Leaving the room gives up its waiting request. A wire subscribe to
+`__presence:<topic>` counts as a snapshot request too.
 
 Set `snapshotRateLimit: { cooldownMs, burst, refillPerSec }` to change any
 of the three. A zero cooldown leaves the socket budget in place. Direct
 calls to `sync()` are never delayed.
+
+#### Repeated joins
+
+Every join sends the whole roster to the client, and the join and the leave go
+through Redis to every instance. `snapshotRateLimit` therefore also paces the
+joins of `presence.hooks.subscribe`. They have a budget of their own with the
+same settings, and its burst is at least `maxTopicsPerConnection`, so a page or
+a reconnect joins all its topics at once. A client that leaves a topic and joins
+it again within 250 ms joins when that time is over: the answer to that
+subscribe, or to its `subscribe-batch`, and the roster arrive up to 250 ms later.
+When it leaves before that, nobody hears of the second join. All subscribes that
+wait for one topic share the same turn.
+
+A subscribe whose join did not happen is refused with `RATE_LIMITED`, so a
+connection is never in a topic without a place in its roster. That is the case
+when the topic is taken back while the join waits, and for every subscribe while
+512 joins already wait. The bundled client asks again by itself.
+A direct `join()` is not paced, so a `subscribe` hook of your own should
+return `presence.hooks.subscribe(ws, topic, ctx)` instead.
 
 **Erasure.** `purgeUser` deletes a member's rows and publishes the leave in one
 atomic step per topic. It also leaves a receipt in Redis for the roster

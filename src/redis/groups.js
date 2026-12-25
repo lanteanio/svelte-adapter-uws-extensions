@@ -26,13 +26,14 @@ import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_GROUPS_LOCAL_MEMBERS } from '../shared/caps.js';
-import { addWsSubscription, removeWsSubscription, markSideEffectHooks, registerPluginOwnedPrefix } from '../shared/ws-subscriptions.js';
+import { addWsSubscription, removeWsSubscription, takeTurn, markSideEffectHooks, registerPluginOwnedPrefix } from '../shared/ws-subscriptions.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { needsClusterTag, clusterTag, firstCommandError, isCluster, keySlot } from '../shared/cluster.js';
 import { TopicPublish } from '../shared/topic-publish.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
+import { createSnapshotRateLimit } from '../shared/snapshot-rate-limit.js';
 import { operationError } from '../shared/errors.js';
 import { assertEnvelopeName, isFramableTopic } from '../shared/frame-topic.js';
 import { defineOptions, describeKind, option, timerCeiling, wholeExpiry } from '../shared/options.js';
@@ -434,6 +435,13 @@ export function createGroup(client, name, options = {}) {
 	// `joining` stays true until join() resolves true for the entry.
 	/** @type {Map<any, { role: GroupRole, memberId: string, joining: boolean }>} */
 	const localMembers = new Map();
+	// Pace of the joins of the subscribe hook, the same as in the adapter's
+	// groups plugin.
+	const turns = createSnapshotRateLimit('redis group');
+	// How often the adapter gave the topic back, by ws. A join that this ended may
+	// be asked for again; one that server code ended with leave() is refused.
+	/** @type {WeakMap<any, number>} */
+	const givenBack = new WeakMap();
 	// leave() calls still running, by ws. A second leave() waits for it
 	// instead of racing it; a join() waits at most one beat interval (see
 	// join), so a removal that never answers cannot hold a rejoin.
@@ -1215,6 +1223,7 @@ export function createGroup(client, name, options = {}) {
 			// Invalidate any in-flight or waiting join for this socket and wait
 			// for it to settle or roll back before reading localMembers.
 			bumpLeaveEpoch(ws);
+			turns.cancel(ws, name);
 			// The join undoes its own roster entry, but the socket stops receiving
 			// group frames now, not once Redis has answered.
 			if (localMembers.get(ws)?.joining) {
@@ -1361,6 +1370,7 @@ export function createGroup(client, name, options = {}) {
 			closeVerifyPending = false;
 			pendingCloseData = null;
 			clearIntervalTimer(heartbeatTimer);
+			turns.clear();
 			if (connectingSubscriber) {
 				const sub = connectingSubscriber;
 				connectingSubscriber = null;
@@ -1380,16 +1390,28 @@ export function createGroup(client, name, options = {}) {
 		// decision and disarm the server-grant gate for every other topic.
 		hooks: markSideEffectHooks({
 			async subscribe(ws, topic, { platform }) {
-				if (topic === internalTopic) {
-					return (await group.join(ws, platform)) ? undefined : false;
-				}
+				if (topic !== internalTopic) return;
+				// Each join sends the whole member list, and the join and the
+				// leave go to every member and instance, so a client that leaves
+				// and joins in turn waits its cooldown out. A member is sent
+				// nothing, so its repeated subscribe costs nothing.
+				const back = givenBack.get(ws), epoch = getLeaveEpoch(ws);
+				const turn = localMembers.has(ws) || takeTurn(turns, ws, name, internalTopic);
+				if ((turn === true || await turn) && await group.join(ws, platform)) return;
+				// The topic can belong to an older subscribe that is undone now.
+				if (givenBack.get(ws) !== back) return 'RATE_LIMITED';
+				// The others may have heard of a join that a leave cancelled.
+				if (getLeaveEpoch(ws) === epoch) turns.unserved(ws, name);
+				return false;
 			},
 			async unsubscribe(ws, topic, { platform }) {
 				if (topic === internalTopic) {
+					givenBack.set(ws, (givenBack.get(ws) ?? 0) + 1);
 					await group.leave(ws, platform);
 				}
 			},
 			async close(ws, { platform }) {
+				turns.close(ws);
 				await group.leave(ws, platform);
 			}
 		}, ['subscribe'])
