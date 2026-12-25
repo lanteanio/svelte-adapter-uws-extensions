@@ -80,6 +80,19 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence join taken back
 		expect([viewer.ws.isSubscribed('room'), await presence.count('room')]).toEqual([true, 1]);
 	});
 
+	it('refuses a subscribe whose join ended with an older one', async () => {
+		const { presence, connect } = await start();
+		const viewers = await Promise.all(Array.from({ length: 30 }, (_, i) => connect('viewer-' + i)));
+		for (const { send } of viewers) {
+			for (const type of ['subscribe', 'presence-snapshot', 'unsubscribe', 'presence-snapshot', 'subscribe', 'unsubscribe', 'subscribe']) send(type, 'room');
+		}
+		const answers = viewer => viewer.frames.filter(f => f.type === 'subscribed' || f.type === 'subscribe-denied').length;
+		await poll(() => viewers.every(viewer => answers(viewer) === 3)).toBe(true);
+		await sleep(300);
+		const listed = (await presence.list('room')).map(member => member.id);
+		expect(viewers.map(({ ws }) => ws.isSubscribed('room'))).toEqual(viewers.map(({ ws }) => listed.includes(ws.getUserData().id)));
+	});
+
 	it('lets a client back in while the check of an older subscribe still runs', async () => {
 		let slow = 0;
 		const { presence, connect } = await start(undefined, join => async (ws, topic, ctx) => {

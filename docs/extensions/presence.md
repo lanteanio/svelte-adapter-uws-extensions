@@ -243,8 +243,11 @@ it again within 250 ms joins when that time is over: the answer to that
 subscribe, or to its `subscribe-batch`, and the roster arrive up to 250 ms later.
 When it leaves before that, nobody hears of the second join. All subscribes that
 wait for one topic share the same turn.
-A subscribe is refused with `RATE_LIMITED` while 512 joins already wait, and when
-the topic is taken back before its turn.
+
+A subscribe whose join did not happen is refused with `RATE_LIMITED`, so a
+connection is never in a topic without a place in its roster. That is the case
+when the topic is taken back while the join waits, and for every subscribe while
+512 joins already wait. The bundled client asks again by itself.
 A direct `join()` is not paced, so a `subscribe` hook of your own should
 return `presence.hooks.subscribe(ws, topic, ctx)` instead.
 

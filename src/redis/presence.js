@@ -2500,6 +2500,7 @@ export function createPresence(client, options = {}) {
 			// for Redis. Nothing was joined, and the adapter would log a rejected
 			// hook as an error, once for each such subscribe.
 			if (!(err instanceof WsClosedError)) throw err;
+			return 'RATE_LIMITED';
 		}
 	}
 
