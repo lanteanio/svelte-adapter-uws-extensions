@@ -299,7 +299,8 @@ export interface RedisPresenceTracker {
 	 * broadcast live but never persisted or snapshotted. The update applies to
 	 * the user (per dedup key), so any of a multi-tab user's connections - on
 	 * any instance - may call it. A connection not present on the topic is a
-	 * silent no-op. Values are compared as JSON snapshots. Object key order
+	 * silent no-op. While its join is on the way, the fields wait for it, as many
+	 * as one update may hold. Values are compared as JSON snapshots. Object key order
 	 * does not matter and an array always differs from an object. Fields
 	 * omitted by JSON serialization leave the previous value in place.
 	 *

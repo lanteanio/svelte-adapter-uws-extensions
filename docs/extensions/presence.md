@@ -241,6 +241,8 @@ same settings, and its burst is at least `maxTopicsPerConnection`, so a page or
 a reconnect joins all its topics at once. A client that leaves a topic and joins
 it again within 250 ms joins when that time is over: the answer to that
 subscribe, or to its `subscribe-batch`, and the roster arrive up to 250 ms later.
+Fields that `update()` sets for it in that time appear with the join, as many as one
+update may hold (`maxFieldsBytes`).
 When it leaves before that, nobody hears of the second join. All subscribes that
 wait for one topic share the same turn.
 
@@ -302,7 +304,7 @@ hold Redis never recorded still ends with its timer and announces the leave.
 
 ### Field-level updates
 
-`update(ws, topic, fields, platform)` sets dynamic fields on the present user (typing, a selection range, a lock map) as a field-level delta - only fields whose value actually changed are merged and broadcast, in the next `diff` under `updates[key]`. The update applies to the *user* (per dedup key), so any of a multi-tab user's connections, on any instance, may call it; a connection that is not present on the topic is a silent no-op.
+`update(ws, topic, fields, platform)` sets dynamic fields on the present user (typing, a selection range, a lock map) as a field-level delta - only fields whose value actually changed are merged and broadcast, in the next `diff` under `updates[key]`. The update applies to the *user* (per dedup key), so any of a multi-tab user's connections, on any instance, may call it; a connection that is not present on the topic is a silent no-op. While its join is on the way, the fields wait for it.
 
 <!-- doc-code: ambient names="platform,presence,ws" -->
 ```js

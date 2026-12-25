@@ -21,7 +21,13 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence join taken back
 		onTestFinished(async () => { try { await resetBackendKeys(client); } finally { await client.quit(); } });
 		const presence = createPresence(client, { binary: false, key: 'id', ...options });
 		onTestFinished(() => presence.destroy());
-		const { subscribe, unsubscribe, message, close } = presence.hooks;
+		const { subscribe, unsubscribe, close } = presence.hooks;
+		function message(ws, ctx) {
+			if (presence.hooks.message(ws, ctx)) return;
+			// Server code that lets the visitor in and says something about them.
+			const { type, topic, fields } = ctx.msg ?? JSON.parse(Buffer.from(ctx.data).toString());
+			if (type === 'let-in') ctx.platform.subscribe(ws, topic).then(() => presence.update(ws, topic, fields, ctx.platform));
+		}
 		const server = await createTestServer({ authorizeWireSubscribe: false, handler: {
 			upgrade: ({ headers }) => ({ id: headers['x-id'] }), subscribe: wrap(subscribe), unsubscribe, message, close
 		} });
@@ -37,7 +43,7 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence join taken back
 			socket.on('message', data => receive(JSON.parse(data.toString())));
 			await once(socket, 'open');
 			const ws = [...server.wsConnections].find(ws => ws.getUserData().id === id);
-			const send = (type, topic) => socket.send(JSON.stringify({ type, topic, ref: randomUUID() }));
+			const send = (type, topic, more) => socket.send(JSON.stringify({ type, topic, ref: randomUUID(), ...more }));
 			return { ws, socket, frames, send };
 		}
 		return { presence, server, connect, failures: () => logged.filter(line => line.includes('subscribe.hook-failed')) };
@@ -139,6 +145,27 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence join taken back
 		const member = await connect('member');
 		member.send('subscribe', 'room');
 		await poll(() => viewer.frames.some(f => f.topic === '__presence:room' && f.event !== 'state' && JSON.stringify(f.data).includes('member'))).toBe(true);
+	});
+
+	it.each(['the client', 'server code'])('shows what %s said about a visitor whose join was still waiting', async (who) => {
+		const { presence, connect } = await start({ select: ({ id }) => ({ id }), clientUpdateFields: ['status'] });
+		const peer = await connect('peer');
+		peer.send('subscribe', 'room');
+		await poll(() => presence.count('room')).toBe(1);
+		const visitor = await connect('visitor');
+		const enter = (status) => {
+			visitor.send(who === 'server code' ? 'let-in' : 'subscribe', 'room', { fields: { status } });
+			if (who === 'the client') visitor.send('presence-update', 'room', { fields: { status } });
+		};
+		const listed = async () => (await presence.list('room')).find(({ id }) => id === 'visitor');
+		const told = () => peer.frames.filter(f => f.topic === '__presence:room' && f.event === 'diff').flatMap(f => [f.data.joins.visitor, f.data.updates?.visitor]).filter(entry => entry?.status).at(-1)?.status;
+		enter('first');
+		await poll(listed).toEqual({ id: 'visitor', status: 'first' });
+		await poll(told).toBe('first');
+		visitor.send('unsubscribe', 'room');
+		enter('second');
+		await poll(listed).toEqual({ id: 'visitor', status: 'second' });
+		await poll(told).toBe('second');
 	});
 
 	it('still reports a join that fails for a reason of its own', async () => {

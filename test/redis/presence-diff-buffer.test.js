@@ -8,7 +8,7 @@ import { createDiffBuffer } from '../../src/redis/presence/diff-buffer.js';
 // Object.assign fails here even though the end-to-end presence suite would
 // stay green behind the two pre-filtering callers.
 
-function harness() {
+function harness(transientFields) {
 	const emitted = [];
 	const localData = new Map();
 	const buffer = createDiffBuffer({
@@ -17,6 +17,7 @@ function harness() {
 		// Production publicData also filters reserved names; the passthrough
 		// keeps these tests pointed at the buffer's own merges only.
 		publicData: (entry) => entry,
+		transientFields,
 		mt: undefined,
 		mDiffCoalesced: null,
 		mDiffFrames: null
@@ -76,5 +77,21 @@ describe('presence diff buffer field policy', () => {
 		expect(({}).isAdmin).toBeUndefined();
 		expect(Object.getPrototypeOf(joins.alice)).toBe(Object.prototype);
 		expect(JSON.stringify(joins)).not.toContain('__proto__');
+	});
+
+	it('sends the transient fields that come with a join as an update of the same diff', () => {
+		const { emitted, localData, buffer } = harness(new Set(['typing']));
+		localData.set('room', new Map([['bob', { id: 'bob', color: 'red' }]]));
+		for (const key of ['alice', 'bob', 'carol']) buffer.bufferDiff('room', 'join', key, { id: key }, {});
+		for (const key of ['alice', 'bob']) {
+			buffer.bufferUpdate('room', key, { color: 'red' }, {});
+			buffer.bufferUpdate('room', key, { typing: true }, {});
+		}
+		buffer.bufferUpdate('room', 'carol', { color: 'red' }, {});
+		buffer.flushPendingDiffs();
+		expect(emitted.map(({ data }) => data)).toEqual([{
+			joins: { alice: { id: 'alice', color: 'red' }, bob: { id: 'bob', color: 'red' }, carol: { id: 'carol', color: 'red' } },
+			leaves: {}, updates: { alice: { typing: true }, bob: { typing: true } }
+		}]);
 	});
 });

@@ -95,8 +95,8 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 	 * Buffer a field-level update for the next flush, collapsing against any op
 	 * already pending for the key, exactly like the in-memory plugin:
 	 *   - pending leave  -> drop (the user leaves this flush; the update is moot)
-	 *   - pending join   -> drop (the join roster carries durable fields via
-	 *     publicData; a transient change is correctly excluded on a fresh join)
+	 *   - pending join   -> keep the transient changes, which go out as an update of
+	 *     the same diff (the join roster carries the durable ones via publicData)
 	 *   - pending update -> accumulate the changed fields
 	 * @param {string} topic
 	 * @param {string} key
@@ -116,16 +116,15 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 			clearUnconfirmed(prev, changed);
 			if (prev.op === 'join') {
 				// A LOCAL join re-reads publicData(localData) at flush, so its durable
-				// fields are already current and the update is redundant (transient is
-				// excluded on a fresh local join, matching the in-memory plugin). A
-				// RELAYED join (the user is not presented on this instance, so flush
-				// uses the buffered payload verbatim) must absorb the change, or a
-				// cross-instance field update landing in the same tick as the relayed
-				// join / updated event for that user is silently lost.
+				// fields are already current. A RELAYED join (the user is not presented
+				// on this instance, so flush uses the buffered payload verbatim) must
+				// absorb the change, or a cross-instance field update landing in the same
+				// tick as the relayed join / updated event for that user is silently lost.
 				if (!localData.get(topic)?.get(key) && prev.data && typeof prev.data === 'object') {
 					mergeFields(prev.data, changed, (name) => !transientFields.has(name));
-					armDiffFlush(platform);
 				}
+				if (transientFields.size) mergeFields(prev.changed ??= newFieldMap(), changed, (name) => transientFields.has(name));
+				armDiffFlush(platform);
 				return;
 			}
 			mergeFields(prev.changed, changed);
@@ -217,6 +216,8 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 					// no local entry and falls back to the relayed payload.
 					const localEntry = localUsers && localUsers.get(key);
 					joins[key] = localEntry ? publicData(localEntry) : e.data;
+					// A client applies `joins` before `updates`.
+					if (e.changed && Object.keys(e.changed).length) (updates ??= newFieldMap())[key] = e.changed;
 				} else if (e.op === 'leave') {
 					leaves[key] = e.data;
 				} else {

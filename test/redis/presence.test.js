@@ -13,6 +13,7 @@ import { mockWs } from '../helpers/mock-ws.js';
 import { createLocalIndex } from '../../src/redis/presence/local-index.js';
 import { createPresence, WsClosedError } from '../../src/redis/presence.js';
 import { createPresence as createMemoryPresence } from 'svelte-adapter-uws/plugins/presence';
+import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
@@ -2686,7 +2687,7 @@ describe('redis presence', () => {
 			expect(state.data).toEqual({ '1': { id: '1', name: 'Alice' } });
 		});
 
-		it('collapses a same-tick update into the join roster (durable rides, transient dropped)', async () => {
+		it('collapses a same-tick update into the join roster (durable rides, transient follows as an update)', async () => {
 			const lp = mockPlatform();
 			const local = createPresence(client, {
 				key: 'id',
@@ -2705,7 +2706,7 @@ describe('redis presence', () => {
 			const diffs = lp.published.filter((p) => p.event === 'diff');
 			expect(diffs).toHaveLength(1);
 			expect(diffs[0].data.joins).toEqual({ '1': { id: '1', name: 'Alice', color: 'red' } });
-			expect(diffs[0].data.updates).toBeUndefined();
+			expect(diffs[0].data.updates).toEqual({ '1': { typing: true } });
 			local.destroy();
 		});
 
@@ -3263,6 +3264,107 @@ describe('redis presence - wire presence-snapshot rate limiting', () => {
 			} finally {
 				limited.destroy();
 			}
+		});
+
+		describe('of a client that says something meanwhile', () => {
+			let said;
+			afterEach(() => said?.destroy());
+			/** A client whose second join waits for its turn. */
+			async function waiting(options) {
+				said?.destroy();
+				said = createPresence(client, {
+					heartbeat: 60000, ttlSeconds: 180, select: (ud) => ({ id: ud.id }),
+					clientUpdateFields: ['tool', 'status', 'typing'], transient: ['typing'], ...options
+				});
+				const ws = mockWs({ id: 'a' }), topic = 'said-' + Math.random();
+				await enter(ws, topic, said);
+				await exit(ws, topic, said);
+				said.flushDiffs();
+				platform.reset();
+				return {
+					ws, topic, joined: enter(ws, topic, said),
+					say: (fields) => said.hooks.message(ws, { data: { type: 'presence-update', topic, fields }, platform }),
+					/** What other members were told, and what Redis keeps. */
+					async seen() {
+						await later(20);
+						said.flushDiffs();
+						const told = platform.published.filter((f) => f.event === 'diff').map((f) => f.data);
+						return [told.flatMap((diff) => [diff.joins.a, diff.updates?.a]).filter(Boolean), await said.list(topic)];
+					}
+				};
+			}
+
+			it('keeps the fields for its turn, and tells them with the join', async () => {
+				const { ws, topic, joined, say, seen } = await waiting();
+				say({ tool: 'pen', status: 'here' });
+				say({ tool: 'brush', role: 'admin', typing: true });
+				await said.update(ws, topic, { status: 'away' }, platform);
+				expect(await seen()).toEqual([[], []]);
+				mono += 250;
+				expect(await joined).toBeUndefined();
+				expect(await seen()).toEqual([[{ id: 'a', tool: 'brush', status: 'away' }, { typing: true }], [{ id: 'a', tool: 'brush', status: 'away' }]]);
+				// They belong to that join. The next one starts without them.
+				await exit(ws, topic, said);
+				mono += 250;
+				await enter(ws, topic, said);
+				expect((await seen())[1]).toEqual([{ id: 'a' }]);
+			});
+
+			it('keeps what comes while the join asks Redis, in the order it was said', async () => {
+				const { joined, say, seen } = await waiting();
+				say({ tool: 'pen', status: 'here' });
+				const release = [];
+				const read = client.redis.hgetall.bind(client.redis);
+				vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async (key) => {
+					await new Promise((resolve) => release.push(resolve));
+					return read(key);
+				});
+				mono += 250;
+				await expect.poll(() => release.length).toBe(1);
+				say({ tool: 'brush' });
+				release[0]();
+				expect(await joined).toBeUndefined();
+				expect((await seen())[1]).toEqual([{ id: 'a', tool: 'brush', status: 'here' }]);
+			});
+
+			it('gives them to the join of server code that comes first', async () => {
+				const { ws, topic, joined, say, seen } = await waiting();
+				say({ tool: 'pen' });
+				await said.join(ws, topic, platform);
+				expect((await seen())[1]).toEqual([{ id: 'a', tool: 'pen' }]);
+				say({ tool: 'brush' });
+				mono += 250;
+				await joined;
+				expect((await seen())[1]).toEqual([{ id: 'a', tool: 'brush' }]);
+			});
+
+			it('forgets them with the join they were meant for', async () => {
+				for (const end of ['unsubscribe', 'leave', 'close', 'clear', 'topic lost']) {
+					const { ws, topic, joined, say, seen } = await waiting();
+					say({ tool: 'pen' });
+					if (end === 'unsubscribe') await exit(ws, topic, said);
+					else if (end === 'leave') await said.leave(ws, platform);
+					else if (end === 'close') await said.hooks.close(ws, { platform, code: 1006 });
+					else if (end === 'clear') await said.clear();
+					else trackedSubscribe(ws, topic) && trackedUnsubscribe(ws, topic);
+					expect(await joined, end).toBe('RATE_LIMITED');
+					mono += 1000;
+					expect(await enter(end === 'close' ? mockWs({ id: 'a' }) : ws, topic, said), end).toBeUndefined();
+					expect((await seen())[1], end).toEqual([{ id: 'a' }]);
+				}
+			});
+
+			it('keeps no more of them than one update may hold', async () => {
+				// {"tool":"xxxxxxx"} has 18 bytes.
+				const { joined, say, seen } = await waiting({ maxFieldsBytes: 18 });
+				say({ tool: 'x'.repeat(8) });
+				say({ tool: 'x'.repeat(7) });
+				say({ status: 1 });
+				say({ tool: 'y'.repeat(7) });
+				mono += 250;
+				await joined;
+				expect((await seen())[1]).toEqual([{ id: 'a', tool: 'y'.repeat(7) }]);
+			});
 		});
 
 		it('keeps every join immediate with false, and a direct join always', async () => {
