@@ -910,10 +910,32 @@ describe('redis groups', () => {
 				await g.leave(ws, platform);
 				const waiting = g.hooks.subscribe(ws, topic, { platform });
 				if (end === 'close') await g.hooks.close(ws, { platform }); else g.destroy();
-				expect(await waiting).toBe('RATE_LIMITED');
+				expect(await waiting).toBe(false);
 				expect(await g.count()).toBe(0);
 				g.destroy();
 			}
+		});
+
+		it('hooks.subscribe refuses a client that server code takes out during its join', async () => {
+			const topic = '__group:lobby', enter = (ws) => group.hooks.subscribe(ws, topic, { platform });
+			const joining = mockWs(), waiting = mockWs();
+			const running = enter(joining);
+			await group.leave(joining, platform);
+			expect(await running).toBe(false);
+
+			await enter(waiting);
+			await group.hooks.unsubscribe(waiting, topic, { platform });
+			const second = enter(waiting);
+			await group.leave(waiting, platform);
+			expect(await second).toBe(false);
+			expect(await group.count()).toBe(0);
+		});
+
+		it('hooks.subscribe asks a client to try again whose join ended with an unsubscribe', async () => {
+			const ws = mockWs(), topic = '__group:lobby';
+			const running = group.hooks.subscribe(ws, topic, { platform });
+			await group.hooks.unsubscribe(ws, topic, { platform });
+			expect(await running).toBe('RATE_LIMITED');
 		});
 
 		it('hooks.subscribe lets a refused client ask again at once', async () => {

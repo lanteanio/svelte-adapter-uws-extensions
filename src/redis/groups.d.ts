@@ -104,7 +104,7 @@ export interface RedisGroup {
 	 * topic `__group:{name}`, and resolves `false` when the group is full or
 	 * closed. A client that leaves the group and joins it again within 250 ms
 	 * joins when that time is over. It resolves `'RATE_LIMITED'` when the client
-	 * left before its join was done.
+	 * left before its join was done, and `false` when `leave()` took it out.
 	 *
 	 * `__group:` is a registered plugin namespace, as for the adapter's groups
 	 * plugin: the client subscribe reaches this hook without

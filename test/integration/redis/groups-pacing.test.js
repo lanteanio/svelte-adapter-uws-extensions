@@ -62,6 +62,21 @@ describe.runIf(nativeTestServer)('Redis group joins of one connection', () => {
 		await poll(() => group.count()).toBe(2);
 	});
 
+	it('refuses a client that server code takes out while its join waits', async () => {
+		const { group, server, connect } = await start();
+		const client = await connect('client');
+		client.send('subscribe');
+		await poll(() => client.count('members')).toBe(1);
+		client.send('unsubscribe');
+		await poll(() => group.count()).toBe(0);
+		client.send('subscribe');
+		await sleep(50);
+		await group.leave(client.ws, server.platform);
+		await poll(() => client.frames.find(frame => frame.type === 'subscribe-denied')?.reason).toBe('FORBIDDEN');
+		await sleep(300);
+		expect([client.ws.isSubscribed('__group:lobby'), await group.count()]).toEqual([false, 0]);
+	});
+
 	it('keeps a client out that the server removed while its join waited', async () => {
 		const { group, server, connect } = await start();
 		const client = await connect('client');

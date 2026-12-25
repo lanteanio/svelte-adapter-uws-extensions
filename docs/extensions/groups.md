@@ -59,7 +59,7 @@ import { lobby } from '#lib/server/lobby.js';
 export const { subscribe, unsubscribe, close } = lobby.hooks;
 ```
 
-Every join sends the whole member list to the client, and the join and the leave go to every member and instance. A client that leaves the group and subscribes to it again within 250 ms therefore joins when that time is over, and nobody hears of the join when it leaves before that. Such a subscribe is refused with `RATE_LIMITED`. A first subscribe is never held back, a refused one starts no wait, and a member that subscribes again is sent nothing. A direct `join()` is not paced, so prefer `onJoin` and the ready-made hooks to a join in a hook of your own.
+Every join sends the whole member list to the client, and the join and the leave go to every member and instance. A client that leaves the group and subscribes to it again within 250 ms therefore joins when that time is over, and nobody hears of the join when it leaves before that. Such a subscribe is refused with `RATE_LIMITED`, which the bundled client answers by asking again. When your server code ends the join with `lobby.leave()`, the subscribe is refused for good and the client stays out. A first subscribe is never held back, a refused one starts no wait, and a member that subscribes again is sent nothing. A direct `join()` is not paced, so prefer `onJoin` and the ready-made hooks to a join in a hook of your own.
 
 ### Options
 

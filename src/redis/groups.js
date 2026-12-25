@@ -438,6 +438,10 @@ export function createGroup(client, name, options = {}) {
 	// Pace of the joins of the subscribe hook, the same as in the adapter's
 	// groups plugin.
 	const turns = createSnapshotRateLimit('redis group');
+	// How often the adapter gave the topic back, by ws. A join that this ended may
+	// be asked for again; one that server code ended with leave() is refused.
+	/** @type {WeakMap<any, number>} */
+	const givenBack = new WeakMap();
 	// leave() calls still running, by ws. A second leave() waits for it
 	// instead of racing it; a join() waits at most one beat interval (see
 	// join), so a removal that never answers cannot hold a rejoin.
@@ -1391,18 +1395,18 @@ export function createGroup(client, name, options = {}) {
 				// leave go to every member and instance, so a client that leaves
 				// and joins in turn waits its cooldown out. A member is sent
 				// nothing, so its repeated subscribe costs nothing.
+				const back = givenBack.get(ws), epoch = getLeaveEpoch(ws);
 				const turn = localMembers.has(ws) || takeTurn(turns, ws, name, internalTopic);
-				if (turn !== true && !await turn) return 'RATE_LIMITED';
-				const epoch = getLeaveEpoch(ws);
-				if (await group.join(ws, platform)) return;
-				// Cancelled by a leave, which can belong to an older subscribe that
-				// is undone, and the others may have heard of the join already.
-				if (getLeaveEpoch(ws) !== epoch) return 'RATE_LIMITED';
-				turns.unserved(ws, name);
+				if ((turn === true || await turn) && await group.join(ws, platform)) return;
+				// The topic can belong to an older subscribe that is undone now.
+				if (givenBack.get(ws) !== back) return 'RATE_LIMITED';
+				// The others may have heard of a join that a leave cancelled.
+				if (getLeaveEpoch(ws) === epoch) turns.unserved(ws, name);
 				return false;
 			},
 			async unsubscribe(ws, topic, { platform }) {
 				if (topic === internalTopic) {
+					givenBack.set(ws, (givenBack.get(ws) ?? 0) + 1);
 					await group.leave(ws, platform);
 				}
 			},
