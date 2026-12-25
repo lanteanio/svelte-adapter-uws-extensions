@@ -44,6 +44,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { stripInternal, createSensitiveWarner } from '../shared/sensitive.js';
 import { scanAndUnlink } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -302,8 +303,18 @@ export function createPresence(client, options = {}) {
 	 */
 	const syncObservers = new Map();
 
-	/** @type {WeakMap<object, Map<string, number>>} */
-	const observerAuthorization = new WeakMap();
+	/**
+	 * Set while the application's subscribe hook answers whether `ws` may watch
+	 * `topic`. The scope is the hook's own call chain, so a real subscribe for
+	 * the same socket and topic still joins while an answer is pending.
+	 * @type {AsyncLocalStorage<{ ws: any, topic: string }>}
+	 */
+	const observerCheck = new AsyncLocalStorage();
+
+	function inObserverCheck(ws, topic) {
+		const check = observerCheck.getStore();
+		return check !== undefined && check.ws === ws && check.topic === topic;
+	}
 
 	/**
 	 * Per-topic refcount for sync-only observers.
@@ -686,27 +697,15 @@ export function createPresence(client, options = {}) {
 		await redis.publish(ch, msg).catch(() => {});
 	}
 
+	/** Ask the application's rule for `topic`. Resolves to null or to the denial. */
 	async function authorizeObserver(ws, topic, platform) {
 		if (!platform || typeof platform.checkSubscribe !== 'function') return 'FORBIDDEN';
-		let topics = observerAuthorization.get(ws);
-		if (!topics) {
-			topics = new Map();
-			observerAuthorization.set(ws, topics);
-		}
-		topics.set(topic, (topics.get(topic) || 0) + 1);
-		let denial;
 		try {
-			denial = await platform.checkSubscribe(ws, topic);
+			const denial = await observerCheck.run({ ws, topic }, () => platform.checkSubscribe(ws, topic));
+			return denial === false ? 'FORBIDDEN' : denial || null;
 		} catch {
 			return 'FORBIDDEN';
-		} finally {
-			const remaining = (topics.get(topic) || 1) - 1;
-			if (remaining === 0) topics.delete(topic);
-			else topics.set(topic, remaining);
-			if (topics.size === 0) observerAuthorization.delete(ws);
 		}
-		if (denial === false) return 'FORBIDDEN';
-		return denial || null;
 	}
 
 	/**
@@ -1049,6 +1048,9 @@ export function createPresence(client, options = {}) {
 	const tracker = {
 		async join(ws, topic, platform) {
 			if (topic.startsWith('__')) return;
+			// The subscribe hook is being asked whether this socket may watch the
+			// topic. Watching does not make it a member.
+			if (inObserverCheck(ws, topic)) return;
 
 			let connTopics = wsTopics.get(ws);
 			if (connTopics && connTopics.has(topic)) return;
@@ -1441,15 +1443,14 @@ export function createPresence(client, options = {}) {
 				if (topic.startsWith('__presence:')) {
 					const realTopic = topic.slice('__presence:'.length);
 					if (realTopic.length === 0 || realTopic.startsWith('__')) return 'INVALID_TOPIC';
+					// A subscribe hook that calls this for its own topic would ask
+					// itself forever. The check that called it decides.
+					if (inObserverCheck(ws, realTopic)) return;
 					const denial = await authorizeObserver(ws, realTopic, platform);
 					if (denial) return denial;
 					await tracker.sync(ws, realTopic, platform);
 					return;
 				}
-				// A presence-snapshot authorization check may re-enter through the
-				// application's subscribe hook. It authorizes an observer; it must
-				// not turn that observer into a present user.
-				if (observerAuthorization.get(ws)?.has(topic)) return;
 				await tracker.join(ws, topic, platform);
 			},
 			message(ws, { data, platform }) {
@@ -1472,7 +1473,9 @@ export function createPresence(client, options = {}) {
 					const topic = data.topic;
 					if (topic.length === 0 || topic.startsWith('__')) return;
 					(async () => {
-						if (await authorizeObserver(ws, topic, platform)) return;
+						// The server already let a joined or watching socket in.
+						const admitted = wsTopics.get(ws)?.has(topic) || syncObservers.get(ws)?.has(topic);
+						if (!admitted && await authorizeObserver(ws, topic, platform)) return;
 						await tracker.sync(ws, topic, platform);
 					})().catch(() => { /* surfaced via breaker */ });
 				}

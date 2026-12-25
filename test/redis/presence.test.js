@@ -636,6 +636,33 @@ describe('redis presence', () => {
 			expect(await presence.count('room')).toBe(1);
 		});
 
+		it('message does not hold back a real subscribe of the same socket while its check is pending', async () => {
+			let release;
+			platform.checkSubscribe = async (ws, topic) => {
+				await new Promise((resolve) => { release = resolve; });
+				await presence.hooks.subscribe(ws, topic, { platform });
+				return null;
+			};
+			const user = mockWs({ id: '1' });
+			presence.hooks.message(user, { data: { type: 'presence-snapshot', topic: 'room' }, platform });
+			await presence.hooks.subscribe(user, 'room', { platform });
+			expect(await presence.count('room')).toBe(1);
+
+			release();
+			await new Promise((r) => setTimeout(r, 5));
+			expect(statesOf(platform)).toHaveLength(2);
+			expect(await presence.count('room')).toBe(1);
+		});
+
+		it('refuses a watcher on a platform that cannot check topics', async () => {
+			const outsider = mockWs({ id: 'outsider' });
+			const bare = { ...platform, checkSubscribe: undefined };
+			expect(await presence.hooks.subscribe(outsider, '__presence:room', { platform: bare })).toBe('FORBIDDEN');
+			presence.hooks.message(outsider, { data: { type: 'presence-snapshot', topic: 'room' }, platform: bare });
+			await new Promise((r) => setTimeout(r, 5));
+			expect(outsider.isSubscribed('__presence:room')).toBe(false);
+		});
+
 		it('message denies presence-snapshot when the topic subscribe check denies the observer', async () => {
 			const member = mockWs({ id: '1' });
 			await presence.join(member, 'room', platform);

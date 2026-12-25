@@ -639,7 +639,7 @@ Same API as the core `createPresence` plugin, but backed by Redis hashes. Presen
 
 **Requires Redis 7.4+.** Uses the per-field hash TTL primitive (`HEXPIRE` family) so staleness is enforced atomically by Redis rather than by an application-side cleanup script. `createPresence` runs `INFO server` on first use and throws on older servers; fall back to the in-memory `createPresence` from `svelte-adapter-uws/plugins/presence` for single-instance deployments on older Redis.
 
-> **Authorization:** gate topic-subscribe in your handler. Client `presence-snapshot` frames routed through `presence.hooks.message` run `platform.checkSubscribe(ws, topic)` before subscribing the observer or sending the roster; a denial or authorization error fails closed. A `__presence:{topic}` subscribe that reaches `presence.hooks.subscribe` is checked the same way. A connection that passes the check can watch a room without joining it, so deny the topic in your subscribe hook if only members may see who is there. During this check, a reentrant `presence.hooks.subscribe(ws, topic)` call is treated as observer authorization rather than a join, so the existing zero-config and wrapped hooks below keep snapshot observers read-only. Direct `sync` and other server-side methods remain trusted primitives. The `select` callback only chooses which fields of `ws.getUserData()` to publish; it does not gate identity. See [Authorization model](#authorization-model).
+> **Authorization:** gate topic-subscribe in your handler. A client's `presence-snapshot` message and a subscribe to `__presence:{topic}` run your subscribe hook for `{topic}` through `platform.checkSubscribe` before the client sees who is there; a denial or an error refuses it. A connection that already joined or watches the room is not asked again. A connection the hook allows can watch a room without joining it, so deny the topic if only members may see who is there. While your hook answers this question, `presence.join` and `presence.hooks.subscribe` for that connection and topic do nothing, so asking adds nobody to the list. Your own `join` and `sync` calls are not checked. The `select` callback only chooses which fields of `ws.getUserData()` to publish; it does not gate identity. See [Authorization model](#authorization-model).
 
 #### Wire shape
 
@@ -778,7 +778,7 @@ If you need custom logic (auth gating, logging), wrap the hooks:
 import { presence } from '$lib/server/presence';
 
 export async function subscribe(ws, topic, ctx) {
-  if (!ctx.platform.getUserData(ws).authenticated) return;
+  if (!ws.getUserData().authenticated) return false;
   await presence.hooks.subscribe(ws, topic, ctx);
 }
 
