@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.12] - Unreleased
+
 ### Security
 
-- **`cursors.hooks.message` accepts moves and snapshot requests only from a connection that `cursors.attach()` has let into the topic.** Until now any connection could place a cursor in any room, or read the cursors there. This is the rule the adapter's own cursor plugin already has. **What to do:** call `cursors.attach(ws, topic, platform)` in your join call, and make that call again whenever the client reconnects, because a new connection starts without it. Moves sent before that are dropped. Your own calls to `cursors.update()` and `cursors.snapshot()` are not checked and work as before.
-- **`presence.hooks` asks your subscribe hook before it shows a room's members.** A `presence-snapshot` message or a subscribe to `__presence:{topic}` got the member list of any room. Now `platform.checkSubscribe(ws, topic)` decides, and an error counts as a refusal. A connection that already joined or watches the room is not asked again, and asking never adds anybody to the list. **What to do:** return `false` from your subscribe hook for rooms a user must not see. If the hook refuses a room whose member list a client should still get, call `presence.sync(ws, topic, platform)` or `presence.join()` on the server. Your own calls to these methods are not checked.
+- **`cursors.hooks.message` accepts moves and snapshot requests only from a connection that `cursors.attach()` has let into the topic.** These messages were not checked before. The adapter's own cursor plugin has the same rule. **What to do:** call `cursors.attach(ws, topic, platform)` in your join call, and make that call again whenever the client reconnects, because a new connection starts without it. Moves sent before that are dropped. Your own calls to `cursors.update()` and `cursors.snapshot()` are not checked and work as before.
+- **`presence.hooks` asks your subscribe hook before it shows a room's members.** A client's request for the member list was not checked before. Now `platform.checkSubscribe(ws, topic)` decides, and an error counts as a refusal. A connection that already joined or watches the room is not asked again, and asking never adds anybody to the list. **What to do:** return `false` from your subscribe hook for rooms a user must not see. If the hook refuses a room whose member list a client should still get, call `presence.sync(ws, topic, platform)` or `presence.join()` on the server. Your own calls to these methods are not checked.
 
 ### Fixed
 
