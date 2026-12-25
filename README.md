@@ -779,7 +779,7 @@ import { presence } from '$lib/server/presence';
 
 export async function subscribe(ws, topic, ctx) {
   if (!ws.getUserData().authenticated) return false;
-  await presence.hooks.subscribe(ws, topic, ctx);
+  return presence.hooks.subscribe(ws, topic, ctx); // pass its refusal on
 }
 
 export const { close } = presence.hooks;

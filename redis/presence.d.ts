@@ -115,7 +115,11 @@ export interface RedisPresenceTracker {
 	 * Ready-made WebSocket hooks for zero-config presence.
 	 *
 	 * `subscribe` handles both regular topics (calls `join`) and `__presence:*`
-	 * topics (calls `sync` so the client gets the current list immediately).
+	 * topics (calls `sync` so the client gets the current list immediately). It
+	 * resolves to a denial when your subscribe hook refuses the room, so return
+	 * its result when you wrap it.
+	 * `message` answers a parsed `{ type: 'presence-snapshot', topic }` message
+	 * with the current list, under the same rule.
 	 * `unsubscribe` removes presence from a single topic when the client
 	 * unsubscribes (requires core adapter v0.4.0+).
 	 * `close` calls `leave`.
@@ -127,7 +131,8 @@ export interface RedisPresenceTracker {
 	 * ```
 	 */
 	hooks: {
-		subscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<void>;
+		subscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<string | void>;
+		message(ws: any, ctx: { data: any; platform: Platform }): void;
 		unsubscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<void>;
 		close(ws: any, ctx: { platform: Platform }): Promise<void>;
 	};
