@@ -38,11 +38,12 @@ export interface LocalUpgradeBucketOptions extends UpgradeBucketOptions {
 export interface UpgradeBucket {
 	/**
 	 * Decide whether to admit an upgrade from `ip` under the given posture string.
+	 * An IPv6 address counts as its /64 network (6to4: /48).
 	 * Returns `true` to admit, `false` to reject. The Redis variant fails OPEN
 	 * (admits) if the backend is unavailable.
 	 */
 	admit(ip: string, posture?: string): Promise<boolean>;
-	/** Clear the bucket for one IP. */
+	/** Clear the bucket for one IP; an IPv6 address clears its network's. */
 	reset(ip: string): Promise<void>;
 	/** Reset all per-IP state. The Redis variant rejects if any master cannot be cleared. */
 	clear(): Promise<void>;

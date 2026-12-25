@@ -213,3 +213,37 @@ it.runIf(nativeTestServer)('ignores malformed UTF-8 inside a cursor label withou
 		}
 	}
 });
+
+it.runIf(nativeTestServer)('attaches from the subscribe hook that decides the same topic', async () => {
+	const client = createBackendClient({ keyPrefix: 'cursor-in-hook:' + randomUUID() + ':' });
+	const cursors = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+	let server, runs = 0;
+	try {
+		server = await createTestServer({ host: '127.0.0.1', authorizeWireSubscribe: false, handler: {
+			upgrade: ({ headers }) => ({ id: headers['x-id'] }),
+			open: (ws, { platform }) => { platform.send(ws, 'room', 'ready', {}); },
+			async subscribe(ws, topic, { platform }) {
+				runs++;
+				await client.redis.ping();
+				await cursors.attach(ws, topic, platform);
+				if (ws.getUserData().id === 'refused') return false;
+			},
+			close: cursors.hooks.close
+		} });
+		const member = await connect(server, 'member');
+		member.send({ type: 'subscribe', topic: 'room', ref: 1 });
+		await member.until(frame => frame.type === 'subscribed' && frame.ref === 1);
+		expect(member.native.isSubscribed('__cursor:room')).toBe(true);
+		expect(runs).toBe(2);
+		const refused = await connect(server, 'refused');
+		refused.send({ type: 'subscribe', topic: 'room', ref: 1 });
+		await refused.until(frame => frame.type === 'subscribe-denied' && frame.ref === 1);
+		expect(refused.native.isSubscribed('__cursor:room')).toBe(false);
+		expect(runs).toBe(4);
+	} finally {
+		await server?.close();
+		cursors.destroy();
+		await resetBackendKeys(client);
+		await client.quit();
+	}
+});

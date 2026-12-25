@@ -66,13 +66,13 @@ describe('redis ratelimit (integration)', () => {
 			const admitted = (await Promise.all(calls)).filter(v => v.allowed);
 			expect(admitted).toHaveLength(25);
 			expect(new Set(admitted.map(v => v.remaining)).size).toBe(25);
-			expect(await client.redis.pttl(client.key('v2:ratelimit:[null,"k"]'))).toBeGreaterThan(0);
+			expect(await client.redis.pttl(client.key('v2:ratelimit:25/60000/0:[null,"k"]'))).toBeGreaterThan(0);
 		} finally { await other.quit(); }
 	});
 
 	it('peeks without creating a bucket and preserves the remainder on oversized costs', async () => {
 		const limiter = createRateLimit(client, { points: 5, interval: 60000, blockDuration: 0 });
-		const bucket = client.key('v2:ratelimit:[null,"account"]');
+		const bucket = client.key('v2:ratelimit:5/60000/0:[null,"account"]');
 		await expect(limiter.peekKey('account', 5)).resolves.toMatchObject({ allowed: true, remaining: 0 });
 		expect(await client.redis.pttl(bucket)).toBe(-2);
 		await expect(limiter.consumeKey('account', 6)).resolves.toMatchObject({ allowed: false, remaining: 5 });
@@ -114,7 +114,7 @@ describe('redis ratelimit (integration)', () => {
 			}
 		});
 		const form = (tenant, account) => fakeWs({ tenant, account, ip: '192.0.2.1' });
-		const legacyKey = client.key(`v1:ratelimitc:{t:${replacement}}:account\0${replacement}`);
+		const legacyKey = client.key(`v1:ratelimitc:{t:${replacement}}:account:1/60000/0\0${replacement}`);
 		const now = Date.now();
 		await client.redis.hset(legacyKey, 'points', 0, 'resetAt', now + 60000, 'bannedUntil', now + 60000);
 		await expect(limiter.peek(form(replacement, replacement))).resolves.toMatchObject({ allowed: false });
@@ -127,10 +127,10 @@ describe('redis ratelimit (integration)', () => {
 		await expect(limiter.peek(form(replacement, replacement))).resolves.toMatchObject({ allowed: false });
 	});
 
-	it('starts separate literal and keyless buckets when upgrading the single limiter', async () => {
+	it('keeps literal and keyless buckets apart from a row stored under the former no-key literal', async () => {
 		const limiter = createRateLimit(client, { points: 2, interval: 60000, keyBy: ws => ws.getUserData().key });
 		const formerSentinel = '\0no-key';
-		const legacyKey = client.key('v2:ratelimit:' + JSON.stringify([null, formerSentinel]));
+		const legacyKey = client.key('v2:ratelimit:2/60000/0:' + JSON.stringify([null, formerSentinel]));
 		const future = String(Date.now() + 60_000);
 		await client.redis.hset(legacyKey, 'points', 0, 'resetAt', future, 'bannedUntil', future);
 		await client.redis.pexpire(legacyKey, 60_000);
@@ -144,14 +144,14 @@ describe('redis ratelimit (integration)', () => {
 		expect(await client.redis.hget(legacyKey, 'bannedUntil')).toBe(future);
 	});
 
-	it('preserves ordinary composite buckets while isolating the new anonymous and escaped keys', async () => {
+	it('stores an ordinary composite key raw and keeps anonymous and escaped keys apart from it', async () => {
 		const limiter = createCompositeRateLimit(client, {
 			dimensions: {
 				account: { points: 2, interval: 60000, keyBy: ws => ws.getUserData().key },
 				ip: { points: 10, interval: 60000, keyBy: 'ip' }
 			}
 		});
-		const legacyPrefix = client.key('v1:ratelimitc:{t:}:account\0');
+		const legacyPrefix = client.key('v1:ratelimitc:{t:}:account:2/60000/0\0');
 		const future = String(Date.now() + 60_000);
 		for (const principal of ['\0', '\0\0\0literal', '\0no-key', 'ordinary']) {
 			await client.redis.hset(legacyPrefix + principal, 'points', 0, 'resetAt', future, 'bannedUntil', future);
@@ -163,6 +163,72 @@ describe('redis ratelimit (integration)', () => {
 		await expect(limiter.consume(fakeWs({ key: 'ordinary' }))).resolves.toMatchObject({ allowed: false, tripped: 'account' });
 		await limiter.clear();
 		expect(await countBackendKeys(client)).toBe(0);
+	});
+
+	it.each(['window', 'sliding', 'gcra'])('limiters with different limits keep their own %s buckets, bans and clears', async refill => {
+		const fast = createRateLimit(client, { points: 30, interval: 10000, refill });
+		const slow = createRateLimit(client, { points: 5, interval: 900000, refill });
+		const ws = fakeWs({ ip: '192.0.2.40' });
+		const spend = async (limiter, times) => {
+			const left = [];
+			for (let i = 0; i < times; i++) left.push((await limiter.consume(ws)).remaining);
+			return left;
+		};
+		expect(await spend(fast, 2)).toEqual([29, 28]);
+		expect(await spend(slow, 5)).toEqual([4, 3, 2, 1, 0]);
+		expect((await slow.consume(ws)).allowed).toBe(false);
+		expect((await fast.consume(ws)).allowed).toBe(true);
+		await fast.reset('192.0.2.40');
+		await fast.clear();
+		expect((await slow.consume(ws)).allowed).toBe(false);
+		await slow.ban('192.0.2.40', 60000);
+		expect((await fast.consume(ws)).remaining).toBe(29);
+		await slow.clear();
+		expect((await slow.consume(ws)).remaining).toBe(4);
+		expect((await fast.consume(ws)).remaining).toBe(28);
+	});
+
+	it('clears only the dimensions of its own composite limiter, in every tenant or in one', async () => {
+		const build = blockDuration => createCompositeRateLimit(client, {
+			tenant: ws => ws.getUserData().org,
+			dimensions: {
+				ip: { points: 3, interval: 60000, blockDuration, keyBy: 'ip' },
+				user: { points: 9, interval: 60000, blockDuration, keyBy: ws => ws.getUserData().id }
+			}
+		});
+		// The second block duration starts with the digits of the first.
+		const short = build(3), long = build(30000);
+		const sockets = [{ org: 'north', id: 'a' }, { org: 'south', id: null }, { id: '\0odd' }].map(ud => fakeWs({ ip: '192.0.2.41', ...ud }));
+		const stored = pattern => countBackendKeys(client, client.key('v1:ratelimitc:' + pattern));
+		for (const ws of sockets) for (const limiter of [short, long]) await limiter.consume(ws);
+		expect(await stored('*')).toBe(12);
+		await short.clear('north');
+		expect(await stored('{t:north}:*')).toBe(2);
+		expect(await stored('*')).toBe(10);
+		await short.clear();
+		expect(await stored('*')).toBe(6);
+		for (const ws of sockets) expect((await long.peek(ws)).remaining).toEqual({ ip: 1, user: 7 });
+	});
+
+	it('counts the addresses of one IPv6 network as one client at every limit per address', async () => {
+		const limits = { points: 5, interval: 60000 };
+		const single = createRateLimit(client, limits);
+		const composite = createCompositeRateLimit(client, { dimensions: {
+			ip: { ...limits, keyBy: 'ip' }, all: { points: 1000, interval: 60000, keyBy: () => 'all' }
+		} });
+		const bucket = createUpgradeBucket(client, { perMinute: 5 });
+		const doors = [
+			async ip => (await single.consume(fakeWs({ ip }))).allowed,
+			async ip => (await composite.consume(fakeWs({ ip }))).allowed,
+			ip => bucket.admit(ip)
+		];
+		const count = async (admit, addresses) => (await Promise.all(addresses.map(admit))).filter(Boolean).length;
+		for (const admit of doors) {
+			expect(await count(admit, Array.from({ length: 40 }, (_, i) => '2001:db8:1:2::' + (i + 1).toString(16)))).toBe(5);
+			expect(await count(admit, Array.from({ length: 40 }, (_, i) => '192.0.2.' + (i + 100)))).toBe(40);
+		}
+		await single.reset('[2001:db8:1:2:ffff::1]:443');
+		expect((await single.peek(fakeWs({ ip: '2001:db8:1:2::9' }))).remaining).toBe(4);
 	});
 
 	it('keeps generated connection and application keys in separate namespaces', async () => {
@@ -372,7 +438,7 @@ describe('redis ratelimit (integration)', () => {
 			const spent = '192.0.2.19', fresh = '192.0.2.20';
 			const spentWs = fakeWs({ ip: spent }), freshWs = fakeWs({ ip: fresh });
 			const prefix = sliding ? 'v2:ratelimits:' : refill === 'gcra' ? 'v2:ratelimitg:' : 'v2:ratelimit:';
-			const redisKey = ip => client.key(composite ? 'v1:ratelimitc:{t:}:ip\0' + ip : prefix + JSON.stringify([null, ip]));
+			const redisKey = ip => client.key(composite ? `v1:ratelimitc:{t:}:ip:1/${interval}/0\0` + ip : prefix + `1/${interval}/0:` + JSON.stringify([null, ip]));
 			const name = ip => composite ? ['ip', ip] : [ip];
 
 			await limiter.unban(...name(fresh));
@@ -540,7 +606,7 @@ describe('redis ratelimit (integration)', () => {
 			const limiter = createRateLimit(client, { points: 2, interval: 60_000 });
 			const ws = fakeWs({ ip: '11.11.11.11' });
 			await limiter.consume(ws);
-			const exists = await client.redis.exists(client.key('v2:ratelimit:[null,"11.11.11.11"]'));
+			const exists = await client.redis.exists(client.key('v2:ratelimit:2/60000/0:[null,"11.11.11.11"]'));
 			expect(exists).toBe(1);
 		});
 
@@ -556,7 +622,7 @@ describe('redis ratelimit (integration)', () => {
 			expect(await client.redis.get(survivor)).toBe('still-here');
 
 			// Versioned bucket must be gone.
-			const exists = await client.redis.exists(client.key('v2:ratelimit:[null,"12.12.12.12"]'));
+			const exists = await client.redis.exists(client.key('v2:ratelimit:2/60000/0:[null,"12.12.12.12"]'));
 			expect(exists).toBe(0);
 
 			await client.redis.unlink(survivor);
@@ -570,7 +636,7 @@ describe('redis ratelimit (integration)', () => {
 			});
 			const ws = fakeWs({ ip: '13.13.13.13' });
 			await limiter.consume(ws);
-			const ttl = await client.redis.pttl(client.key('v2:ratelimit:[null,"13.13.13.13"]'));
+			const ttl = await client.redis.pttl(client.key('v2:ratelimit:5/60000/0:[null,"13.13.13.13"]'));
 			// Script sets ttlMs = interval + 60000 on the success path.
 			expect(ttl).toBeGreaterThan(0);
 			expect(ttl).toBeLessThanOrEqual(60_000 + 60_000);
@@ -626,7 +692,7 @@ return {1, 0, 0}
 		const ws = fakeWs({ ip: 'spent' });
 		expect((await limiter.consume(ws)).allowed).toBe(true);
 		const prefix = refill === 'sliding' ? 'v2:ratelimits:' : 'v2:ratelimit:';
-		const key = client.key(prefix + JSON.stringify([null, 'spent']));
+		const key = client.key(prefix + '1/60000/0:' + JSON.stringify([null, 'spent']));
 		expect(await client.redis.pexpire(key, 20000)).toBe(1);
 		expect((await limiter.consume(ws)).allowed).toBe(false);
 		const ttl = await client.redis.pttl(key);
@@ -642,13 +708,13 @@ return {1, 0, 0}
 			expect(r.allowed).toBe(true);
 			expect(r.remaining).toBe(4); // what a consume would leave
 			// A read-only peek never writes the hash.
-			expect(await client.redis.exists(client.key('v2:ratelimit:[null,"peek-1"]'))).toBe(0);
+			expect(await client.redis.exists(client.key('v2:ratelimit:5/60000/0:[null,"peek-1"]'))).toBe(0);
 
 			await lim.consume(ws, 2); // remaining 3
-			const before = await client.redis.hgetall(client.key('v2:ratelimit:[null,"peek-1"]'));
+			const before = await client.redis.hgetall(client.key('v2:ratelimit:5/60000/0:[null,"peek-1"]'));
 			const p = await lim.peek(ws);
 			expect(p.remaining).toBe(2);
-			const after = await client.redis.hgetall(client.key('v2:ratelimit:[null,"peek-1"]'));
+			const after = await client.redis.hgetall(client.key('v2:ratelimit:5/60000/0:[null,"peek-1"]'));
 			expect(after).toEqual(before); // byte-for-byte unchanged
 		});
 
@@ -678,8 +744,8 @@ return {1, 0, 0}
 			const g = createRateLimit(client, { points: 3, interval: 60_000, refill: 'gcra' });
 			await s.consume(fakeWs({ ip: 'mode-1' }));
 			await g.consume(fakeWs({ ip: 'mode-1' }));
-			expect(await client.redis.exists(client.key('v2:ratelimits:[null,"mode-1"]'))).toBe(1);
-			expect(await client.redis.exists(client.key('v2:ratelimitg:[null,"mode-1"]'))).toBe(1);
+			expect(await client.redis.exists(client.key('v2:ratelimits:3/60000/0:[null,"mode-1"]'))).toBe(1);
+			expect(await client.redis.exists(client.key('v2:ratelimitg:3/60000/0:[null,"mode-1"]'))).toBe(1);
 		});
 
 		// The boundary-burst characterization the doc claims: the fixed window
@@ -693,7 +759,7 @@ return {1, 0, 0}
 			expect(firstHalf).toBe(5);
 			expect((await lim.consume(ws)).allowed).toBe(false);
 			// Place the spent bucket on the expired side of the server's clock.
-			const key = client.key('v2:ratelimit:[null,"burst-w"]');
+			const key = client.key('v2:ratelimit:5/120000/0:[null,"burst-w"]');
 			await client.redis.hset(key, 'resetAt', Math.floor(await redisNowMs(client)) - 1);
 			let secondHalf = 0;
 			for (let i = 0; i < 5; i++) if ((await lim.consume(ws)).allowed) secondHalf++;
@@ -709,7 +775,7 @@ return {1, 0, 0}
 			expect(a).toBe(5);
 			expect((await lim.consume(ws)).allowed).toBe(false);
 			// Observe the Redis TIME script halfway through the successor window.
-			const key = client.key('v2:ratelimits:[null,"burst-s"]');
+			const key = client.key('v2:ratelimits:5/120000/0:[null,"burst-s"]');
 			await client.redis.hset(key, 'curr', 0, 'prev', a, 'windowStart', Math.floor(await redisNowMs(client)) - interval / 2);
 			let b = 0;
 			for (let i = 0; i < 5; i++) if ((await lim.consume(ws)).allowed) b++;
@@ -725,7 +791,7 @@ return {1, 0, 0}
 			for (let i = 0; i < 4; i++) if ((await lim.consume(ws)).allowed) a++;
 			expect(a).toBe(4);
 			expect((await lim.consume(ws)).allowed).toBe(false);
-			const key = client.key('v2:ratelimitg:[null,"space-g"]');
+			const key = client.key('v2:ratelimitg:4/120000/0:[null,"space-g"]');
 			// Leave the stored arrival time between the first and second openings.
 			await client.redis.hset(key, 'tat', Math.floor(await redisNowMs(client)) + 2.5 * (interval / 4));
 			expect((await lim.consume(ws)).allowed).toBe(true);
@@ -738,15 +804,15 @@ return {1, 0, 0}
 			const lim = createRateLimit(client, { points: 5, interval: 60000, keyBy: () => 'emergency' });
 			expect((await lim.consume(fakeWs())).remaining).toBe(4);
 			// The principal tuple is separate from both emergency policy keys.
-			expect(await client.redis.type(client.key('v2:ratelimit:[null,"emergency"]'))).toBe('hash');
+			expect(await client.redis.type(client.key('v2:ratelimit:5/60000/0:[null,"emergency"]'))).toBe('hash');
 			expect(await lim.emergency.get()).toBe(1);
 			await lim.emergency.set(0.5);
 			await lim.emergency.clear();
-			expect(await client.redis.type(client.key('v2:ratelimit:[null,"emergency"]'))).toBe('hash');
+			expect(await client.redis.type(client.key('v2:ratelimit:5/60000/0:[null,"emergency"]'))).toBe('hash');
 			await lim.emergency.set(0.5);
 			await lim.clear();
 			expect(await lim.emergency.get()).toBe(0.5);
-			expect(await client.redis.exists(client.key('v2:ratelimit:[null,"emergency"]'))).toBe(0);
+			expect(await client.redis.exists(client.key('v2:ratelimit:5/60000/0:[null,"emergency"]'))).toBe(0);
 		});
 
 		it('honors and then retires a factor stored at the earlier key', async () => {

@@ -24,16 +24,15 @@ afterAll(async () => {
 });
 
 it.each([
-	['v2:ratelimit:', () => createRateLimit(client, { points: 2, interval: 1000 })],
-	['v1:ratelimitc:', () => createCompositeRateLimit(client, { dimensions: {
+	['v2:ratelimit:2/1000/0:entry', () => createRateLimit(client, { points: 2, interval: 1000 })],
+	['v1:ratelimitc:{t:}:ip:2/1000/0\0entry', () => createCompositeRateLimit(client, { dimensions: {
 		ip: { points: 2, interval: 1000, keyBy: 'ip' },
 		socket: { points: 1, interval: 1000, keyBy: 'connection' }
 	} })],
-	['presence:', () => createPresence(client)],
-	['cursor:', () => createCursor(client)]
-])('clears only the literal application and driver namespace for %s', async (namespace, create) => {
+	['presence:entry', () => createPresence(client)],
+	['cursor:entry', () => createCursor(client)]
+])('clears only the literal application and driver namespace for %s', async (key, create) => {
 	const instance = create();
-	const key = namespace + 'entry';
 	try {
 		await client.redis.set(client.key(key), 'mine');
 		await raw.redis.set(driver + 'tenantX:' + key, 'sibling');

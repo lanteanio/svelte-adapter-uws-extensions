@@ -16,7 +16,7 @@ const { attribution } = await adapterModule('connection', () => import('svelte-a
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
-import { isPrivateOrLoopbackAddress, isAddressHeaderConfigured } from '../shared/client-ip.js';
+import { clientBucketKey, isPrivateOrLoopbackAddress, isAddressHeaderConfigured } from '../shared/client-ip.js';
 import { monotonicNow, randomBytes } from '../shared/runtime.js';
 import {
 	CONSUME_SCRIPT,
@@ -490,8 +490,13 @@ export function createRateLimit(client, options) {
 	const SCRIPT_VERSION = budget === 'principal' ? 'v2' : 'v1';
 	// A shared tenant allowance must not collide with an unscoped principal
 	// whose key happens to equal the tenant id. Keep both budget layouts apart.
+	// The limits are part of the key too: a bucket holds one balance and one
+	// window end, so limiters with different limits would refill each other.
+	// The same limiter on another server or on HTTP has equal limits and still
+	// shares its buckets.
 	const bucketPrefix = SCRIPT_VERSION + ':' + (budget === 'tenant'
-		? mode.infix.slice(0, -1) + '-tenant:' : mode.infix);
+		? mode.infix.slice(0, -1) + '-tenant:' : mode.infix) +
+		points + '/' + interval + '/' + blockDuration + ':';
 
 	// The adapter freezes attribution before the open hook. Cache both the
 	// attributed and unattributed answers to avoid a second native read per call.
@@ -575,7 +580,8 @@ export function createRateLimit(client, options) {
 	 * In 'ip' mode (default), uses `userData.remoteAddress` which the core
 	 * adapter v0.4.0+ resolves via ADDRESS_HEADER/XFF_DEPTH - so this is
 	 * the real client IP when behind a proxy, not the raw socket address.
-	 * Falls back to `ip`, `address`, then 'unknown'.
+	 * Falls back to `ip`, `address`, then 'unknown'. An IPv6 address counts as
+	 * its network (see clientBucketKey).
 	 */
 	function resolveKey(ws) {
 		if (typeof keyBy === 'function') {
@@ -584,7 +590,7 @@ export function createRateLimit(client, options) {
 		}
 		const ud = typeof ws.getUserData === 'function' ? ws.getUserData() : null;
 		if (ud) {
-			return String(ud.remoteAddress || ud.ip || ud.address || 'unknown');
+			return clientBucketKey(String(ud.remoteAddress || ud.ip || ud.address || 'unknown'));
 		}
 		return 'unknown';
 	}
@@ -643,8 +649,9 @@ export function createRateLimit(client, options) {
 			}
 			return tenantBucketKey(scope);
 		}
+		// With keyBy 'ip' an address names the bucket its client is charged to.
 		const principal = typeof key === 'string'
-			? key
+			? (keyBy === 'ip' ? clientBucketKey(key) : key)
 			: customKeyPrincipal(key, `redis ratelimit: ${op} takes a key that is`);
 		return principalBucketKey(scope, principal);
 	}
@@ -784,7 +791,7 @@ export function createRateLimit(client, options) {
 			await clearBan(redis, b, bk);
 		},
 
-		// With no argument, clear this budget/refill mode across all scopes.
+		// With no argument, clear this limiter's buckets across all scopes.
 		// A tenant selects only its tuple prefix in principal mode.
 		async clear(tenantId) {
 			if (arguments.length > 1) {
