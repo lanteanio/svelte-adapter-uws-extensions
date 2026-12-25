@@ -16,14 +16,14 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence join taken back
 		({ createPresence } = await import('../../../src/redis/presence.js'));
 	});
 
-	async function start(options) {
+	async function start(options, wrap = join => join) {
 		const client = createBackendClient({ keyPrefix: 'join-takeback:' + randomUUID() + ':' });
 		onTestFinished(async () => { try { await resetBackendKeys(client); } finally { await client.quit(); } });
 		const presence = createPresence(client, { binary: false, key: 'id', ...options });
 		onTestFinished(() => presence.destroy());
 		const { subscribe, unsubscribe, message, close } = presence.hooks;
-		const server = await createTestServer({ handler: {
-			upgrade: ({ headers }) => ({ id: headers['x-id'] }), subscribe, unsubscribe, message, close
+		const server = await createTestServer({ authorizeWireSubscribe: false, handler: {
+			upgrade: ({ headers }) => ({ id: headers['x-id'] }), subscribe: wrap(subscribe), unsubscribe, message, close
 		} });
 		onTestFinished(() => server.close());
 		const logged = [];
@@ -40,7 +40,7 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence join taken back
 			const send = (type, topic) => socket.send(JSON.stringify({ type, topic, ref: randomUUID() }));
 			return { ws, socket, frames, send };
 		}
-		return { presence, connect, failures: () => logged.filter(line => line.includes('subscribe.hook-failed')) };
+		return { presence, server, connect, failures: () => logged.filter(line => line.includes('subscribe.hook-failed')) };
 	}
 
 	it('is not reported as a failed subscribe hook', async () => {
@@ -71,12 +71,33 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence join taken back
 		await poll(() => presence.count('room')).toBe(1);
 		viewer.send('unsubscribe', 'room');
 		await poll(() => presence.count('room')).toBe(0);
+		await poll(() => viewer.ws.isSubscribed('room')).toBe(false);
 		viewer.send('subscribe', 'room');
 		viewer.send('subscribe', 'room');
-		await poll(() => answers().length).toBe(2);
-		expect([answers(), viewer.ws.isSubscribed('room'), await presence.count('room')]).toEqual([['subscribed', 'RATE_LIMITED'], false, 0]);
-		await poll(() => viewer.ws.isSubscribed('room')).toBe(true);
-		expect([answers().at(-1), await presence.count('room')]).toEqual(['subscribed', 1]);
+		await sleep(100);
+		expect([viewer.ws.isSubscribed('room'), await presence.count('room')]).toEqual([false, 0]);
+		await poll(() => answers()).toEqual(['subscribed', 'subscribed', 'subscribed']);
+		expect([viewer.ws.isSubscribed('room'), await presence.count('room')]).toEqual([true, 1]);
+	});
+
+	it('lets a client back in while the check of an older subscribe still runs', async () => {
+		let slow = 0;
+		const { presence, connect } = await start(undefined, join => async (ws, topic, ctx) => {
+			if (slow) await sleep(slow);
+			return join(ws, topic, ctx);
+		});
+		const viewer = await connect('viewer');
+		viewer.send('subscribe', 'room');
+		await poll(() => presence.count('room')).toBe(1);
+		slow = 100;
+		viewer.send('subscribe', 'room');
+		await sleep(20);
+		slow = 0;
+		viewer.send('unsubscribe', 'room');
+		viewer.send('subscribe', 'room');
+		await sleep(500);
+		expect([viewer.ws.isSubscribed('room'), await presence.count('room')]).toEqual([true, 1]);
+		expect(viewer.frames.filter(f => f.type === 'subscribed' || f.type === 'subscribe-denied').at(-1).type).toBe('subscribed');
 	});
 
 	it('still reports a join that fails for a reason of its own', async () => {

@@ -74,10 +74,10 @@ import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS, MAX_
 import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
-import { addWsSubscription, hasWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
+import { addWsSubscription, hasWsSubscription, removeWsSubscription, takeTurn, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { adapterModule } from '../shared/adapter.js';
 const { createPresenceWireCodec } = await adapterModule('plugins/presence', () => import('svelte-adapter-uws/plugins/presence'));
-const { observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
+const { pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, ERASE_MEMBER_SCRIPT, CONFIRM_MEMBER_SCRIPT, CHECK_ERASED_HOLD_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
@@ -2479,7 +2479,7 @@ export function createPresence(client, options = {}) {
 	 * Redis and tells every instance, and so does the leave, so a client that
 	 * leaves and joins in turn waits its cooldown out before Redis is asked.
 	 * Leaving the topic, losing it or closing the socket cancels the wait, and
-	 * then nobody hears of that join. A subscribe whose turn does not come is
+	 * then nobody hears of that join. A subscribe whose join did not happen is
 	 * refused, because the topic would be held without a place in the roster.
 	 * @param {any} ws
 	 * @param {string} topic
@@ -2491,21 +2491,8 @@ export function createPresence(client, options = {}) {
 		const connTopics = wsTopics.get(ws);
 		// These joins do nothing, so they cost nothing.
 		const idle = topic.startsWith('__') || (connTopics && (connTopics.has(topic) || connTopics.size >= maxTopicsPerConnection));
-		const wait = idle ? undefined : joins?.request(ws, topic);
-		if (wait === false) return 'RATE_LIMITED';
-		if (wait) {
-			let lost = false;
-			const stop = observeSubscriptionRemovals(ws, (removed) => {
-				if (removed !== wireTopic) return;
-				lost = true;
-				joins.cancel(ws, topic);
-			});
-			const admitted = await wait;
-			stop?.();
-			// The adapter answers a subscribe that lost its topic.
-			if (lost) return;
-			if (!admitted) return 'RATE_LIMITED';
-		}
+		const turn = idle || !joins || takeTurn(joins, ws, topic, wireTopic);
+		if (turn !== true && !await turn) return 'RATE_LIMITED';
 		try {
 			await tracker.join(ws, topic, platform);
 		} catch (err) {

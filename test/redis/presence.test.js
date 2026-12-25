@@ -3221,7 +3221,7 @@ describe('redis presence - wire presence-snapshot rate limiting', () => {
 				else if (end === 'leave one topic') await presence.leave(ws, platform, 'room');
 				else if (end === 'close') await presence.hooks.close(ws, { platform, code: 1006 });
 				else await presence.clear();
-				await second;
+				expect(await second, end).toBe('RATE_LIMITED');
 				mono += 1000;
 				await later(20);
 				expect([rosters(ws), await presence.count('room')], end).toEqual([1, 0]);
@@ -3230,14 +3230,13 @@ describe('redis presence - wire presence-snapshot rate limiting', () => {
 			}
 		});
 
-		it('refuses a subscribe whose place in the queue a newer one took, and one that finds it full', async () => {
+		it('lets the subscribes that wait for one topic share the turn, and refuses one that finds the queue full', async () => {
 			const ws = mockWs({ id: 'a' });
 			await enter(ws);
 			await exit(ws);
-			const second = enter(ws), third = enter(ws);
-			expect(await second).toBe('RATE_LIMITED');
+			const both = [enter(ws), enter(ws)];
 			mono += 250;
-			expect(await third).toBeUndefined();
+			expect(await Promise.all(both)).toEqual([undefined, undefined]);
 			expect([rosters(ws), await presence.count('room')]).toEqual([2, 1]);
 
 			const slow = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, maxTopicsPerConnection: 1, snapshotRateLimit: { burst: 1, refillPerSec: 0.001 } });
