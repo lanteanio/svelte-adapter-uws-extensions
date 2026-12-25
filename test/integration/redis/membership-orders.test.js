@@ -195,9 +195,11 @@ describe.runIf(nativeTestServer && hashFieldTtl && globalThis[HOOK_RUNS])('Redis
 		await answer(first);
 		const [third] = await send({ type: 'subscribe', ref: 3 }, { early: true });
 		await answer(second, false);
+		const [fourth] = await send({ type: 'subscribe', ref: 4 }, { early: true });
+		await answer(third, false);
 		expect(await has()).toEqual([]);
-		await answer(third);
-		expect(await answered(3)).toBe('subscribe-denied');
+		await answer(fourth);
+		expect(await answered(4)).toBe('subscribe-denied');
 		expect(await has()).toEqual([]);
 	}, 30_000);
 
@@ -231,6 +233,23 @@ describe.runIf(nativeTestServer && hashFieldTtl && globalThis[HOOK_RUNS])('Redis
 		expect(await has()).toEqual([...everything, 'cursors']);
 		for (const check of await answer(removed)) await answer(check);
 		expect(await has()).toEqual([...everything, 'cursors']);
+	}, 30_000);
+
+	it.each([['attach', 1], ['attach', 3], ['server-subscribe', 1], ['server-subscribe', 3]])('lets a page back in that every check admits while a check of server code ends in between (%s, page left %i times)', async (type, times) => {
+		// The first attach of a process counts as the hook's own, see hookOpening().
+		globalThis[HOOK_RUNS].storage ??= new AsyncLocalStorage();
+		const { has, send, answer, answered } = await room('gated-in-between-' + type + times);
+		let [page] = await send({ type: 'subscribe', ref: 0 });
+		for (let n = 1; n <= times; n++) {
+			await send({ type: 'unsubscribe' });
+			const [server] = await send({ type, id: type + n });
+			await answer(page);
+			[page] = await send({ type: 'subscribe', ref: n });
+			await answer(server, type === 'attach');
+		}
+		await answer(page);
+		expect(await answered(times)).toBe('subscribed');
+		await expect.poll(has).toEqual(type === 'attach' ? [...everything, 'cursors'] : everything);
 	}, 30_000);
 
 	it.each(['before', 'after'])('leaves a removed member the cursors that server code attaches %s the hook does', async (when) => {
