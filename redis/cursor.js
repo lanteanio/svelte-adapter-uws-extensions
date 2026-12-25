@@ -1131,8 +1131,7 @@ export function createCursor(client, options = {}) {
 				}
 			},
 			message(ws, { data, platform }) {
-				if (data && data.type === 'cursor' && typeof data.topic === 'string' && data.data !== undefined) {
-					if (!hasCursorMembership(ws, data.topic)) return;
+				if (data && data.type === 'cursor' && data.topic && typeof data.topic === 'string' && data.data !== undefined) {
 					tracker.update(ws, data.topic, data.data, platform);
 					return;
 				}
@@ -1147,7 +1146,6 @@ export function createCursor(client, options = {}) {
 				// the adapter dedups when the topic is already in the user data
 				// set) still gets a fresh catalog + bulk.
 				if (data && data.type === 'cursor-snapshot' && typeof data.topic === 'string') {
-					if (!hasCursorMembership(ws, data.topic)) return;
 					// Fire-and-forget, so the rejection needs an owner here: an
 					// unhandled one terminates the worker.
 					tracker.snapshot(ws, data.topic, platform).catch(() => { /* snapshot is best-effort */ });

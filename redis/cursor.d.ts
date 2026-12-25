@@ -182,8 +182,7 @@ export interface RedisCursorTracker {
 	 * Ready-made WebSocket hooks for cursor tracking.
 	 *
 	 * `message` handles incoming `{ type: 'cursor', topic, data }` and
-	 * `{ type: 'cursor-snapshot', topic }` messages. It ignores both until
-	 * `attach` has let the connection into the topic.
+	 * `{ type: 'cursor-snapshot', topic }` messages.
 	 * `close` removes the connection's cursors from all topics.
 	 *
 	 * `subscribe` is a no-op under current adapters: the adapter's wire-level

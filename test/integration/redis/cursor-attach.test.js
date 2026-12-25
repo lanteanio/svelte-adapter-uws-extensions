@@ -64,15 +64,9 @@ describe('cursor attach on real servers', () => {
 		const [a, b] = [await start(), await start()];
 		const mover = await a.server.connect('mover');
 		const viewer = await b.server.connect('viewer');
-		const outsider = await b.server.connect('outsider');
 		await a.attach(mover, 'canvas');
 		await b.attach(viewer, 'canvas');
 		expect(await listening(a)).toBe(2);
-
-		// Neither a move nor a request from outside the topic has an effect.
-		outsider.send(move('canvas', 99));
-		outsider.send({ type: 'cursor-snapshot', topic: 'canvas' });
-		await drain(outsider);
 
 		mover.send(move(['canvas'], 98));
 		mover.send(move('canvas', 17));
@@ -81,8 +75,6 @@ describe('cursor attach on real servers', () => {
 		const [join] = viewer.of('__cursor:canvas', 'join');
 		expect(join.data.user).toEqual({ id: 'mover' });
 		await vi.waitFor(async () => expect(await b.cursor.list('canvas')).toHaveLength(1));
-		await drain(outsider);
-		expect(outsider.of('__cursor:canvas')).toEqual([]);
 
 		b.cursor.destroy();
 		a.cursor.destroy();
@@ -124,8 +116,6 @@ describe('cursor attach on real servers', () => {
 		cursor.detach(leaver.ws, 'canvas', server.platform);
 		expect(leaver.ws.isSubscribed('__cursor:canvas')).toBe(false);
 		cursor.detach(leaver.ws, 'canvas', server.platform);
-		leaver.send(move('canvas', 99));
-		await drain(leaver);
 		mover.send(move('canvas', 2));
 		await vi.waitFor(() => expect(xs(mover)).toEqual([1, 2]));
 		await drain(leaver);

@@ -445,20 +445,6 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
-		it('hooks.message ignores cursor updates for rooms the socket never attached to', () => {
-			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
-			const ws = mockWs({ id: 'outsider' });
-
-			c.hooks.message(ws, {
-				data: { type: 'cursor', topic: 'private-canvas', data: { x: 42 } },
-				platform
-			});
-
-			expect(c.stats().activeTopicsTotal).toBe(0);
-			expect(platform.published).toHaveLength(0);
-			c.destroy();
-		});
-
 		it.each([[['canvas']], [''], [null], [7]])('hooks.message ignores a move for the topic %j', async (topic) => {
 			const ws = mockWs({ id: '1' });
 			await cursors.attach(ws, 'canvas', platform);
@@ -495,23 +481,6 @@ describe('redis cursor', () => {
 			// Snapshot path emits `catalog` + `bulk` to the requesting ws via platform.send.
 			const sent = platform.sent.filter((s) => s.topic === '__cursor:canvas');
 			expect(sent.length).toBeGreaterThan(0);
-			c.destroy();
-		});
-
-		it('hooks.message ignores cursor-snapshot frames for rooms the socket never attached to', async () => {
-			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
-			const mover = mockWs({ id: 'member' });
-			const outsider = mockWs({ id: 'outsider' });
-			c.update(mover, 'private-canvas', { x: 5 }, platform);
-			platform.reset();
-
-			c.hooks.message(outsider, {
-				data: { type: 'cursor-snapshot', topic: 'private-canvas' },
-				platform
-			});
-			await new Promise((r) => setTimeout(r, 5));
-
-			expect(platform.sent).toHaveLength(0);
 			c.destroy();
 		});
 
