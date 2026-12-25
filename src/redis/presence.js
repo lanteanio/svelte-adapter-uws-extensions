@@ -1990,7 +1990,7 @@ export function createPresence(client, options = {}) {
 				if (released) await released;
 			}
 			return !denial;
-		});
+		}, { inHook: !limited });
 		return denial;
 	}
 

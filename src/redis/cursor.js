@@ -290,9 +290,12 @@ function fitsFlatData(data, limit) {
  * list of the pairs being checked would not do: an attach() from another
  * message would find its pair there and report success before the answer.
  * `refused` is undefined until the check has answered.
- * @type {AsyncLocalStorage<{ ws: any, topic: string, outer: any, refused: string | null | undefined }>}
+ * @type {AsyncLocalStorage<{ ws: any, topic: string, outer: any, refused: string | symbol | null | undefined }>}
  */
 const attachChecks = new AsyncLocalStorage();
+
+/** The answer to an attach() in a hook whose subscribe was taken back: nothing to open, and nobody to tell. */
+const WITHDRAWN = Symbol('withdrawn');
 
 /** The attach() for this connection and topic whose check led to the running code. */
 function askingAttach(ws, topic) {
@@ -1065,12 +1068,14 @@ export function createCursor(client, options = {}) {
 	 * that cannot authorize is refused before the socket is looked at, and
 	 * the check's own denial reason is answered even when the socket closed
 	 * while the check ran. Only a refusal without a reason reports the
-	 * closed socket.
+	 * closed socket. Without `options` it is a call of server code, which can
+	 * come from the application's subscribe hook for the topic. The check then
+	 * runs that hook once more, and the tap goes with the subscribe.
 	 * @param {any} ws
 	 * @param {string} topic
 	 * @param {any} platform
 	 * @param {{ requireGrant?: boolean }} [options]
-	 * @returns {Promise<string | null>}
+	 * @returns {Promise<string | typeof WITHDRAWN | null>}
 	 */
 	async function admitTap(ws, topic, platform, options) {
 		if (!platform || typeof platform.checkSubscribe !== 'function') return 'FORBIDDEN';
@@ -1097,7 +1102,7 @@ export function createCursor(client, options = {}) {
 				if (hasWsSubscription(ws, topic)) return true;
 				approvedWithoutMembership = !held || holdsRoom(ws, topic) !== false;
 				return false;
-			});
+			}, { runsHook: options === undefined });
 			return (base.allowed && base.live) || approvedWithoutMembership;
 		}
 
@@ -1114,7 +1119,8 @@ export function createCursor(client, options = {}) {
 			if (reason !== null) return reason;
 			return isSubscriptionSettled(ws) ? 'WS_CLOSED' : 'FORBIDDEN';
 		}
-		const { allowed, live } = await pendingSubscribe(ws, tap, land);
+		const { allowed, live, withdrawn } = await pendingSubscribe(ws, tap, land, { inHook: options === undefined });
+		if (withdrawn) return WITHDRAWN;
 		return allowed && live ? null : refusal();
 	}
 
@@ -1405,6 +1411,7 @@ export function createCursor(client, options = {}) {
 					attach.refused = denial;
 				}
 			}
+			if (denial === WITHDRAWN) return;
 			if (denial === 'WS_CLOSED') {
 				mAttachesAborted?.inc({ topic: mt(topic), reason: 'ws_closed' });
 				throw new WsClosedError('cursor.attach', topic);
