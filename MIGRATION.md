@@ -1385,6 +1385,20 @@ on each request and redirect.
 
 TypeScript now checks socket arguments against the adapter's `WebSocket<T>`. Pass the socket from the hook, as in `presence.join(ws, topic, platform)`. Passing `ws.getUserData()` or the platform in place of the socket is a type error, and reading or assigning custom fields directly on `ws` inside hooks requires typing the socket or storing per-connection data on `ws.getUserData()`. For tests, use `mockWs(userData)` from `svelte-adapter-uws-extensions/testing` in place of a partial socket.
 
+### `withHooks()` refuses an upgrade that names nobody
+
+**Symptom.** WebSocket connections get `401`, and the log shows
+`EXTENSIONS-ERR-SESSION-UPGRADE-ANSWER`.
+
+**Why.** `null`, `undefined`, `0`, `NaN` and `''` are what a lookup that found
+nobody answers. `withHooks()` of the Redis session store used to let such a
+visitor connect as anonymous. The adapters refuse these answers as well.
+
+**Action.** End your own `upgrade` with an object: `return {}` to accept without
+data of your own, `return user ?? {}` when guests are welcome. This also applies
+to hooks that follow the earlier upgrade bucket, capability cookie and clock
+examples, which returned nothing to accept.
+
 ### Presence selection must return an object
 
 **Symptom.** `presence.join()` throws `TypeError` when `select` returns

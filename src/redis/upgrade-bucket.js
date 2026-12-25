@@ -164,6 +164,7 @@ const validateOptions = defineOptions({
  * export async function upgrade({ remoteAddress }) {
  *   if (!(await bucket.admit(remoteAddress, platform?.protection))) return false;
  *   // ... normal auth / session work ...
+ *   return {};
  * }
  * ```
  */

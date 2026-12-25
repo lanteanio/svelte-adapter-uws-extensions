@@ -42,6 +42,7 @@ export async function upgrade({ remoteAddress }) {
   // clean rejection, so this composes with your auth.
   if (!(await bucket.admit(remoteAddress, platform?.protection))) return false;
   // ... normal auth / session work ...
+  return {}; // an object accepts; returning nothing refuses
 }
 ```
 
@@ -144,6 +145,7 @@ export function upgrade({ headers }) {
     return false;
   }
   // ... normal auth ...
+  return {}; // an object accepts; returning nothing refuses
 }
 ```
 
