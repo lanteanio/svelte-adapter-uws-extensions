@@ -18,6 +18,7 @@ export const SNAPSHOT_RATE_LIMIT_KEYS = new Set(['cooldownMs', 'burst', 'refillP
 /**
  * @typedef {{
  *   request(ws: any, topic: string, shared?: boolean): false | Promise<boolean> | undefined,
+ *   waiting(ws: any, topic: string): Record<string, any> | undefined,
  *   cancel(ws: any, topic: string): void,
  *   unserved(ws: any, topic: string): void,
  *   close(ws: any): void,
@@ -138,6 +139,13 @@ export function createSnapshotRateLimit(label, option, minBurst = 1) {
 			bucket.waiting.set(topic, turn);
 			previous?.resolve(false);
 			return turn.promise;
+		},
+		/**
+		 * The turn that is waited for on one topic, or undefined. It is gone as soon
+		 * as it comes or is cancelled, with whatever the caller has noted on it.
+		 */
+		waiting(ws, topic) {
+			return sockets.get(ws)?.waiting.get(topic);
 		},
 		/** Drop the waiting request for one topic; the others keep their turn. */
 		cancel(ws, topic) {

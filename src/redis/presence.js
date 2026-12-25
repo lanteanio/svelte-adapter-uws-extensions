@@ -1261,6 +1261,9 @@ export function createPresence(client, options = {}) {
 	// UTF-8 needs at most three bytes per UTF-16 code unit.
 	const safeEnvelopeChars = Math.floor(maxEnvelopeBytes / 3);
 	const safeFieldsChars = Math.floor(maxFieldsBytes / 3);
+	// What arrives for a join that has not landed goes through update() as one object
+	// afterwards. Its JSON is one byte longer than the count of its fields.
+	const maxEarlyFieldsBytes = Math.min(maxFieldsBytes - 1, maxTotalFieldsBytes);
 	// Internal relay metadata keeps selected identity separate from durable
 	// fields that may shadow it. The public data member remains old-peer readable;
 	// true means that public data is already the complete selected identity.
@@ -1987,7 +1990,7 @@ export function createPresence(client, options = {}) {
 				if (released) await released;
 			}
 			return !denial;
-		});
+		}, { inHook: !limited });
 		return denial;
 	}
 
@@ -2070,7 +2073,7 @@ export function createPresence(client, options = {}) {
 		}
 	}
 
-	async function joinTopic(ws, topic, platform, attempt = 0) {
+	async function joinTopic(ws, topic, platform, attempt = 0, early = null) {
 			if (typeof topic !== 'string') throw new TypeError('Topic must be a string');
 			if (!isFramableTopic(topic)) throw new TypeError('Topic must not contain quotes, backslashes, control characters, or unpaired surrogates');
 			// The adapter can account for a derived tap longer than 256 units
@@ -2175,7 +2178,7 @@ export function createPresence(client, options = {}) {
 			// connection; a per-connection fallback key is never held.
 			const matchable = selectedKey !== null;
 			const owner = reserveOwner(counts, key);
-			const reservation = { key, data, committed: false, matchable, owner };
+			const reservation = { key, data, committed: false, matchable, owner, early };
 			connTopics.set(topic, reservation);
 			indexAdd(topic, key, ws);
 			counts.set(key, prevCount + 1);
@@ -2513,6 +2516,31 @@ export function createPresence(client, options = {}) {
 	}
 
 	/**
+	 * Join, and hand the fields that arrived meanwhile to the member it became. Until
+	 * it has landed, update() collects them: on the turn that the join waits for, then
+	 * on its reservation. They end with either.
+	 * @param {any} ws
+	 * @param {string} topic
+	 * @param {any} platform
+	 * @param {Record<string, any>} [turn] - the turn of the client's join, waited for or still waiting
+	 */
+	async function joinWithFields(ws, topic, platform, turn) {
+		const before = wsTopics.get(ws)?.get(topic);
+		const early = turn?.early;
+		if (early) turn.early = undefined;
+		try {
+			await joinTopic(ws, topic, platform, 0, early);
+		} finally {
+			const member = wsTopics.get(ws)?.get(topic);
+			if (member !== before && member?.committed) {
+				const { early } = member;
+				member.early = undefined;
+				if (early) tracker.update(ws, topic, early.fields, platform).catch(() => { /* surfaced via breaker */ });
+			}
+		}
+	}
+
+	/**
 	 * Join for a client's subscribe. Each join sends the whole roster, writes to
 	 * Redis and tells every instance, and so does the leave, so a client that
 	 * leaves and joins in turn waits its cooldown out before Redis is asked.
@@ -2530,10 +2558,11 @@ export function createPresence(client, options = {}) {
 		const member = connTopics?.get(topic);
 		// These joins do nothing, so they cost nothing.
 		const idle = topic.startsWith('__') || (member ? !member.committed || holdsMemberTap(ws, topic) : connTopics?.size >= maxTopicsPerConnection);
-		const turn = idle || !joins || takeTurn(joins, ws, topic, wireTopic);
-		if (turn !== true && !await turn) return 'RATE_LIMITED';
+		const admitted = idle || !joins || takeTurn(joins, ws, topic, wireTopic);
+		const turn = admitted === true ? undefined : joins.waiting(ws, topic);
+		if (admitted !== true && !await admitted) return 'RATE_LIMITED';
 		try {
-			await tracker.join(ws, topic, platform);
+			await joinWithFields(ws, topic, platform, turn);
 		} catch (err) {
 			// The connection gave the topic back, or closed, while the join waited
 			// for Redis. Nothing was joined, and the adapter would log a rejected
@@ -2546,7 +2575,8 @@ export function createPresence(client, options = {}) {
 	/** @type {RedisPresenceTracker} */
 	const tracker = {
 		join(ws, topic, platform) {
-			return joinTopic(ws, topic, platform, 0);
+			// Server code can join while the client's own join still waits.
+			return joinWithFields(ws, topic, platform, joins?.waiting(ws, topic));
 		},
 
 		releaseHeld(topic, key) {
@@ -2590,16 +2620,16 @@ export function createPresence(client, options = {}) {
 				if (!accepted) return;
 			}
 			// Resolve the user this connection represents on the topic from local
-			// state. A connection that is not present (never joined, or its join
-			// has not committed localData yet during an async gap) is a silent
-			// no-op - presence is best-effort. The update applies to the user (per
-			// dedup key), so any of a multi-tab user's connections may set it.
-			const connTopics = wsTopics.get(ws);
-			const connEntry = connTopics && connTopics.get(topic);
-			if (!connEntry) return;
-			const key = connEntry.key;
-			const topicData = localData.get(topic);
-			const entry = topicData && topicData.get(key);
+			// state. A connection that is not present is a silent no-op - presence
+			// is best-effort. The update applies to the user (per dedup key), so any
+			// of a multi-tab user's connections may set it. A join that waits, for its
+			// turn or for Redis, collects them, but one of a user who is present lets
+			// them through unless it has some already.
+			const connEntry = wsTopics.get(ws)?.get(topic);
+			const key = connEntry?.key;
+			const member = connEntry && localData.get(topic)?.get(key);
+			const join = connEntry ? (connEntry.early || (connEntry.early === null && !member) ? connEntry : undefined) : joins?.waiting(ws, topic);
+			const entry = join ? (join.early ??= { fields: null, fieldsBytes: 0 }) : member;
 			if (!entry) return;
 			let inputJSON;
 			try {
@@ -2660,12 +2690,13 @@ export function createPresence(client, options = {}) {
 			if (!any || (snapshot && exceedsDepth(snapshot, MAX_PROJECTION_DEPTH))) return;
 			const changed = changedDurable && changedTransient ? { ...changedDurable, ...changedTransient } : (changedDurable || changedTransient);
 
-			if (totalBytes > maxTotalFieldsBytes) return;
+			if (totalBytes > (join ? maxEarlyFieldsBytes : maxTotalFieldsBytes)) return;
 			for (const k of Object.keys(changed)) {
 				entry.fields[k] = changed[k];
 				if (entry.fieldRevisions) entry.fieldRevisions[k] = (entry.fieldRevisions[k] || 0) + 1;
 			}
 			entry.fieldsBytes = totalBytes;
+			if (join) return;
 
 			// Normally the local diff is queued immediately. During recovery
 			// let Redis reject writes from erased tabs before they can affect
