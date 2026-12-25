@@ -1131,7 +1131,7 @@ export function createCursor(client, options = {}) {
 				}
 			},
 			message(ws, { data, platform }) {
-				if (data && data.type === 'cursor' && data.topic && data.data !== undefined) {
+				if (data && data.type === 'cursor' && typeof data.topic === 'string' && data.data !== undefined) {
 					if (!hasCursorMembership(ws, data.topic)) return;
 					tracker.update(ws, data.topic, data.data, platform);
 					return;

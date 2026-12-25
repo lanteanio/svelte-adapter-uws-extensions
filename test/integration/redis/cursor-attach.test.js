@@ -74,8 +74,10 @@ describe('cursor attach on real servers', () => {
 		outsider.send({ type: 'cursor-snapshot', topic: 'canvas' });
 		await drain(outsider);
 
+		mover.send(move(['canvas'], 98));
 		mover.send(move('canvas', 17));
 		await vi.waitFor(() => expect(xs(viewer)).toEqual([17]));
+		expect(a.cursor.stats().activeTopicsTotal).toBe(1);
 		const [join] = viewer.of('__cursor:canvas', 'join');
 		expect(join.data.user).toEqual({ id: 'mover' });
 		await vi.waitFor(async () => expect(await b.cursor.list('canvas')).toHaveLength(1));

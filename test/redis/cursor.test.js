@@ -459,6 +459,14 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
+		it.each([[['canvas']], [''], [null], [7]])('hooks.message ignores a move for the topic %j', async (topic) => {
+			const ws = mockWs({ id: '1' });
+			await cursors.attach(ws, 'canvas', platform);
+			cursors.hooks.message(ws, { data: { type: 'cursor', topic, data: { x: 1 } }, platform });
+			expect(platform.published).toEqual([]);
+			expect(cursors.stats().activeTopicsTotal).toBe(0);
+		});
+
 		it('hooks.message ignores non-cursor messages', () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const ws = mockWs({ id: '1' });
