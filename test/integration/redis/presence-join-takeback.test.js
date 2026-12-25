@@ -113,6 +113,34 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence join taken back
 		expect(viewer.frames.filter(f => f.type === 'subscribed' || f.type === 'subscribe-denied').at(-1).type).toBe('subscribed');
 	});
 
+	it.each([['after', 0], ['during', 50]])('keeps the presence channel of a member let back in %s its join', async (_, slow) => {
+		let release;
+		const held = new Promise(resolve => { release = resolve; });
+		let first = true;
+		const { presence, server, connect } = await start(undefined, join => async (ws, topic, ctx) => {
+			const answer = join(ws, topic, ctx);
+			if (ws.getUserData().id !== 'viewer' || !first) return answer;
+			first = false;
+			await answer;
+			await held;
+			return answer;
+		});
+		const viewer = await connect('viewer');
+		viewer.send('subscribe', 'room');
+		await poll(() => viewer.frames.some(f => f.topic === '__presence:room' && f.event === 'state')).toBe(true);
+		await sleep(slow);
+		server.platform.unsubscribe(viewer.ws, 'room');
+		expect(viewer.ws.isSubscribed('__presence:room')).toBe(false);
+		viewer.send('subscribe', 'room');
+		await poll(() => viewer.ws.isSubscribed('room')).toBe(true);
+		release();
+		await poll(() => viewer.ws.isSubscribed('__presence:room')).toBe(true);
+		expect(await presence.count('room')).toBe(1);
+		const member = await connect('member');
+		member.send('subscribe', 'room');
+		await poll(() => viewer.frames.some(f => f.topic === '__presence:room' && f.event !== 'state' && JSON.stringify(f.data).includes('member'))).toBe(true);
+	});
+
 	it('still reports a join that fails for a reason of its own', async () => {
 		const { connect, failures } = await start({ key: undefined, select: () => null });
 		const viewer = await connect('viewer');

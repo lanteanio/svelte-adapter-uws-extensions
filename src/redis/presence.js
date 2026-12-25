@@ -2038,6 +2038,38 @@ export function createPresence(client, options = {}) {
 		}
 	}
 
+	function holdsMemberTap(ws, topic) {
+		try { return typeof ws.isSubscribed !== 'function' || ws.isSubscribed('__presence:' + topic); }
+		catch { return true; }
+	}
+
+	/**
+	 * A member whose topic was taken away and granted again before its leave ran
+	 * is still in the roster, but the adapter closed its presence channel with
+	 * the topic. Open the channel again and send what the member missed.
+	 */
+	async function reopenMemberTap(ws, topic, reservation, platform) {
+		const presenceTopic = '__presence:' + topic;
+		if (!addWsSubscription(ws, presenceTopic)) return leaveTopic(ws, platform, topic);
+		await pendingSubscribe(ws, presenceTopic, () => true);
+		let roster;
+		try {
+			roster = await withBreaker(b, () => beginRoster(topic, reservation));
+		} catch (err) {
+			endRoster(topic, reservation);
+			await leaveTopic(ws, platform, topic);
+			throw err;
+		}
+		const omitted = endRoster(topic, reservation);
+		if (wsTopics.get(ws)?.get(topic) !== reservation) return;
+		const state = rosterState(roster.entries, roster.shared, omitted);
+		try {
+			emitTo(ws, presenceTopic, 'state', state, platform);
+		} catch {
+			// WebSocket closed before send
+		}
+	}
+
 	async function joinTopic(ws, topic, platform, attempt = 0) {
 			if (typeof topic !== 'string') throw new TypeError('Topic must be a string');
 			if (!isFramableTopic(topic)) throw new TypeError('Topic must not contain quotes, backslashes, control characters, or unpaired surrogates');
@@ -2052,7 +2084,12 @@ export function createPresence(client, options = {}) {
 			startHeartbeat();
 
 			let connTopics = wsTopics.get(ws);
-			if (connTopics && connTopics.has(topic)) return;
+			const member = connTopics?.get(topic);
+			if (member) {
+				if (!member.committed) member.repeated = true;
+				else if (!holdsMemberTap(ws, topic)) await reopenMemberTap(ws, topic, member, platform);
+				return;
+			}
 			if (connTopics && connTopics.size >= maxTopicsPerConnection) return;
 
 			const selected = select(ws.getUserData());
@@ -2466,6 +2503,7 @@ export function createPresence(client, options = {}) {
 			const omitted = endRoster(topic, reservation);
 			omitted?.delete(key);
 			if (wsTopics.get(ws)?.get(topic) !== reservation) return;
+			if (reservation.repeated && !holdsMemberTap(ws, topic)) return reopenMemberTap(ws, topic, reservation, platform);
 			const state = rosterState(entries, shared, omitted);
 			try {
 				emitTo(ws, '__presence:' + topic, 'state', state, platform);
@@ -2489,8 +2527,9 @@ export function createPresence(client, options = {}) {
 	 */
 	async function joinFromClient(ws, topic, platform, wireTopic = topic) {
 		const connTopics = wsTopics.get(ws);
+		const member = connTopics?.get(topic);
 		// These joins do nothing, so they cost nothing.
-		const idle = topic.startsWith('__') || (connTopics && (connTopics.has(topic) || connTopics.size >= maxTopicsPerConnection));
+		const idle = topic.startsWith('__') || (member ? !member.committed || holdsMemberTap(ws, topic) : connTopics?.size >= maxTopicsPerConnection);
 		const turn = idle || !joins || takeTurn(joins, ws, topic, wireTopic);
 		if (turn !== true && !await turn) return 'RATE_LIMITED';
 		try {

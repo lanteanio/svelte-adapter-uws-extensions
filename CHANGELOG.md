@@ -74,6 +74,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Redis presence sends the updates of a room again to a member that the server removed and let back in while its first subscribe hook still ran. Until its next connection it was in the room and on the list, but heard of no join or leave.
 - Redis groups free the slot of a join that `leave()` or `destroy()` cancels while the member list is being sent. `join()` used to return `true` and the entry stayed in Redis until `memberTtl`. A join cancelled after its join event now also sends a leave event and calls `onLeave`, so member lists on other instances no longer keep a member who is gone. A socket that leaves during its own join stops receiving group messages at once. See [leaving and destroying](docs/extensions/groups.md#leaving-and-destroying).
 - On Redis Cluster, group events reach the other instances in the order they were sent. A leave could overtake its join and leave a member in the list for good.
 - One visitor can no longer turn a flood of smooth commands for a room into the same number of Redis messages. A server that does not own the room forwards up to 256 command batches per player and room every 400 ms, about ten times the default client rate, and drops the rest with [`EXTENSIONS-ERR-SMOOTH-COMMANDS-DROPPED`](docs/errors.md#extensions-err-smooth-commands-dropped).
