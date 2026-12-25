@@ -402,11 +402,12 @@ export interface RedisPresenceTracker {
 	 * `subscribe` resolves to the platform's denial reason on a `__presence:*`
 	 * topic the caller may not observe, to `'INVALID_TOPIC'` when the topic
 	 * after the prefix is empty, `__`-prefixed, or contains a double quote, a
-	 * backslash or a control character, and to `undefined` otherwise. Wrapping
-	 * it means RETURNING that value: the adapter reads anything that is not
-	 * `false` or a string as ALLOW, so swallowing it withholds the roster
-	 * while still subscribing the socket to the tap channel and feeding it
-	 * every later diff.
+	 * backslash or a control character, to `'RATE_LIMITED'` when a join of a
+	 * regular topic waited for its turn and did not get it, and to `undefined`
+	 * otherwise. Wrapping it means RETURNING that value: the adapter reads
+	 * anything that is not `false` or a string as ALLOW, so swallowing it
+	 * withholds the roster while still subscribing the socket to the topic or
+	 * to the tap channel, which feeds it every later diff.
 	 *
 	 * `subscribe` is marked as a plugin side effect, so exporting it as-is
 	 * does not count as the app taking over the topic decision: with

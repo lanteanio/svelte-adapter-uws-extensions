@@ -3230,6 +3230,30 @@ describe('redis presence - wire presence-snapshot rate limiting', () => {
 			}
 		});
 
+		it('refuses a subscribe whose place in the queue a newer one took, and one that finds it full', async () => {
+			const ws = mockWs({ id: 'a' });
+			await enter(ws);
+			await exit(ws);
+			const second = enter(ws), third = enter(ws);
+			expect(await second).toBe('RATE_LIMITED');
+			mono += 250;
+			expect(await third).toBeUndefined();
+			expect([rosters(ws), await presence.count('room')]).toEqual([2, 1]);
+
+			const slow = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, maxTopicsPerConnection: 1, snapshotRateLimit: { burst: 1, refillPerSec: 0.001 } });
+			try {
+				const other = mockWs({ id: 'b' });
+				await enter(other, 'first', slow);
+				await exit(other, 'first', slow);
+				const waiting = Array.from({ length: 512 }, (_, i) => enter(other, 'full-' + i, slow));
+				expect(await enter(other, 'one-more', slow)).toBe('RATE_LIMITED');
+				await slow.hooks.close(other, { platform, code: 1006 });
+				expect(new Set(await Promise.all(waiting))).toEqual(new Set(['RATE_LIMITED']));
+			} finally {
+				slow.destroy();
+			}
+		});
+
 		it('joins every topic a connection may hold at once, and a repeated subscribe of a member costs nothing', async () => {
 			const limited = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, maxTopicsPerConnection: 30, snapshotRateLimit: { burst: 1 } });
 			try {

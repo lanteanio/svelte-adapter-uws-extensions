@@ -2479,18 +2479,20 @@ export function createPresence(client, options = {}) {
 	 * Redis and tells every instance, and so does the leave, so a client that
 	 * leaves and joins in turn waits its cooldown out before Redis is asked.
 	 * Leaving the topic, losing it or closing the socket cancels the wait, and
-	 * then nobody hears of that join.
+	 * then nobody hears of that join. A subscribe whose turn does not come is
+	 * refused, because the topic would be held without a place in the roster.
 	 * @param {any} ws
 	 * @param {string} topic
 	 * @param {any} platform
 	 * @param {string} [wireTopic] - the name the connection holds the topic under
+	 * @returns {Promise<string | undefined>} the reason the subscribe is refused
 	 */
 	async function joinFromClient(ws, topic, platform, wireTopic = topic) {
 		const connTopics = wsTopics.get(ws);
 		// These joins do nothing, so they cost nothing.
 		const idle = topic.startsWith('__') || (connTopics && (connTopics.has(topic) || connTopics.size >= maxTopicsPerConnection));
 		const wait = idle ? undefined : joins?.request(ws, topic);
-		if (wait === false) return;
+		if (wait === false) return 'RATE_LIMITED';
 		if (wait) {
 			let lost = false;
 			const stop = observeSubscriptionRemovals(ws, (removed) => {
@@ -2500,9 +2502,18 @@ export function createPresence(client, options = {}) {
 			});
 			const admitted = await wait;
 			stop?.();
-			if (!admitted || lost) return;
+			// The adapter answers a subscribe that lost its topic.
+			if (lost) return;
+			if (!admitted) return 'RATE_LIMITED';
 		}
-		await tracker.join(ws, topic, platform);
+		try {
+			await tracker.join(ws, topic, platform);
+		} catch (err) {
+			// The connection gave the topic back, or closed, while the join waited
+			// for Redis. Nothing was joined, and the adapter would log a rejected
+			// hook as an error, once for each such subscribe.
+			if (!(err instanceof WsClosedError)) throw err;
+		}
 	}
 
 	/** @type {RedisPresenceTracker} */
@@ -3008,7 +3019,7 @@ export function createPresence(client, options = {}) {
 					// to the tap channel and feeding it every later diff.
 					return await syncRoster(ws, realTopic, platform, true);
 				}
-				if (!authorizationOnly) await joinFromClient(ws, topic, platform, wireTopic);
+				if (!authorizationOnly) return joinFromClient(ws, topic, platform, wireTopic);
 			},
 			message(ws, { data, msg, platform }) {
 				let env = msg && typeof msg === 'object' ? msg : null;
