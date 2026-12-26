@@ -2,8 +2,6 @@
 // did not send. Such an event takes no number, so neither a page nor a returning
 // client can tell that it is missing. The topic gets a new epoch, which makes
 // every cursor of it outdated, and its pages are told to load again.
-import { replayPublisher } from './replay-outcome.js';
-import { assertPublishNames, publishSeq } from './replay-sequence.js';
 import { clearTimer, monotonicNow, setTimer } from './runtime.js';
 import { GAP_EVENT, GAP_HOLD_MS, GAP_MAX_JITTER_MS, GAP_MIN_SPACING_MS, REPLAY_GAP } from './source-gap.js';
 import { WRAPPED_PLATFORM, platformWorker } from './topic-generation.js';
@@ -20,19 +18,6 @@ const RETRY_MAX_MS = 8000;
 const SHARED_EPOCH_MS = RETRY_MAX_MS + 2000;
 
 const NOTICE = Object.freeze({ source: REPLAY_GAP, reason: 'publish-incomplete' });
-
-/** A refused number is no loss: the caller learns of it and can send the event itself. */
-const REFUSED_NUMBER = new Set(['REPLAY_SEQ_MODE', 'REPLAY_SEQ_NOT_INCREASING']);
-
-/** Whether a publish was refused for its arguments. That is a mistake in the code, and no event of the topic. */
-function wrongCall(platform, topic, event, options) {
-	try {
-		assertPublishNames(topic, event);
-		publishSeq(options);
-		replayPublisher(platform);
-		return false;
-	} catch { return true; }
-}
 
 /**
  * @typedef {object} LostTopic
@@ -59,6 +44,7 @@ export function createReplayLosses(renew, epochCache) {
 	let timer = null;
 	let stopped = false;
 
+	/** Whether no cursor of the topic may count as complete. A read asks again after its answer. */
 	const outdated = (/** @type {string} */ topic) => topics.size > 0 && topics.get(topic)?.outdated === true;
 
 	function arm() {
@@ -141,75 +127,46 @@ export function createReplayLosses(renew, epochCache) {
 	async function tell(platform, topic) {
 		// The consumer of a system topic is a plugin, which cannot act on it.
 		if (topic.startsWith('__')) return;
+		try { if (typeof platform.publish !== 'function') return; }
+		catch { return; }
 		try { await platform.publish(topic, GAP_EVENT, NOTICE, { seq: false, jitterMs: GAP_MAX_JITTER_MS }); }
 		catch { lost(platform, topic, true); }
 	}
 
-	/** Look at what a publish answered, beside its caller. */
-	function watch(/** @type {Promise<any>} */ writing, platform, /** @type {string[]} */ names, /** @type {() => boolean} */ wrong, given) {
-		writing.then(result => {
-			const outcome = result?.outcome;
-			if (outcome === undefined || outcome === 'committed' || (outcome === 'retention-failed' && result.broadcasted === true)) return;
-			lost(platform, names[0], result.persisted === true, given);
-		}, error => {
-			if (REFUSED_NUMBER.has(error?.code) || wrong()) return;
-			for (const topic of new Set(names)) lost(platform, topic, error?.code === 'REPLICATION_TIMEOUT', given);
-		});
-		return writing;
-	}
-
 	return {
+		outdated,
+		lost,
+		/**
+		 * Look at an outcome other than `committed`.
+		 * @template {{ outcome: string, persisted: boolean | null }} T
+		 * @param {any} platform @param {string} topic @param {unknown} given - the caller's own number
+		 * @param {T} result
+		 * @returns {T}
+		 */
+		report(platform, topic, given, result) {
+			lost(platform, topic, result.persisted === true, given);
+			return result;
+		},
+		/**
+		 * An event refused before the write.
+		 * @template E
+		 * @param {any} platform @param {string} topic @param {unknown} given @param {E} error
+		 * @returns {E}
+		 */
+		refuse(platform, topic, given, error) {
+			lost(platform, topic, false, given);
+			return error;
+		},
 		/** Answers of the store about the epochs of topics, without those that wait for a new one. */
 		epochs: (/** @type {(names: string[]) => Promise<Map<string, number>>} */ currentEpochs) => async (/** @type {string[]} */ names) => {
 			const epochs = await currentEpochs(names);
 			if (topics.size > 0) for (const topic of names) if (outdated(topic)) epochs.set(topic, -1);
 			return epochs;
 		},
-		/**
-		 * Watch the publishes of a store, and call no cursor of a marked topic complete.
-		 * @template {Record<string, any>} T
-		 * @param {T} tracker
-		 * @returns {T}
-		 */
-		attach(tracker) {
-			const { publish, publishBatch, publishIdempotent, replay, read, since, gap, destroy } = tracker;
-			/** @type {any} */
-			const guarded = tracker;
-			guarded.publish = (platform, topic, event, data, options) =>
-				watch(publish(platform, topic, event, data, options), platform, [topic], () => wrongCall(platform, topic, event, options), options?.seq);
-			if (publishIdempotent) guarded.publishIdempotent = (platform, topic, event, data, options) =>
-				watch(publishIdempotent(platform, topic, event, data, options), platform, [topic],
-					() => typeof options?.producerId !== 'string' || typeof options.requestId !== 'string' || wrongCall(platform, topic, event));
-			if (publishBatch) guarded.publishBatch = (platform, messages) =>
-				watch(publishBatch(platform, messages), platform, Array.isArray(messages) ? messages.map(message => message?.topic) : [],
-					() => !Array.isArray(messages) || messages.some(message => wrongCall(platform, message?.topic, message?.event)));
-			// No stored epoch is -1, so the store answers as after a reset.
-			guarded.replay = (ws, topic, sinceSeq, platform, reqId, epoch, event, preAuthorized) =>
-				replay(ws, topic, sinceSeq, platform, reqId, outdated(topic) ? -1 : epoch, event, preAuthorized);
-			guarded.read = async (topic, sinceSeq, epoch) => {
-				// The store can have read before the new epoch and answer after it.
-				const before = outdated(topic);
-				const answer = await read(topic, sinceSeq, epoch);
-				if (!before && !outdated(topic)) return answer;
-				return { ...answer, events: epoch == null ? answer.events : [], complete: false };
-			};
-			guarded.since = async (topic, sinceSeq, epoch) => {
-				const before = epoch != null && outdated(topic);
-				const events = await since(topic, sinceSeq, epoch);
-				return before || (epoch != null && outdated(topic)) ? null : events;
-			};
-			guarded.gap = async (topic, lastSeenSeq) => {
-				const before = outdated(topic);
-				const answer = await gap(topic, lastSeenSeq);
-				return before || outdated(topic) ? { truncated: true, missingFrom: lastSeenSeq + 1 } : answer;
-			};
-			guarded.destroy = () => {
-				stopped = true;
-				if (timer !== null) clearTimer(timer);
-				topics.clear();
-				destroy();
-			};
-			return tracker;
+		stop() {
+			stopped = true;
+			if (timer !== null) clearTimer(timer);
+			topics.clear();
 		}
 	};
 }

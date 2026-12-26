@@ -348,8 +348,10 @@ export function createStreamReplay(client, options = {}) {
 	const sharedOwner = sharedReplayOwner('redis stream replay', options.forgetUserId, forgetTenantId);
 	// Refuse a shared event no purge could attribute. A purge reads the stored
 	// JSON, so this check does too.
-	function checkSharedOwner(topic, event, payload) {
-		if (sharedOwner && topic.startsWith(SHARED_TOPIC_NS)) sharedOwner({ topic, event, data: JSON.parse(payload) });
+	function checkSharedOwner(platform, topic, event, payload, given) {
+		if (!sharedOwner || !topic.startsWith(SHARED_TOPIC_NS)) return;
+		try { sharedOwner({ topic, event, data: JSON.parse(payload) }); }
+		catch (error) { throw losses.refuse(platform, topic, given, error); }
 	}
 	const redis = client.redis;
 	trackWriteShutdown(redis);
@@ -453,7 +455,7 @@ export function createStreamReplay(client, options = {}) {
 
 	const losses = topics.losses(epochCache);
 	const { currentEpoch, currentEpochs, currentSeq, readGeneration, readStamped } = createReplayReads({
-		redis, topics, epochCache, ttl, b, bufKey, stream: true
+		redis, topics, epochCache, ttl, b, bufKey, outdated: losses.outdated, stream: true
 	});
 
 	function decodeMembers(topic, raw) {
@@ -485,7 +487,7 @@ export function createStreamReplay(client, options = {}) {
 		clusterTag(topic, tagRequired);
 		const read = await withBreaker(b, () => readGeneration(topic, replayFrom(sinceSeq, event), epoch, false));
 		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
-		if (read.stale) {
+		if (read.stale || read.lost) {
 			// The cursor belongs to a sequence that restarted since it was
 			// read: replaying the new one from its offset would splice a
 			// foreign history onto the client's view, so report the gap.
@@ -529,7 +531,7 @@ export function createStreamReplay(client, options = {}) {
 	const tracker = {
 		get features() { return features; },
 		sharedParticipantKeys: sharedOwner !== null,
-		destroy() { topics.destroy(); writer?.destroy(); },
+		destroy() { losses.stop(); topics.destroy(); writer?.destroy(); },
 		async publishIdempotent(platform, topic, event, data, opts) {
 			assertPublishNames(topic, event);
 			if (!opts || typeof opts !== 'object') {
@@ -559,12 +561,12 @@ export function createStreamReplay(client, options = {}) {
 				payload = JSON.stringify(data ?? null);
 				if (payload === undefined) throw new TypeError(`replay: data has no JSON representation (${typeof data})`);
 			} catch (err) {
-				throw new ReplaySerializationError('publishIdempotent', err);
+				throw losses.refuse(platform, topic, undefined, new ReplaySerializationError('publishIdempotent', err));
 			}
 			if (Buffer.byteLength(payload) > maxDataBytes) {
-				throw new ReplaySerializationError('publishIdempotent', new Error(`redis stream replay: data exceeds maxDataBytes (${maxDataBytes} bytes)`));
+				throw losses.refuse(platform, topic, undefined, new ReplaySerializationError('publishIdempotent', new Error(`redis stream replay: data exceeds maxDataBytes (${maxDataBytes} bytes)`)));
 			}
-			checkSharedOwner(topic, event, payload);
+			checkSharedOwner(platform, topic, event, payload);
 
 			// Resolve the per-field-TTL capability (cached after the first probe;
 			// the first publish awaits one INFO round trip, subsequent ones read
@@ -604,6 +606,7 @@ export function createStreamReplay(client, options = {}) {
 					);
 				}
 			} catch (err) {
+				losses.lost(platform, topic, false);
 				if (err?.code === REPLICATION_CAPACITY) throw err;
 				topics.remember(topic);
 				throw new ReplayStorageError('publishIdempotent', err);
@@ -627,6 +630,7 @@ export function createStreamReplay(client, options = {}) {
 			if (replication !== null) {
 				try { writer.confirm(replication, mReplications, mReplicationTimeouts); }
 				catch (error) {
+					losses.lost(platform, topic, true);
 					if (created) await topics.register(topic, null);
 					throw error;
 				}
@@ -636,11 +640,17 @@ export function createStreamReplay(client, options = {}) {
 			try {
 				delivery = platform.publish(topic, event, data, Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, result[2]) : UNSEQUENCED_PUBLISH);
 			} catch (error) {
+				losses.lost(platform, topic, true);
 				if (created) await topics.register(topic);
 				throw error;
 			}
-			if (created) await Promise.all([delivery, topics.register(topic)]);
-			else await delivery;
+			try {
+				if (created) await Promise.all([delivery, topics.register(topic)]);
+				else await delivery;
+			} catch (error) {
+				losses.lost(platform, topic, true);
+				throw error;
+			}
 			return { seq, isDuplicate: false };
 		},
 
@@ -661,12 +671,12 @@ export function createStreamReplay(client, options = {}) {
 				payload = JSON.stringify(data ?? null);
 				if (payload === undefined) throw new TypeError(`replay: data has no JSON representation (${typeof data})`);
 			} catch (err) {
-				throw new ReplaySerializationError('publish', err);
+				throw losses.refuse(platform, topic, given, new ReplaySerializationError('publish', err));
 			}
 			if (Buffer.byteLength(payload) > maxDataBytes) {
-				throw new ReplaySerializationError('publish', new Error(`redis stream replay: data exceeds maxDataBytes (${maxDataBytes} bytes)`));
+				throw losses.refuse(platform, topic, given, new ReplaySerializationError('publish', new Error(`redis stream replay: data exceeds maxDataBytes (${maxDataBytes} bytes)`)));
 			}
-			checkSharedOwner(topic, event, payload);
+			checkSharedOwner(platform, topic, event, payload, given);
 
 			const publish = replayPublisher(platform);
 			markReplayPlatform(platform);
@@ -697,7 +707,7 @@ export function createStreamReplay(client, options = {}) {
 				// can fail it, so an error reply means the event was not stored.
 				const rejected = write.failedUnapplied(err);
 				if (!rejected) topics.remember(topic);
-				if (!rejected || !localFanoutOnStorageFailure || err?.code === REPLICATION_CAPACITY) return storageOutcome(err, rejected);
+				if (!rejected || !localFanoutOnStorageFailure || err?.code === REPLICATION_CAPACITY) return losses.report(platform, topic, given, storageOutcome(err, rejected));
 				mStorageFallbacks?.inc({ topic: mt(topic) });
 				if (!warnedStorageFallback) {
 					warnedStorageFallback = true;
@@ -708,13 +718,13 @@ export function createStreamReplay(client, options = {}) {
 						attributes: platform?.requestId ? { requestId: platform.requestId } : null
 					});
 				}
-				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
+				return reportedFanout(losses, platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err, given);
 			}
 			const created = topics.opened(seq?.[2] === 'retention' ? seq[4] : seq?.[2]);
 			const retentionError = Array.isArray(seq) && seq[2] === 'retention' ? new Error(seq[3]) : null;
 			const epoch = Array.isArray(seq) ? seq[1] : null;
 			seq = publishedSeq(seq, given);
-			if (!Number.isSafeInteger(seq) || seq < 1) return storageOutcome(new Error('Invalid Redis replay publish acknowledgement'), false);
+			if (!Number.isSafeInteger(seq) || seq < 1) return losses.report(platform, topic, given, storageOutcome(new Error('Invalid Redis replay publish acknowledgement'), false));
 			if (epoch != null) epochCache.set(topic, Number(epoch));
 			mPublishes?.inc({ topic: mt(topic) });
 
@@ -724,14 +734,14 @@ export function createStreamReplay(client, options = {}) {
 				try { writer.confirm(replication, mReplications, mReplicationTimeouts); }
 				catch (error) {
 					if (created) await topics.register(topic, null);
-					return { outcome: 'indeterminate', persisted: true, broadcasted: false, phase: 'storage', seq, error };
+					return losses.report(platform, topic, given, { outcome: 'indeterminate', persisted: true, broadcasted: false, phase: 'storage', seq, error });
 				}
 			}
 			if (retentionError) {
 				if (created) await topics.register(topic);
-				return { outcome: 'retention-failed', persisted: true, broadcasted: false, phase: 'retention', seq, error: retentionError };
+				return losses.report(platform, topic, given, { outcome: 'retention-failed', persisted: true, broadcasted: false, phase: 'retention', seq, error: retentionError });
 			}
-			const result = reportedFanout(platform, publish, topic, event, data, numberedReplayOptions(seq, epoch), seq);
+			const result = reportedFanout(losses, platform, publish, topic, event, data, numberedReplayOptions(seq, epoch), seq);
 			return created ? topics.registerDelivery(topic, result) : result;
 		},
 
@@ -748,6 +758,7 @@ export function createStreamReplay(client, options = {}) {
 
 			clusterTag(topic, tagRequired);
 			const read = await withBreaker(b, () => readGeneration(topic, lastSeenSeq, null, false, false, true));
+			if (read.lost) return { truncated: true, missingFrom: lastSeenSeq + 1 };
 			const first = decodeMembers(topic, read.raw);
 			return replayGap(lastSeenSeq, read.seq, read.floor, first[0]?.seq, read.raw.length > first.length);
 		},
@@ -767,7 +778,7 @@ export function createStreamReplay(client, options = {}) {
 			if (epoch !== undefined && epoch !== null) {
 				clusterTag(topic, tagRequired);
 				const read = await withBreaker(b, () => readGeneration(topic, since, epoch, true));
-				if (read.stale) return null;
+				if (read.stale || read.lost) return null;
 				if (!safe) return [];
 				const events = decodeMembers(topic, read.raw);
 				return replayLost(read, events, read.raw.length, since) ? null : events;
@@ -785,9 +796,9 @@ export function createStreamReplay(client, options = {}) {
 			clusterTag(topic, tagRequired);
 			const read = await withBreaker(b, () => readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true, true));
 			const answer = { events: [], seq: read.seq, epoch: read.epoch ?? 0, complete: false };
-			if (!valid || sinceSeq > read.seq || read.stale) return answer;
+			if (!valid || sinceSeq > read.seq || read.stale || (read.lost && epoch != null)) return answer;
 			answer.events = decodeMembers(topic, read.raw);
-			answer.complete = (epoch != null || read.floor !== null) && !replayLost(read, answer.events, read.raw.length, sinceSeq);
+			answer.complete = !read.lost && (epoch != null || read.floor !== null) && !replayLost(read, answer.events, read.raw.length, sinceSeq);
 			return answer;
 		},
 
@@ -871,5 +882,5 @@ export function createStreamReplay(client, options = {}) {
 			});
 		}
 	};
-	return losses.attach(tracker);
+	return tracker;
 }

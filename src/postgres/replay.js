@@ -641,6 +641,7 @@ export function createReplay(client, options = {}) {
 	}
 
 	async function readGeneration(topic, sinceSeq, epoch, create, callerCursor = false, firstOnly = false) {
+		const before = losses.outdated(topic);
 		// An invalid presented type never compares equal to a real generation.
 		const presented = epoch == null ? null : Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : -1;
 		for (;;) {
@@ -674,7 +675,9 @@ export function createReplay(client, options = {}) {
 			}
 			if (!ordered) events.sort((a, b) => a.seq - b.seq);
 			const floor = head?.caller_floor == null ? null : Number(head.caller_floor);
-			return { events, seq: Number(head?.current_seq ?? 0), epoch: current, floor,
+			// An event is missing in it that no number tells.
+			const lost = before || losses.outdated(topic);
+			return { lost, events, seq: Number(head?.current_seq ?? 0), epoch: current, floor,
 				stale: !(callerCursor && floor !== null) && presented !== null && presented !== current };
 		}
 	}
@@ -826,7 +829,7 @@ export function createReplay(client, options = {}) {
 			return readGeneration(topic, replayFrom(sinceSeq, event), epoch, false);
 		});
 		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
-		if (read.stale) {
+		if (read.stale || read.lost) {
 			mTruncations?.inc({ topic: mt(topic) });
 			send('rehydrate', reqId == null ? { epoch: read.epoch } : { reqId, epoch: read.epoch });
 			return undefined;
@@ -982,7 +985,7 @@ export function createReplay(client, options = {}) {
 		const high = Number(multiple ? row?.new_high : row?.seq);
 		if (!Number.isSafeInteger(high) || high < entries.length || (multiple && row.topic !== first.topic)) {
 			const error = new Error('Invalid PostgreSQL replay publish acknowledgement');
-			for (const entry of entries) entry.resolve(storageOutcome(error, false));
+			for (const { platform, topic, given, resolve } of entries) resolve(losses.report(platform, topic, given, storageOutcome(error, false)));
 			return;
 		}
 		if (row.epoch != null) epochCacheSet(first.topic, parseInt(row.epoch, 10));
@@ -1000,11 +1003,16 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
+	function lostBatch(platform, topics, stored) {
+		for (const topic of new Set(topics)) losses.lost(platform, topic, stored);
+	}
+
 	async function refused(entry, error, rejected) {
-		const { platform, topic, event, data, publish } = entry;
+		const { platform, topic, event, data, publish, given } = entry;
+		if (entry.batch) lostBatch(platform, entry.values[0], false);
 		if (!rejected || !localFanoutOnStorageFailure) {
 			if (entry.batch) throw new ReplayStorageError('publishBatch', error);
-			return storageOutcome(error, rejected);
+			return losses.report(platform, topic, given, storageOutcome(error, rejected));
 		}
 		if (entry.batch) {
 			const [topics, events] = entry.values;
@@ -1023,14 +1031,14 @@ export function createReplay(client, options = {}) {
 		}
 		mStorageFallbacks?.inc({ topic: mt(topic) });
 		warnStorageFallbackOnce(platform, error);
-		return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, error);
+		return reportedFanout(losses, platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, error, given);
 	}
 
 	async function deliver(entry, seq, epoch, created, trimRun) {
 		const { platform, publish, topic, event, data, given } = entry;
 		mPublishes?.inc({ topic: mt(topic) });
 		const delivery = numberedReplayOptions(seq, epoch);
-		const result = await reportedFanout(platform, publish, topic, event, data, delivery, seq);
+		const result = await reportedFanout(losses, platform, publish, topic, event, data, delivery, seq);
 		let eviction, trim;
 		if (created) eviction = await upkeep(enforceMaxTopics);
 		if (given !== undefined) trim = await upkeep(trimCallerTopic, topic);
@@ -1085,6 +1093,9 @@ export function createReplay(client, options = {}) {
 				}
 			}
 			return await delivered;
+		} catch (error) {
+			lostBatch(platform, topics, true);
+			throw error;
 		} finally {
 			if (created) await upkeep(enforceMaxTopics);
 			const trimTopics = [], cutoffs = [], trimEpochs = [];
@@ -1212,10 +1223,13 @@ export function createReplay(client, options = {}) {
 			assertPublishNames(topic, event);
 			// Serialize and size-check before the storage try-block. Caller-input
 			// failures must not enter the breaker or trigger local fan-out.
-			const payload = encodeReplayPayload(data, 'publish', maxDataBytes);
+			let payload, userId;
+			try { payload = encodeReplayPayload(data, 'publish', maxDataBytes); }
+			catch (error) { throw losses.refuse(platform, topic, given, error); }
 			const publish = replayPublisher(platform);
 			markReplayPlatform(platform);
-			const userId = ownerColumn(topic, event, data, payload);
+			try { userId = ownerColumn(topic, event, data, payload); }
+			catch (error) { throw losses.refuse(platform, topic, given, error); }
 			return enqueue({ platform, topic, event, data, given, payload, publish, userId });
 		},
 
@@ -1247,10 +1261,15 @@ export function createReplay(client, options = {}) {
 				}
 				// Same one-pass serialization and bound as publish().
 				data[i] = msg.data;
-				payloads[i] = encodeReplayPayload(data[i], 'publishBatch', maxDataBytes);
 				topics[i] = topic;
 				events[i] = event;
-				userIds[i] = ownerColumn(topic, event, data[i], payloads[i]);
+				try {
+					payloads[i] = encodeReplayPayload(data[i], 'publishBatch', maxDataBytes);
+					userIds[i] = ownerColumn(topic, event, data[i], payloads[i]);
+				} catch (error) {
+					lostBatch(platform, messages.map(message => message?.topic).filter(name => typeof name === 'string'), false);
+					throw error;
+				}
 				if (!drawn.has(topic)) drawn.set(topic, drawEpoch());
 				epochs[i] = drawn.get(topic);
 			}
@@ -1280,6 +1299,7 @@ export function createReplay(client, options = {}) {
 				await ensureTable();
 				return readGeneration(topic, lastSeenSeq, null, false, false, true);
 			});
+			if (read.lost) return { truncated: true, missingFrom: lastSeenSeq + 1 };
 			return replayGap(lastSeenSeq, read.seq, read.floor, read.events[0]?.seq);
 		},
 
@@ -1294,7 +1314,7 @@ export function createReplay(client, options = {}) {
 				return withBreaker(b, async () => {
 					await ensureTable();
 					const read = await readGeneration(topic, since, epoch, true);
-					if (read.stale) return null;
+					if (read.stale || read.lost) return null;
 					if (!safe) return [];
 					return replayLost(read, read.events, read.events.length, since) ? null : read.events;
 				});
@@ -1328,8 +1348,8 @@ export function createReplay(client, options = {}) {
 				return readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true, true);
 			});
 			const { seq, epoch: current } = result;
-			const events = valid && sinceSeq <= seq && !result.stale ? result.events : [];
-			const complete = valid && sinceSeq <= seq && !result.stale
+			const events = valid && sinceSeq <= seq && !result.stale && (!result.lost || epoch == null) ? result.events : [];
+			const complete = valid && sinceSeq <= seq && !result.stale && !result.lost
 				&& (epoch != null || result.floor !== null) && !replayLost(result, events, events.length, sinceSeq);
 			return { events, seq, epoch: current, complete };
 		},
@@ -1472,6 +1492,7 @@ export function createReplay(client, options = {}) {
 		},
 
 		destroy() {
+			losses.stop();
 			cleanup.stop();
 		},
 
@@ -1514,5 +1535,5 @@ export function createReplay(client, options = {}) {
 			});
 		}
 	};
-	return losses.attach(tracker);
+	return tracker;
 }

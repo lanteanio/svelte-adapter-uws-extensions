@@ -99,6 +99,7 @@ export function replayLossCases(open, wait) {
 		await expect(writer.publish(platform, 'log', 'add', 1)).rejects.toMatchObject({ code: 'REPLAY_SEQ_MODE' });
 		await expect(writer.publish(platform, 'log', 'add', 1, { seq: 'eleven' })).rejects.toThrow('positive integer');
 		await expect(writer.publish({ get publish() { throw new Error('lookup'); } }, 'log', 'add', 1, { seq: 12 })).rejects.toThrow('lookup');
+		await expect(writer.publish({}, 'log', 'add', 1, { seq: 12 })).rejects.toThrow('must be a function');
 		await wait(2000);
 		expect(gaps(platform)).toEqual([]);
 		expect(await other.currentEpoch('log')).toBe(old);
