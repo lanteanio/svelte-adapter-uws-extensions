@@ -1036,9 +1036,9 @@ export function createPresence(client, options = {}) {
 		return state;
 	}
 
-	/** Whether the server let this socket in already, as a member or a watcher. */
+	/** Whether the server let this socket in already and it gets the changes, as a member or a watcher. */
 	function isAdmitted(ws, topic) {
-		return Boolean(wsTopics.get(ws)?.has(topic) || syncObservers.get(ws)?.has(topic));
+		return Boolean(wsTopics.get(ws)?.has(topic) || syncObservers.get(ws)?.has(topic)) && ws.isSubscribed('__presence:' + topic);
 	}
 
 	/** @type {RedisPresenceTracker} */

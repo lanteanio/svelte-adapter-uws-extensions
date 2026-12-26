@@ -118,6 +118,18 @@ describe('presence snapshot frames on a real server', () => {
 		}
 	});
 
+	it('gives a member the changes again that gave up the channel and asks for the list', async () => {
+		await start();
+		const member = await server.connect('member');
+		await presence.join(member.ws, 'room', server.platform);
+		member.send({ type: 'unsubscribe', topic: '__presence:room' });
+		member.send(snapshot('room'));
+		await vi.waitFor(() => expect(member.of('__presence:room', 'state')).toHaveLength(2));
+		const other = await server.connect('other');
+		await presence.join(other.ws, 'room', server.platform);
+		await vi.waitFor(() => expect(member.of('__presence:room', 'diff').some((f) => f.data.joins.other)).toBe(true));
+	});
+
 	it('does not let a member back in that leaves while its list is read', async () => {
 		await start(() => false);
 		const member = await server.connect('member');
