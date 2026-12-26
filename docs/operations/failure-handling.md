@@ -76,17 +76,23 @@ of a new shard only when a command is redirected there. So each job first reads
 the slot map, and a master it names has to be connected. Jobs that start together
 share the read. While a master is missing, reads are at least a second apart.
 
-While a master has failed and no replica has taken over, or a new shard is still
-receiving its first slot, these calls reject and change nothing or only a part.
-Repeat them afterwards: an erasure that resolves has covered every master. The
+While a master has failed and no replica has taken over, these calls reject and
+change nothing or only a part. Those that scan keys also reject while a new shard
+is still receiving its first slot. `load()` and `delete()` of a function library
+leave that shard out, so call them again when it has the slot.
+Repeat what rejected: an erasure that resolves has covered every master. The
 registry keeps the people it knows and completes its index with a later heartbeat.
 
 A job that scans keys also compares the slot owners before and after with
 `CLUSTER NODES`. If a slot moved meanwhile or is still moving, it scans every
 master a second time, so that it finds the keys that changed place. Only a slot
-that moves twice during one job can escape it. If the Redis user may not run the
-command (`+cluster|nodes`), every job scans twice. While slots are being moved,
+that moves twice during one job can escape it. While slots are being moved,
 `clear()` can reject with a `MOVED` or `ASK` error. Repeat it.
+
+Allow the Redis user `+cluster|nodes`. Without it every job scans twice, and it
+cannot see a new shard before its first slot has arrived. An erasure can then
+resolve although data on that shard is left, so run it again once the slots have
+moved.
 
 #### When a subscriber stops reconnecting
 
