@@ -118,6 +118,31 @@ describe('presence snapshot frames on a real server', () => {
 		}
 	});
 
+	it('lists a user whose hook collects its joins in one timer', async () => {
+		const queue = [];
+		let timer;
+		await start((ws, topic, { platform }) => {
+			queue.push([ws, topic, platform]);
+			timer ??= setTimeout(() => { for (const args of queue) presence.join(...args); }, 20);
+		});
+		const user = await server.connect('returning');
+		user.send(snapshot('room'));
+		user.send({ type: 'subscribe', topic: 'room', ref: 1 });
+		await vi.waitFor(async () => expect(await presence.count('room')).toBe(1));
+	});
+
+	it('does nothing in a late join of the hook when the client has closed', async () => {
+		let release, joined;
+		const later = new Promise((resolve) => { release = resolve; });
+		await start((ws, topic, { platform }) => { joined = later.then(() => presence.join(ws, topic, platform)); });
+		const watcher = await server.connect('watcher');
+		watcher.send(snapshot('room'));
+		await watcher.until({ topic: '__presence:room', event: 'state', data: {} });
+		watcher.ws.close();
+		release();
+		await expect(joined).resolves.toBeUndefined();
+	});
+
 	it('gives a member the changes again that gave up the channel and asks for the list', async () => {
 		await start();
 		const member = await server.connect('member');
