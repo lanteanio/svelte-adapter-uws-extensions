@@ -638,7 +638,9 @@ export function createTaskRunner(client, options = {}) {
 			if (lease.isLost()) throw lease.controller.signal.reason;
 			metricsResult = 'ok';
 			return result;
-		} catch (error) {
+		} catch (reason) {
+			// `reject()` without a reason is a failure too, and callers get an Error.
+			const error = reason ?? new Error(`The handler of task ${JSON.stringify(name)} rejected without a reason`);
 			// Preserve the caller's original error, but do not fail or rearm a row
 			// after ownership confidence was lost. Recovery owns its next attempt.
 			if (claim && error instanceof WorkerShutdownError) {

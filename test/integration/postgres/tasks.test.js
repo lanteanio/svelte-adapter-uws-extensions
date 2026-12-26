@@ -72,6 +72,18 @@ describe('postgres tasks core (integration)', () => {
 		await client.end();
 	});
 
+	it('stores a rejection without a reason as failed', async () => {
+		runner = createTaskRunner(client, { recoveryInterval: 0, cleanupInterval: 0, dispatchInterval: 0 });
+		let runs = 0;
+		runner.register('convert', () => { runs++; return Promise.reject(); }, { retry: { maxAttempts: 2, backoff: () => 0 } });
+		const message = 'The handler of task "convert" rejected without a reason';
+		await expect(runner.run('convert', { input: null })).rejects.toThrow(message);
+		expect(runs).toBe(2);
+		const { rows } = await client.query(`SELECT svti_tasks_id AS id, status, error->>'message' AS message FROM ${TABLE}`);
+		expect(rows).toEqual([{ id: expect.any(String), status: 'failed', message }]);
+		await expect(runner.await(rows[0].id)).rejects.toThrow(message);
+	});
+
 	describe('concurrent first-use (CREATE TABLE race-safety)', () => {
 		it('two fresh runners racing their first run() both succeed', async () => {
 			// Concurrent cold starts serialize migration under the schema advisory lock,

@@ -385,6 +385,36 @@ describe('postgres tasks', () => {
 	});
 
 	describe('retry policy', () => {
+		it.each([undefined, null])('counts a handler that rejects with %s as failed', async (reason) => {
+			const seen = [];
+			const r = createTaskRunner(client, {
+				idempotency: createIdempotencyStore(client, { cleanupInterval: 0 }),
+				recoveryInterval: 0,
+				cleanupInterval: 0,
+				onStateChange: ({ newStatus, error }) => { if (newStatus === 'failed') seen.push(['failed', error.message]); }
+			});
+			let runs = 0;
+			r.register('convert', () => { runs++; return Promise.reject(reason); }, {
+				retry: {
+					maxAttempts: 2,
+					on: (error) => { seen.push(['on', error.message]); return true; },
+					backoff: (_attempt, error) => { seen.push(['backoff', error.message]); return 0; }
+				}
+			});
+			const message = 'The handler of task "convert" rejected without a reason';
+			try {
+				await expect(r.run('convert', { idempotencyKey: 'file' })).rejects.toThrow(new Error(message));
+				expect(seen).toEqual([['on', message], ['backoff', message], ['failed', message]]);
+				await expect(r.run('convert', { idempotencyKey: 'file' })).rejects.toThrow(message);
+				expect(runs).toBe(4);
+			} finally { r.destroy(); }
+		});
+
+		it('commits a handler that resolves with undefined', async () => {
+			runner.register('quiet', async () => {});
+			expect(await runner.run('quiet', { input: null })).toBeUndefined();
+		});
+
 		it('retries up to maxAttempts when the handler throws', async () => {
 			let attempts = 0;
 			runner.register('flaky', async ({ attempt }) => {
