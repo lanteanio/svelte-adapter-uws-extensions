@@ -45,7 +45,7 @@ import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
 import { decodeSortedSetMember, replayHasHole, replayLost, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
 import { sendReplay } from '../shared/send-burst.js';
-import { eraseReplayUser } from './_replay-maintenance.js';
+import { clearOldTopic, eraseReplayUser } from './_replay-maintenance.js';
 import { userIdExtractor } from '../shared/forget-identity.js';
 import { SHARED_TOPIC_NS } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -563,11 +563,12 @@ export function createReplay(client, options = {}) {
 			// continues under this epoch: a client that subscribed after the
 			// clear resumes by gap-fill, not by rehydrate.
 			epochCacheSet(topic, await topics.clearTopic(topic, bufKey(topic), ttl));
+			await withBreaker(b, () => clearOldTopic(client, 'replay:buf:', topic));
 		},
 
 		/**
 		 * Right-to-erasure (`live.forget`): drop a user's buffered events from
-		 * every topic. Scans `replay:buf:{*}`, parses each ZSET member ({seq, topic,
+		 * every topic. Scans `replay:buf:*`, which includes the keys 0.5 left, parses each ZSET member ({seq, topic,
 		 * event, data}), maps it through `forgetUserId`, and ZREMs the matches.
 		 * Room owner entries are matched by their key and never reach the
 		 * extractor; without one only the `:owner` topics are read.

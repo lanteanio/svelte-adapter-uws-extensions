@@ -3396,6 +3396,10 @@ export function createPresence(client, options = {}) {
 			const leasePrefix = client.key('presence:grace:{');
 			const pendingPrefix = client.key('presence:pending:{');
 			const topicPrefix = client.key('presence:topic:{');
+			// 0.5 named its rosters without the hash tag. They expire by themselves,
+			// but not while a server of 0.5 runs.
+			const oldPrefix = client.key('presence:topic:');
+			const oldTopics = [];
 			const suffix = '}:' + presenceKey;
 			const incompleteErasure = (removed, cause) => Object.assign(
 				operationError('ERASURE_INCOMPLETE', 'redis presence: purgeUser could not confirm complete erasure'),
@@ -3407,7 +3411,7 @@ export function createPresence(client, options = {}) {
 					// The public row can survive a refused HDEL even when every
 					// private membership key was deleted. Search both kinds of
 					// roster so a retry can find the row on any worker.
-					const rosters = await scanKeys(redis, escapeScanLiteral(client.key('presence:')) + '[pt]*:{*}');
+					const rosters = await scanKeys(redis, escapeScanLiteral(client.key('presence:')) + '[pt]*:*');
 					const scanned = await scanKeys(redis, escapeScanLiteral(prefix) + '*' + escapeScanLiteral(suffix));
 					const leaseScanKeys = await scanKeys(redis, escapeScanLiteral(leasePrefix) + '*' + escapeScanLiteral(suffix));
 					const seen = new Set(scanned);
@@ -3424,7 +3428,12 @@ export function createPresence(client, options = {}) {
 					for (let start = 0; start < rosters.length; start += 128) {
 						const reads = [], members = [];
 						for (const key of rosters.slice(start, start + 128)) {
-							const head = key.startsWith(topicPrefix) ? topicPrefix : pendingPrefix;
+							const head = key.startsWith(topicPrefix) && key.endsWith('}') ? topicPrefix : pendingPrefix;
+							if (head === pendingPrefix && key.startsWith(oldPrefix)) {
+								const topic = key.slice(oldPrefix.length);
+								if (topicInTenant(tenantId, topic)) oldTopics.push(topic);
+								continue;
+							}
 							if (!key.startsWith(head) || !key.endsWith('}')) continue;
 							const topic = key.slice(head.length, -1);
 							if (!topicInTenant(tenantId, topic)) continue;
@@ -3460,6 +3469,19 @@ export function createPresence(client, options = {}) {
 			}
 			let n = 0;
 			let firstFailure;
+			for (let start = 0; start < oldTopics.length; start += 128) {
+				const page = oldTopics.slice(start, start + 128);
+				try {
+					const replies = await withBreaker(b, () => execMultiSlot(redis, page.flatMap(topic => [
+						['hdel', oldPrefix + topic, userId],
+						['unlink', client.key('presence:user:' + topic + ':' + userId)]
+					])));
+					for (let i = 0; i < replies.length; i += 2) if (replies[i]?.[1] === 1) n++;
+					// A key of the application can look like one of 0.5.
+					const error = firstCommandError(replies.filter(reply => !reply?.[0]?.message?.startsWith('WRONGTYPE')));
+					if (error) throw error;
+				} catch (err) { firstFailure ??= { cause: err }; }
+			}
 			for (const k of keys) {
 				if (!k.startsWith(prefix) || !k.endsWith(suffix)) continue;
 				const topic = k.slice(prefix.length, k.length - suffix.length);

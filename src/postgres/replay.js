@@ -57,7 +57,7 @@ import { withTransaction } from '../shared/pg-tx.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
-import { ReplayStorageError, ReplaySerializationError, createResumeHook, sharedReplayOwner, unscopedReplayErasure } from '../shared/replay-helpers.js';
+import { ReplayStorageError, ReplaySerializationError, createResumeHook, ownsEvent, sharedReplayOwner, unscopedReplayErasure } from '../shared/replay-helpers.js';
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
 import { SHARED_TOPIC_NS, tenantTopicSql, topicInTenant } from '../shared/tenant-topic.js';
@@ -169,6 +169,9 @@ const validateOptions = defineOptions({
 	breaker: option.collaborator,
 	metrics: option.collaborator
 });
+
+// Events an erasure reads at once.
+const UNSTAMPED_PAGE = 256;
 
 // PostgreSQL text cannot hold NUL, and the driver sends a lone surrogate as
 // U+FFFD, which can be another user's id. Such an id is stored as a JSON string,
@@ -1126,6 +1129,30 @@ export function createReplay(client, options = {}) {
 		return { named, entries };
 	}
 
+	// Events that 0.5 stored name no user, so the extractor reads them now. One
+	// it cannot read stays without a user, as when it is published.
+	async function unstampedEvents(tenantId, userId, slot) {
+		const ids = [];
+		let unscoped = false;
+		for (let after = 0, rows; rows?.length !== 0; after = rows.at(-1)?.id) {
+			({ rows } = await client.query(
+				`SELECT ${pkCol} AS id, topic, event, data FROM ${table} WHERE user_id IS NULL AND ${pkCol} > $1 ORDER BY ${pkCol} LIMIT ${UNSTAMPED_PAGE}`,
+				[after], slot && { slot }
+			));
+			for (const { id, topic, event, data } of rows) {
+				if (!topic.startsWith(SHARED_TOPIC_NS) && !topicInTenant(tenantId, topic)) continue;
+				const message = { topic, event, data: decodeJsonb(data) };
+				if (isRoomOwnerEvent(topic, event, message.data)) continue;
+				try {
+					const owns = ownsEvent(message, tenantId, userId, forgetUserId, options.forgetTenantId);
+					if (owns) ids.push(id);
+					else unscoped ||= owns === null;
+				} catch { /* extractor best-effort */ }
+			}
+		}
+		return { ids, unscoped };
+	}
+
 	const tracker = {
 		get features() { return features; },
 		sharedParticipantKeys: sharedOwner !== null,
@@ -1303,7 +1330,9 @@ export function createReplay(client, options = {}) {
 			const result = await erasePast(slot => withBreaker(b, async () => {
 				await ensureTable(slot);
 				const { named, entries } = await ownerEntries(tenantId, userId, stamps, slot);
-				if (!forgetUserId && !named.length) return null;
+				const earlier = forgetUserId && await unstampedEvents(tenantId, userId, slot);
+				if (earlier) named.push(...earlier.ids);
+				else if (!named.length) return null;
 				// Lock every affected topic's sequence row in deterministic topic order
 				// before deleting event rows, matching publish and trimCallerTopic so
 				// concurrent caller-numbered publishes and erasures cannot deadlock.
@@ -1325,7 +1354,7 @@ export function createReplay(client, options = {}) {
 					) SELECT count(*)::bigint AS removed, ${unscoped} AS unscoped FROM removed_replay`,
 					forgetUserId ? [named, stamps[0], scope.value, stamps[1], stamps[2], entries] : [named], slot && { slot }
 				);
-				return res.rows[0];
+				return { removed: res.rows[0].removed, unscoped: res.rows[0].unscoped || earlier?.unscoped };
 			}));
 			const removed = Number(result?.removed) || 0;
 			if (result?.unscoped) throw unscopedReplayErasure('postgres replay', removed);

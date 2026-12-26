@@ -1991,11 +1991,29 @@ export function createCursor(client, options = {}) {
 			const reader = erasureReader(redis);
 			let incomplete = false;
 			const prefix = client.key('cursor:{');
+			// 0.5 named its cursors without the hash tag. They expire by themselves,
+			// but not while a server of 0.5 runs.
+			const oldPrefix = client.key('cursor:');
+			let removed = 0;
 			let keys = [];
-			try { keys = await scanKeys(redis, escapeScanLiteral(prefix) + '*}'); }
+			try { keys = await scanKeys(redis, escapeScanLiteral(oldPrefix) + '*'); }
 			catch { inputDropped('scan_failed', 'erase'); incomplete = true; }
 			for (const fullKey of keys) {
-				if (!fullKey.startsWith(prefix) || !fullKey.endsWith('}')) continue;
+				if (!fullKey.startsWith(prefix) || !fullKey.endsWith('}')) {
+					if (fullKey.startsWith(prefix) || !topicInTenant(tenantId, fullKey.slice(oldPrefix.length))) continue;
+					try {
+						const fields = Object.entries(await reader.hgetall(fullKey)).filter(([, raw]) => {
+							try { return matches(JSON.parse(raw)?.user); } catch { return false; }
+						}).map(([field]) => field);
+						if (fields.length) removed += await redis.hdel(fullKey, ...fields);
+					} catch (err) {
+						// A key of the application that only looks like one of 0.5.
+						if (err?.message?.startsWith('WRONGTYPE')) continue;
+						inputDropped('delete_failed', 'erase');
+						incomplete = true;
+					}
+					continue;
+				}
 				const topic = fullKey.slice(prefix.length, fullKey.length - 1);
 				if (!topicInTenant(tenantId, topic)) continue;
 				let all;
@@ -2016,7 +2034,6 @@ export function createCursor(client, options = {}) {
 					} else if (matches(parsed.user)) selectField(topic, field, { observed: raw, activation: Number.isSafeInteger(parsed.activation) && parsed.activation > 0 ? parsed.activation : undefined });
 				}
 			}
-			let removed = 0;
 			for (const [topic, fields] of selected) for (const [field, evidence] of fields) {
 				const result = await eraseKey(topic, field, subject, userId, evidence);
 				if (result === 1) removed++;

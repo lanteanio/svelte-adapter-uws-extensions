@@ -93,7 +93,10 @@ it.each(['replay clear', 'replay topic clear', 'dead-letter', 'tasks enqueue', '
 	const lost = Object.assign(new Error('connection lost'), { code: 'ECONNRESET' });
 	let released;
 	const client = {
-		async query() { throw Object.assign(new Error('serialization failure'), { code: '40001' }); },
+		async query(sql) {
+			if (sql?.name?.startsWith('tasks_unstamped_')) return { rows: [] };
+			throw Object.assign(new Error('serialization failure'), { code: '40001' });
+		},
 		async connect() { return {
 			async query(sql) {
 				const text = typeof sql === 'string' ? sql : sql.text;

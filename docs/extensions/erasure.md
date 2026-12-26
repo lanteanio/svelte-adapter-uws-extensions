@@ -105,9 +105,7 @@ it keeps the event, erases everything else and rejects with `ERASURE_INCOMPLETE`
   the stored event, so this affects only events without a tenant in their data;
   on PostgreSQL it affects every event stored with a user ID. The erasure
   succeeds once they have expired or newer events have pushed them out, or after
-  `clearTopic` on that topic. An event that an earlier version stored on
-  PostgreSQL for a numeric ID has no user: no erasure finds or reports it, and it
-  goes the same three ways;
+  `clearTopic` on that topic;
 - for an erasure with a tenant on a store without `forgetTenantId`.
 
 Versions before `forgetTenantId` miss shared events that a newer instance stored
@@ -139,6 +137,36 @@ const store = createForgetStore({ registry, replay }, { redis });
 ```
 
 Without an extractor the purge reads only topics that end in `:owner`.
+
+### Data stored by 0.5
+
+Stop every 0.5 server before you rely on an erasure. It keeps users in memory,
+hears nothing of the erasure and writes them again.
+
+An erasure with 0.6 also covers what 0.5 left in the same stores:
+
+| Store | What 0.5 left | Erased |
+| --- | --- | --- |
+| Redis replay, both storages | `replay:buf:<topic>`, `replay:streambuf:<topic>` | Yes, with `forgetUserId`. `clearTopic(topic)` deletes them too. |
+| Presence, cursors, rate limits | Keys without `{` | Yes. They also expire by themselves. |
+| PostgreSQL replay and tasks | Rows whose `user_id` is null | Yes. The erasure asks `forgetUserId` about each of these rows, so it reads all rows without a user. |
+| PostgreSQL tasks with `forgetIdentity` | The same rows | No. The erasure rejects with `ERASURE_INCOMPLETE` while they exist. |
+| Sessions | Sessions nobody has used since the upgrade | **No, and the erasure does not say so.** The first use on 0.6 makes a session findable. The others end `ttl` after their last use, 24 hours by default. |
+| Idempotency, Redis and PostgreSQL | Results without a user | **No, and the erasure does not say so.** They expire, after 48 hours by default. |
+
+For a user you have to erase right after the upgrade, repeat the erasure once the
+last two have expired.
+
+Without `forgetUserId` a replay store or task runner cannot tell whose data a row
+holds, and an erasure leaves it, whichever version wrote it. In PostgreSQL this
+counts the rows without a user, by topic:
+
+```sql
+SELECT topic, count(*) FROM svti_replay WHERE user_id IS NULL GROUP BY topic ORDER BY 2 DESC;
+```
+
+Rows of 0.6 whose event names no user count as well. Set `forgetUserId`, or
+delete a topic's events with `clearTopic(topic)`.
 
 ### Deliveries in flight
 

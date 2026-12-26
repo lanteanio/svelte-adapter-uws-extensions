@@ -122,13 +122,14 @@ export function roomOwnerErasureContract(name, { create, platform: getPlatform }
 			expect(await plain.purgeUser(null, 'ann')).toBe(0);
 			await plain.clear();
 
-			const store = create({ forgetUserId: ({ topic, event, data }) => { asked.push(topic + ' ' + event); return data?.key; } });
+			const store = create({ forgetUserId: message => { asked.push(message); return message.data?.key; } });
 			for (const [event, data] of events) await store.publish(getPlatform(), 'app:owner', event, data);
 			await store.publish(getPlatform(), 'app', 'set', { key: 'ann', reason: 'claimed' });
 			await announce(store, 'app', 'ann');
 			expect(await store.purgeUser(null, 'ann')).toBe(5);
-			expect(new Set(asked)).toEqual(new Set(['app:owner set', 'app:owner updated', 'app set']));
-			expect(asked.length).toBe(events.length + 1);
+			expect(new Set(asked.map(({ topic, event }) => topic + ' ' + event))).toEqual(new Set(['app:owner set', 'app:owner updated', 'app set']));
+			for (const [event, data] of events) expect(asked).toContainEqual({ topic: 'app:owner', event, data });
+			expect(asked).not.toContainEqual({ topic: 'app:owner', event: 'set', data: { key: 'ann', reason: 'claimed' } });
 		});
 
 		it('raises the floor of a caller-numbered topic', async () => {

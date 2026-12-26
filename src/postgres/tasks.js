@@ -1795,7 +1795,7 @@ export function createTaskRunner(client, options = {}) {
 				return removed;
 			}
 			await sql.ensureTable();
-			const removed = await withBreaker(b, transactionScope => sql.deleteByUser(userId, transactionScope));
+			const removed = await withBreaker(b, transactionScope => sql.deleteByUser(userId, (input, name) => _taskStamp(input, name).userId, transactionScope));
 			// A raw user id is global. The composed store's tenant-specific
 			// purge cannot reach slots written without a tenant.
 			if (tenantId != null && idempotency?.purgeUser) await idempotency.purgeUser(null, userId);

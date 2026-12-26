@@ -13,6 +13,7 @@
 import { operationError } from './errors.js';
 import { isTenantId, legacyResidueError, userIdExtractor } from './forget-identity.js';
 import { isRoomOwnerEvent } from './room-owner-event.js';
+import { SHARED_TOPIC_NS } from './tenant-topic.js';
 import { redactConnectionUrl } from './sensitive.js';
 import { MAX_RESUME_TOPICS, MAX_STORE_PAYLOAD_BYTES } from './caps.js';
 import { describeValue } from './options.js';
@@ -39,6 +40,20 @@ export function incompleteReplayErasure(removed) {
  */
 export function unscopedReplayErasure(store, removed) {
 	return legacyResidueError('ERASURE_INCOMPLETE', `${store}: a shared event names no tenant and may hold this user`, removed);
+}
+
+/**
+ * Whether an event of a topic in the erased tenant's scope is this user's, as
+ * the extractors say. Null when it names the user on a shared topic and nobody
+ * can tell its tenant. Without a tenant extractor a user id alone names a user
+ * without a tenant. Throws what an extractor throws.
+ */
+export function ownsEvent(message, tenantId, userId, forgetUserId, forgetTenantId) {
+	if (forgetUserId(message) !== userId) return false;
+	if (!message.topic.startsWith(SHARED_TOPIC_NS)) return true;
+	if (!forgetTenantId) return tenantId === null || null;
+	const tenant = forgetTenantId(message);
+	return isTenantId(tenant) ? tenant === tenantId : null;
 }
 
 /**

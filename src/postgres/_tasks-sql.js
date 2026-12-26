@@ -13,7 +13,7 @@
  */
 
 import { admissionTypes, DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
-import { displayText, encodeErrorJsonb, encodeJsonb } from './_jsonb.js';
+import { decodeJsonb, displayText, encodeErrorJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { serialiseError, unserialisableErrorShape } from './_tasks-errors.js';
 import { MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
@@ -151,6 +151,9 @@ export function encodeTaskError(err, includeCause, maxBytes = MAX_STORE_PAYLOAD_
 		}
 	}
 }
+
+/** Rows an erasure reads at once. */
+const UNSTAMPED_PAGE = 64;
 
 /** Smallest useful oversized-error shape; fixed so its size cannot drift. */
 const TRUNCATED_ERROR_JSON =
@@ -968,10 +971,25 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// stamped with this user's id, in one statement. Rows a forgetIdentity
 	// runner stamped belong to one tenant's user and are erased only through
 	// their exact identity.
-	async function deleteByUser(userId, transactionScope) {
+	async function deleteByUser(userId, ownerOf, transactionScope) {
+		// Rows that 0.5 stored name no user, so the extractor reads them now.
+		const earlier = [];
+		for (let after = '00000000-0000-0000-0000-000000000000', rows; rows?.length !== 0; after = rows.at(-1)?.id) {
+			({ rows } = await client.query({
+				name: 'tasks_unstamped_' + table,
+				text: `SELECT svti_tasks_id AS id, name, input FROM ${table}
+				        WHERE user_id IS NULL AND identity_version IS NULL AND svti_tasks_id > $1::uuid
+				        ORDER BY svti_tasks_id LIMIT ${UNSTAMPED_PAGE}`,
+				values: [after]
+			}));
+			for (const row of rows) if (ownerOf(decodeJsonb(row.input), row.name) === userId) earlier.push(row.id);
+		}
 		return withTransaction(client, async tx => {
 			await tx.query(`SELECT pg_advisory_xact_lock(${FENCE_KEY(1)})`, [table, JSON.stringify([null, userId])]);
-			return deleteUserRows(tx, userId);
+			const removed = await deleteUserRows(tx, userId);
+			if (!earlier.length) return removed;
+			const res = await tx.query(`DELETE FROM ${table} WHERE svti_tasks_id = ANY($1::uuid[]) AND user_id IS NULL`, [earlier]);
+			return removed + res.rowCount;
 		}, { isolation: 'read committed' }, transactionScope);
 	}
 

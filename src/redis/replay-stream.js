@@ -34,7 +34,7 @@ export { features };
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
-import { eraseReplayUser } from './_replay-maintenance.js';
+import { clearOldTopic, eraseReplayUser } from './_replay-maintenance.js';
 import { userIdExtractor } from '../shared/forget-identity.js';
 import { SHARED_TOPIC_NS } from '../shared/tenant-topic.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
@@ -806,11 +806,13 @@ export function createStreamReplay(client, options = {}) {
 			// epoch to a new random draw; the next publish continues under it
 			// (see the sorted-set backend).
 			epochCache.set(topic, await topics.clearTopic(topic, bufKey(topic), ttl));
+			await withBreaker(b, () => clearOldTopic(client, 'replay:streambuf:', topic));
 		},
 
 		/**
 		 * Right-to-erasure (`live.forget`): XDEL a user's buffered events from
-		 * every topic stream. Scans `replay:streambuf:{*}`, XRANGEs each, maps each
+		 * every topic stream. Scans `replay:streambuf:*`, which includes the
+		 * keys 0.5 left, XRANGEs each, maps each
 		 * entry through `forgetUserId` (the topic is recovered from the stream key),
 		 * and XDELs the matches. Room owner entries are matched by their key and
 		 * never reach the extractor; without one only the `:owner` topics are

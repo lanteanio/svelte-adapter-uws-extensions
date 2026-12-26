@@ -770,7 +770,8 @@ export function createRateLimit(client, options) {
 			if (budget === 'tenant') return 0;
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
 			const bk = principalBucketKey(scope, userId);
-			const removed = await withBreaker(b, () => redis.del(bk));
+			// 0.5 named the bucket by the key alone. It can hold a ban for a while.
+			const removed = await withBreaker(b, async () => await redis.del(bk) + await redis.del(client.key('v1:ratelimit:' + userId)));
 			return typeof removed === 'number' && removed > 0 ? removed : 0;
 		},
 

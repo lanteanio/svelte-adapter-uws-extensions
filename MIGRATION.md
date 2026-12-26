@@ -775,7 +775,10 @@ slot. For example, `replay:seq:room` becomes `replay:seq:{room}` and
 `replay:buf:room` becomes `replay:buf:{room}`, under the same configured
 prefix. The package does not automatically discover or convert old namespaces.
 Sorted-set and stream replay default to no TTL, so their old buffers never
-expire on their own; neither do old group metadata and closed tombstones. The
+expire on their own; neither do old group metadata and closed tombstones. An
+[erasure](./docs/extensions/erasure.md#data-stored-by-05) of a user finds this
+user's events in the old buffers, and `clearTopic(topic)` deletes the old buffer
+of that topic. Everything else in them stays until you delete it. The
 groups event channel moved with its keys, from `group:<name>:events` to
 `group:{<name>}:events`, so 0.5 and 0.6 instances miss each other's group
 events while both run.
@@ -1370,9 +1373,9 @@ CREATE INDEX IF NOT EXISTS idx_svti_tasks_user ON svti_tasks (user_id);
 
 These nullable additions preserve existing rows and can be applied repeatedly.
 Old column-only readers continue to work; this is not a whole-fleet compatibility
-guarantee. Existing task rows have null `user_id`: backfill from trusted
-application identity if they must participate in user erasure. The package
-cannot infer that identity from arbitrary historical input.
+guarantee. Existing task rows have null `user_id`. With `forgetUserId` an erasure
+reads their input and finds the user's rows. With `forgetIdentity` it rejects
+while such rows exist, because they name no tenant.
 
 ### Tasks schema version 4: identity stamp and per-tenant dispatch
 
@@ -1477,6 +1480,15 @@ and deployment migrations before disabling automatic migration. Every store's
 `ready()` with `autoMigrate: false` verifies its schema and runtime privileges
 read-only; a present migration ledger also requires SELECT access and known
 versions/checksums. Await this gate before serving traffic.
+
+### Erasing what 0.5 stored
+
+**Action.** Give replay stores and task runners `forgetUserId` before you rely on
+`live.forget` or `purgeUser`. An erasure then also finds the user in rows that 0.5
+stored. Two things it cannot find, and it does not report them: sessions nobody
+has used since the upgrade (gone after 24 hours by default) and stored results of
+idempotent calls (48 hours). Repeat an erasure from the first two days after they
+have expired. See [data stored by 0.5](./docs/extensions/erasure.md#data-stored-by-05).
 
 ## 3. Fails on a call that used to succeed
 
