@@ -115,13 +115,13 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 			if (prev.op === 'leave') return;
 			clearUnconfirmed(prev, changed);
 			if (prev.op === 'join') {
-				// A LOCAL join re-reads publicData(localData) at flush, so its durable
-				// fields are already current. A RELAYED join (the user is not presented
-				// on this instance, so flush uses the buffered payload verbatim) must
-				// absorb the change, or a cross-instance field update landing in the same
-				// tick as the relayed join / updated event for that user is silently lost.
-				if (!localData.get(topic)?.get(key) && prev.data && typeof prev.data === 'object') {
-					mergeFields(prev.data, changed, (name) => !transientFields.has(name));
+				// While this instance presents the user, the flush re-reads the live
+				// entry (transient is excluded on a fresh join, matching the in-memory
+				// plugin). Otherwise it sends the buffered data verbatim, which must
+				// absorb the change or it is silently lost. The last tab here can also
+				// go before the flush. A local join lends its entry's data: copy it.
+				if (prev.data && typeof prev.data === 'object') {
+					prev.data = mergeFields({ ...prev.data }, changed, (name) => !transientFields.has(name));
 				}
 				if (transientFields.size) mergeFields(prev.changed ??= newFieldMap(), changed, (name) => transientFields.has(name));
 				armDiffFlush(platform);
@@ -245,6 +245,11 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		pendingDiffs.clear();
 	}
 
+	/** Forget what is buffered for a topic. */
+	function discardDiff(topic) {
+		pendingDiffs.delete(topic);
+	}
+
 	function dispose() {
 		pendingDiffs.clear();
 		if (diffFlushTimer !== null) {
@@ -254,5 +259,5 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		diffFlushPlatform = null;
 	}
 
-	return { bufferDiff, bufferUpdate, rememberTransient, rememberUnconfirmed, replaceWithState, flushPendingDiffs, dispose };
+	return { bufferDiff, bufferUpdate, rememberTransient, rememberUnconfirmed, replaceWithState, flushPendingDiffs, discardDiff, dispose };
 }

@@ -101,7 +101,7 @@ export function makePublicData(transientFields) {
  */
 export function setLocalData(topicData, key, data) {
 	const existing = topicData.get(key);
-	const next = existing ? { data, fields: existing.fields, authorityToken: existing.authorityToken, fieldRevisions: existing.fieldRevisions, relayClock: existing.relayClock, joined: existing.joined, after: existing.after } : { data, fields: null };
+	const next = existing ? { data, fields: existing.fields, authorityToken: existing.authorityToken, fieldRevisions: existing.fieldRevisions, relayClock: existing.relayClock, joined: existing.joined, gaps: existing.gaps, after: existing.after } : { data, fields: null };
 	if (existing?.remoteIdentity && deepEqual(existing.data, data)) {
 		next.remoteIdentity = true;
 		if (existing.legacyData) next.legacyData = existing.legacyData;
@@ -254,9 +254,33 @@ export function snapshotClock(entry, incarnation, revision) {
 	}
 }
 
+/** The number of the latest write this worker's entry contains, or 0. */
+export function knownRevision({ relayClock: clock }) {
+	return clock ? Math.max(clock.identity, clock.floor, ...clock.fields.values()) : 0;
+}
+
 export function acceptsDurable(clock, name, revision) {
 	if (!clock || !Number.isSafeInteger(revision) || revision < 1) return true;
 	if (revision <= (clock.fields.get(name) ?? clock.floor)) return false;
 	clock.fields.set(name, revision);
 	return true;
+}
+
+/**
+ * Bring the live entry to a durable change of this instance that Redis has
+ * run, and return the names it was behind on: an earlier change of another
+ * worker can have arrived after the entry took this one.
+ * @param {any} entry
+ * @param {Record<string, any>} durable
+ * @param {number} revision
+ */
+export function settleDurable(entry, durable, revision) {
+	let behind = null;
+	for (const name of Object.keys(durable)) {
+		if (!acceptsDurable(entry.relayClock, name, revision) || deepEqual(entry.fields?.[name], durable[name])) continue;
+		(entry.fields ||= newFieldMap())[name] = (behind ??= newFieldMap())[name] = durable[name];
+		if (entry.fieldRevisions) entry.fieldRevisions[name] = (entry.fieldRevisions[name] || 0) + 1;
+		entry.fieldsBytes = undefined;
+	}
+	return behind;
 }

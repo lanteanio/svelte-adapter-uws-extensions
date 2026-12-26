@@ -258,7 +258,7 @@ it('rejects malformed, trailing and non-object patches in UPDATE_SCRIPT without 
 	}
 	// Valid edge-case patches (lone surrogate, DEL byte, empty array/object, outer whitespace) still merge cleanly.
 	const good = ' {"tag":"a\\ud83d\x7f","arr":[],"obj":{}} ';
-	expect(await redis.eval(UPDATE_SCRIPT, 2, topic, pending, 'alice', good, '30', '60000', '0', 'e1')).toBe(2);
+	expect(await redis.eval(UPDATE_SCRIPT, 2, topic, pending, 'alice', good, '30', '60000', '0', 'e1')).toBe(30);
 	expect(JSON.parse(await redis.hget(topic, 'alice')).fields).toEqual({ keep: 'ok', tag: 'a\ud83d\x7f', arr: [], obj: {} });
 
 	// Duplicate keys and escaped keys in existing fields cannot shadow a subsequent single-key update.
@@ -298,11 +298,11 @@ it('compares deeply nested legacy identities in JOIN_SCRIPT and FINALIZE_JOIN_SC
 		const sameJoin = await redis.eval(JOIN_SCRIPT, 3, ...keys, 'inst', 'alice', '{"data":' + sameA + ',"ts":20}', '20', '60000', 'tok1', '0', '');
 		expect(sameJoin[6]).toBe(1); // Equivalent reordered identity: revision not bumped by legacy fence.
 		const sameFin = await redis.eval(FINALIZE_JOIN_SCRIPT, 3, ...keys, 'inst', 'alice', 'tok1', 'e1', '2', sameA, '20', '60000', '0');
-		expect(sameFin[4]).toBe(2);
+		expect(sameFin[4]).toBe(20);
 
 		await redis.hset(keys[1], 'alice', '{"data":' + diff + ',"ts":20}');
 		const diffJoin = await redis.eval(JOIN_SCRIPT, 3, ...keys, 'inst', 'alice', '{"data":' + sameA + ',"ts":30}', '30', '60000', 'tok2', '0', '');
-		expect(diffJoin[6]).toBe(3); // Mutated leaf detected and fenced cleanly.
+		expect(diffJoin[6]).toBe(21); // Mutated leaf detected and fenced cleanly.
 	}
 	// Beyond the 1000-level cap, comparison bails out boundedly and fences instead of stalling.
 	const deepA = nest(1100, '1');

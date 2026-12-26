@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPresence } from '../../src/redis/presence.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
+import { relayedEvents } from '../helpers/presence-relay.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { MAX_PROJECTION_DEPTH } from '../../src/shared/sensitive-names.js';
 
@@ -33,7 +34,7 @@ describe('presence resource limits', () => {
 	for (const fromClient of [false, true]) {
 		it(`drops oversized and over-deep updates before writes (${fromClient ? 'wire' : 'direct'})`, async () => {
 			const { client, tracker, platform, ws } = await setup({ clientUpdateFields: ['value'], maxFieldsBytes: 1024 });
-			const publish = vi.spyOn(client.redis, 'publish');
+			const relayed = relayedEvents(client);
 			const before = await client.redis.hgetall(client.key('presence:topic:{room}'));
 			let nested = {};
 			for (let i = 0; i <= MAX_PROJECTION_DEPTH; i++) nested = { x: nested };
@@ -45,7 +46,7 @@ describe('presence resource limits', () => {
 			}
 			tracker.flushDiffs();
 			expect(platform.published).toEqual([]);
-			expect(publish).not.toHaveBeenCalled();
+			expect(relayed).toEqual([]);
 			expect(await client.redis.hgetall(client.key('presence:topic:{room}'))).toEqual(before);
 			await tracker.update(ws, 'room', { value: 'ok' }, platform);
 			expect(await tracker.list('room')).toEqual([{ id: 'alice', value: 'ok' }]);
@@ -56,12 +57,12 @@ describe('presence resource limits', () => {
 		await tracker.update(ws, 'room', { color: 'red' }, platform); // 14 bytes
 		tracker.flushDiffs();
 		platform.reset();
-		const publish = vi.spyOn(client.redis, 'publish');
+		const relayed = relayedEvents(client);
 		await tracker.update(ws, 'room', { color: 'blue', x: 1 }, platform);
 		tracker.flushDiffs();
 		expect(await tracker.list('room')).toEqual([{ id: 'alice', color: 'red' }]);
 		expect(platform.published).toEqual([]);
-		expect(publish).not.toHaveBeenCalled();
+		expect(relayed).toEqual([]);
 		await tracker.update(ws, 'room', { color: 'x' }, platform);
 		expect(await tracker.list('room')).toEqual([{ id: 'alice', color: 'x' }]);
 	});

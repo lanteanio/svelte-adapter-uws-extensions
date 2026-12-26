@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import { createRedisClient } from '../../../src/redis/index.js';
 import { FINALIZE_JOIN_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 import { evalCachedName } from '../../../src/shared/eval-cached.js';
-import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+import { createBackendClient, isClusterBackend, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl, nativeTestServer } from '../helpers/capabilities.js';
 import { pubsubServers } from '../helpers/named-pubsub.js';
+import { outageProxy } from '../helpers/outage-proxy.js';
 
 const tap = '__presence:a';
 const poll = read => expect.poll(read, { timeout: 5000, interval: 20 });
@@ -35,8 +37,9 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence observers over 
 		({ createPresence } = await import('../../../src/redis/presence.js'));
 	});
 
-	async function start({ authorize, breaker, hooks = all => all } = {}) {
-		const client = createBackendClient({ keyPrefix: 'observe:' + randomUUID() + ':' });
+	async function start({ authorize, breaker, hooks = all => all, connection } = {}) {
+		const keyPrefix = 'observe:' + randomUUID() + ':';
+		const client = connection ? createRedisClient({ ...connection, keyPrefix, autoShutdown: false }) : createBackendClient({ keyPrefix });
 		const nodes = pubsubServers(client);
 		onTestFinished(async () => {
 			for (const node of nodes) if (node !== client.redis) node.disconnect();
@@ -123,6 +126,57 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence observers over 
 		viewer.send('unsubscribe', tap);
 		await poll(subscriptions).toBe(0);
 		expect(viewer.ws.isSubscribed('a')).toBe(true);
+	});
+
+	it.each(['the server takes the tap', 'the server takes the room', 'the client gives the tap back', 'the client leaves the room'])('forgets an observer when %s, without the unsubscribe hook', async how => {
+		const { connect, platform, presence, subscriptions } = await start({ hooks: ({ message, close }) => ({ message, close }) });
+		const viewer = await connect('viewer');
+		for (const topic of ['a', 'b']) {
+			await viewer.subscribe(topic);
+			viewer.send('presence-snapshot', topic);
+			await poll(() => viewer.ws.isSubscribed('__presence:' + topic)).toBe(true);
+		}
+		const topic = how.endsWith('room') ? 'a' : tap;
+		if (how.startsWith('the server')) platform.unsubscribe(viewer.ws, topic);
+		else viewer.send('unsubscribe', topic);
+		await poll(subscriptions).toBe(0);
+		expect(await subscriptions('b')).toBe(1);
+		expect(viewer.ws.isSubscribed('__presence:b')).toBe(true);
+
+		// The same connection can be a member afterwards, and its leave gives the tap back.
+		await presence.join(viewer.ws, 'a', platform);
+		expect(viewer.ws.isSubscribed(tap)).toBe(true);
+		await presence.leave(viewer.ws, platform, 'a');
+		expect(viewer.ws.isSubscribed(tap)).toBe(false);
+		await poll(subscriptions).toBe(0);
+		viewer.frames.length = 0;
+		const other = await connect('other');
+		await presence.join(other.ws, 'a', platform);
+		presence.flushDiffs();
+		await viewer.flush();
+		expect(viewer.frames.filter(frame => frame.topic === tap)).toEqual([]);
+		// And it can ask for the list again.
+		await viewer.subscribe('a');
+		viewer.send('presence-snapshot', 'a');
+		await poll(viewer.states).toEqual([{ other: { id: 'other' } }]);
+	});
+
+	it('keeps a member whose tap the server took, and the list of a page whose member left', async () => {
+		const { connect, platform, presence, subscriptions } = await start({ hooks: ({ message, close }) => ({ message, close }) });
+		const viewer = await connect('viewer');
+		await viewer.subscribe('a');
+		viewer.send('presence-snapshot', 'a');
+		await poll(() => viewer.states().length).toBe(1);
+		await presence.join(viewer.ws, 'a', platform);
+		await presence.leave(viewer.ws, platform, 'a');
+		expect(viewer.ws.isSubscribed(tap)).toBe(true);
+		await presence.join(viewer.ws, 'a', platform);
+		platform.unsubscribe(viewer.ws, tap);
+		await viewer.flush();
+		expect(await presence.count('a')).toBe(1);
+		expect(await subscriptions()).toBe(1);
+		await presence.leave(viewer.ws, platform, 'a');
+		await poll(subscriptions).toBe(0);
 	});
 
 	it('drops an unfinished reconnect snapshot when leaving one of two rooms', async () => {
@@ -555,5 +609,45 @@ describe.runIf(nativeTestServer && hashFieldTtl)('Redis presence observers over 
 		}
 		expect(viewer.states()).toEqual([]);
 		expect(await subscriptions()).toBe(0);
+	});
+
+	// A proxied Cluster client would follow the addresses its nodes announce.
+	it.skipIf(isClusterBackend())('does not seat a page without listing its user when Redis is silent while it opens', async () => {
+		const direct = createBackendClient();
+		onTestFinished(() => direct.quit());
+		const proxy = await outageProxy(direct.redis.options);
+		onTestFinished(() => proxy.down());
+		const { createCursor } = await import('../../../src/redis/cursor.js');
+		const attached = Promise.withResolvers();
+		attached.promise.catch(() => {});
+		let cursors;
+		const { client, connect, platform, presence } = await start({
+			connection: { url: 'redis://127.0.0.1:' + proxy.port, options: { commandTimeout: 1000 } },
+			hooks: hooks => ({
+				subscribe: hooks.subscribe, unsubscribe: hooks.unsubscribe, close: hooks.close,
+				message(ws, ctx) {
+					// The page calls the application to join its board and subscribes to it.
+					if (ctx.msg?.type !== 'join-board') return hooks.message(ws, ctx);
+					cursors.attach(ws, 'a', platform).then(attached.resolve, attached.reject);
+					return true;
+				}
+			})
+		});
+		cursors = createCursor(client, { binary: false });
+		onTestFinished(() => cursors.destroy());
+		await (await connect('early')).subscribe('a');
+		const page = await connect('page');
+		proxy.pauseRepliesTo('presence:user:{a}:page');
+		page.socket.send(JSON.stringify({ type: 'join-board' }));
+		const ref = page.send('subscribe', 'a');
+		await expect(attached.promise).rejects.toMatchObject({ code: 'SUBSCRIBE_DENIED' });
+		await poll(() => page.frames.find(f => f.ref === ref)).toMatchObject({ type: 'subscribe-denied', topic: 'a' });
+		expect(page.ws.isSubscribed('a')).toBe(false);
+		expect(proxy.paused).toBeGreaterThan(0);
+
+		proxy.resume();
+		await poll(() => client.redis.status).toBe('ready');
+		await page.subscribe('a');
+		expect((await presence.list('a')).map(user => user.id).sort()).toEqual(['early', 'page']);
 	});
 });

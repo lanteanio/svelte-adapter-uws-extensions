@@ -9,6 +9,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
+import { relayedEvents } from '../helpers/presence-relay.js';
 import { createPresence } from '../../src/redis/presence.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -33,7 +34,7 @@ async function setup(prefix, options = {}) {
 	await presence.join(alice, 'room', platform);
 	await waitForDiffFlush(platform);
 	platform.reset();
-	const relayed = vi.spyOn(client.redis, 'publish');
+	const relayed = relayedEvents(client);
 	const stored = async () => {
 		const raw = await client.redis.hget(prefix + 'presence:topic:{room}', 'alice');
 		return JSON.parse(raw).fields ?? {};
@@ -41,8 +42,7 @@ async function setup(prefix, options = {}) {
 	const updates = () => platform.published
 		.filter((f) => f.event === 'diff' && f.data.updates)
 		.map((f) => f.data.updates.alice);
-	const relayedFields = () => relayed.mock.calls
-		.map(([, msg]) => JSON.parse(msg))
+	const relayedFields = () => relayed
 		.filter((m) => m.event === 'fields')
 		.map((m) => ({ ...m.payload.durable, ...m.payload.transient }));
 	return { client, platform, presence, alice, stored, updates, relayedFields };

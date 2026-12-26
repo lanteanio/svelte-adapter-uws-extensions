@@ -76,6 +76,31 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 		await Promise.all(clients.splice(0).map(client => client.quit()));
 	});
 
+	it.each(['once the connection for commands is back', 'after the next heartbeat'])('reads the roster again %s when the first read failed', async when => {
+		const beats = when === 'after the next heartbeat';
+		const viewer = worker(beats ? { heartbeat: 150 } : {}), peer = worker();
+		const old = await peer.join('old');
+		await peer.join('keep');
+		await viewer.watch();
+		const { redis } = viewer, read = redis.hgetall;
+		let reads = 0;
+		redis.hgetall = async function (...args) {
+			if (args[0] !== roomKey) return read.apply(this, args);
+			// The second read that a heartbeat asks for fails as well.
+			if (++reads > (beats ? 2 : 1)) return read.apply(this, args);
+			if (!beats) {
+				redis.disconnect(true);
+				await expect.poll(() => redis.status, { interval: 1 }).not.toBe('ready');
+			}
+			throw new Error('redis: connection closed');
+		};
+		await viewer.reconnect(() => peer.leave(old));
+		await expect.poll(() => viewer.frames('state'), { timeout: 5000 }).toHaveLength(1);
+		expect(viewer.frames('state')[0].data).toEqual({ keep: { id: 'keep', name: 'keep' } });
+		await new Promise(resolve => setTimeout(resolve, 400));
+		expect(reads).toBe(beats ? 3 : 2);
+	});
+
 	it.runIf(nativeTestServer)('delivers the recovered state and only the pending live change to a WebSocket', async () => {
 		const viewer = worker({ binary: false }), peer = worker();
 		const server = await createTestServer({

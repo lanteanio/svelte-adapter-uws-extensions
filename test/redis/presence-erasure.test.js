@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPresence } from '../../src/redis/presence.js';
+import { FINALIZE_JOIN_SCRIPT, UPDATE_SCRIPT } from '../../src/redis/presence/lua.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -229,18 +230,17 @@ it('retires the inherited membership when a read-only duplicate loses the last t
 it('orders cluster announcements with the leave script on the roster slot', async () => {
 	const redis = client.redis;
 	redis.nodes = () => [redis];
-	const viewer = worker(), host = worker();
+	const viewer = worker(), host = worker({ transient: ['typing'] });
 	await viewer.join('bob');
 	const evaluated = vi.spyOn(redis, 'eval');
 	const ws = await host.join('alice');
 	const other = await host.join('alice', 'Renamed');
 	await host.tracker.update(ws, 'room', { color: 'red' }, host.platform);
-	const relays = evaluated.mock.calls.filter(([, count, , channel]) =>
-		count === 1 && channel === client.key('presence:events:room'));
-	expect(relays.map(([, , key, , message]) => [key, JSON.parse(message).event])).toEqual(
-		['join', 'updated', 'fields'].map(event => [client.key('presence:topic:{room}'), event])
-	);
-	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Renamed', color: 'red' });
+	await host.tracker.update(ws, 'room', { typing: true }, host.platform);
+	const relays = evaluated.mock.calls.filter(([, , ...args]) => args.includes(client.key('presence:events:room')));
+	expect(relays.map(([script]) => script)).toEqual([FINALIZE_JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, UPDATE_SCRIPT, "return redis.call('PUBLISH', ARGV[1], ARGV[2])"]);
+	for (const [, count, ...args] of relays) for (const key of args.slice(0, count)) expect(key).toContain('{room}');
+	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Renamed', color: 'red', typing: true });
 	await host.tracker.leave(ws, host.platform);
 	await host.tracker.leave(other, host.platform);
 	expect(viewer.roster()).not.toHaveProperty('alice');
@@ -572,6 +572,24 @@ it('erases its own members of topics that have no trace left in Redis', async ()
 	host.platform.reset();
 	await vi.advanceTimersByTimeAsync(60000);
 	expect(JSON.stringify(host.platform.published)).not.toContain('alice');
+});
+
+it.each(['leave', 'close'])('shows the departure of a held member whose returning tab goes again at once (%s)', async how => {
+	const host = worker({ grace: 5000 }), viewer = worker();
+	await host.join('bob');
+	await viewer.join('eve');
+	await host.join('alice', 'Old');
+	await host.tracker.purgeUser(null, 'alice');
+	const back = await host.join('alice', 'New');
+	await host.tracker.hooks.close(back, { platform: host.platform, code: 1006 });
+	expect([host, viewer].map(server => server.roster().alice?.name)).toEqual(['New', 'New']);
+	const ws = mockWs({ id: 'alice', name: 'New' });
+	const joining = host.tracker.join(ws, 'room', host.platform).catch(error => error);
+	if (how === 'leave') await host.tracker.leave(ws, host.platform, 'room');
+	else await host.tracker.hooks.close(ws, { platform: host.platform, code: 1000, leave: true });
+	await joining;
+	for (const server of [host, viewer]) expect(server.roster()).not.toHaveProperty('alice');
+	expect((await host.tracker.list('room')).map(user => user.id).sort()).toEqual(['bob', 'eve']);
 });
 
 it('ends a hold whose erasure announcement was missed', async () => {
@@ -921,4 +939,33 @@ it('omits erased PII from an in-flight sync when a local rejoin overtakes the er
 
 	release();
 	expect(host.roster().alice).toEqual({ id: 'alice', name: 'Old' });
+});
+
+it.each(['erased', 'joined again elsewhere'])('keeps the old data of a member who was %s out of a roster when an old tab updates before the erasure arrives', async state => {
+	const duplicate = client.duplicate;
+	const held = holdFrames(client, frame => announcesErasure(frame) || frame.payload?.data?.name === 'New');
+	const host = worker({ topicThrottle: 0 });
+	const oldTab = await host.join('alice', 'Old');
+	await host.join('bob');
+	client.duplicate = duplicate;
+	const eraser = worker();
+	expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(1);
+	if (state !== 'erased') await eraser.join('alice', 'New');
+	const read = Promise.withResolvers(), hgetall = client.redis.hgetall.bind(client.redis);
+	vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async key => {
+		const rows = await hgetall(key);
+		await read.promise;
+		return rows;
+	});
+	const viewer = mockWs({ id: 'viewer' });
+	const syncing = host.tracker.sync(viewer, 'room', host.platform);
+	await vi.advanceTimersByTimeAsync(0);
+	await host.tracker.update(oldTab, 'room', { color: 'red' }, host.platform);
+	read.resolve();
+	await syncing;
+	const { data } = host.platform.sent.find(f => f.ws === viewer && f.event === 'state');
+	expect(data).toEqual({ bob: { id: 'bob', name: 'bob' } });
+	expect(host.tracker.metrics().totalOnline).toBe(1);
+	held.releaseAll();
+	expect(host.roster().alice).toEqual(state === 'erased' ? undefined : { id: 'alice', name: 'New' });
 });

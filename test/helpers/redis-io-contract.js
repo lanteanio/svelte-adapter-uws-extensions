@@ -150,7 +150,7 @@ export function redisIOContract(makeClient, { presence = true } = {}) {
 		// join, update or leave script and its execMultiSlot leave pipeline land on
 		// one slot and one owning master even in Cluster. A leave spanning topics
 		// on k distinct owners submits k pipelines; these budgets use one topic.
-		// The event PUBLISH is keyless and propagates cluster-wide from one node.
+		// The scripts that store a join or an update publish its event themselves.
 		// SUBSCRIBE / UNSUBSCRIBE go out on the presence subscriber connection.
 		it.skipIf(!presence)('pins presence writes, unchanged updates and roster reads', async () => {
 			for (const size of [2, 12]) {
@@ -163,7 +163,7 @@ export function redisIOContract(makeClient, { presence = true } = {}) {
 					for (const ws of sockets) await presence.join(ws, 'room', platform);
 					meter.reset();
 					await presence.join(mockWs({ id: 'extra' }), 'room', platform);
-					expect(meter.read()).toBe(4);
+					expect(meter.read()).toBe(3);
 					meter.reset();
 					expect(await presence.list('room')).toHaveLength(size + 1);
 					expect(meter.read()).toBe(1);
@@ -174,7 +174,7 @@ export function redisIOContract(makeClient, { presence = true } = {}) {
 					expect(platform.sent.filter(frame => frame.event === 'state')).toHaveLength(size);
 					meter.reset();
 					await presence.update(sockets[0], 'room', { state: 'ready' }, platform);
-					expect(meter.read()).toBe(2);
+					expect(meter.read()).toBe(1);
 					meter.reset();
 					await presence.update(sockets[0], 'room', { state: 'ready' }, platform);
 					expect(meter.read()).toBe(0);
@@ -204,10 +204,10 @@ export function redisIOContract(makeClient, { presence = true } = {}) {
 					const sockets = Array.from({ length: size }, (_, i) => mockWs({ id: String(i) }));
 					meter.reset();
 					await presence.join(sockets[0], 'room', platform);
-					expect(meter.read()).toBe(5);
+					expect(meter.read()).toBe(4);
 					expect(tally('subscribe')).toBe(1);
 					for (const ws of sockets.slice(1)) await presence.join(ws, 'room', platform);
-					expect(meter.read()).toBe(5 + 4 * (size - 1));
+					expect(meter.read()).toBe(4 + 3 * (size - 1));
 					subscribes.push(tally('subscribe'));
 					meter.reset();
 					for (const ws of sockets.slice(0, -1)) await presence.leave(ws, platform, 'room');

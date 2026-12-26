@@ -73,9 +73,13 @@ next relay for that room while local delivery and TTL renewal continue.
 After worker loss, clients age out that worker's entries and Redis expires
 their fields. Keep the heartbeat interval below the client's `maxAge`.
 
-Cross-instance traffic on the dedicated `presence:events:{topic}` Redis pub/sub channel is `{instanceId, topic, event, payload}` with `event` in `'join' | 'leave' | 'updated' | 'fields' | 'heartbeat'` (`fields` carries a field-level `update()` delta as `{key, durable, transient}`). Member-hosting workers use private membership and revision fields on modern relays to keep their heartbeat and durable cache in commit order. A sync-only observer forwards live diffs and heartbeats without retaining a remote roster. After lost or reordered diffs, a fresh authorized `sync()` snapshot returns current membership and durable fields.
+Cross-instance traffic on the dedicated `presence:events:{topic}` Redis pub/sub channel is `{instanceId, topic, event, payload}` with `event` in `'join' | 'leave' | 'updated' | 'fields' | 'heartbeat'` (`fields` carries a field-level `update()` delta as `{key, durable, transient}`). Member-hosting workers use private membership and revision fields on modern relays to keep their heartbeat and durable cache in commit order. A sync-only observer forwards live diffs and heartbeats without retaining a remote roster. After lost or reordered field changes, the next heartbeat or a fresh authorized `sync()` snapshot brings the current durable fields.
 
 Joins are staged with full rollback on failure: local state is set up first, then the Redis hashes are written, then the WebSocket is subscribed. If any step fails (circuit breaker trips, Redis is down, WebSocket closed during an async gap), all prior steps are undone - local maps, the Redis state, and any buffered diff entry are reversed. Compensating join+leave ops on the same key in the same tick collapse to nothing on the wire.
+
+A `join()` for a connection that is already in the room does nothing. While
+the first one is still waiting for Redis, a second one waits with it and gets
+the same result or the same error. After a `leave()`, a join starts anew.
 
 **Storage layout.** Permit all four key families (`presence:*`) in Redis
 ACLs before upgrading. The `{topic}` hash tag places each topic's hashes
@@ -216,9 +220,11 @@ context through custom wrappers so they preserve `authorizationOnly`.
 - `leave(ws, platform, topic)` ends the participant role. A connection that
   also observes keeps receiving the roster.
 - Unsubscribing or revoking the room ends both roles on that connection.
-- Unsubscribing `__presence:<topic>` stops the roster on that connection, also
-  while `join()` is still waiting for Redis. A participant stays listed, and
-  its next `presence-snapshot` opens the tap again.
+- Losing `__presence:<topic>` stops the roster on that connection, whether the
+  client unsubscribes or the server calls `platform.unsubscribe`, also while
+  `join()` is still waiting for Redis. The observer role ends with it. A
+  participant stays listed, and its next `presence-snapshot` opens the tap
+  again.
 - Closing the connection and `clear()` end every role.
 
 Ending the observer role also cancels its pending snapshots, even while the
@@ -226,7 +232,8 @@ grant check or the roster read is outstanding, and so does `destroy()`. A
 cancelled request sends no `state` frame and opens no tap. This also works in
 an app that does not export the `unsubscribe` hook or runs it late. Export
 the hook all the same: only it removes a participant who leaves the room from
-the roster and closes the room's Redis channel when nothing else needs it.
+the roster. The room's Redis channel closes when no participant and no
+observer needs it.
 
 #### Changes during a roster read
 
@@ -235,8 +242,33 @@ The worker therefore keeps the last join, leave or durable field change of
 each member that arrives while the roster is read from Redis and applies it to
 that roster. A member erased during the read is left out, and a rejoin after
 the erasure appears with its new data. If the Redis subscription drops during
-the read, the [recovered roster](#redis-subscriber-recovery) replaces the rows. The
-first diff after a `state` frame can repeat a change the roster already has.
+the read, an erasure can go unnoticed. The roster then holds only members that
+Redis returned, and the [recovered roster](#redis-subscriber-recovery) brings
+the others. The first diff after a `state` frame can repeat a change the
+roster already has.
+
+#### One user on several servers
+
+When a user joins on two servers with different data, for example a new
+display name, every server ends with the data Redis holds: that of the join it
+confirmed last. Redis numbers the writes of a member, and events carry that
+number, so a worker drops the lower one when two arrive in the other order. A
+field update leaves the selected data alone, and a row written back after a
+data loss gives way to any join.
+
+The numbers follow the clock of the server that writes. They keep rising when
+Redis restarts empty or a failover loses the last writes, so the next change
+of name wins. Keep the server clocks in sync. If a clock is further behind
+than the time since a lost write, the other servers ignore that change until a
+later one. If a clock ran ahead before the failover, viewers can see both
+names in turn until the next change.
+
+A failover can also lose a leave. The other servers have heard it, so when the
+user joins again, viewers who are already there miss them for up to one roster
+TTL. A viewer who opens the room sees them at once.
+
+Events without a number, from an older version, apply in the order they arrive
+until a numbered one is known for that member.
 
 #### Snapshot requests
 
@@ -248,6 +280,11 @@ one pending refresh with the latest state. A socket can have twice the burst
 in distinct topics waiting, at least 512 and at most 4096; further ones are
 dropped. Leaving the room gives up its waiting request. A wire subscribe to
 `__presence:<topic>` counts as a snapshot request too.
+
+A request that arrives while `platform.subscribe(ws, topic)` still waits for a
+subscribe hook gets the outcome of that call. This needs an adapter that
+exports `afterServerGrant` from its `subscriptions` entry. With an older one
+the request is refused, and a page that only watches the room stays empty.
 
 Set `snapshotRateLimit: { cooldownMs, burst, refillPerSec }` to change any
 of the three. A zero cooldown leaves the socket budget in place. Direct
@@ -309,18 +346,22 @@ membership cannot replace the new one or bring back a departed member.
 Each worker remembers up to one million member fingerprints and their
 latest stamps for one roster TTL. These stamps stay off the client connection.
 
-Frames without stamps remain valid for an active, first-known legacy
-membership. After a departure or replacement, unstamped data events are
-rejected. An unstamped heartbeat then refreshes only an existing client key,
-without replacing its data or adding a member that is absent. A wholly
-unstamped rejoin after a known departure waits for the retained fingerprint
-to expire or be evicted.
+Workers of 0.6.0-next.66 send no stamp. Their joins and updates name the
+membership instead, and a leave ends whichever one is active, so members who
+join or leave there appear and disappear here at once. A late join or update
+of a membership that has ended is still dropped. An unstamped heartbeat after
+a departure or replacement refreshes only an existing client key, without
+replacing its data or adding a member that is absent. In two cases a user who
+joins on such a worker shows up here only after one roster TTL: after
+`purgeUser`, and when the user's last join before that was given up before
+Redis had confirmed it to the worker. Frames of older versions, without a
+stamp or a name, are ignored after a known departure for the same time.
 
 **Lost rows.** Missing rows without a receipt are not a departure. After a
 Redis restart without persistence, an outage longer than `ttlSeconds` or
 another instance's `clear()`, connected members keep their place and their
-subscription. The next successful heartbeat writes their rows back, durable
-fields included. Until then `list()` and new snapshots can lack them. A grace
+subscription. The next successful heartbeat, or an earlier durable field
+change of the member, writes their rows back, durable fields included. Until then `list()` and new snapshots can lack them. A grace
 hold Redis never recorded still ends with its timer and announces the leave.
 
 ### Field-level updates
@@ -456,6 +497,19 @@ heartbeat that finds them. Observability: the
 the `presence_self_preservation_activations_total` counter, the `onChange`
 callback, and the synchronous accessor.
 
+### Leaves during an outage
+
+When a leave gets no answer from Redis, or the circuit breaker is open, the
+worker keeps it and sends it again after each heartbeat. The user disappears
+from the room with the first heartbeat after Redis is back, and every other
+worker hears one leave. The same holds for a member whose `grace` window ends
+during the outage, and for a join that failed after Redis had stored it.
+
+A user who comes back first stays present, on the same worker or another one.
+The worker keeps up to 100,000 such leaves, each for `ttlSeconds`. A leave
+beyond that, one that Redis refuses, and one still waiting when the process
+stops are not sent again, and the entry expires after `ttlSeconds`.
+
 ### Redis subscriber recovery
 
 When Redis restores the subscription, the worker reads one roster for each topic with local members or observers. Up to eight topics recover at once. The worker publishes a local `state` on `__presence:<topic>` using the same field rules as `sync()`. A room held open only for a reconnect grace period needs no snapshot.
@@ -464,7 +518,7 @@ Clients keep receiving live changes while Redis answers. A join, departure, eras
 
 The snapshot replaces queued diffs for that topic, including changes waiting for `topicThrottle` before the interruption. Pending transient updates received during recovery still go out as a diff for members who remain present, including across a retry. Transient updates never enter the snapshot. A local durable update whose Redis write was not confirmed also stays queued behind the snapshot. A later update for that field supersedes the unconfirmed value, so a committed replacement is not replayed again.
 
-Each read tracks up to 4096 member keys and changed field names combined. Repeated writes to the same field take one slot. If members change during a recheck, the worker checks them again, up to three rechecks per roster. On overflow or continued changes after the third check it starts one fresh roster read. If that attempt also exceeds either bound, the worker skips the snapshot. A member who left during the interruption then stays visible until the client ages it out or receives a later snapshot. A skipped snapshot, failed read or failed publication leaves queued diffs available for the usual flush. A further interruption invalidates the unfinished read.
+Each read tracks up to 4096 member keys and changed field names combined. Repeated writes to the same field take one slot. If members change during a recheck, the worker checks them again, up to three rechecks per roster. On overflow or continued changes after the third check it starts one fresh roster read. If that attempt also exceeds either bound, the worker skips the snapshot. A member who left during the interruption then stays visible until the client ages it out or receives a later snapshot. When Redis cannot answer the read, for example because the connection for commands is not back yet, the worker reads the roster again as soon as it is, or after the next heartbeat. A skipped snapshot, failed read or failed publication leaves queued diffs available for the usual flush. A further interruption invalidates the unfinished read.
 
 ### Keyspace cleanup mode
 

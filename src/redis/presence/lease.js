@@ -114,7 +114,7 @@ local owner, user = ARGV[1], ARGV[2]
 local held = eraseHold(memberKey, leaseKey, owner)
 -- If the hold write failed, clean up the same disconnected generation.
 local disconnected = redis.call('HDEL', memberKey, owner)
-if held == 0 and disconnected == 0 then return 0 end
+if held == 0 and disconnected == 0 then return redis.call('HEXISTS', topicKey, user) - 1 end
 if refreshRosterLease(memberKey, topicKey, pendingKey, user) ~= 0 then return 0 end
 local visible = redis.call('HDEL', topicKey, user)
 local pendingRemoved = redis.call('HDEL', pendingKey, user)

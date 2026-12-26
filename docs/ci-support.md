@@ -58,11 +58,12 @@ that connect real WebSocket clients:
   `cursor-empty-room`, `cursor-grant`, `cursor-message-native`,
   `cursor-movers-native`, `cursor-viewers`, `cursor-withdrawal`, `gap-notices`,
   `groups-pacing`, `guide-membership`, `membership-orders`,
-  `platform-inventory`, `presence-grace-reconnect`, `presence-join-takeback`,
-  `presence-observer-parity`, `presence-observers`, `registry-tabs`,
-  `registry-tabs-cap`, `revocation-native`, `smooth-stalls`,
-  `snapshot-rate-limit`, `system-envelope`, `topic-generation`,
-  `upgrade-admission-examples` and `watching-pages`;
+  `platform-inventory`, `presence-capacity`, `presence-grace-reconnect`,
+  `presence-grant`, `presence-join-takeback`, `presence-observer-parity`,
+  `presence-observers`, `registry-tabs`, `registry-tabs-cap`,
+  `revocation-native`, `smooth-stalls`, `snapshot-rate-limit`,
+  `system-envelope`, `topic-generation`, `upgrade-admission-examples` and
+  `watching-pages`;
 - single cases of Redis `breaker-compatibility`, `cursor-purge-native`,
   `doc-examples`, `notify`, `presence`, `presence-recovery`,
   `ratelimit-doc-outage`, `relay-queue`, `replay`, `replay-stream`, `session`
