@@ -886,7 +886,7 @@ is shown and a custom value replaces it:
 | Alarms | `alarm:{alarms}:*` |
 | Idempotency, sessions | `idem:*`, `sess:*` (records and their `byuser:` erasure indexes) |
 | Connection registry | `conns:*`, `regsess:*` (factory `keyPrefix` defaults to empty) |
-| Locks, leader, task fences | `lock:*`, `lock-fences:*`, `leader`, `fence:*` |
+| Locks, leader, task fences | `lock:*`, `lock-fences:*`, `leader`, `leader:*`, `fence:*` |
 | Cluster clock, topic broadcast | `clock:leader-offset`, `{topic-broadcast}:instances` |
 | Rate limits | `v2:ratelimit:*`, `v2:ratelimits:*`, `v2:ratelimitg:*` (per principal), `v1:ratelimit-tenant:*`, `v1:ratelimits-tenant:*`, `v1:ratelimitg-tenant:*` (`budget: 'tenant'`), `v1:ratelimitc:*` (composite), `v1:ratelimit-control:*`, exact `v1:ratelimit:emergency` (legacy factor access), `v1:upgrade-bucket:*` |
 | Webhook controls | `whbudget:*`, `whbreaker:*`, `whadmission:*` |

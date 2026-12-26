@@ -518,6 +518,100 @@ describe('redis leader (integration)', () => {
 		});
 	});
 
+	describe('cron jobs across a change of leader', () => {
+		const MINUTE = Date.UTC(2026, 0, 1, 9);
+		const opened = [];
+		const server = async (options = {}) => {
+			const own = createBackendClient({ keyPrefix: 'inttest-leader:' });
+			const leader = createLeader(own, { leaseMs: 900, renewMs: 300, ...options });
+			const cron = leader.isLeader[Symbol.for('svelte-realtime.cron-slots.v1')];
+			const led = vi.fn();
+			cron.onLead = led;
+			opened.push({ own, leader });
+			return { own, leader, cron, led };
+		};
+		const leading = async (options) => {
+			const it = await server(options);
+			await waitFor(it.leader.isLeader);
+			return it;
+		};
+
+		afterEach(async () => {
+			for (const { own } of opened.splice(0)) await own.quit().catch(() => {});
+		});
+
+		it('refuses a job that the old leader started, and only that', async () => {
+			const old = await leading();
+			expect(await old.cron.claim('jobs/mail', MINUTE, false)).toBe(true);
+			const ttl = await client.redis.pttl(client.key('leader:cron:jobs/mail'));
+			expect(ttl).toBeGreaterThan(110_000);
+			expect(ttl).toBeLessThanOrEqual(120_000);
+			await old.own.quit();
+
+			const next = await leading();
+			expect(next.led).toHaveBeenCalledTimes(1);
+			for (const late of [false, true]) {
+				expect(await next.cron.claim('jobs/mail', MINUTE, late)).toBe(false);
+				// The clock of the old server may have been ahead.
+				expect(await next.cron.claim('jobs/mail', MINUTE - 60_000, late)).toBe(false);
+			}
+			expect(await next.cron.claim('jobs/other', MINUTE, false)).toBe(true);
+			expect(await next.cron.claim('jobs/mail', MINUTE + 60_000, false)).toBe(true);
+			// The same claim sent again, as ioredis does after a lost connection.
+			expect(await next.cron.claim('jobs/mail', MINUTE + 60_000, false)).toBe(true);
+		});
+
+		it('makes up for a missed job after a clean stop, not after a crash', async () => {
+			const old = await leading();
+			const second = await server();
+			await old.leader.stop();
+			await waitFor(second.leader.isLeader);
+			expect(second.led).toHaveBeenCalledTimes(1);
+			expect(await second.cron.claim('jobs/mail', MINUTE, true)).toBe(true);
+
+			const third = await server();
+			second.own.redis.disconnect();
+			await waitFor(third.leader.isLeader, { timeoutMs: 5000 });
+			expect(await third.cron.claim('jobs/mail', MINUTE, false)).toBe(false);
+			expect(await third.cron.claim('jobs/mail', MINUTE + 60_000, true)).toBe(false);
+			expect(await third.cron.claim('jobs/mail', MINUTE + 60_000, false)).toBe(true);
+		}, 15_000);
+
+		it('says nothing to the next leader when nobody claimed jobs here', async () => {
+			const old = await leading();
+			old.cron.onLead = null;
+			await old.own.quit();
+			const next = await leading();
+			expect(await next.cron.claim('jobs/mail', MINUTE, true)).toBe(false);
+		});
+
+		it.skipIf(isClusterBackend())('runs the job without an answer of Redis, and then leaves missed ones out', async () => {
+			const old = await leading({ leaseMs: 9000, renewMs: 3000 });
+			const { stream } = old.own.redis;
+			stream.pause();
+			const started = Date.now();
+			const answers = await Promise.all([old.cron.claim('jobs/mail', MINUTE, false), old.cron.claim('jobs/late', MINUTE, true)]);
+			expect(answers).toEqual([true, false]);
+			expect(Date.now() - started).toBeLessThan(900);
+			stream.resume();
+			await old.own.quit();
+			const next = await leading();
+			expect(await next.cron.claim('jobs/other', MINUTE, true)).toBe(false);
+		});
+
+		it('reads an answer that waited behind busy JavaScript', async () => {
+			const old = await leading({ leaseMs: 9000, renewMs: 3000 });
+			await old.cron.claim('jobs/mail', MINUTE, false);
+			await old.own.quit();
+			const next = await leading({ leaseMs: 9000, renewMs: 3000 });
+			const answer = next.cron.claim('jobs/mail', MINUTE, false);
+			await new Promise((resolve) => setImmediate(resolve));
+			const until = Date.now() + 700;
+			while (Date.now() < until) { /* the application computes */ }
+			expect(await answer).toBe(false);
+		});
+	});
+
 	describe('currentLeader()', () => {
 		it('returns the live owner identity', async () => {
 			const l = createLeader(client, { instanceId: 'observer', leaseMs: 5000, renewMs: 1500 });

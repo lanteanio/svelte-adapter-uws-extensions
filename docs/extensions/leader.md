@@ -50,12 +50,24 @@ The compare-on-mutate guard on both renew and release means a stale tick from a 
 | shuts down cleanly | up to `renewMs` (10 seconds by default) |
 | crashes, or cannot reach Redis while it shuts down | up to `leaseMs + renewMs` (40 seconds by default) |
 
-Jobs that are due in that time are skipped, not made up for.
+`isLeader()` is false everywhere in that time, and work that depends on it is skipped, not made up for. Cron jobs of svelte-realtime are the exception after a clean stop, see [cron jobs and a change of leader](#cron-jobs-and-a-change-of-leader).
 
 Call `leader.stop()` yourself in two cases:
 
 - To release the lease as soon as the server has drained: `onShutdown(() => leader.stop())` with `onShutdown` from `svelte-realtime/server`. A later `redis.quit()` does not release it again.
 - When `quit()` does not do it: with a connection you opened without one of these two, and with `0.6.0-next.66` and earlier, 0.5 included. For svelte-realtime 0.5, which has no `onShutdown`, export `async function shutdown() { await leader.stop(); }` from `src/hooks.ws.js`.
+
+### Cron jobs and a change of leader
+
+When you pass `leader.isLeader` itself to svelte-realtime, a cron job runs once per minute across a change of leader. The leader notes each job in Redis as it starts it, in the key `<key>:cron:<job>` for two minutes, and a server that begins to lead asks for that note.
+
+- A job that the old leader has started does not run again on the new one, neither after a clean stop nor after a crash.
+- A job that came due after the old leader stopped runs on the new one, if that leads before the minute ends. After a crash such a job is left out, because a note can be missing then.
+- A job with seconds in its schedule is never made up for.
+- A server that dies between the note and the end of the job leaves the job unfinished. No other server repeats it.
+- If Redis does not answer within half a second, the job runs without a note, and [`EXTENSIONS-ERR-LEADER-CLAIM`](../errors.md#extensions-err-leader-claim) reports it. A change of leader in the same minute can then repeat it.
+
+This costs one script call for each job that runs, and nothing for a tick without one. It needs this release and the svelte-realtime release that goes with it on both the old and the new server, so the deploy that brings them can still run a job twice. A function of your own such as `() => leader.isLeader()`, or a leader of your own, elects a server as before but leaves no notes.
 
 ### Failure model: fail-closed
 
@@ -76,7 +88,7 @@ Run Redis with persistence, and with `maxmemory-policy noeviction` or another se
 
 A crashed leader is not affected: its key ends on time and a follower takes it on its next look. The follower leads once 6% of `leaseMs` (at most `renewMs`) have passed since the old lease ended, because a Redis clock that runs faster than the worker's ends the lease a little early. When `renewMs` is more than a third of `leaseMs`, followers look at the key more often than every `renewMs`. Use the same `leaseMs` and `renewMs` on every worker.
 
-A Redis user with restricted commands needs `EVALSHA`, `EVAL`, `GET`, `SET`, `PEXPIRE` and `PTTL` on the lease key.
+A Redis user with restricted commands needs `EVALSHA`, `EVAL`, `GET`, `SET`, `PEXPIRE` and `PTTL` on the lease key, and all but the last two on `<key>:cron:*` and `<key>:handover` for [cron jobs](#cron-jobs-and-a-change-of-leader).
 
 ### Options
 

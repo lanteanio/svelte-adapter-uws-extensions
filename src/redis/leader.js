@@ -52,6 +52,7 @@ import { keepClientCommandDataOutOfErrors, reportCommandError } from '../shared/
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/options.js';
 import { synchronous } from '../shared/callbacks.js';
+import { DEADLINE_EXCEEDED, raceDeadline } from './_relay-queue.js';
 
 const DEFAULT_KEY = 'leader';
 const DEFAULT_LEASE_MS = 30_000;
@@ -83,6 +84,32 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then
   return 1
 end
 return 0
+`;
+
+// svelte-realtime looks for this on the function it gets as `leader`:
+// - claim(job, slotAt, late) resolves with whether to run the job that is due
+//   for the minute or second beginning at slotAt, an epoch in milliseconds.
+//   late is for a job that came due while this worker did not lead.
+// - onLead is called when this worker begins to lead, but not when it first waits
+//   for a crashed leader. A missed job is not made up for then.
+const CRON_SLOTS = Symbol.for('svelte-realtime.cron-slots.v1');
+// Covers the minute of a job on servers whose clocks are a minute apart.
+const CLAIM_MS = 120_000;
+// A job starts without an answer after this long. It is less than a second, so
+// a job that runs every second does not skip any while Redis is away.
+const CLAIM_WAIT_MS = 500;
+
+// Stores the slot a job starts for, with its owner. Answers 0 when the job was
+// started for this slot or a later one, and 1 again to its own repeated claim.
+const CLAIM_SCRIPT = `
+-- LEADER_CLAIM
+local mine = ARGV[1] .. ' ' .. ARGV[2]
+local last = redis.call('GET', KEYS[1])
+if last and last ~= mine and tonumber(string.match(last, '^%d+')) >= tonumber(ARGV[1]) then
+  return 0
+end
+redis.call('SET', KEYS[1], mine, 'PX', ARGV[3])
+return 1
 `;
 
 /**
@@ -231,6 +258,12 @@ export function createLeader(client, options = {}) {
 		const now = monotonicNow();
 		return now < leaseDeadline && now >= leadFrom;
 	};
+	const cron = { claim, onLead: null };
+	Object.defineProperty(isLeader, CRON_SLOTS, { value: cron });
+	const handoverKey = client.key(key + ':handover');
+	// Until then a successor cannot tell every job that ran from one that did not.
+	let unclaimedUntil = 0;
+	let claimFailing = false;
 	const stopDashboard = registerClusterHealth('leader', () => ({ backend: 'redis', isLeader: isLeader() }));
 
 	function reportError(err, operation) {
@@ -245,6 +278,33 @@ export function createLeader(client, options = {}) {
 			if (!stopped) mLost?.inc({ key_class: keyClass });
 		}
 		if (mayStillHold && !stopped) reclaimUntil = Math.max(reclaimUntil, monotonicNow() + leaseMs);
+	}
+
+	async function answered(sent) {
+		let reply = await raceDeadline(sent, CLAIM_WAIT_MS);
+		// It may have arrived while the application kept the event loop busy.
+		if (reply === DEADLINE_EXCEEDED) reply = await raceDeadline(sent, 1);
+		if (reply === DEADLINE_EXCEEDED) throw new Error('leader: Redis did not answer the claim of a cron job within ' + CLAIM_WAIT_MS + ' ms');
+		return reply;
+	}
+
+	async function claim(job, slotAt, late) {
+		try {
+			// Only a leader that stopped cleanly has claimed all it ran. One that
+			// crashed, or an older version, may have run the job without a trace.
+			if (late && await answered(redis.get(handoverKey)) === null) return false;
+			const reply = await answered(sendRegardless(breaker, () =>
+				evalCached(redis, CLAIM_SCRIPT, 1, client.key(key + ':cron:' + job), slotAt, owner, CLAIM_MS)));
+			claimFailing = false;
+			return Number(reply) === 1;
+		} catch (err) {
+			reportCommandError(options, err);
+			if (!claimFailing) emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_CLAIM, { error: err, attributes: { keyClass, late } });
+			claimFailing = true;
+			if (late) return false;
+			unclaimedUntil = monotonicNow() + 60_000;
+			return true;
+		}
 	}
 
 	// The compare-and-extend script. Another store can open the shared breaker
@@ -340,6 +400,7 @@ export function createLeader(client, options = {}) {
 				else {
 					_isLeader = true;
 					mAcquired?.inc({ key_class: keyClass });
+					if (isLeader()) cron.onLead?.();
 				}
 			}
 		} catch (err) {
@@ -406,6 +467,11 @@ export function createLeader(client, options = {}) {
 			const now = monotonicNow();
 			const waiting = now < leadFrom || seenUntil > 0 || (ledUntil > 0 && now >= ledUntil);
 			if ((_isLeader || mayHoldLease) && !waiting) {
+				// The next leader then runs what came due since this one stopped.
+				// Without the note it leaves those jobs out.
+				const noted = cron.onLead && now >= unclaimedUntil
+					? redis.set(handoverKey, '1', 'PX', leaseMs).catch(() => {})
+					: undefined;
 				try {
 					// A final release must still free an owned lease during an
 					// outage. It reports no shared breaker verdict.
@@ -416,6 +482,7 @@ export function createLeader(client, options = {}) {
 					// accidentally release someone else's lease.
 					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_RELEASE, { error: err, attributes: { keyClass } });
 				}
+				await noted;
 				_isLeader = false;
 				mayHoldLease = false;
 				leaseDeadline = 0;
