@@ -1021,7 +1021,7 @@ export function createSmoothCluster(client, options = {}) {
 					}
 				} else if (kind === KIND_LEAVE) {
 					if (handlers.onLeave && typeof parsed.id === 'string') {
-						result = handlers.onLeave(topic, parsed.id, parsed.o);
+						result = handlers.onLeave(topic, parsed.id, parsed.o, parsed.e === 1);
 					}
 				} else if (kind === KIND_SHOOT) {
 					// A non-owner forwarded a client's shot; only the owner resolves it.
@@ -1132,7 +1132,7 @@ export function createSmoothCluster(client, options = {}) {
 		 *   - onSyncReply(wireTopic, corr, payload, epoch): requester resolves the pending sync for `corr`.
 		 *   - onBroadcast(wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch): every instance re-emits to local subscribers.
 		 *   - onAck(wireTopic, identity, payload, epoch): the commanding client's instance delivers the ack to its local socket.
-		 *   - onLeave(wireTopic, identity, originInstance): owner drops the surrogate and broadcasts the remove.
+		 *   - onLeave(wireTopic, identity, originInstance, erased): owner drops the surrogate and broadcasts the remove.
 		 *   - onShoot(wireTopic, identity, originInstance, payload): owner resolves a forwarded shot against its ring (the payload carries edge-measured durations).
 		 *   - onRelayGap(): optional; frames may have been missed, called once every channel is subscribed again (not after a first subscribe that succeeds).
 		 * Frames from the owner that carry no valid epoch are dropped.
@@ -1255,9 +1255,11 @@ export function createSmoothCluster(client, options = {}) {
 		 * @param {string} wireTopic
 		 * @param {string} identity
 		 * @param {string} originInstance
+		 * @param {boolean} [erased] - an erasure sent this leave, so the owner
+		 *   takes the person out of the saved state as well.
 		 */
-		relayLeave(wireTopic, identity, originInstance) {
-			publish({ i: instanceId, k: KIND_LEAVE, t: wireTopic, id: identity, o: originInstance });
+		relayLeave(wireTopic, identity, originInstance, erased) {
+			publish({ i: instanceId, k: KIND_LEAVE, t: wireTopic, id: identity, o: originInstance, ...(erased && { e: 1 }) });
 		},
 
 		/**

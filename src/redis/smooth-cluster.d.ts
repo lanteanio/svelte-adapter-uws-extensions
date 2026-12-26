@@ -70,8 +70,8 @@ export interface SmoothClusterHandlers {
 	onBroadcast?: (wireTopic: string, event: string, data: unknown, excludeIdentity: string | undefined, seq: number, ownerInstance: string, epoch: SmoothOwnershipEpoch) => void;
 	/** The commanding client's instance: deliver the ack to its local socket. */
 	onAck?: (wireTopic: string, identity: string, payload: unknown, epoch: SmoothOwnershipEpoch) => void;
-	/** Owner: drop the departed client's surrogate and broadcast the entity removal. */
-	onLeave?: (wireTopic: string, identity: string, originInstance: string) => void;
+	/** Owner: drop the departed client's surrogate and broadcast the entity removal. `erased` is true when an erasure sent the leave. */
+	onLeave?: (wireTopic: string, identity: string, originInstance: string, erased: boolean) => void;
 	/** Owner: resolve a forwarded shot against its ring. `payload` carries the edge-measured durations (`{ cmd, reach, rewindAge, detect? }`). */
 	onShoot?: (wireTopic: string, identity: string, originInstance: string, payload: unknown) => void;
 	/**
@@ -112,8 +112,8 @@ export interface SmoothCluster {
 	relayBroadcast(wireTopic: string, event: string, data: unknown, excludeIdentity: string | undefined, seq: number, epoch: SmoothOwnershipEpoch): void;
 	/** Relay an ack to the single instance the commanding client is on; sent only while tenure `epoch` is live. */
 	relayAck(wireTopic: string, identity: string, toInstance: string, payload: unknown, epoch: SmoothOwnershipEpoch): void;
-	/** Tell the owner a client left so it drops the surrogate and broadcasts the removal. */
-	relayLeave(wireTopic: string, identity: string, originInstance: string): void;
+	/** Tell the owner a client left so it drops the surrogate and broadcasts the removal. Pass `erased` when an erasure sends it, so the owner takes the person out of the saved state too. */
+	relayLeave(wireTopic: string, identity: string, originInstance: string, erased?: boolean): void;
 	/**
 	 * Become (or stay) the topic's tick owner. Pass the held epoch, or `null`
 	 * when the caller holds no tenure. A matching live lease continues under
