@@ -88,6 +88,11 @@ try {
 import { createDistributedSession, type DistributedSessionOptions } from 'svelte-adapter-uws-extensions/redis/session';
 import { createDistributedLock } from 'svelte-adapter-uws-extensions/redis/lock';
 import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
+import type { SmoothCluster, SmoothClusterHandlers } from 'svelte-adapter-uws-extensions/redis/smooth';
+// An app that wraps the handlers with three arguments keeps compiling.
+export function wrapLeave(cluster: SmoothCluster, handlers: SmoothClusterHandlers) {
+  cluster.onMessage({ ...handlers, onLeave: (topic: string, identity: string, origin: string) => { handlers.onLeave?.(topic, identity, origin); } });
+}
 import { createClusterClock } from 'svelte-adapter-uws-extensions/redis/clock';
 import { createClockSkewSampler } from 'svelte-adapter-uws-extensions/redis/clock-skew';
 import { createPublishRateAggregator } from 'svelte-adapter-uws-extensions/redis/publish-rate';

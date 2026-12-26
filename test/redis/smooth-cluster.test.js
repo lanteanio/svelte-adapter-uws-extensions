@@ -307,6 +307,18 @@ describe('createSmoothCluster relay', () => {
 		expect(ra.acks).toEqual([]);
 	});
 
+	it('tells the owner which leave an erasure sent', async () => {
+		const seen = [];
+		a.onMessage({ onLeave: (...args) => seen.push(args) });
+		b.relayLeave('__smooth:room:1', 'gone', b.instanceId);
+		b.relayLeave('__smooth:room:1', 'erased', b.instanceId, true);
+		await settle();
+		expect(seen).toEqual([
+			['__smooth:room:1', 'gone', b.instanceId, false],
+			['__smooth:room:1', 'erased', b.instanceId, true]
+		]);
+	});
+
 	it('relays a leave to the OTHER instance (the owner)', async () => {
 		b.relayLeave('__smooth:room:1', 'player-2', b.instanceId);
 		await settle();
