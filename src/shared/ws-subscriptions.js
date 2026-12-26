@@ -14,7 +14,7 @@
  */
 
 import subscriptions from '#adapter-module/subscriptions';
-const { observeSubscriptionRemovals, trackedSubscribe, trackedUnsubscribe, markSideEffectHooks } = subscriptions;
+const { observeSubscriptionRemovals, pendingSubscribe, trackedSubscribe, trackedUnsubscribe, markSideEffectHooks } = subscriptions;
 
 export const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
 
@@ -96,9 +96,15 @@ export function takeTurn(turns, ws, topic, wireTopic) {
 		lost = true;
 		turns.cancel(ws, topic);
 	});
-	return turn.then((admitted) => {
+	// Taking away a topic that the connection does not hold yet removes nothing,
+	// so no listener runs. It cancels what is pending for the topic.
+	let admitted = false;
+	return pendingSubscribe(ws, wireTopic, async (lane) => {
+		admitted = await turn && !lost && !lane.cancelled();
+		return hasWsSubscription(ws, wireTopic);
+	}).then(() => {
 		stop?.();
-		return admitted && !lost;
+		return admitted;
 	});
 }
 
