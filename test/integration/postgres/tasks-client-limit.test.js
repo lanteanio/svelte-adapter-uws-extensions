@@ -38,6 +38,18 @@ function occupy() {
 		while (busy) await client.query('SELECT pg_sleep(0.05)').catch(() => wait(1));
 	})();
 }
+/** Take every slot for this long. Resolves once PostgreSQL runs all of the queries. */
+async function fill(seconds) {
+	const held = Array.from({ length: LIMIT }, async () => {
+		for (;;) {
+			try { return await client.query('SELECT pg_sleep($1) AS held_slot', [seconds]); }
+			catch (reason) { if (reason.code !== 'PG_CAPACITY_EXCEEDED') throw reason; await wait(1); }
+		}
+	});
+	const running = async () => (await observer.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE state = 'active' AND query LIKE 'SELECT pg_sleep($1) AS held_slot'")).rows[0].n;
+	await expect.poll(running, { interval: 5 }).toBe(LIMIT);
+	return () => Promise.all(held);
+}
 /** What a recovery sweep on another worker does to the row. */
 const takeOver = () => observer.query("UPDATE svti_tasks SET fence = gen_random_uuid(), fence_expires_at = now() + interval '1 minute'");
 const row = async () => (await observer.query('SELECT status, attempts FROM svti_tasks')).rows;
@@ -167,10 +179,10 @@ it('await() keeps waiting on a runner whose first query meets a full client', as
 	await observer.query(`UPDATE svti_tasks SET status = 'committed', result = '"done"'`);
 	const waiting = createTaskRunner(client, { recoveryInterval: 0, dispatchInterval: 0, cleanupInterval: 0 });
 	try {
-		const held = Array.from({ length: LIMIT }, () => client.query('SELECT pg_sleep(0.8)'));
+		const released = await fill(1.5);
 		await expect(waiting.await(id, { timeout: 200 })).rejects.toMatchObject({ code: 'TASK_AWAIT_TIMEOUT', cause: { code: 'PG_CAPACITY_EXCEEDED' } });
 		expect(await waiting.await(id)).toBe('done');
-		await Promise.all(held);
+		await released();
 	} finally { await waiting.destroy(); }
 });
 
@@ -182,7 +194,7 @@ it('await() ends with its own timeout when the client stays full, and adds no op
 	const pool = client.pool.query.bind(client.pool);
 	client.pool.query = (...args) => { peak = Math.max(peak, ++open); return pool(...args).finally(() => open--); };
 	// Every slot stays taken, so not one read gets through.
-	const held = Array.from({ length: LIMIT }, () => client.query('SELECT pg_sleep(1.2)'));
+	const released = await fill(2);
 	const began = performance.now();
 	const outcomes = await Promise.all(Array.from({ length: 20 }, () => runner.await(id, { timeout: 500 }).catch(reason => reason)));
 	expect(performance.now() - began).toBeGreaterThan(490);
@@ -191,6 +203,6 @@ it('await() ends with its own timeout when the client stays full, and adds no op
 		expect(reason.message).toContain('status=unknown');
 	}
 	expect(peak).toBe(LIMIT);
-	await Promise.all(held);
+	await released();
 	await expect(runner.await('00000000-0000-4000-8000-000000000000')).rejects.toMatchObject({ code: 'TASK_NOT_FOUND' });
 });
