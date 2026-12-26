@@ -218,7 +218,7 @@ export const wrapped = createPgClient({ pool });
 
 ## Authorization model
 
-Direct extension methods are **authorization-free primitives**. They do not know who the caller is, what roles the caller has, or whether the requested action is allowed - they execute whatever trusted server code passes against the shared Redis or Postgres backend. Calling `replay.replay(ws, topic, since)`, `idempotency.handle(key, fn)`, `lock.withLock(key, fn)`, or `queue.enqueue(task)` is no more an authorization check than `redis.GET key` or `pg.query('SELECT ...')` is one. The client-facing presence hooks add the subscribe check documented in their section; those checks do not make direct server-side calls authorized.
+Direct extension methods are **authorization-free primitives**. They do not know who the caller is, what roles the caller has, or whether the requested action is allowed - they execute whatever trusted server code passes against the shared Redis or Postgres backend. Calling `replay.replay(ws, topic, since)`, `idempotency.handle(key, fn)`, `lock.withLock(key, fn)`, or `queue.enqueue(task)` is no more an authorization check than `redis.GET key` or `pg.query('SELECT ...')` is one. Client-facing cursor and presence message hooks add the membership or subscribe checks documented in their sections; those checks do not make direct server-side calls authorized.
 
 Your message handler is the gate. Identity is established at connect time by the adapter's [`upgrade()` hook](https://github.com/lanteanio/svelte-adapter-uws#authentication) and stashed on the socket via `ws.getUserData()`. Your `message()` handler reads that identity, decides whether the action is allowed, and **only then** invokes the extension:
 
@@ -1106,7 +1106,7 @@ Out of the box the broadcast path is a 60Hz world-state tick: each topic emits a
 
 Hash entries have a TTL so stale cursors from crashed instances get cleaned up automatically.
 
-> **Authorization:** cursors broadcast whatever trusted server code publishes to whoever is subscribed. Gate topic-subscribe and topic-publish in your handler. `cursors.hooks.message` does not check who sends a `cursor` or `cursor-snapshot` frame. If you turn on the adapter's `allowSystemTopicSubscribe`, `cursors.hooks.subscribe` asks your subscribe hook about `{topic}` before a client gets `__cursor:{topic}`; return its result from your own hook. See [Authorization model](#authorization-model).
+> **Authorization:** cursors broadcast whatever trusted server code publishes to whoever is subscribed. Gate topic-subscribe and topic-publish in your handler. Client `cursor` and `cursor-snapshot` frames routed through `cursors.hooks.message` additionally require the membership granted by `cursors.attach`; unattached sockets are ignored. If you turn on the adapter's `allowSystemTopicSubscribe`, `cursors.hooks.subscribe` asks your subscribe hook about `{topic}` before a client gets `__cursor:{topic}`; return its result from your own hook. See [Authorization model](#authorization-model).
 
 #### Setup
 
@@ -1123,7 +1123,7 @@ export const cursors = createCursor(redis, {
 
 #### Usage
 
-Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive those frames only if the extension has subscribed them server-side - the adapter's wire-level `__`-prefix gate intentionally denies client-sent `__cursor:` subscribe frames. Call `cursors.attach(ws, topic, platform)` from your authorized "join room" RPC (mirroring `presence.join`). Without it, every `update` fans out to an empty subscriber set.
+Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive those frames only if the extension has subscribed them server-side - the adapter's wire-level `__`-prefix gate intentionally denies client-sent `__cursor:` subscribe frames. Call `cursors.attach(ws, topic, platform)` from your authorized "join room" RPC (mirroring `presence.join`). Make that call again whenever the client reconnects, for example each time the adapter's `status` store turns to `open`: the new connection is not attached yet, and `cursors.hooks.message` ignores its moves and snapshot requests until it is. Joining once, when the page loads, is not enough.
 
 ```js
 // src/lib/server/rpc.js (or wherever you handle joinBoard / leaveBoard)
@@ -1138,7 +1138,21 @@ export function leaveBoard(ws, { topic, platform }) {
 }
 ```
 
-The hook reads the position from `data`, where the `move(topic, data)` of the adapter puts it.
+You can also do it on the server, without a change to the page. The adapter's `cursor()` store sends a `cursor-snapshot` message on every new connection. Attach there, after the same check as in your join call, for which `mayEnter` stands here:
+
+```js
+async function enter(ws, topic, platform) {
+  if (await mayEnter(ws, topic)) await cursors.attach(ws, topic, platform); // sends the snapshot too
+}
+
+// in the message hook below, before cursors.hooks.message
+if (msg.type === 'cursor-snapshot') {
+  enter(ws, msg.topic, platform).catch(() => {}); // a check that fails lets nobody in
+  return;
+}
+```
+
+Route parsed client frames through the message hook rather than calling `cursors.update` directly; the direct method is a trusted server-side primitive and does not check membership. The hook reads the position from `data`, where the `move(topic, data)` of the adapter puts it.
 
 ```js
 // src/hooks.ws.js

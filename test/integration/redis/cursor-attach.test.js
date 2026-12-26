@@ -98,6 +98,32 @@ describe('cursor attach on real servers', () => {
 		await vi.waitFor(async () => expect(await listening(a)).toBe(0));
 	});
 
+	it('ignores the messages of a connection that never attached or has left', async () => {
+		const { attach, cursor, server } = await start();
+		const users = [];
+		for (const id of ['mover', 'leaver', 'outsider']) users.push(await server.connect(id));
+		const [mover, leaver, outsider] = users;
+		await attach(mover, 'canvas');
+		await attach(leaver, 'canvas');
+		cursor.detach(leaver.ws, 'canvas', server.platform);
+		mover.send(move('canvas', 1));
+		await vi.waitFor(() => expect(xs(mover)).toEqual([1]));
+
+		for (const user of [leaver, outsider]) {
+			user.send(move('canvas', 99));
+			user.send({ type: 'cursor-snapshot', topic: 'canvas' });
+			await drain(user);
+		}
+		// Sent on the same Redis connection after any snapshot above.
+		await cursor.list('canvas');
+		mover.send(move('canvas', 2));
+		await vi.waitFor(() => expect(xs(mover)).toEqual([1, 2]));
+		for (const user of [leaver, outsider]) {
+			await drain(user);
+			expect(user.of('__cursor:canvas')).toEqual([]);
+		}
+	});
+
 	it('sends nothing to a connection that is detached while attach waits', async () => {
 		const [a, b] = [await start(), await start()];
 		const mover = await a.server.connect('mover');

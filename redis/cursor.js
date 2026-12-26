@@ -1151,6 +1151,7 @@ export function createCursor(client, options = {}) {
 			},
 			message(ws, { data, platform }) {
 				if (data && data.type === 'cursor' && data.topic && typeof data.topic === 'string' && data.data !== undefined) {
+					if (!hasCursorMembership(ws, data.topic)) return _warnCursorNotAttached();
 					tracker.update(ws, data.topic, data.data, platform);
 					return;
 				}
@@ -1165,6 +1166,7 @@ export function createCursor(client, options = {}) {
 				// the adapter dedups when the topic is already in the user data
 				// set) still gets a fresh catalog + bulk.
 				if (data && data.type === 'cursor-snapshot' && typeof data.topic === 'string') {
+					if (!hasCursorMembership(ws, data.topic)) return;
 					// Fire-and-forget, so the rejection needs an owner here: an
 					// unhandled one terminates the worker.
 					tracker.snapshot(ws, data.topic, platform).catch(() => { /* snapshot is best-effort */ });
@@ -1197,6 +1199,23 @@ function hasCursorMembership(ws, topic) {
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * A dropped move has no other sign than a cursor that nobody sees. The topic
+ * comes from the client and stays out of the log.
+ */
+let _cursorNotAttachedWarned = false;
+
+function _warnCursorNotAttached() {
+	if (_cursorNotAttachedWarned) return;
+	_cursorNotAttachedWarned = true;
+	console.warn(
+		'[redis/cursor] hooks.message dropped a cursor move: the connection is not attached to the topic. ' +
+		'Call cursors.attach(ws, topic, platform) when a user enters a room, and again after every reconnect, ' +
+		'because a new connection starts without it. A single move right before the first attach or after a detach is harmless. ' +
+		'This warning fires once per process.'
+	);
 }
 
 /**

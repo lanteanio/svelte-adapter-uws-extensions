@@ -445,6 +445,20 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
+		it('hooks.message ignores cursor updates for rooms the socket never attached to', () => {
+			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+			const ws = mockWs({ id: 'outsider' });
+
+			c.hooks.message(ws, {
+				data: { type: 'cursor', topic: 'private-canvas', data: { x: 42 } },
+				platform
+			});
+
+			expect(c.stats().activeTopicsTotal).toBe(0);
+			expect(platform.published).toHaveLength(0);
+			c.destroy();
+		});
+
 		it.each([[['canvas']], [''], [null], [7]])('hooks.message ignores a move for the topic %j', async (topic) => {
 			const ws = mockWs({ id: '1' });
 			await cursors.attach(ws, 'canvas', platform);
@@ -482,6 +496,48 @@ describe('redis cursor', () => {
 			const sent = platform.sent.filter((s) => s.topic === '__cursor:canvas');
 			expect(sent.length).toBeGreaterThan(0);
 			c.destroy();
+		});
+
+		it('hooks.message ignores cursor-snapshot frames for rooms the socket never attached to', async () => {
+			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+			const mover = mockWs({ id: 'member' });
+			const outsider = mockWs({ id: 'outsider' });
+			c.update(mover, 'private-canvas', { x: 5 }, platform);
+			platform.reset();
+
+			c.hooks.message(outsider, {
+				data: { type: 'cursor-snapshot', topic: 'private-canvas' },
+				platform
+			});
+			await new Promise((r) => setTimeout(r, 5));
+
+			expect(platform.sent).toHaveLength(0);
+			c.destroy();
+		});
+
+		it('hooks.message says once that a move was dropped because the connection is not attached', async () => {
+			vi.resetModules();
+			const { createCursor: createFresh } = await import('../../redis/cursor.js');
+			const c = createFresh(client);
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			try {
+				const ws = mockWs({ id: '1' });
+				const move = { data: { type: 'cursor', topic: 'secret-canvas', data: { x: 1 } }, platform };
+				c.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'secret-canvas' }, platform });
+				await c.attach(ws, 'secret-canvas', platform);
+				c.hooks.message(ws, move);
+				expect(warn).not.toHaveBeenCalled();
+
+				c.detach(ws, 'secret-canvas', platform);
+				c.hooks.message(ws, move);
+				c.hooks.message(ws, move);
+				expect(warn).toHaveBeenCalledTimes(1);
+				expect(warn.mock.calls[0][0]).toContain('cursors.attach(ws, topic, platform)');
+				expect(warn.mock.calls[0][0]).not.toContain('secret-canvas');
+			} finally {
+				warn.mockRestore();
+				c.destroy();
+			}
 		});
 
 		it('hooks.subscribe refuses __cursor:{topic} when the check denies, throws or is missing', async () => {
