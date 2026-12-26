@@ -22,6 +22,10 @@ describe('scheduled external documentation checks', () => {
 		expect((await crawlUrl('https://example.com/gone', { fetchImpl: async () => new Response('<title>404 - Page not found</title>', { headers: { 'content-type': 'text/html' } }) })).ok).toBe(false);
 		expect(looksLikeSoft404('<h1>How to handle 404 responses</h1>')).toBe(false);
 	});
+	it('names a page behind a rate limit without failing', async () => {
+		expect(await crawlUrl('https://example.com/busy', { fetchImpl: async () => new Response('', { status: 429 }) })).toMatchObject({ ok: true, kind: 'rate-limited' });
+	});
+
 	it('recognizes only an exact sign-in redirect for an authenticated GitHub form', async () => {
 		const form = 'https://github.com/lanteanio/svelte-adapter-uws-extensions/issues/new?template=bug_report.yml';
 		const fetchImpl = url => url === form

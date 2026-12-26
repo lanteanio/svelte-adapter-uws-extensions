@@ -264,6 +264,10 @@ export async function crawlUrl(startUrl, options = {}) {
 				continue;
 			}
 		}
+		// A rate limit says nothing about the page. GitHub answers it to shared addresses.
+		if (response.status === 429) {
+			return { ok: true, kind: 'rate-limited', url: startUrl, finalUrl: current, status: response.status, redirects, detail: 'HTTP 429, not checked' };
+		}
 		if (response.status >= 400) {
 			return { ok: false, kind: 'http-error', url: startUrl, finalUrl: current, status: response.status, redirects, detail: `HTTP ${response.status}` };
 		}
