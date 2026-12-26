@@ -17,6 +17,8 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
 	await observer.query('TRUNCATE svti_tasks');
+	await createIdempotencyStore(observer, { cleanupInterval: 0 }).ready();
+	await observer.query('TRUNCATE svti_idempotency');
 	client = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, maxInFlight: LIMIT });
 });
 afterEach(async () => {
