@@ -571,7 +571,7 @@ it('leaves the slots a burst does not need to competing reads', async () => {
 		await replay.seq('room');
 		const lease = await db.connect();
 		const writes = [...burst(100, replay), ...Array.from({ length: 100 }, (_, i) => replay.publish(platform, 'pending:' + i, 'step', 0))];
-		const reads = Promise.allSettled(Array.from({ length: 99 }, () => replay.seq('other')));
+		const reads = Promise.allSettled(Array.from({ length: 50 }, () => replay.seq('other')));
 		await delay(25);
 		lease.release();
 		const results = await Promise.all(writes);

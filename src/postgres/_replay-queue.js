@@ -139,7 +139,7 @@ export function createReplayQueue(client, { breaker, ensure, starting, opened, p
 			const first = entries[i];
 			first.slot = places?.place();
 			if (first.slot === null) {
-				try { first.slot = await places.wait(first.deadline - monotonicNow()); }
+				try { first.slot = await places.wait(first.deadline); }
 				catch (error) {
 					refuse(first, error);
 					i++;

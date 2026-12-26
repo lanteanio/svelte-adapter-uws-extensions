@@ -136,9 +136,8 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			if (!this.active) vacate();
 		}
 	}
-	// More statements at once than connections would only wait in the driver,
-	// where a burst over many topics would take every slot from other callers.
-	const maxReserved = Math.min(maxInFlight, pool.options?.max > 0 ? pool.options.max : maxInFlight);
+	// A burst over many topics leaves the other half to everybody else.
+	const maxReserved = Math.ceil(maxInFlight / 2);
 	let reserved = 0, first = null, last = null;
 	const replay = {
 		// Refused at the limit, for a start that nobody has queued.
@@ -150,33 +149,52 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 		place() {
 			return first === null && reserved < maxReserved && inFlight < maxInFlight ? new Reservation() : null;
 		},
-		wait(ms) {
+		// Rejects at `due`, on the monotonic clock.
+		wait(due) {
 			return new Promise((resolve, reject) => {
-				const turn = { resolve, timer: undefined, next: null };
-				if (ms !== Infinity) {
-					turn.timer = setTimer(() => {
-						turn.resolve = null;
-						while (first !== null && first.resolve === null) first = first.next;
-						reject(new TimeoutError('postgres', 'replay queue'));
-					}, Math.max(0, Math.ceil(ms)));
-					turn.timer?.unref?.();
-				}
+				const turn = { resolve, reject, due, next: null };
 				if (first === null) first = turn;
 				else last.next = turn;
 				last = turn;
+				if (due < wakeAt) wake(due);
 			});
 		},
 		// For work without a deadline of its own.
 		take() { return replay.place() ?? replay.wait(Infinity); }
 	};
+	// One timer for the line. It may find nobody left whose time is up.
+	let timer, wakeAt = Infinity;
+	function wake(due) {
+		if (timer !== undefined) clearTimer(timer);
+		wakeAt = due;
+		timer = setTimer(expire, Math.max(0, Math.ceil(due - monotonicNow())));
+		timer?.unref?.();
+	}
+	function expire() {
+		const now = monotonicNow();
+		let turn = first, due = Infinity;
+		timer = undefined;
+		wakeAt = Infinity;
+		first = last = null;
+		for (; turn !== null; turn = turn.next) {
+			if (turn.due <= now) {
+				turn.reject(new TimeoutError('postgres', 'replay queue'));
+				continue;
+			}
+			if (first === null) first = turn;
+			else last.next = turn;
+			last = turn;
+			if (turn.due < due) due = turn.due;
+		}
+		if (last !== null) last.next = null;
+		if (due < Infinity) wake(due);
+	}
 	function leave() {
 		inFlight--;
 		while (first !== null && reserved < maxReserved && inFlight < maxInFlight) {
-			const { resolve, timer } = first;
-			first = first.next;
-			if (resolve === null) continue;
-			if (timer !== undefined) clearTimer(timer);
-			resolve(new Reservation());
+			const turn = first;
+			first = turn.next;
+			turn.resolve(new Reservation());
 		}
 	}
 	function vacate() {
