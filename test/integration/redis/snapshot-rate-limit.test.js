@@ -172,6 +172,8 @@ describe.runIf(nativeTestServer)('client snapshot requests', () => {
 			const begun = performance.now();
 			viewer.send(kind + '-snapshot', 'room');
 			await poll(() => viewer.frames.filter(f => f.event === first).length).toBe(1);
+			// The time goes out before the cursors are read.
+			await poll(reads).toBe(1);
 			viewer.send(kind + '-snapshot', 'room');
 			viewer.send('subscribe', 'marker');
 			await poll(() => viewer.ws.isSubscribed('marker')).toBe(true);

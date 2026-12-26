@@ -201,7 +201,8 @@ describe.skipIf(!shardedPubsub)('sharded rollback on Redis Cluster', () => {
 			}
 			cleanup.stream.pause();
 			const full = bus.followBatch(fresh.slice(0, 64));
-			expect(cleanup.commandQueue.length).toBe(64);
+			// The bus may still read the slot map after the cluster was down.
+			await until(() => cleanup.commandQueue.length === 64);
 			if (mode === 'slot move') await move(topic, 2, 1);
 			await until(() => discovered(topic));
 			await bus.unfollow(topic);
@@ -289,7 +290,7 @@ describe.skipIf(!shardedPubsub)('sharded rollback on Redis Cluster', () => {
 			const results = Promise.allSettled([bus.follow(deny), bus.followBatch([deny])]);
 			try {
 				await move(held, 1, 0);
-				await until(() => !cleanup.condition.subscriber);
+				await until(() => !cleanup.condition.subscriber.channels('ssubscribe').length);
 				expect(cleanup.commandQueue.length).toBe(2);
 			} finally {
 				stream.uncork();
@@ -328,7 +329,7 @@ describe.skipIf(!shardedPubsub)('sharded rollback on Redis Cluster', () => {
 			const results = Promise.allSettled([bus.follow(deny), bus.followBatch([deny])]);
 			try {
 				await move(held, 1, 0);
-				await until(() => !cleanup.condition.subscriber);
+				await until(() => !cleanup.condition.subscriber.channels('ssubscribe').length);
 			} finally {
 				stream.uncork();
 			}
