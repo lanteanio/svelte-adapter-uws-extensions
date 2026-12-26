@@ -16,8 +16,13 @@ const refusedAdmission = Symbol.for('svti.pg.capacityRefusal');
 export const pastLimit = Object.freeze({ slot: Symbol.for('svti.pg.pastLimit') });
 
 // Replay takes the same slots as query() and connect(), but waits in line for
-// one instead of being refused.
-export const replayAdmission = new WeakMap();
+// one instead of being refused. Kept on the client under a shared symbol, so
+// that a store from a second copy of this module finds it too.
+const replaySlots = Symbol.for('svti.pg.replaySlots');
+export const replayAdmission = {
+	get: client => client[replaySlots],
+	set(client, replay) { Object.defineProperty(client, replaySlots, { value: replay }); }
+};
 
 /** An error that refusedBeforeAdmission() recognizes. */
 export function capacityRefusal(message) {

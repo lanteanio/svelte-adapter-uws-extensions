@@ -615,6 +615,18 @@ it.each([[1, 5000], [8, 5000], [480, 480]])('stores a burst over %i topic(s) tha
 	} finally { replay.destroy(); await db.end(); }
 });
 
+it('waits for the slots of a client from another copy of the package', async () => {
+	const db = createPgClient({ connectionString, autoShutdown: false, maxInFlight: 10 });
+	vi.resetModules();
+	const { createReplay: createCopy } = await import('../../../src/postgres/replay.js');
+	expect(createCopy).not.toBe(createReplay);
+	const replay = createCopy(db, options);
+	try {
+		const results = await Promise.all(Array.from({ length: 100 }, (_, i) => replay.publish(platform, 'copy:' + i, 'step', i)));
+		expect(results.filter(r => r.outcome !== 'committed')).toEqual([]);
+	} finally { replay.destroy(); await db.end(); }
+});
+
 it('trims and evicts in a burst without a refused statement', async () => {
 	const db = createPgClient({ connectionString, autoShutdown: false, maxInFlight: 10 });
 	const replay = createReplay(db, { ...options, size: 5, maxTopics: 5 });

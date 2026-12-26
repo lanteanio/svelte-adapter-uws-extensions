@@ -31,6 +31,8 @@ export interface PgReplayOptions {
 	 * instances. The unsequenced frame cannot move a client's watermark. A
 	 * write whose reply was lost may be stored and never falls back.
 	 * `replay_storage_fallbacks_total{topic}` counts these attempts.
+	 * A call past `maxPending` or `maxPendingBytes` also waits for its turn, so
+	 * they do not bound the memory in this mode.
 	 * @default false
 	 */
 	localFanoutOnStorageFailure?: boolean;
