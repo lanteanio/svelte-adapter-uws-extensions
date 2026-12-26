@@ -54,35 +54,60 @@ export function rejectedStatement(error) {
 		&& !/^(?:08|57P|40003|XX)/.test(code);
 }
 
-const guardedPools = new WeakSet();
-/** @type {WeakMap<object, unknown>} connection -> what ended it, undefined while it lives */
+/** @type {WeakMap<object, unknown>} connection -> what ended it while it was handed out */
 const losses = new WeakMap();
 
-/**
- * Listen for the end of every connection of `pool`, for as long as it exists.
- *
- * pg-pool takes its own listener off when it hands a connection out, and a
- * promise tells the caller only after other events have run. When PostgreSQL
- * ends the connection in between, an `error` event without a listener would
- * stop the process. A pool of the application can already have connections, so
- * those are met when they are handed out.
- *
- * @param {any} pool
- * @param {boolean} owned
- */
-export function guardConnections(pool, owned) {
-	if (guardedPools.has(pool) || typeof pool.on !== 'function') return;
-	guardedPools.add(pool);
-	pool.on(owned ? 'connect' : 'acquire', (client) => {
-		if (losses.has(client) || typeof client?.on !== 'function') return;
-		losses.set(client, undefined);
-		client.on('error', (error) => { if (losses.get(client) === undefined) losses.set(client, error); });
-	});
-}
-
-/** What ended a connection of a guarded pool, or undefined. @param {any} client */
+/** What ended a connection that checkOut() has given, or undefined. @param {any} client */
 export function connectionLoss(client) {
 	return losses.get(client);
+}
+
+/** Hear the end of `client` until it is released. @param {any} client */
+function listen(client) {
+	if (typeof client?.removeListener !== 'function' || typeof client.release !== 'function') return client;
+	const release = client.release;
+	const onError = (error) => { if (losses.get(client) === undefined) losses.set(client, error); };
+	try {
+		client.release = function (error) {
+			// Before the release: pg-pool can hand the connection on within it.
+			client.release = release;
+			client.removeListener('error', onError);
+			return release.call(this, error);
+		};
+	} catch { return client; /* a frozen stand-in, which connect() refuses */ }
+	losses.set(client, undefined);
+	client.on('error', onError);
+	return client;
+}
+
+/**
+ * Take a connection out of `pool` and listen for its end while it is out.
+ *
+ * pg-pool stops listening when it hands a connection out, and an `error`
+ * event without a listener ends the process. The callback runs before any
+ * other event can; a promise would resolve too late. A pool stand-in whose
+ * connect() declares no parameter is asked for a promise: it may wait for the
+ * connection itself, and with a callback pg-pool returns none. Connections
+ * that the application takes by itself are left alone.
+ *
+ * @param {any} pool
+ * @returns {Promise<any>}
+ */
+async function checkOut(pool) {
+	if (pool.connect.length === 0) return listen(await pool.connect());
+	return new Promise((resolve, reject) => {
+		let taken = false;
+		const take = (error, client) => {
+			if (taken) return;
+			if (client) {
+				taken = true;
+				resolve(listen(client));
+			} else if (error) reject(error);
+		};
+		Promise.resolve(pool.connect(take)).then(client => {
+			if (typeof client?.query === 'function') take(undefined, client);
+		}, reject);
+	});
 }
 
 function labelsForOperation(operation) {
@@ -277,7 +302,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 		}
 		if (!signal && !metrics) {
 			try {
-				const pending = operation === 'query' ? pool.query(text, values) : pool.connect();
+				const pending = operation === 'query' ? pool.query(text, values) : checkOut(pool);
 				if (!ours) return pending.then(settled, failed);
 				return pending.then(value => { free(); return value; }, error => { free(); throw redactError(error); });
 			} catch (error) {
@@ -308,7 +333,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			try { if (onAbort) signal.addEventListener('abort', onAbort, { once: true }); }
 			catch (error) { finish(error, true); reject(redactError(error)); return; }
 			let pending;
-			try { pending = operation === 'query' ? pool.query(text, values) : pool.connect(); }
+			try { pending = operation === 'query' ? pool.query(text, values) : checkOut(pool); }
 			catch (error) { finish(error, true); reject(redactError(error)); return; }
 			Promise.resolve(pending).then((value) => {
 				finish();
@@ -347,8 +372,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 		},
 		connect(options) {
 			if (!maxInFlight && !metrics && options?.signal === undefined) {
-				try { return pool.connect().catch(rethrow); }
-				catch (error) { return Promise.reject(redactError(error)); }
+				return checkOut(pool).catch(rethrow);
 			}
 			return run('connect', undefined, undefined, options?.signal, options?.slot);
 		}

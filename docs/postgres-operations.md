@@ -94,10 +94,16 @@ primary (a DNS name, virtual IP or provider endpoint). Every store writes, and
 against a read replica. During a failover, queries fail with connection errors
 that the store breakers count; pooled connections that broke are discarded and
 replaced on later checkouts. The error is a `ConnectionError` with the code
-`CONNECTION_FAILED`, also when a connection ends just as it is handed out. Repeat
-the call then. Only after a failed `COMMIT` check first whether it took effect. Automatic migration retries connection failures,
-including temporary name resolution while the endpoint moves. Notification
-bridges reconnect, confirm the new session and LISTEN again; advisory locks die
+`CONNECTION_FAILED`, also when a connection ends just as it is handed out. After
+it nobody knows whether a write is stored, because PostgreSQL may have done it
+and only the answer got lost. `enqueue()` of the job queue or the task runner,
+or an `INSERT` of your own, can store its row twice when you repeat it. Look
+first whether the row is there, or give it a unique key and ignore the conflict.
+Safe to repeat are reads, `clear()`, `clearTopic()`, `migrate()`, and `run()`
+of the task runner with an `idempotencyKey` and an idempotency store.
+
+Automatic migration retries connection failures, including temporary name
+resolution while the endpoint moves. Notification bridges reconnect, confirm the new session and LISTEN again; advisory locks die
 with the old primary, so one follower takes leadership. Notifications committed
 during the switch are not delivered, as for any reconnect.
 

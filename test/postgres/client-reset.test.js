@@ -370,17 +370,15 @@ it('returns a connection of the native driver, which has no socket, the way it a
 
 describe('a connection that PostgreSQL ends', () => {
 	const ended = { name: 'ConnectionError', code: 'CONNECTION_FAILED', cause: { code: '57P01' } };
+	function appPool(port) {
+		const pool = new pg.Pool({ connectionString: 'postgres://test:test@127.0.0.1:' + port + '/test', max: 1 });
+		pool.on('error', () => {});
+		cleanup.push(() => pool.end());
+		return pool;
+	}
 	const clients = {
 		'its own pool': { last: 'tcp_keepalives_idle', open },
-		'a pool of the application': {
-			last: 'login',
-			open(port) {
-				const pool = new pg.Pool({ connectionString: 'postgres://test:test@127.0.0.1:' + port + '/test', max: 1 });
-				pool.on('error', () => {});
-				cleanup.push(() => pool.end());
-				return createPgClient({ pool });
-			}
-		}
+		'a pool of the application': { last: 'login', open: (port) => createPgClient({ pool: appPool(port) }) }
 	};
 
 	describe.each(Object.keys(clients))('of %s', (kind) => {
@@ -407,5 +405,56 @@ describe('a connection that PostgreSQL ends', () => {
 			checkout.release();
 			await client.query('UPDATE ok');
 		});
+	});
+
+	describe('of a wrapper around a pool', () => {
+		const wrappers = {
+			'that has only query and connect': (pool) => ({ connect: () => pool.connect() }),
+			'that uses the connection before it returns it': (pool) => ({
+				async connect(...args) {
+					const connection = await pool.connect(...args);
+					connection.tag = 'x';
+					return connection;
+				}
+			}),
+			'that answers a callback and a promise': (pool) => ({
+				async connect(callback) {
+					const connection = await pool.connect();
+					callback(undefined, connection);
+					return connection;
+				}
+			})
+		};
+
+		it.each(Object.keys(wrappers))('%s rejects the next statement and gives every connection back', async (name) => {
+			const server = await fakePostgres({ last: 'first' });
+			const pool = appPool(server.port);
+			const client = createPgClient({ pool: { query: (...args) => pool.query(...args), ...wrappers[name](pool) } });
+			const checkout = await client.connect();
+			await checkout.query('UPDATE first');
+			await vi.waitFor(() => expect(server.ends).toHaveLength(1));
+			await expect(checkout.query('UPDATE ok')).rejects.toMatchObject(ended);
+			checkout.release();
+			let connection;
+			for (let i = 0; i < 3; i++) {
+				connection = await client.connect();
+				connection.release();
+			}
+			expect(pool.idleCount).toBe(1);
+			expect(connection.listenerCount('error')).toBe(1);
+		});
+	});
+
+	it('listens only while a caller of this package has the connection', async () => {
+		const server = await fakePostgres();
+		const pool = appPool(server.port);
+		const client = createPgClient({ pool });
+		const ours = await client.connect();
+		expect(ours.listenerCount('error')).toBe(1);
+		ours.release();
+		const theirs = await pool.connect();
+		expect(theirs).toBe(ours);
+		expect(theirs.listenerCount('error')).toBe(0);
+		theirs.release();
 	});
 });

@@ -18,7 +18,7 @@
  *
  * A connection that ends during the transaction is reported once. The
  * statement in flight, or the next one, rejects with the failure. The client
- * keeps the process alive (see guardConnections() in _pool-operations.js).
+ * keeps the process alive (see checkOut() in _pool-operations.js).
  *
  * @module svelte-adapter-uws-extensions/shared/pg-tx
  */

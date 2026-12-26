@@ -10,7 +10,7 @@
 import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboard.js';
 import pg from 'pg';
 import { registerPgLifecycle, settlePgWork } from './_client-lifecycle.js';
-import { connectionLoss, createPoolOperations, guardConnections, isPgTimeout, replayAdmission, stripPreparedName } from './_pool-operations.js';
+import { connectionLoss, createPoolOperations, isPgTimeout, replayAdmission, stripPreparedName } from './_pool-operations.js';
 import { createPoolClient } from './_pool-client.js';
 import { withTimeoutSignal } from './_timeout-signal.js';
 import { ConnectionError, TimeoutError, isNetworkFailure, nameAndCodeOnly } from '../shared/errors.js';
@@ -186,7 +186,6 @@ export function createPgClient(opts) {
 		pool = externalPool;
 	}
 
-	guardConnections(pool, ownedPool);
 	const operations = createPoolOperations(pool, maxInFlight, opts.metrics, postgresFailure, preparedStatements);
 
 	let ended = false;
