@@ -189,7 +189,7 @@ describe('cursor room membership', () => {
 		await cursors.hooks.subscribe(mockWs({ id: 'watcher' }), '__cursor:board', { platform });
 		await cursors.attach(mockWs({ id: 'member' }), 'board', platform);
 		expect(platform.checkedSubscribe.map(({ topic, options }) => [topic, options])).toEqual([
-			['board', { requireGrant: true }],
+			['board', { requireGrant: true, tap: '__cursor:board' }],
 			['board', undefined]
 		]);
 		cursors.destroy();

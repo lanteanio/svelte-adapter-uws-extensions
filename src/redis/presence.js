@@ -74,7 +74,7 @@ import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS, MAX_
 import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
-import { addWsSubscription, hasWsSubscription, removeWsSubscription, takeTurn, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
+import { addWsSubscription, hasWsSubscription, removeWsSubscription, takeTurn, WS_SUBSCRIPTIONS, observerLane, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import presencePlugin from '#adapter-module/plugins/presence';
 import subscriptions from '#adapter-module/subscriptions';
 const { createPresenceWireCodec } = presencePlugin;
@@ -2362,10 +2362,10 @@ export function createPresence(client, options = {}) {
 
 	// Check the real topic even for a request addressed to the tap. A
 	// grant-only check runs this policy without opening either role.
-	async function checkObserver(ws, topic, platform) {
+	async function checkObserver(ws, topic, platform, check) {
 		if (typeof platform?.checkSubscribe !== 'function') return 'FORBIDDEN';
 		let denial;
-		try { denial = await platform.checkSubscribe(ws, topic, OBSERVER_LANE); } catch { return 'FORBIDDEN'; }
+		try { denial = await platform.checkSubscribe(ws, topic, check); } catch { return 'FORBIDDEN'; }
 		if (denial === false) return 'FORBIDDEN';
 		if (denial) return denial;
 	}
@@ -2375,10 +2375,10 @@ export function createPresence(client, options = {}) {
 	 * room is revoked during the check, the lane also takes back a membership
 	 * that the application's subscribe hook granted in the meantime.
 	 */
-	async function authorizeObserver(ws, topic, platform) {
+	async function authorizeObserver(ws, topic, platform, check) {
 		let denial = 'FORBIDDEN';
 		await pendingSubscribe(ws, topic, async () => {
-			denial = await checkObserver(ws, topic, platform);
+			denial = await checkObserver(ws, topic, platform, check);
 			// The check can allow a room this socket has not subscribed to.
 			// That opens the tap and never grants the room itself.
 			return !denial && hasWsSubscription(ws, topic);
@@ -2452,7 +2452,8 @@ export function createPresence(client, options = {}) {
 
 	/** @returns {Promise<string | undefined>} the refusal, or nothing once the roster is sent */
 	async function openTap(ws, topic, platform, request) {
-		const denial = await authorizeObserver(ws, topic, platform);
+		const presenceTopic = '__presence:' + topic, check = observerLane(presenceTopic);
+		const denial = await authorizeObserver(ws, topic, platform, check);
 		if (denial) return denial;
 		if (request.cancelled) return 'FORBIDDEN';
 		const admission = guardBreaker(b);
@@ -2478,11 +2479,15 @@ export function createPresence(client, options = {}) {
 		// A breaker transition can synchronously close the connection
 		// or stop the tracker when the read succeeds.
 		if (request.cancelled) return 'FORBIDDEN';
-		const presenceTopic = '__presence:' + topic;
 		const observing = syncObservers.get(ws)?.has(topic);
+		// Let through because join() has put it on the channel: it gets the list and
+		// stays a member. An observer would keep the channel, and with it the list,
+		// after it has been taken out of the room.
+		const member = check.tapOnly && !hasWsSubscription(ws, topic);
+		if (member && !hasWsSubscription(ws, presenceTopic)) return 'FORBIDDEN';
 		try {
 			if (!addWsSubscription(ws, presenceTopic)) return 'RATE_LIMITED';
-			if (!observing) {
+			if (!observing && !member) {
 				let topics = syncObservers.get(ws);
 				if (!topics) {
 					syncObservers.set(ws, topics = new Set());
@@ -2501,7 +2506,7 @@ export function createPresence(client, options = {}) {
 			emitTo(ws, presenceTopic, 'state', state, platform);
 			if (request.cancelled) return 'FORBIDDEN';
 		} catch {
-			if (!observing) removeObserver(ws, topic);
+			if (!observing && !member) removeObserver(ws, topic);
 			return 'FORBIDDEN';
 		}
 	}
@@ -3643,7 +3648,7 @@ export function createPresence(client, options = {}) {
 					// A name presence never tracks has no roster to observe;
 					// refuse it before authorizing rather than landing the tap.
 					if (realTopic.length === 0 || realTopic.startsWith('__') || !isFramableTopic(realTopic)) return 'INVALID_TOPIC';
-					if (authorizationOnly) return checkObserver(ws, realTopic, platform);
+					if (authorizationOnly) return checkObserver(ws, realTopic, platform, { requireGrant: true });
 					// Return the denial: the adapter treats anything that is
 					// not `false` or a string as ALLOW, so swallowing it would
 					// withhold the roster while still subscribing the socket
