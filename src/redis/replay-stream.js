@@ -871,5 +871,5 @@ export function createStreamReplay(client, options = {}) {
 			});
 		}
 	};
-	return losses.guard(tracker);
+	return losses.attach(tracker);
 }

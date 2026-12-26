@@ -45,7 +45,7 @@ An event that was not stored takes no number, so the numbers of a topic show no 
 | `publish()` rejects, for example with `REPLAY_SERIALIZATION_FAILED` for an event larger than `maxDataBytes` | yes | yes |
 | `publishBatch()` or `publishIdempotent()` rejects | yes, for each topic of the call | yes |
 | `fanout-failed`, a replication that was not confirmed, `retention-failed` that was not sent | no, the event is stored | yes |
-| A refused number (`REPLAY_SEQ_MODE`, `REPLAY_SEQ_NOT_INCREASING`) | no | no |
+| A refused number (`REPLAY_SEQ_MODE`, `REPLAY_SEQ_NOT_INCREASING`) or a call with wrong arguments | no | no |
 
 Both happen a second after the loss, or as soon as the store accepts writes again. The store tries after 1, 3 and 7 seconds and then every 8, through its breaker. No page is told before that: its loader usually reads the same database and would fail. The server that lost the event treats older cursors of the topic as outdated at once.
 

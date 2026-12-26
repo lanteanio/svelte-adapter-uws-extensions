@@ -91,12 +91,14 @@ export function replayLossCases(open, wait) {
 		expect(await writer.currentEpoch('room')).not.toBe(epoch);
 	});
 
-	it('takes neither a refused number nor a stored event for a loss', async () => {
+	it('takes neither a refused call nor a stored event for a loss', async () => {
 		const { writer, other } = await open(), platform = mockPlatform();
 		await writer.publish(platform, 'log', 'add', 1, { seq: 10 });
 		const old = await other.currentEpoch('log');
 		await expect(writer.publish(platform, 'log', 'add', 1, { seq: 9 })).rejects.toMatchObject({ code: 'REPLAY_SEQ_NOT_INCREASING' });
 		await expect(writer.publish(platform, 'log', 'add', 1)).rejects.toMatchObject({ code: 'REPLAY_SEQ_MODE' });
+		await expect(writer.publish(platform, 'log', 'add', 1, { seq: 'eleven' })).rejects.toThrow('positive integer');
+		await expect(writer.publish({ get publish() { throw new Error('lookup'); } }, 'log', 'add', 1, { seq: 12 })).rejects.toThrow('lookup');
 		await wait(2000);
 		expect(gaps(platform)).toEqual([]);
 		expect(await other.currentEpoch('log')).toBe(old);

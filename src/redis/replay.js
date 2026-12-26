@@ -623,5 +623,5 @@ export function createReplay(client, options = {}) {
 			});
 		}
 	};
-	return losses.guard(tracker);
+	return losses.attach(tracker);
 }

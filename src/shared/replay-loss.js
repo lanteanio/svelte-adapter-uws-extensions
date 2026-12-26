@@ -2,6 +2,8 @@
 // did not send. Such an event takes no number, so neither a page nor a returning
 // client can tell that it is missing. The topic gets a new epoch, which makes
 // every cursor of it outdated, and its pages are told to load again.
+import { replayPublisher } from './replay-outcome.js';
+import { assertPublishNames, publishSeq } from './replay-sequence.js';
 import { clearTimer, monotonicNow, setTimer } from './runtime.js';
 import { GAP_EVENT, GAP_HOLD_MS, GAP_MAX_JITTER_MS, GAP_MIN_SPACING_MS, REPLAY_GAP } from './source-gap.js';
 import { WRAPPED_PLATFORM, platformWorker } from './topic-generation.js';
@@ -21,6 +23,16 @@ const NOTICE = Object.freeze({ source: REPLAY_GAP, reason: 'publish-incomplete' 
 
 /** A refused number is no loss: the caller learns of it and can send the event itself. */
 const REFUSED_NUMBER = new Set(['REPLAY_SEQ_MODE', 'REPLAY_SEQ_NOT_INCREASING']);
+
+/** Whether a publish was refused for its arguments. That is a mistake in the code, and no event of the topic. */
+function wrongCall(platform, topic, event, options) {
+	try {
+		assertPublishNames(topic, event);
+		publishSeq(options);
+		replayPublisher(platform);
+		return false;
+	} catch { return true; }
+}
 
 /**
  * @typedef {object} LostTopic
@@ -62,7 +74,7 @@ export function createReplayLosses(renew, epochCache) {
 	 * @param {unknown} [given] - the caller's own number of the event
 	 */
 	function lost(platform, topic, stored, given) {
-		if (stopped || typeof topic !== 'string') return;
+		if (stopped) return;
 		const at = monotonicNow();
 		let entry = topics.get(topic);
 		if (!entry) {
@@ -71,11 +83,9 @@ export function createReplayLosses(renew, epochCache) {
 			topics.set(topic, entry);
 		}
 		entry.owed = true;
-		if (typeof platform?.publish === 'function') {
-			// The platform of a bus reaches the pages of this worker and those of the others.
-			const worker = platformWorker(platform);
-			if (platform[WRAPPED_PLATFORM] || !entry.platforms.get(worker)?.[WRAPPED_PLATFORM]) entry.platforms.set(worker, platform);
-		}
+		// The platform of a bus reaches the pages of this worker and those of the others.
+		const worker = platformWorker(platform);
+		if (platform[WRAPPED_PLATFORM] || !entry.platforms.get(worker)?.[WRAPPED_PLATFORM]) entry.platforms.set(worker, platform);
 		if (!stored) {
 			entry.outdated = true;
 			entry.lostAt = at;
@@ -136,13 +146,13 @@ export function createReplayLosses(renew, epochCache) {
 	}
 
 	/** Look at what a publish answered, beside its caller. */
-	function watch(/** @type {Promise<any>} */ writing, platform, /** @type {string[]} */ names, given) {
+	function watch(/** @type {Promise<any>} */ writing, platform, /** @type {string[]} */ names, /** @type {() => boolean} */ wrong, given) {
 		writing.then(result => {
 			const outcome = result?.outcome;
 			if (outcome === undefined || outcome === 'committed' || (outcome === 'retention-failed' && result.broadcasted === true)) return;
 			lost(platform, names[0], result.persisted === true, given);
 		}, error => {
-			if (REFUSED_NUMBER.has(error?.code)) return;
+			if (REFUSED_NUMBER.has(error?.code) || wrong()) return;
 			for (const topic of new Set(names)) lost(platform, topic, error?.code === 'REPLICATION_TIMEOUT', given);
 		});
 		return writing;
@@ -161,16 +171,18 @@ export function createReplayLosses(renew, epochCache) {
 		 * @param {T} tracker
 		 * @returns {T}
 		 */
-		guard(tracker) {
+		attach(tracker) {
 			const { publish, publishBatch, publishIdempotent, replay, read, since, gap, destroy } = tracker;
 			/** @type {any} */
 			const guarded = tracker;
 			guarded.publish = (platform, topic, event, data, options) =>
-				watch(publish(platform, topic, event, data, options), platform, [topic], options?.seq);
+				watch(publish(platform, topic, event, data, options), platform, [topic], () => wrongCall(platform, topic, event, options), options?.seq);
 			if (publishIdempotent) guarded.publishIdempotent = (platform, topic, event, data, options) =>
-				watch(publishIdempotent(platform, topic, event, data, options), platform, [topic]);
+				watch(publishIdempotent(platform, topic, event, data, options), platform, [topic],
+					() => typeof options?.producerId !== 'string' || typeof options.requestId !== 'string' || wrongCall(platform, topic, event));
 			if (publishBatch) guarded.publishBatch = (platform, messages) =>
-				watch(publishBatch(platform, messages), platform, Array.isArray(messages) ? messages.map(message => message?.topic) : []);
+				watch(publishBatch(platform, messages), platform, Array.isArray(messages) ? messages.map(message => message?.topic) : [],
+					() => !Array.isArray(messages) || messages.some(message => wrongCall(platform, message?.topic, message?.event)));
 			// No stored epoch is -1, so the store answers as after a reset.
 			guarded.replay = (ws, topic, sinceSeq, platform, reqId, epoch, event, preAuthorized) =>
 				replay(ws, topic, sinceSeq, platform, reqId, outdated(topic) ? -1 : epoch, event, preAuthorized);

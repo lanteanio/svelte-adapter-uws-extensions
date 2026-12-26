@@ -67,7 +67,7 @@ describe('the topics a store owes a new epoch', () => {
 	/** @param {(topic: string, lostMs: number, floor: number) => Promise<number | null>} renew */
 	function setup(renew) {
 		const store = { publish: async () => ({ outcome: 'storage-rejected', persisted: false }), replay() {}, read() {}, since() {}, gap() {}, destroy() {} };
-		return createReplayLosses(renew, new Map()).guard(store);
+		return createReplayLosses(renew, new Map()).attach(store);
 	}
 
 	it('tells the pages of a topic at most every ten seconds', async () => {
