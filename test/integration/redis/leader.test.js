@@ -173,7 +173,8 @@ describe('redis leader (integration)', () => {
 			const deadlines = { commandTimeout: undefined, socketTimeout: undefined };
 			const queue = own.duplicate(isClusterBackend() ? { redisOptions: deadlines } : deadlines);
 			const stuck = own.duplicate(isClusterBackend() ? { redisOptions: deadlines } : deadlines);
-			await Promise.all([queue.ping(), stuck.ping()]);
+			// On a Cluster each key has its node, and quit() drops what still waits for a connection.
+			await Promise.all([queue.exists(own.key('jobs')), stuck.exists(own.key('nothing'))]);
 			const job = queue.blpop(own.key('jobs'), 0);
 			const never = stuck.blpop(own.key('nothing'), 0).catch((error) => error);
 			const started = Date.now();
