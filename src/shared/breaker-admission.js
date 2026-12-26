@@ -96,6 +96,7 @@ export async function tryBehind(b, fn) {
 	try {
 		const result = await fn();
 		if (probe) admittedBreaker(b, release)?.success();
+		else release();
 		return result;
 	} catch (error) {
 		if (keepsProbe(b, release)) admittedBreaker(b, release)?.failure(error);
