@@ -322,6 +322,9 @@ export function createNotifyBridge(client, options) {
 	function cleanup() {
 		if (conn) {
 			conn.removeListener('notification', onNotification);
+			// A connection can still report an error while it closes, and an
+			// error event that nobody listens for ends the process.
+			conn.on('error', () => {});
 			conn.removeListener('error', handleError);
 			conn.end().catch(() => { /* already closed */ });
 			conn = null;

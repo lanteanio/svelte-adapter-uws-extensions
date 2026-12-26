@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { createNotifyBridge } from '../../postgres/notify.js';
@@ -424,6 +425,22 @@ describe('postgres notify bridge', () => {
 
 			expect(platform.published).toHaveLength(0);
 		});
+	});
+
+	it('hears an error that arrives while deactivate() closes the connection', async () => {
+		const connection = Object.assign(new EventEmitter(), {
+			async connect() {},
+			async query() { return { rows: [], rowCount: 0 }; },
+			async end() {}
+		});
+		const breaker = createCircuitBreaker({ failureThreshold: 5 });
+		const b = createNotifyBridge({ createClient: () => connection }, { channel: 'ch', breaker });
+		await b.activate(platform);
+		await b.deactivate();
+
+		expect(() => connection.emit('error', new Error('terminating connection'))).not.toThrow();
+		expect(breaker.failures).toBe(0);
+		breaker.destroy();
 	});
 
 	describe('breaker accounting', () => {

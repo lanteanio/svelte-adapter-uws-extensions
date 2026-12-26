@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest';
+import { EventEmitter } from 'node:events';
+import pg from 'pg';
 import { withTransaction } from '../../shared/pg-tx.js';
 
 function makeMockClient() {
@@ -19,6 +21,40 @@ function makeMockClient() {
 		}
 	};
 	return { client, queries, isReleased: () => released };
+}
+
+/**
+ * A real pg.Pool over connections without a server. `lose()` ends a
+ * connection the way pg does; `unheard` holds the errors that nobody
+ * listened for, each of which would have ended the process.
+ */
+function makeRealPool({ onConnected, answer } = {}) {
+	const unheard = [];
+	const loss = new Error('terminating connection due to administrator command');
+	class FakeConnection extends EventEmitter {
+		_queryable = true;
+		connect(callback) {
+			setImmediate(() => {
+				callback();
+				onConnected?.(this);
+			});
+		}
+		async query(text) {
+			await answer?.(text, this);
+			if (!this._queryable) {
+				throw new Error('Client has encountered a connection error and is not queryable');
+			}
+			return { rows: [], rowCount: 0 };
+		}
+		lose() {
+			this._queryable = false;
+			try { this.emit('error', loss); } catch (err) { unheard.push(err); }
+		}
+		end(callback) { callback?.(); }
+	}
+	const pool = new pg.Pool({ Client: FakeConnection, max: 1 });
+	pool.on('error', () => {});
+	return { pool, unheard, loss };
 }
 
 describe('shared/pg-tx', () => {
@@ -82,5 +118,79 @@ describe('shared/pg-tx', () => {
 				await tx.query('WORK');
 			})
 		).rejects.toThrow('original failure');
+	});
+
+	describe('a connection that ends while a transaction has it', () => {
+		it('is heard when it ends in the moment the pool hands it out', async () => {
+			const { pool, unheard, loss } = makeRealPool({ onConnected: (c) => c.lose() });
+			await expect(withTransaction({ pool }, async () => {})).rejects.toBe(loss);
+			expect(unheard).toEqual([]);
+			expect(pool.totalCount).toBe(0);
+		});
+
+		it('is heard between two statements, and the reason of the end is reported', async () => {
+			const { pool, unheard, loss } = makeRealPool();
+			await expect(
+				withTransaction({ pool }, async (tx) => {
+					await tx.query('DELETE FROM a');
+					tx.lose();
+					await tx.query('DELETE FROM b');
+				})
+			).rejects.toBe(loss);
+			expect(unheard).toEqual([]);
+			expect(pool.totalCount).toBe(0);
+		});
+
+		it('keeps the error of the statement when the connection ends during ROLLBACK', async () => {
+			const { pool, unheard } = makeRealPool({
+				answer: (text, connection) => {
+					if (text === 'WORK') throw new Error('original failure');
+					if (text === 'ROLLBACK') connection.lose();
+				}
+			});
+			await expect(
+				withTransaction({ pool }, (tx) => tx.query('WORK'))
+			).rejects.toThrow('original failure');
+			expect(unheard).toEqual([]);
+			expect(pool.totalCount).toBe(0);
+		});
+
+		it('leaves the next transaction a working connection', async () => {
+			let first = true;
+			const { pool, unheard } = makeRealPool({
+				onConnected: (c) => { if (first) c.lose(); first = false; }
+			});
+			await expect(withTransaction({ pool }, async () => 1)).rejects.toThrow('administrator');
+			await expect(withTransaction({ pool }, async () => 2)).resolves.toBe(2);
+			expect(unheard).toEqual([]);
+			expect(pool.totalCount).toBe(1);
+		});
+	});
+
+	it('closes a connection whose transaction may still be open', async () => {
+		const { pool } = makeRealPool({
+			answer: (text) => { if (text === 'COMMIT' || text === 'ROLLBACK') throw new Error('timeout'); }
+		});
+		await expect(withTransaction({ pool }, async () => {})).rejects.toThrow('timeout');
+		expect(pool.totalCount).toBe(0);
+	});
+
+	it('leaves no listener of its own on the connections of the pool', async () => {
+		const { pool } = makeRealPool();
+		let connection;
+		for (let i = 0; i < 3; i++) {
+			await withTransaction({ pool }, async (tx) => { connection = tx; });
+		}
+		expect(pool.idleCount).toBe(1);
+		// The one of the pool itself.
+		expect(connection.listenerCount('error')).toBe(1);
+	});
+
+	it('rejects when the pool has no connection to give', async () => {
+		const { pool } = makeRealPool();
+		await pool.end();
+		await expect(withTransaction({ pool }, async () => {})).rejects.toThrow('after calling end');
+		const promiseOnly = { connect: async () => { throw new Error('refused'); } };
+		await expect(withTransaction({ pool: promiseOnly }, async () => {})).rejects.toThrow('refused');
 	});
 });

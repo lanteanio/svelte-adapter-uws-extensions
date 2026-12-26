@@ -9,6 +9,7 @@
  * table prefix per test so files do not collide with each other.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import pg from 'pg';
 import { createPgClient } from '../../../postgres/index.js';
 import { createReplay } from '../../../postgres/replay.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -396,6 +397,45 @@ describe('postgres replay (integration)', () => {
 			expect(await replay.seq('chat')).toBe(0);
 			expect(await replay.seq('todos')).toBe(0);
 			expect(await replay.since('chat', 0)).toEqual([]);
+		});
+
+		it.each(['its own pool', 'the pool of the application'])('clear survives the end of its connection, with %s', async (which) => {
+			await replay.publish(platform, 'chat', 'created', { id: 1 });
+			const url = process.env.INTEGRATION_POSTGRES_URL;
+			const appPool = which === 'its own pool' ? null : new pg.Pool({ connectionString: url });
+			appPool?.on('error', () => {});
+			const other = createPgClient(appPool ? { pool: appPool } : { connectionString: url, autoShutdown: false });
+			const cleared = createReplay(other, { table: TABLE, size: 5, cleanupInterval: 0 });
+			const blocker = await client.pool.connect();
+			const unheard = [];
+			const onUncaught = (err) => unheard.push(err.message);
+			process.on('uncaughtException', onUncaught);
+			try {
+				await cleared.seq('chat');
+				await blocker.query('BEGIN');
+				await blocker.query(`LOCK TABLE ${TABLE}`);
+				const outcome = cleared.clear().then(() => 'cleared', (err) => err.code);
+				let ended = 0;
+				while (ended === 0) {
+					const res = await blocker.query(
+						`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE NOT granted AND relation = '${TABLE}'::regclass`
+					);
+					ended = res.rowCount;
+				}
+				expect(await outcome).toBe('57P01');
+				await blocker.query('ROLLBACK');
+
+				expect(await cleared.seq('chat')).toBe(1);
+				await cleared.clear();
+				expect(await cleared.seq('chat')).toBe(0);
+				expect(unheard).toEqual([]);
+			} finally {
+				process.off('uncaughtException', onUncaught);
+				blocker.release(true);
+				cleared.destroy();
+				await other.end();
+				await appPool?.end();
+			}
 		});
 	});
 });

@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A connection that only watches receives the cursors of other instances. `cursors.attach()` now starts the shared Redis subscription; before, an instance listened only after one of its own clients had moved. The same holds for a client that subscribes to `__cursor:{topic}` itself.
 - `cursors.detach()` ends the subscription that `cursors.attach()` made. The connection kept receiving every cursor of the topic until it closed.
 - A member that leaves a room while its member list is being read no longer gets the later joins and leaves.
+- A PostgreSQL connection that ends during `clear()` or `clearTopic()` of the PostgreSQL replay buffer no longer stops the server. That could happen when the database restarts, fails over or ends sessions. The call now rejects with the error that ended the connection, and you can repeat it. The same holds with a `pool` of your own; for its idle connections it still needs your own `pool.on('error', ...)`, as pg asks for.
+- A PostgreSQL connection that ends while `deactivate()` of the notify bridge closes it no longer stops the server.
 
 ## [0.5.11] - 2026-10-20
 
