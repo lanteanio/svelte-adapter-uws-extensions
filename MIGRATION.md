@@ -1947,6 +1947,11 @@ explicitly enabled in driver options; subscriber duplicates keep bounded bufferi
 [Redis outage behavior](./docs/redis-outages.md) for overrides and ambiguous
 write outcomes. A timeout after a write was sent does not prove it was rejected.
 
+A server still starts while Redis is away: `await bus.activate(platform)` in
+`init` waits as in 0.5, and says so in the log. See [starting while Redis is
+away](./docs/redis-outages.md#starting-while-redis-is-away). Other Redis calls you
+await in `init` reject. Make them after the bus is active.
+
 **Check your `open` and `message` hooks.** In 0.5 a call made while Redis was
 away waited until it came back. Now it throws at once, and an error the hook does
 not catch closes the connection of that client with 1011. This includes the
@@ -1966,7 +1971,9 @@ Review heartbeat intervals against backend latency and lease lifetime; see
 
 ### PostgreSQL notification startup is awaited
 
-Await bridge activation in application initialization. An owned PostgreSQL client
+Await bridge activation in application initialization. It [waits for a PostgreSQL
+that is not there yet](./docs/extensions/notify.md#starting-while-postgresql-is-away)
+and rejects when PostgreSQL refuses the connection. An owned PostgreSQL client
 now stops its bridges and standalone sessions before closing its pool; await
 shutdown too. LISTEN and advisory ownership need a dedicated session-compatible
 connection, not transaction pooling. Budget these sessions separately from the

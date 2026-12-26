@@ -60,6 +60,7 @@ import {
 	traceEnabled
 } from '../shared/trace-context.js';
 import { beforeQuit } from '../shared/redis-lifecycle.js';
+import { startingActivation } from '../shared/redis-start.js';
 import { openSubscriber, watchLiveness, closeConnection, heardSince, isReplyError, refusedShardSubscription, SUBSCRIBER_PARTIAL, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, carryEpoch, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
@@ -2403,7 +2404,7 @@ export function createShardedBus(client, options = {}) {
 		catch { /* An optional epoch getter must not reject a subscription. */ }
 	}
 
-	async function activate(platform) {
+	async function activateOnce(platform) {
 		if (platform !== activePlatform || !platform) receiving.assertWorker(platform);
 		startDashboard();
 		activePlatform = platform;
@@ -2432,6 +2433,8 @@ export function createShardedBus(client, options = {}) {
 		current.then(settled, settled);
 		return current;
 	}
+
+	const starting = startingActivation(client.redis, activateOnce);
 
 	// One activation, which deactivate() cancels while it is in flight: the
 	// attempt settles on that signal rather than on Redis, which may not answer
@@ -2604,6 +2607,7 @@ export function createShardedBus(client, options = {}) {
 		// slate and new publishes never enter the draining snapshot.
 		stopDashboard?.();
 		stopDashboard = null;
+		starting.cancel(deactivatedError());
 		const stopped = forgetQuit;
 		forgetQuit = null;
 		const inFlight = relayQueue.inFlight();
@@ -3471,7 +3475,7 @@ export function createShardedBus(client, options = {}) {
 			passSlots(platform, wrapped);
 			return wrapped;
 		},
-		activate,
+		activate: starting.activate,
 		deactivate,
 		follow,
 		followBatch,

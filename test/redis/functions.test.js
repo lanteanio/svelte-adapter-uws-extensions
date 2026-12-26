@@ -186,6 +186,7 @@ describe('redis function library', () => {
 
 	it('fails administration when cluster discovery has no masters', async () => {
 		client.redis.nodes = () => [];
+		client.redis.status = 'ready';
 		const lib = createFunctionLibrary(client, SAMPLE_LIB);
 		await expect(lib.load()).rejects.toThrow('no known masters');
 		await expect(lib.delete()).rejects.toThrow('no known masters');

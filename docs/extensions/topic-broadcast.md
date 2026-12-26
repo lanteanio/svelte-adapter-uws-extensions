@@ -22,7 +22,7 @@ try {
 }
 ```
 
-`ready()` starts the subscriber and heartbeat even if Realtime has yet to install its local handler. It waits for Redis to accept the subscription, writes presence, then confirms the channel on the current subscriber socket with another `SUBSCRIBE`. Repeating this command does not duplicate deliveries. If the write and confirmation take at least two thirds of `presenceTtlMs`, the coordinator renews presence and checks again within the original deadline.
+`ready()` starts the subscriber and heartbeat even if Realtime has yet to install its local handler. It waits for Redis to accept the subscription, writes presence, then confirms the channel on the current subscriber socket with another `SUBSCRIBE`. Repeating this command does not duplicate deliveries. It rejects while Redis is away, so call it after `await bus.activate(platform)`, which [waits](../redis-outages.md#starting-while-redis-is-away). If the write and confirmation take at least two thirds of `presenceTtlMs`, the coordinator renews presence and checks again within the original deadline.
 
 Realtime registers the handler through `onRequest` when it captures or opens the platform. If you wire the coordinator yourself, also call `topics.onRequest((...args) => platform.requestTopic(...args))` before admitting traffic. This call stays synchronous and can come before or after `ready()`. Until the handler is installed the worker contributes an empty reply. A failed initial subscription reaches `onError` even when no caller is waiting.
 

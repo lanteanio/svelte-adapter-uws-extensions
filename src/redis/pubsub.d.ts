@@ -117,7 +117,8 @@ export interface PubSubBus {
 	/**
 	 * Start the Redis subscriber. Incoming messages from other instances
 	 * are forwarded to the local platform.publish(). Call once at startup.
-	 * Idempotent; overlapping calls share one activation. Rejects when the
+	 * Idempotent; overlapping calls share one activation. While `init` runs it
+	 * waits for a Redis that is not there yet. Otherwise it rejects when the
 	 * activation fails, which the bus then retries until deactivate(): on a
 	 * timer that backs off from 1 to 30 seconds, on the next call, and as soon
 	 * as its breaker admits a probe or recovers.

@@ -110,7 +110,8 @@ export interface ShardedBus {
 	/**
 	 * Open the subscriber connection. Runs `INFO server` and throws
 	 * if the Redis version is older than 7. Idempotent; overlapping calls
-	 * share one activation.
+	 * share one activation. While `init` runs it waits for a Redis that is
+	 * not there yet.
 	 */
 	activate(platform: Platform): Promise<void>;
 

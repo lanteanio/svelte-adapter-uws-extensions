@@ -44,7 +44,7 @@ await lib.delete();  // FUNCTION DELETE
 | Method / Property | Description |
 |---|---|
 | `lib.name` | Library name parsed from the shebang |
-| `lib.load()` | `FUNCTION LOAD REPLACE`. Runs `INFO server` on first call and throws on Redis < 7. Idempotent. On a Redis Cluster it loads on every master and rejects [while one is missing](../operations/failure-handling.md#work-that-has-to-reach-every-master). |
+| `lib.load()` | `FUNCTION LOAD REPLACE`. Runs `INFO server` on first call and throws on Redis < 7. Idempotent. Until the client has connected for the first time it [waits for Redis](../redis-outages.md#starting-while-redis-is-away). On a Redis Cluster it loads on every master and rejects [while one is missing](../operations/failure-handling.md#work-that-has-to-reach-every-master). |
 | `lib.call(funcName, { keys?, args? })` | `FCALL` returns the function's value. After a successful load, a missing-function error restores absent libraries for subsequent calls. The failed call is never replayed. |
 | `lib.delete()` | `FUNCTION DELETE <libname>` |
 

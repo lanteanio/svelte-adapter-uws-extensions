@@ -1757,7 +1757,7 @@ describe('redis pubsub bus', () => {
 
 		it('contains a refused systemChannel subscribe and still activates', async () => {
 			const healthy = healthBus();
-			const activate = vi.spyOn(healthy, 'activate');
+			const subscribers = vi.spyOn(client, 'duplicate');
 			const ws = mockWs();
 			ws.close();
 			let lines;
@@ -1766,7 +1766,7 @@ describe('redis pubsub bus', () => {
 			});
 
 			expect(escaped).toEqual([]);
-			expect(activate).toHaveBeenCalledWith(platform);
+			expect(subscribers).toHaveBeenCalledTimes(1);
 			expect(lines).toHaveLength(1);
 			expect(registeredRecord(lines[0], EXTENSIONS_ERROR_IDS.PUBSUB_SYSTEM_CHANNEL_REFUSED).attributes).toEqual({ reason: 'INTERNAL_ERROR' });
 
@@ -1775,11 +1775,11 @@ describe('redis pubsub bus', () => {
 
 		it('does not invoke a throwing application subscribe hook', async () => {
 			platform.subscribe = () => { throw new Error('platform failure'); };
-			const activate = vi.spyOn(bus, 'activate');
+			const subscribers = vi.spyOn(client, 'duplicate');
 			const escaped = await unhandledDuring(() => bus.hooks.open(mockWs(), { platform }));
 
 			expect(escaped).toEqual([]);
-			expect(activate).toHaveBeenCalledWith(platform);
+			expect(subscribers).toHaveBeenCalledTimes(1);
 
 			await bus.deactivate();
 		});

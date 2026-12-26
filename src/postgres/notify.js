@@ -20,9 +20,10 @@ import { GAP_EVENT } from '../shared/source-gap.js';
 import { WRAPPED_PLATFORM } from '../shared/topic-generation.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, randomFloat, randomUuid, monotonicNow } from '../shared/runtime.js';
-import { ConnectionError } from '../shared/errors.js';
+import { ConnectionError, isNetworkFailure } from '../shared/errors.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
+import { watchStop } from '../shared/stop-signal.js';
 import { EXTERNAL_DELIVERY, LOCAL_DEFAULT } from '../shared/sequence-authority.js';
 import {
 	POSTGRES_TRACE_ATTRIBUTES,
@@ -85,7 +86,8 @@ function projectRow(platform, topic, event, data) {
 /**
  * @typedef {Object} NotifyBridge
  * @property {(platform: import('#adapter').Platform) => Promise<void>} activate -
- *   Start listening. In 'all' mode a replacement platform takes over any
+ *   Start listening. While `init` runs it waits for a PostgreSQL that does
+ *   not answer yet, unless `autoReconnect` is false. In 'all' mode a replacement platform takes over any
  *   pending recovery. Rejects with code `PG_NOTIFY_SESSION_UNSTABLE`
  *   when the session does not stay attached
  *   to one backend (a transaction- or statement-pooling proxy).
@@ -259,6 +261,13 @@ export function createNotifyBridge(client, options) {
 	let listenAttempted = false;
 	/** @type {number | null} */
 	let connectionFailedAt = null;
+	/** @type {PromiseWithResolvers<void> | null} An activate() that waits for PostgreSQL while the server starts. */
+	let starting = null;
+	function endStart() {
+		const start = starting;
+		starting = null;
+		return start;
+	}
 	const gaps = createNotifyGaps(options.gapTopics, advisory, () => conn?.listening && active ? activePlatform : null, channel, platformCaps);
 	let stopDashboard = null;
 	function startDashboard() {
@@ -603,8 +612,10 @@ export function createNotifyBridge(client, options) {
 		pending.then(() => {
 			if (flight === pending) flight = null;
 			if (advisory && active && generation === epoch && conn) startPolling();
-		}, () => {
+			if (generation === epoch) endStart()?.resolve();
+		}, (error) => {
 			if (flight === pending) flight = null;
+			if (generation === epoch && !postgresAway(error)) endStart()?.reject(error);
 			if (active && generation === epoch) {
 				if (autoReconnect) scheduleReconnect();
 				else stopAfterFailure();
@@ -642,6 +653,8 @@ export function createNotifyBridge(client, options) {
 		stopDashboard?.();
 		stopDashboard = null;
 		listenAttempted = false;
+		// As with a session that deactivate() interrupts.
+		endStart()?.resolve();
 		if (deactivating) return deactivating;
 		if (!active && !conn && !flight && closing.size === 0) return Promise.resolve();
 		active = false;
@@ -679,6 +692,7 @@ export function createNotifyBridge(client, options) {
 			activePlatform = platform;
 			activeTracing = tracing;
 			if (active) {
+				if (starting) return starting.promise;
 				if (flight || !conn) {
 					if (reconnectTimer) { clearTimer(reconnectTimer); reconnectTimer = null; }
 					await runFlight();
@@ -688,13 +702,38 @@ export function createNotifyBridge(client, options) {
 			active = true;
 			gaps.activating(platform);
 			const epoch = ++generation;
+			const stop = watchStop();
 			try { await runFlight(); }
 			catch (error) {
 				if (!autoReconnect && generation === epoch) stopAfterFailure();
-				throw error;
-			}
+				// Once `init` is done a failure is reported at once, and the bridge
+				// reconnects on its own. Adapters without `ready` cannot tell.
+				if (!autoReconnect || platform.ready === true || !postgresAway(error)) throw error;
+				if (!active || generation !== epoch || stop.stopped) return;
+				if (connectionFailedAt === null) connectionFailedAt = monotonicNow();
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_START_WAITING, { error, attributes: { channel } });
+				starting = Promise.withResolvers();
+				stop.onstop = () => { endStart()?.resolve(); };
+				return await starting.promise;
+			} finally { stop.off(); }
 			if (advisory && active && generation === epoch) startPolling();
 		},
 		deactivate
 	};
+}
+
+/**
+ * Whether PostgreSQL only does not answer yet: nobody listens, the connection
+ * broke, or the server is still starting. A wrong password, a missing database
+ * or a session that is not stable has to be repaired by somebody.
+ * @param {any} error
+ */
+function postgresAway(error) {
+	if (error?.code === 'CIRCUIT_BROKEN' || error?.code === 'OPERATION_TIMEOUT') return true;
+	for (let e = error, depth = 0; e && depth < 5; e = e.cause, depth++) {
+		if (/^[0-9A-Z]{5}$/.test(e.code)) return /^(08|53|57P0[123])/.test(e.code);
+		if (e.code === 'ETIMEDOUT' || isNetworkFailure(e.code)) return true;
+		if (/^(Connection terminated|timeout expired|timeout exceeded)/.test(e.message)) return true;
+	}
+	return false;
 }

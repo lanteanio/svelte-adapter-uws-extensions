@@ -237,8 +237,24 @@ export async function init({ platform }) {
 
 | Method | Description |
 |---|---|
-| `activate(platform)` | Await setup. A healthy advisory follower resolves. Connection failures and unstable sessions reject. Concurrent calls share startup. In `'all'` mode a replacement platform takes over pending recovery. |
+| `activate(platform)` | Await setup. A healthy advisory follower resolves. Connection failures and unstable sessions reject, but while `init` runs it [waits for a PostgreSQL that is not there yet](#starting-while-postgresql-is-away). Concurrent calls share startup. In `'all'` mode a replacement platform takes over pending recovery. |
 | `deactivate()` | Await timer cancellation and dedicated session closure. Owned `pg.end()` calls this before closing the pool. |
+
+### Starting while PostgreSQL is away
+
+While `init` runs, `activate()` waits for a PostgreSQL that does not answer or is
+still starting. The server answers requests in the meantime, and its readiness
+check says `503`. The log says once that the bridge waits, with the reason
+([`postgres.notify.start.waiting`](../errors.md#extensions-err-postgres-notify-start-waiting)),
+and once that the connection is there. A wrong address waits too. A wrong
+password or a missing database rejects and ends the start. So does every failure
+with `autoReconnect: false`. `SIGTERM` and `SIGINT` end the wait, and the server
+shuts down as always.
+
+Stores connect with their first call and need no wait. Their `ready()` rejects
+while PostgreSQL is away, so [do not await
+it](../redis-outages.md#starting-while-redis-is-away) in `init` if the server
+should start anyway.
 
 ### Limitations
 

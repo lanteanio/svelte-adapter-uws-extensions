@@ -176,6 +176,49 @@ for the complete refresh at your deployment's cardinality.
 For backup scope, coupled restore groups and the read-only verification command,
 see [Storage recovery](./recovery.md).
 
+## Starting while Redis is away
+
+With `docker compose up` or after a power cut the server is often there before
+Redis. It starts all the same. These calls wait for Redis while `init` runs:
+
+- `activate()` of the [pub/sub bus](extensions/pubsub.md), the
+  [sharded bus](extensions/sharded-pubsub.md) and the
+  [publish-rate aggregator](extensions/publish-rate.md)
+- `load()` of a [function library](extensions/functions.md), until the client has
+  connected for the first time
+
+The server answers requests in the meantime. Its readiness check says `503`
+until `init` is done, so a load balancer sends nobody yet. Everything else that
+needs Redis fails for each request after a bounded wait, as in any outage, and
+works again on its own.
+
+The log says once that the start waits
+([`redis.start.waiting`](errors.md#extensions-err-redis-start-waiting)), with the
+address and the reason, and once that Redis answers (`redis.start.continued`).
+**A wrong address waits too**, because nobody can tell it from a Redis that comes
+later. Look for that line when a new server does not get ready.
+
+The wait ends with an error, and with it the start, when Redis refuses the
+password or the command, when you call `deactivate()` or `quit()`, and when the
+`retryStrategy` you configured gives up. Once `init` is done, `activate()` rejects
+at once while Redis is away, so that no request hangs on it.
+
+`SIGTERM` and `SIGINT` end the wait too: the call then resolves although Redis is
+still away, and the server shuts down as always. With worker threads the workers
+end after `SHUTDOWN_TIMEOUT`.
+
+The `ready()` of a store is a check: it rejects while its server is away. In
+`init`, call it after `await bus.activate(platform)`. To let the server start
+without the check, do not await it:
+
+<!-- doc-code: ambient names="topics" -->
+```js
+topics.ready().catch((error) => console.error('topics are not ready yet', error));
+```
+
+The [PostgreSQL notification bridge](extensions/notify.md#starting-while-postgresql-is-away)
+waits in the same way.
+
 ## Authentication during startup
 
 Connections created by `createRedisClient()` and its `duplicate()` wait for the configured

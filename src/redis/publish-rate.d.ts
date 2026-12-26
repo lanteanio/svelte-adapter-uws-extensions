@@ -86,7 +86,8 @@ export interface PublishRateAggregator {
 
 	/**
 	 * Open the subscriber and start the broadcast timer. Idempotent; overlapping
-	 * calls share one activation. Rejects when the SUBSCRIBE fails, and the next
+	 * calls share one activation. While `init` runs it waits for a Redis that is
+	 * not there yet. Otherwise it rejects when the SUBSCRIBE fails, and the next
 	 * call tries again; rejects with code `BUS_DEACTIVATED` when `deactivate()`
 	 * runs first.
 	 */

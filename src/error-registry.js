@@ -136,6 +136,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	POSTGRES_TASKS_SWEEP: 'EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP',
 	POSTGRES_BACKGROUND_QUEUE_SAMPLE: 'EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE',
 	REDIS_CLIENT: 'EXTENSIONS-ERR-REDIS-CLIENT',
+	REDIS_START_WAITING: 'EXTENSIONS-ERR-REDIS-START-WAITING',
 	REDIS_RESUBSCRIBE: 'EXTENSIONS-ERR-REDIS-RESUBSCRIBE',
 	REDIS_SUBSCRIBER_INTERRUPTED: 'EXTENSIONS-ERR-REDIS-SUBSCRIBER-INTERRUPTED',
 	REDIS_SUBSCRIBER_SILENT: 'EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT',
@@ -158,6 +159,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	SMOOTH_HANDLER: 'EXTENSIONS-ERR-SMOOTH-HANDLER',
 	TOPIC_BROADCAST_SUBSCRIBER: 'EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBER',
 	POSTGRES_NOTIFY_CONNECTION: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION',
+	POSTGRES_NOTIFY_START_WAITING: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-START-WAITING',
 	POSTGRES_NOTIFY_GAP_TOPICS: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS',
 	POSTGRES_TASKS_WORKER_FILE: 'EXTENSIONS-ERR-POSTGRES-TASKS-WORKER-FILE',
 	FORGET_USER_ID_INVALID: 'EXTENSIONS-ERR-FORGET-USER-ID-INVALID',
@@ -1275,6 +1277,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/shared/redis-connection.js'], anchor: 'extensions-err-redis-client'
 	}),
 	direct({
+		id: EXTENSIONS_ERROR_IDS.REDIS_START_WAITING,
+		event: 'redis.start.waiting', component: 'runtime.redis.client', severity: 'error',
+		problemPrefix: 'Redis does not answer, so the start waits for it.',
+		cause: 'The application awaits activate() of a bus or the publish-rate aggregator in init, or load() of a function library, and nothing answers at the address of the Redis client: Redis is not up yet, or the address is wrong.',
+		consequence: 'The awaited call stays pending, and with it the rest of init. The server already answers requests that do not need Redis; its readiness check says 503. Reported once until Redis answers.',
+		automaticRecovery: 'The start tries again when the client connects, and at the latest after 1, 2, 4 and up to 30 seconds. One info diagnostic says when it goes on. A refusal, such as a wrong password, ends the wait and rejects the call.',
+		nextAction: 'Start Redis, or correct the address. The address and error attributes say where the client tried to connect and why that failed.',
+		sources: ['src/shared/redis-start.js'], anchor: 'extensions-err-redis-start-waiting'
+	}),
+	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_RESUBSCRIBE,
 		event: 'redis.subscriber.resubscribe.failed', component: 'runtime.redis.subscriber', severity: 'error',
 		problemPrefix: 'Redis refused a subscription restored after a reconnect.',
@@ -1503,6 +1515,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'With autoReconnect the bridge reconnects after reconnectInterval; in advisory mode the next poll re-establishes the listener. Once listening again, one info diagnostic records how long the connection was away.',
 		nextAction: 'Check Postgres availability. Notifications sent while the listener was down are lost, so a consumer that needs them must resynchronise from the table.',
 		sources: ['src/postgres/notify.js'], anchor: 'extensions-err-postgres-notify-connection'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_START_WAITING,
+		event: 'postgres.notify.start.waiting', component: 'runtime.postgres.notify', severity: 'error',
+		problemPrefix: 'PostgreSQL does not answer, so the start of a NOTIFY bridge waits for it.',
+		cause: 'The application awaits activate() in init, and nothing answers at the database address: PostgreSQL is still starting, or the address is wrong.',
+		consequence: 'The call stays pending, and with it the rest of init. The server already answers requests that do not need the database; its readiness check says 503. Reported once for each start.',
+		automaticRecovery: 'The bridge tries again after reconnectInterval. One info diagnostic says when it listens. A refusal, such as a wrong password or a missing database, ends the wait and rejects the call.',
+		nextAction: 'Start PostgreSQL, or correct the address. The error attribute says why the connection failed.',
+		sources: ['src/postgres/notify.js'], anchor: 'extensions-err-postgres-notify-start-waiting'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_GAP_TOPICS,

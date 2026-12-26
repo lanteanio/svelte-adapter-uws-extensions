@@ -6,6 +6,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from './diagnostic.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { clearSocketTimeout, endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
+import { noteConnectionError } from './redis-start.js';
 import { isSocketDeadline, resetOnSocketDeadline, resetSocket } from './redis-reset.js';
 
 // Verify the private completion seam once per connection. If ioredis changes
@@ -504,6 +505,7 @@ export function reportRedisErrors(redis) {
 	redis.on('error', (err) => {
 		if (failedAt === null) failedAt = monotonicNow();
 		// A Cluster that got no slot map only says so, the reason is in here.
+		noteConnectionError(redis, err?.lastNodeError ?? err);
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_CLIENT, { error: err?.lastNodeError ?? err });
 	});
 	redis.on('ready', () => {

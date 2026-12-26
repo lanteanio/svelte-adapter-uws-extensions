@@ -57,9 +57,12 @@ export function subscribe(ws, topic, ctx) {
 // await bus.unfollow('chat:room-7');
 ```
 
-Activate in `init` so an activation failure stops startup. If you activate
-in the WebSocket `open` hook, the adapter closes each connection with 1011
-while activation fails. The sharded bus does not retry startup on its own.
+Activate in `init`. There it [waits for a Redis that is not there
+yet](../redis-outages.md#starting-while-redis-is-away), and until then `follow()`
+and the subscribe hooks reject with `BUS_NOT_ACTIVE`. Any other failure, such as
+Redis 6 or a wrong password, stops the start. If you activate in the WebSocket
+`open` hook, the adapter closes each connection with 1011 while activation
+fails, and the sharded bus does not try again on its own.
 
 Call `await bus.deactivate()` to [drain queued relays and send final gap
 notices](../relay-metrics.md) within a deadline before closing the subscribers.

@@ -235,7 +235,9 @@ Reconnect and election operations never overlap within one bridge. Failed connec
 The [schema transition manifest](./postgres-schema.v1.json) describes the
 changes from 0.5.10 to 0.6. Applied migrations are recorded in
 `svti_schema_migrations` in the configured schema. PostgreSQL 16 is the minimum
-server for every store.
+server for every store. `ready()` is a check and rejects while PostgreSQL is
+away; the store works again on its own. Do not await it in `init` if the server
+should [start without PostgreSQL](extensions/notify.md#starting-while-postgresql-is-away).
 
 | Store | Change from 0.5.10 | Initialization with `autoMigrate: true` | Startup gate |
 | --- | --- | --- | --- |

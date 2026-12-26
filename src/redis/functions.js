@@ -26,6 +26,8 @@ import { parseRedisVersion } from '../shared/redis-version.js';
 import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { allMasters } from '../shared/cluster.js';
+import { keepStarting, redisAway } from '../shared/redis-start.js';
+import { watchStop } from '../shared/stop-signal.js';
 import { defineOptions, option } from '../shared/options.js';
 
 const SHEBANG_RE = /^#!lua\s+name=(\S+)/;
@@ -113,6 +115,14 @@ export function createFunctionLibrary(client, code, options = {}) {
 		if (failed) throw failed.reason;
 		return results;
 	}
+	let reached = client.redis.status === 'ready';
+	if (!reached) client.redis.once?.('ready', () => { reached = true; });
+	async function install() {
+		await ensureVersion();
+		await withBreaker(b, () => onMasters(node => node.function('LOAD', 'REPLACE', code)));
+		installed = true;
+		mLoads?.inc({ library: name });
+	}
 	function restoreMissing() {
 		if (!installed) return;
 		restoration ??= manage(async () => {
@@ -159,10 +169,12 @@ export function createFunctionLibrary(client, code, options = {}) {
 
 		load() {
 			return manage(async () => {
-				await ensureVersion();
-				await withBreaker(b, () => onMasters(node => node.function('LOAD', 'REPLACE', code)));
-				installed = true;
-				mLoads?.inc({ library: name });
+				const stop = reached ? null : watchStop();
+				try { await install(); } catch (err) {
+					// Called while the server starts, it waits for the first connection.
+					if (!stop || reached || client.redis.status === 'end' || !redisAway(err)) throw err;
+					await keepStarting(client.redis, install, err, stop).promise;
+				} finally { stop?.off(); }
 			});
 		},
 

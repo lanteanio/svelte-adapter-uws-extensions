@@ -47,6 +47,7 @@ import {
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
 import { beforeQuit } from '../shared/redis-lifecycle.js';
+import { startingActivation } from '../shared/redis-start.js';
 import { openSubscriber, closeConnection, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { addWsSubscription } from '../shared/ws-subscriptions.js';
@@ -100,7 +101,8 @@ const MAX_PENDING_RELAY_MS = 5000;
  *   Use this wrapped platform everywhere you call publish().
  * @property {(platform: import('#adapter').Platform) => Promise<void>} activate -
  *   Start the Redis subscriber. Incoming messages are forwarded to the
- *   original platform.publish(). Call this once at startup (e.g. in your open hook).
+ *   original platform.publish(). Call this once at startup, in `init`, where it
+ *   waits for a Redis that is not there yet.
  * @property {() => Promise<void>} deactivate -
  *   Stop the Redis subscriber and clean up.
  * @property {PubSubBusHooks} hooks -
@@ -1078,6 +1080,7 @@ export function createPubSubBus(client, options = {}) {
 		attempt = null;
 		active = true;
 		activation = null;
+		starting.wake();
 		// Connections served while activation kept failing, or while no
 		// subscriber held the channel after one ended, missed what peers
 		// published meanwhile.
@@ -1180,6 +1183,31 @@ export function createPubSubBus(client, options = {}) {
 			retryTimer = null;
 		}
 	}
+
+	async function activateOnce(platform) {
+		if (platform !== activePlatform || !platform) receiving.assertWorker(platform);
+		platformActivationFailing = false;
+		startDashboard();
+		// Always update the platform reference so remote messages
+		// are forwarded through the latest platform, even if a
+		// previous activate() already started the subscriber.
+		activePlatform = platform;
+		notedTopic = null;
+		answerAcks(platform);
+		attachTo(platform);
+		activeTracing = traceEnabled(platform);
+		clearIncomingContext = activeTracing ? bindTraceContext(platform, null) : null;
+		wanted = true;
+		// quit() closes the subscriber as well, so the bus stops before that.
+		forgetQuit ??= beforeQuit(client.redis, () => bus.deactivate());
+		if (active) return;
+		// Connections that open together share one activation. A second
+		// subscriber would deliver every remote message again.
+		if (activation) return activation;
+		counted = countedOn(platform, startsOn(platform, 'pubsub'), ranOn);
+		return beginActivation();
+	}
+	const starting = startingActivation(client.redis, activateOnce);
 
 	const bus = {
 		resolvePublishData: originalReceiptData,
@@ -1586,29 +1614,7 @@ export function createPubSubBus(client, options = {}) {
 			return wrapped;
 		},
 
-		async activate(platform) {
-			if (platform !== activePlatform || !platform) receiving.assertWorker(platform);
-			platformActivationFailing = false;
-			startDashboard();
-			// Always update the platform reference so remote messages
-			// are forwarded through the latest platform, even if a
-			// previous activate() already started the subscriber.
-			activePlatform = platform;
-			notedTopic = null;
-			answerAcks(platform);
-			attachTo(platform);
-			activeTracing = traceEnabled(platform);
-			clearIncomingContext = activeTracing ? bindTraceContext(platform, null) : null;
-			wanted = true;
-			// quit() closes the subscriber as well, so the bus stops before that.
-			forgetQuit ??= beforeQuit(client.redis, () => bus.deactivate());
-			if (active) return;
-			// Connections that open together share one activation. A second
-			// subscriber would deliver every remote message again.
-			if (activation) return activation;
-			counted = countedOn(platform, startsOn(platform, 'pubsub'), ranOn);
-			return beginActivation();
-		},
+		activate: starting.activate,
 
 		deactivate: joinDeactivations(async () => {
 			// Synchronously snapshot pending relay work and reset all bus state
@@ -1617,6 +1623,7 @@ export function createPubSubBus(client, options = {}) {
 			stopDashboard?.();
 			stopDashboard = null;
 			wanted = false;
+			starting.cancel(deactivatedError());
 			const stopped = forgetQuit;
 			forgetQuit = null;
 			stopRetry();
@@ -1706,7 +1713,7 @@ export function createPubSubBus(client, options = {}) {
 				// unhandled or close the connection on one that catches it. The
 				// activation reported the failure and retries it.
 				try {
-					await bus.activate(platform);
+					await activateOnce(platform);
 				} catch (error) {
 					// Redis failures are reported by activation and retried.
 					// A mismatched platform needs a configuration change.

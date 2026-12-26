@@ -23,7 +23,8 @@ export interface FunctionLibrary {
 	/**
 	 * Load (or replace) the library on the server via
 	 * `FUNCTION LOAD REPLACE`. Runs `INFO server` on first call and
-	 * throws on Redis < 7. Idempotent across calls.
+	 * throws on Redis < 7. Idempotent across calls. Until the client has
+	 * connected for the first time it waits for Redis.
 	 */
 	load(): Promise<void>;
 

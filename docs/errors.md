@@ -130,6 +130,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP](#extensions-err-postgres-tasks-sweep) | `postgres.tasks.sweep.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.sweep.failed severity=error] A background task sweep failed.` |
 | [EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE](#extensions-err-postgres-background-queue-sample) | `postgres.background.queue.sample.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.background-queue event=postgres.background.queue.sample.failed severity=warn] PostgreSQL background queue sampling failed.` |
 | [EXTENSIONS-ERR-REDIS-CLIENT](#extensions-err-redis-client) | `redis.client.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.client.failed severity=error] The Redis client reported an error.` |
+| [EXTENSIONS-ERR-REDIS-START-WAITING](#extensions-err-redis-start-waiting) | `redis.start.waiting` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.start.waiting severity=error] Redis does not answer, so the start waits for it.` |
 | [EXTENSIONS-ERR-REDIS-RESUBSCRIBE](#extensions-err-redis-resubscribe) | `redis.subscriber.resubscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.resubscribe.failed severity=error] Redis refused a subscription restored after a reconnect.` |
 | [EXTENSIONS-ERR-REDIS-SUBSCRIBER-INTERRUPTED](#extensions-err-redis-subscriber-interrupted) | `redis.subscriber.interrupted` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.interrupted severity=error] A Redis subscriber disconnected before it could restore its channels.` |
 | [EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT](#extensions-err-redis-subscriber-silent) | `redis.subscriber.silent` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.silent severity=error] A Redis subscriber connection stopped answering and was closed.` |
@@ -153,6 +154,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-CURSOR-SUBSCRIBE](#extensions-err-cursor-subscribe) | `redis.cursor.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.cursor event=redis.cursor.subscribe.failed severity=error] The cursor relay could not subscribe to its channel.` |
 | [EXTENSIONS-ERR-REDIS-AUTH-PASSWORDLESS-DEFAULT](#extensions-err-redis-auth-passwordless-default) | `redis.auth.passwordless-default` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.auth.passwordless-default severity=error] Redis refused password-only authentication because the default user has no password.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION](#extensions-err-postgres-notify-connection) | `postgres.notify.connection.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.connection.failed severity=error] The Postgres LISTEN connection of a NOTIFY bridge reported an error and was closed.` |
+| [EXTENSIONS-ERR-POSTGRES-NOTIFY-START-WAITING](#extensions-err-postgres-notify-start-waiting) | `postgres.notify.start.waiting` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.start.waiting severity=error] PostgreSQL does not answer, so the start of a NOTIFY bridge waits for it.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS](#extensions-err-postgres-notify-gap-topics) | `postgres.notify.gap-topics.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.gap-topics.failed severity=error] The Postgres NOTIFY bridge could not load its recovery topics.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-WORKER-FILE](#extensions-err-postgres-tasks-worker-file) | `postgres.tasks.worker-file.missing` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.worker-file.missing severity=warn] A task worker file does not exist; every run of the task fails until it does.` |
 | [EXTENSIONS-ERR-FORGET-USER-ID-INVALID](#extensions-err-forget-user-id-invalid) | `erasure.forget-user-id.invalid` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.erasure event=erasure.forget-user-id.invalid severity=warn] A forgetUserId extractor returned a value that is not a string, finite number, bigint, null or undefined; the record was not attributed to a user.` |
@@ -1469,6 +1471,18 @@ The adapter ships its own reference for its runtime at
 - **Runtime help:** `docs/errors.md#extensions-err-redis-client`
 - **Runtime sources:** [src/shared/redis-connection.js](../src/shared/redis-connection.js)
 
+<a id="extensions-err-redis-start-waiting"></a>
+## `EXTENSIONS-ERR-REDIS-START-WAITING`
+
+- **Code/event:** `redis.start.waiting`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.start.waiting severity=error] Redis does not answer, so the start waits for it.`
+- **Cause:** The application awaits activate() of a bus or the publish-rate aggregator in init, or load() of a function library, and nothing answers at the address of the Redis client: Redis is not up yet, or the address is wrong.
+- **Consequence:** The awaited call stays pending, and with it the rest of init. The server already answers requests that do not need Redis; its readiness check says 503. Reported once until Redis answers.
+- **Automatic recovery:** The start tries again when the client connects, and at the latest after 1, 2, 4 and up to 30 seconds. One info diagnostic says when it goes on. A refusal, such as a wrong password, ends the wait and rejects the call.
+- **Next action:** Start Redis, or correct the address. The address and error attributes say where the client tried to connect and why that failed.
+- **Runtime help:** `docs/errors.md#extensions-err-redis-start-waiting`
+- **Runtime sources:** [src/shared/redis-start.js](../src/shared/redis-start.js)
+
 <a id="extensions-err-redis-resubscribe"></a>
 ## `EXTENSIONS-ERR-REDIS-RESUBSCRIBE`
 
@@ -1743,6 +1757,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** With autoReconnect the bridge reconnects after reconnectInterval; in advisory mode the next poll re-establishes the listener. Once listening again, one info diagnostic records how long the connection was away.
 - **Next action:** Check Postgres availability. Notifications sent while the listener was down are lost, so a consumer that needs them must resynchronise from the table.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-notify-connection`
+- **Runtime sources:** [src/postgres/notify.js](../src/postgres/notify.js)
+
+<a id="extensions-err-postgres-notify-start-waiting"></a>
+## `EXTENSIONS-ERR-POSTGRES-NOTIFY-START-WAITING`
+
+- **Code/event:** `postgres.notify.start.waiting`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.start.waiting severity=error] PostgreSQL does not answer, so the start of a NOTIFY bridge waits for it.`
+- **Cause:** The application awaits activate() in init, and nothing answers at the database address: PostgreSQL is still starting, or the address is wrong.
+- **Consequence:** The call stays pending, and with it the rest of init. The server already answers requests that do not need the database; its readiness check says 503. Reported once for each start.
+- **Automatic recovery:** The bridge tries again after reconnectInterval. One info diagnostic says when it listens. A refusal, such as a wrong password or a missing database, ends the wait and rejects the call.
+- **Next action:** Start PostgreSQL, or correct the address. The error attribute says why the connection failed.
+- **Runtime help:** `docs/errors.md#extensions-err-postgres-notify-start-waiting`
 - **Runtime sources:** [src/postgres/notify.js](../src/postgres/notify.js)
 
 <a id="extensions-err-postgres-notify-gap-topics"></a>

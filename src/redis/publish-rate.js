@@ -34,6 +34,7 @@ import { MAX_AGGREGATOR_REMOTE_INSTANCES, MAX_REMOTE_SLICE_ENTRIES } from '../sh
 import { createBusValidator } from '../shared/bus-validate.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { startingActivation } from '../shared/redis-start.js';
 import { openSubscriber, closeConnection } from '../shared/redis-subscriber.js';
 import { resolvePlatformContract } from '../shared/platform-contract.js';
 import { operationError } from '../shared/errors.js';
@@ -265,7 +266,7 @@ export function createPublishRateAggregator(client, options = {}) {
 		}
 	}
 
-	async function activate(platform) {
+	async function activateOnce(platform) {
 		if (platform !== activePlatform || !platform) platformCaps.assertWorker(platform);
 		if (activated || activation) {
 			activePlatform = platform || activePlatform;
@@ -396,6 +397,8 @@ export function createPublishRateAggregator(client, options = {}) {
 		return current;
 	}
 
+	const starting = startingActivation(redis, activateOnce);
+
 	function deactivatedError() {
 		return operationError('BUS_DEACTIVATED', 'publish-rate: deactivated during activation');
 	}
@@ -403,6 +406,7 @@ export function createPublishRateAggregator(client, options = {}) {
 	// Everything is reset before anything could be awaited, so an activate()
 	// right after starts from a clean slate.
 	async function deactivate() {
+		starting.cancel(deactivatedError());
 		activated = false;
 		activation = null;
 		const cancel = cancelAttempt;
@@ -663,7 +667,7 @@ export function createPublishRateAggregator(client, options = {}) {
 
 	return registerAdmissionRate({
 		instanceId,
-		activate,
+		activate: starting.activate,
 		deactivate,
 		get topPublishers() { return computeTopPublishers(); },
 		rateOf,
