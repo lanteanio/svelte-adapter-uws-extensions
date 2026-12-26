@@ -166,7 +166,7 @@ return epoch or ''
  *
  * The new epoch is the server's time in units of 10 ms. When several servers
  * lose events of one topic, the first new epoch after their last loss does for
- * all of them. A drawn epoch looks that young once in a million times.
+ * all of them. A drawn epoch looks that young once in four million times.
  *
  * KEYS[1] = seq, KEYS[2] = epoch, KEYS[3] = vacant token
  * ARGV[1] = units since the loss, ARGV[2] = refused number, ARGV[3] = vacant token TTL seconds

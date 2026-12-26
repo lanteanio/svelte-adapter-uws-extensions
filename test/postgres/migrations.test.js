@@ -316,7 +316,7 @@ describe('PostgreSQL migration contracts', () => {
 			const check = replay.recheck();
 			expect(replay.recheck()).toBe(check);
 			const failed = await check;
-			expect(failed).toMatchObject({ state: 'failed', error: { message: expect.stringContaining('is missing expected column topic') } });
+			expect(failed).toMatchObject({ state: 'failed', error: { code: 'PG_SCHEMA_INCOMPATIBLE', message: expect.stringContaining('is missing expected column topic') } });
 			await replay.ready();
 			expect(replay.status()).toEqual(failed);
 			interrupted = true;

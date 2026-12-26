@@ -26,6 +26,8 @@
 | The writer reached its local capacity | `storage-rejected` with a `RangeError` with code `REDIS_REPLICATION_CAPACITY` | no, including with local fallback enabled | unchanged | - |
 | The script reply was lost | `indeterminate` with `persisted: null` | no | one failure | - |
 
+Pages are told to load again in every row but the first. In the last two the topic also gets a new epoch, see [when an event is lost](replay-publish-outcomes.md#when-an-event-is-lost).
+
 In the first three rows the entry is stored on the master: other instances replay it, and only the local broadcast is held back. That is why a failed `WAIT` never takes the `localFanoutOnStorageFailure` fallback, which exists for writes that did not reach storage.
 
 `WAIT` confirms replication at the time of the reply. A later failover can promote a replica outside that set and lose the entry. See the [Redis WAIT reference](https://redis.io/docs/latest/commands/wait/).

@@ -13,6 +13,9 @@ const MAX_LOST_TOPICS = 8192;
 const TURN_MS = 250;
 const TOPICS_PER_TURN = 256;
 const RETRY_MAX_MS = 8000;
+// Servers that lost events of one topic all try again within this time once the
+// store is back. An epoch from before it is never taken for the new one.
+const SHARED_EPOCH_MS = RETRY_MAX_MS + 2000;
 
 const NOTICE = Object.freeze({ source: REPLAY_GAP, reason: 'publish-incomplete' });
 
@@ -98,7 +101,7 @@ export function createReplayLosses(renew, epochCache) {
 		entry.platforms = new Map();
 		try {
 			if (entry.outdated) {
-				const epoch = await renew(topic, monotonicNow() - entry.lostAt, floor);
+				const epoch = await renew(topic, Math.min(monotonicNow() - entry.lostAt, SHARED_EPOCH_MS), floor);
 				if (stopped) return;
 				if (epoch !== null) epochCache.set(topic, epoch);
 				// An event lost meanwhile may be younger than this epoch.

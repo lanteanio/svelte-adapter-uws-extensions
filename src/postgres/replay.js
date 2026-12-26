@@ -1105,7 +1105,7 @@ export function createReplay(client, options = {}) {
 	// ignore the epoch, so there the floor goes up to the refused number.
 	// The new epoch is the server's time in units of 10 ms. When several servers
 	// lose events of one topic, the first new epoch after their last loss does for
-	// all of them. A drawn epoch looks that young once in a million times.
+	// all of them. A drawn epoch looks that young once in four million times.
 	const NOW_UNITS = `floor(extract(epoch FROM clock_timestamp()) * 100)::bigint % 4294967295`;
 	async function renewEpoch(topic, lostMs, floor, slot) {
 		const res = await withBreaker(b, async () => {

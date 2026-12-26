@@ -486,11 +486,16 @@ stores deliver it like any event of the topic: code that reads every event check
   are flushed best-effort on `deactivate()`. A `publishBatched` call the queue
   refuses throws before local delivery and loses nothing, so it raises none.
 
+A [replay store that lost an event](replay-publish-outcomes.md#when-an-event-is-lost)
+publishes a notice of its own with the source `replay` once Redis or PostgreSQL
+accepts writes again. Both buses merge it into the rounds of the receiving
+instance like the notice of a peer's bus.
+
 A `__`-prefixed topic never gets a notice: its consumer is a plugin that
 re-establishes its own state. The notice is ephemeral, as the adapter defines
 it: a client that was disconnected while it went out loads fresh state when
 it reconnects, or validates its resume offsets against the replay store. A
-`__realtime.gap` event with another `source`, such as one an application or a
+`__realtime.gap` event with any other `source`, such as one an application or a
 database bridge publishes through the wrapped platform, is relayed and
 delivered like any other event. So is one with a sequence number, which is
 application data even if it names the bus as its source. Pass the number as

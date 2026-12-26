@@ -24,11 +24,40 @@ Check `buffer.features?.callerSeq === true` on the installed buffer before suppl
 
 The result includes `phase`, `persisted` and `broadcasted`. A null value means that fact is unknown. A failed replication confirmation following an acknowledged Redis write reports `persisted: true`, the primary sequence, and `broadcasted: false`. When Redis topic registration or PostgreSQL retention fails together with live transport, the result reports `retention-failed`, `broadcasted: null`, and includes both errors in an `AggregateError`.
 
+Pages and returning clients [learn that an event is missing](#when-an-event-is-lost), whatever the caller does with the result.
+
 Durability-first is the default. With `localFanoutOnStorageFailure: true`, the buffer publishes the event once on the platform with `{ seq: false }` after a confirmed storage rejection. On a [bus-wrapped platform](extensions/pubsub.md) that also reaches the other instances, as long as the Redis server of the bus answers. Replication capacity refusals never trigger this fallback.
 
 A rejection is confirmed when the write was never sent or the server answered it with an error. Examples include a failed PostgreSQL pool checkout, a rolled-back statement, a Redis command that stayed in the client, a read-only or full server, and a Cluster slot nobody serves. On Redis, an ACL that permits `INCR` on the sequence key while refusing `ZADD` or `XADD` consumes a sequence number without storing the event. Resumers see a truncation. The operational error is available through `error` for internal diagnostics. Keep backend details out of application responses.
 
 Redis replay can retry after a confirmed refusal such as a redirect or `NOSCRIPT`. If a socket closes before the append reply arrives, the buffer returns `indeterminate` and withholds live delivery. It prevents ioredis from resending that append, including on Cluster and application connections with `autoResendUnfulfilledCommands: true`. Other commands retain their configured retry behavior. The same rule applies to generated and supplied sequences. Check history before retrying either kind of publish.
+
+## When an event is lost
+
+An event that was not stored takes no number, so the numbers of a topic show no gap. The store therefore does two things for the topic, on Redis and PostgreSQL alike:
+
+1. It gives the topic a new epoch. The stored events and the number stay, but every cursor from before is outdated, also on the other servers and on a topic without a stored event. A client that comes back with one loads the full data.
+2. It then publishes the gap notice `__realtime.gap` with `{ source: 'replay', reason: 'publish-incomplete' }` on the platform the event was published with. The adapter client marks it with `sourceGap: true`, and streams of `svelte-realtime` load again. On a [bus-wrapped platform](extensions/pubsub.md) it reaches the pages of the other servers too.
+
+| What happened | New epoch | Pages load again |
+| --- | --- | --- |
+| `storage-rejected`, `degraded`, or `indeterminate` with `persisted` other than `true` | yes | yes |
+| `publish()` rejects, for example with `REPLAY_SERIALIZATION_FAILED` for an event larger than `maxDataBytes` | yes | yes |
+| `publishBatch()` or `publishIdempotent()` rejects | yes, for each topic of the call | yes |
+| `fanout-failed`, a replication that was not confirmed, `retention-failed` that was not sent | no, the event is stored | yes |
+| A refused number (`REPLAY_SEQ_MODE`, `REPLAY_SEQ_NOT_INCREASING`) | no | no |
+
+Both happen a second after the loss, or as soon as the store accepts writes again. The store tries after 1, 3 and 7 seconds and then every 8, through its breaker. No page is told before that: its loader usually reads the same database and would fail. The server that lost the event treats older cursors of the topic as outdated at once.
+
+A topic gets at most one notice in ten seconds from a server. Buses merge the notices of other servers, so a page loads at most twice in ten seconds however many servers lose events. A publish that succeeds sends no extra command.
+
+On a [caller-numbered topic](replay-topics.md#caller-numbered-topics) the new epoch alone would not be enough, because `read` ignores it there. Its floor also goes up to the refused number, so no cursor below that number is complete. The refused number itself can be published again.
+
+What this does not cover:
+
+- The marks are in the memory of the process, for up to 8192 topics. A server that ends before the store accepts writes again loses them.
+- A client that returns to another server before the new epoch keeps its old rows until the notice.
+- The event itself is gone. Pages show what their loader reads. For a value that only the buffer holds, that is the last stored one, so publish it again.
 
 ## Redis shutdown
 
