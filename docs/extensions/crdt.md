@@ -151,6 +151,12 @@ document or missed an update while disconnected. Returning `false` from
 the **store hook** lets the adapter unload the last copy. Use that result
 only when you know the edits are durable elsewhere.
 
+Give the error a numeric `retryAfterMs`, for example `1000`. In
+`svelte-adapter-uws` releases after `0.6.0-next.99` the replica then asks for
+the lease again after that time once nobody has the document open, not after
+`debounceMaxWait`. An explicit `persistNow()` waits for the lease until its
+`timeout`.
+
 Keep a waiting replica available for merges and returning visitors. If the
 document is erased, drop the replica and cancel its retries on every worker
 so a delayed write cannot recreate it.
