@@ -1643,6 +1643,12 @@ an empty object when no selected fields are needed. The default selector already
 satisfies the contract; no change is needed unless a custom selector returns an
 invalid value. Deploy the corrected selector before the package upgrade.
 
+`select` also has to return the field named by `key`. Without it every tab counts
+as a person of its own; 0.5 took the key from the user data and sent it to every
+peer all the same. Add it, for example
+`select: (user) => ({ id: user.id, name: user.name })`. Outside production the
+first join without it logs a warning.
+
 ### Presence and cursor inputs have finite default bounds
 
 **Symptom.** Oversized presence updates or excess joins are ignored, diffs arrive

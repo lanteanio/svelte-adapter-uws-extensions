@@ -244,7 +244,7 @@ export function createPresence(client, options = {}) {
 	const ctx = createPresenceState(client, options);
 	const {
 		maxFieldsBytes, maxTotalFieldsBytes, maxTopicsPerConnection, maxConnections, topicThrottle, graceMs,
-		keyField, select, fieldNames, warnReservedField, heartbeatInterval, presenceTtlMs, transientFields, publicData,
+		keyField, select, fieldNames, warnReservedField, warnMissingKey, heartbeatInterval, presenceTtlMs, transientFields, publicData,
 		emit, emitTo, instanceId, redis, keyspaceNotifications, maxEnvelopeBytes, ensureRedis74, b, mt,
 		mJoins, mJoinsAborted, mLeaves, mHeartbeats, mTotalOnline, mHeartbeatLatency,
 		mKeyspaceCleanups, mDiffFrames, mDiffCoalesced, mSelfPreserveActive, mSelfPreserveHeld,
@@ -2602,6 +2602,7 @@ export function createPresence(client, options = {}) {
 			// instead of leaking as the roster property name. An explicit select is
 			// the deliberate opt-in path for a non-secret custom key.
 			const selectedKey = resolveSelectedKey(data);
+			if (selectedKey === null) warnMissingKey(ws);
 			const key = selectedKey ?? (connectionKeyPrefix + (++connCounter));
 			const presenceTopic = '__presence:' + topic;
 			if (atSubscriptionCap(ws, presenceTopic)) {

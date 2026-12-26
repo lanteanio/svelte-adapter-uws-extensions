@@ -56,6 +56,20 @@ export function createPresenceState(client, options = {}) {
 	// list that is not an array of strings: a bare string is the obvious typo,
 	// and reading it as "unset" would make the requested client update vanish.
 	const fieldNames = createFieldNameRule(keyField, options.clientUpdateFields);
+	// Without its key a selection makes every tab a person of its own.
+	let missingKeyWarned = !options.select || process.env.NODE_ENV === 'production';
+	function warnMissingKey(ws) {
+		if (missingKeyWarned) return;
+		try {
+			const user = ws.getUserData();
+			if (!Object.hasOwn(user, keyField) || user[keyField] == null) return;
+		} catch { return; }
+		missingKeyWarned = true;
+		console.warn(
+			`[extensions] redis presence: select() leaves out the key field '${keyField}', so every tab counts as a person of its own. ` +
+			`Return it too: select: (user) => ({ ${keyField}: user.${keyField}, ... }). Every peer can read it, as the key of the entry.`
+		);
+	}
 	const warnReservedField = fieldNames.listsClientFields ? null : createReservedFieldWarner(keyField);
 	const maxFieldsBytes = options.maxFieldsBytes ?? 8192;
 	const maxTotalFieldsBytes = options.maxTotalFieldsBytes ?? 65536;
@@ -341,6 +355,7 @@ export function createPresenceState(client, options = {}) {
 		select,
 		fieldNames,
 		warnReservedField,
+		warnMissingKey,
 		heartbeatInterval,
 		presenceTtl,
 		presenceTtlMs,

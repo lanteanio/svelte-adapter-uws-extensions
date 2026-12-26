@@ -33,6 +33,11 @@ names the roster property on the wire and the hash field in Redis. A
 well-formed selected key starting with `__conn:` becomes `__conn:user:<key>`
 so it cannot collide with a generated connection key.
 
+A `select` that leaves out the `key` field gives each tab an entry of its own,
+so a person with two tabs counts twice. The key is read from the selected data
+because every peer can read it. Outside production the first such join logs a
+warning with the field to add.
+
 The default `select` never copies a credential or transport field such
 as `sessionId`, `email` or `ip`. Choosing one as the key triggers a warning
 at construction and gives each connection a separate
