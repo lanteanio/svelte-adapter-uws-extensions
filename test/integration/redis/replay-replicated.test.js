@@ -55,7 +55,8 @@ if (!isClusterBackend()) it('replaces a writer connection after its WAIT deadlin
 		await expect.poll(() => owned[0].status).toBe('end');
 		expect(await second).toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: { message: 'Command timed out' } });
 		expect((await replay.since('board', 1)).map(event => event.data)).toEqual([{ n: 1 }, { n: 2 }]);
-		expect(platform.published).toHaveLength(0);
+		// Neither went out live, so the pages are told to load again.
+		expect(new Set(platform.published.map(({ event }) => event))).toEqual(new Set(['__realtime.gap']));
 	} finally {
 		for (const conn of owned) conn.disconnect();
 		await resetBackendKeys(base).catch(() => {});
