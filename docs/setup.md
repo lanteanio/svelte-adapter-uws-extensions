@@ -86,7 +86,7 @@ under `imports` in `package.json`. Keep the `.js` extension on JavaScript import
 On SvelteKit 2, replace `#lib/` with `$lib/`. Use the quick start Vite setup
 on 2.62 and later in the 2.x series. Through 2.61, put the adapter under
 `kit.adapter` in `svelte.config.js` and keep `uws()` after the no-argument
-`sveltekit()` in Vite. See the [adapter setup](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/README.md#quick-start-websocket).
+`sveltekit()` in Vite. See the [adapter setup](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/websocket.md#quick-start-websocket).
 
 ## Matching versions
 
