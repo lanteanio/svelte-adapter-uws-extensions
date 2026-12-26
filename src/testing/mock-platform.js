@@ -871,7 +871,7 @@ export function mockPlatform({ sockets } = {}) {
 		 * dropping it from the right one) changes production authorization.
 		 * @param {any} ws
 		 * @param {string} topic
-		 * @param {{ requireGrant?: boolean }} [options]
+		 * @param {{ requireGrant?: boolean, tap?: string, tapOnly?: boolean }} [options]
 		 */
 		async checkSubscribe(ws, topic, options) {
 			if (!ws?._closed && typeof ws?.getUserData === 'function') connected.add(ws);
@@ -881,7 +881,11 @@ export function mockPlatform({ sockets } = {}) {
 				// A closed socket still answers getUserData() with the topics it held.
 				if (isSubscriptionSettled(ws)) { p.closedWsAborts++; return 'FORBIDDEN'; }
 				const granted = ws.getUserData()?.[WS_SUBSCRIPTIONS];
-				if (p.wireSubscribeAuthorized && (!(granted instanceof Set) || !granted.has(topic))) return 'FORBIDDEN';
+				if (p.wireSubscribeAuthorized && !(granted instanceof Set && granted.has(topic))) {
+					if (!(granted instanceof Set && /^__[A-Za-z][\w-]*:$/.test(options.tap?.slice(0, -topic.length) ?? '') &&
+						options.tap.endsWith(topic) && granted.has(options.tap))) return 'FORBIDDEN';
+					options.tapOnly = true;
+				}
 			}
 			return p.checkSubscribeDenial;
 		},

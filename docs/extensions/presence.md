@@ -217,7 +217,9 @@ A participant appears in the roster. An observer receives the roster and
 subsequent changes on `__presence:<topic>`: a connection becomes one through
 `sync()`, a tap subscribe or the `presence-snapshot` frame of the client
 store. A connection can hold both roles. The hooks check the room grant before
-sending a snapshot. A call to
+sending a snapshot. A page that `join()` has put in the room may ask without
+holding the topic, also when its store is mounted after the call. It gets the
+list, stays a participant only, and hears nothing more once it has left. A call to
 `platform.checkSubscribe(ws, topic, { requireGrant: true })` checks access
 without joining, opening a tap or sending a roster. Pass the full hook
 context through custom wrappers so they preserve `authorizationOnly`.

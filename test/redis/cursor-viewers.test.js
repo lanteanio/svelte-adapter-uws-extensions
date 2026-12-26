@@ -264,7 +264,11 @@ it.runIf(uWS)('keeps no record of a viewer whose socket closes in any turn after
 }, 30_000);
 
 it.runIf(uWS)('keeps the subscription of an attached socket whose own request is refused', async () => {
-	const app = await serve(redisCursor, { armed: true });
+	const app = await serve(redisCursor, { armed: true, message(ws, ctx, cursors) {
+		const refuses = ctx.msg?.type === 'cursor-snapshot' && ws.getUserData().id === 'viewer';
+		const platform = refuses ? Object.create(ctx.platform, { checkSubscribe: { value: async () => 'FORBIDDEN' } }) : ctx.platform;
+		return cursors.hooks.message(ws, { ...ctx, platform });
+	} });
 	const viewer = await app.open('viewer');
 	await app.cursor.attach(viewer.ws, 'room', app.server.platform);
 	await expect.poll(() => viewer.tap()).toHaveLength(4);

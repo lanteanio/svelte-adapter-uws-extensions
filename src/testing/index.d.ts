@@ -158,7 +158,7 @@ interface MockPlatformState {
 	 * this connection SEE this topic) from a grant-establishing one; a mock
 	 * that dropped it made that distinction untestable.
 	 */
-	checkedSubscribe: Array<{ ws: WebSocket<any>; topic: string; options?: { requireGrant?: boolean } }>;
+	checkedSubscribe: Array<{ ws: WebSocket<any>; topic: string; options?: { requireGrant?: boolean; tap?: string; tapOnly?: boolean } }>;
 	/** Verdict `checkSubscribe` returns: `null` allows, a string denies. */
 	checkSubscribeDenial: string | null;
 	connections: number;
@@ -208,7 +208,7 @@ interface MockPlatformState {
 	subscribers(topic: string): number;
 	subscribe(ws: WebSocket<any>, topic: string): Promise<string | null>;
 	unsubscribe(ws: WebSocket<any>, topic: string): boolean;
-	checkSubscribe(ws: WebSocket<any>, topic: string, options?: { requireGrant?: boolean }): Promise<string | null>;
+	checkSubscribe(ws: WebSocket<any>, topic: string, options?: { requireGrant?: boolean; tap?: string; tapOnly?: boolean }): Promise<string | null>;
 	/** Always returns 0 in the mock. Tests requiring backpressure simulation can override. */
 	bufferedAmount(ws: WebSocket<any>): number;
 	/** Register a publish-rate listener. Returns an unsubscribe function. Drive callbacks via `_emitPublishRate(events)`. */

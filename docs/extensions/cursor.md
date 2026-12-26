@@ -77,8 +77,9 @@ ones, handle them before this check.
 
 Who may watch follows your room access. With public topics everybody may.
 Behind an `upgrade` hook, or with a `subscribe` hook of your own, the socket
-has to hold the room, for example through `platform.subscribe(ws, topic)`. A
-socket without it receives nothing, also when it loses the room while its
+has to hold the room, for example through `platform.subscribe(ws, topic)`, or to be
+in it through `attach`. A page can mount its store before or after that call. A
+socket with neither receives nothing, also when it loses the room while its
 request is being answered. `attach` does not need the room: run `joinBoard`
 again after a reconnect and when a board is opened again.
 

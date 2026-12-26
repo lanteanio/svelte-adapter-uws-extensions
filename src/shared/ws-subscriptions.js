@@ -143,8 +143,15 @@ export function hasWsSubscription(ws, topic) {
  * consult and therefore allows every topic name, so an ungated observer lane
  * hands any connected socket any room's roster. The peer floor implements the
  * option, so the gate is load-bearing across the supported adapter range.
+ *
+ * `tap` is the plugin's own channel of the topic. A connection that attach or
+ * join has put there may see the topic as well. The adapter then sets `tapOnly`
+ * on the object, so every check gets one of its own. An older adapter ignores
+ * the field and refuses the connection.
+ * @param {string} tap
+ * @returns {{ requireGrant: true, tap: string, tapOnly?: boolean }}
  */
-export const OBSERVER_LANE = Object.freeze({ requireGrant: true });
+export const observerLane = (tap) => ({ requireGrant: true, tap });
 
 /**
  * The adapter's marker for a `subscribe` / `subscribeBatch` hook that is a
@@ -160,7 +167,7 @@ export const OBSERVER_LANE = Object.freeze({ requireGrant: true });
  * gate. An app that wraps a plugin hook in its own function is not marked,
  * and the gate steps aside as documented.
  *
- * `{ observerCheck: true }` also lets the hook answer an `OBSERVER_LANE` check
+ * `{ observerCheck: true }` also lets the hook answer an `observerLane` check
  * for a connection that does not hold the topic. Without it the adapter refuses
  * every such observer, even with public topics. Such a hook must skip all side
  * effects when its context carries `authorizationOnly`.
