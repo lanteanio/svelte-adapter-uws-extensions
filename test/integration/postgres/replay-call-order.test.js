@@ -627,10 +627,10 @@ it('trims and evicts in a burst without a refused statement', async () => {
 	} finally { replay.destroy(); await db.end(); }
 });
 
-it.each([['maxPending', { maxPending: 3 }], ['maxPendingBytes', { maxPendingBytes: 30 }]])('refuses what exceeds %s and takes publishes again afterwards', async (_, limit) => {
+it.each([['maxPending', { maxPending: 3 }], ['maxPendingBytes', { maxPendingBytes: 20 }]])('refuses what exceeds %s and takes publishes again afterwards', async (_, limit) => {
 	const replay = createReplay(client, { ...options, ...limit });
 	try {
-		// Ten bytes each: "room", "step" and two digits.
+		// Ten bytes each: "room", "step" and two digits. The first one does not wait and is not counted.
 		const results = await Promise.all([10, 11, 12, 13, 14].map(data => replay.publish(platform, 'room', 'step', data)));
 		expect(results.map(r => r.outcome)).toEqual(['committed', 'committed', 'committed', 'storage-rejected', 'storage-rejected']);
 		expect(results[3]).toMatchObject({ persisted: false, broadcasted: false, error: { code: 'PG_CAPACITY_EXCEEDED' } });

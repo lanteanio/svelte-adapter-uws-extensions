@@ -165,12 +165,15 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 			} else {
 				// Dispatch resolves callers with their delivery promises. Only
 				// storage and the calls into the platform run inside the queue.
-				await publish(entries);
+				if (entries.length === 1 && (first.slot = places?.place()) !== null) {
+					waiting?.delete(first);
+					await first.run(dispatch, entries);
+				} else await publish(entries);
 			}
 		} catch (error) {
 			for (const entry of entries) entry.reject(error);
 		} finally {
-			if (job.bytes) {
+			if (!first.erase && !first.error) {
 				pending -= entries.length;
 				pendingBytes -= job.bytes;
 			}
@@ -188,7 +191,9 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 	}
 
 	function enqueue(entry, topics = [entry.topic], behindAll = false) {
-		const size = entry.erase ? 0 : bytes(entry);
+		const idle = !tails.size && !barrier;
+		// The first one is taken whatever its size, so it is not counted.
+		const size = idle || entry.erase ? 0 : bytes(entry);
 		try {
 			assertPgOpen(client);
 			if (size && pending && (pending >= maxPending || pendingBytes + size > maxPendingBytes)) {
@@ -199,7 +204,7 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 			if (!fallback || (!barrier && !topics.some(topic => tails.has(topic)))) return refused(entry, error, true);
 			entry.error = error;
 		}
-		if (size && !entry.error) {
+		if (!entry.erase && !entry.error) {
 			pending++;
 			pendingBytes += size;
 		}
@@ -209,7 +214,6 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 		entry.topics = topics;
 		entry.arrived = monotonicNow();
 		entry.deadline = entry.arrived + 2 * timeout;
-		const idle = !tails.size && !barrier;
 		const groupable = !entry.erase && !entry.error && !entry.batch && entry.given === undefined;
 		const tail = groupable && tails.get(entry.topic);
 		if (tail?.waiting && tail.groupable && tail.entries.length < GROUP_EVENTS) {
