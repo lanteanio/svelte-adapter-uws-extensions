@@ -60,7 +60,9 @@ describe('integration stack start failures', () => {
 		}
 
 		const commands = spawnSync.mock.calls.map(([, args]) => args.slice(args.indexOf('-f') + 2).join(' '));
-		expect(commands[0]).toMatch(/^up -d --wait/);
+		expect(commands[0]).toMatch(/^up -d/);
+		// A cluster stack has a container that ends once the cluster stands, which --wait takes for a failure.
+		expect(commands[0].includes('--wait')).toBe(!name.endsWith('cluster'));
 		expect(commands.at(-1)).toBe('down -v');
 	});
 
@@ -70,7 +72,7 @@ describe('integration stack start failures', () => {
 		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
 		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
 		try {
-			await expect(setup()).rejects.toThrow(/up -d --wait/);
+			await expect(setup()).rejects.toThrow(/up -d/);
 			expect(error).toHaveBeenCalledTimes(1);
 			expect(error.mock.calls[0][0]).toMatch(/could not remove the stack \S+ after its start failed; remove it with: docker compose -p \S+ -f "[^"]+docker-compose[\w.-]*\.yml" down -v$/);
 		} finally {

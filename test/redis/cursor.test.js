@@ -2847,16 +2847,16 @@ describe('redis cursor', () => {
 
 		it.each([
 			['a real move', (c, ws) => c.update(ws, 'board', { x: 900, y: 0 }, platform), [{ x: 900, y: 0 }]],
-			['a removal', (c, ws) => { void c.remove(ws, platform); }, []],
-			['clear()', (c) => { void c.clear(); }, []]
-		])('ends the wait of a trembling cursor on %s', (_, end, last) => {
+			['a removal', (c, ws) => c.remove(ws, platform), []],
+			['clear()', (c) => c.clear(), []]
+		])('ends the wait of a trembling cursor on %s', async (_, end, last) => {
 			const c = tracker(4);
 			const ws = mockWs({ id: 'A' });
 			c.update(ws, 'board', { x: 500, y: 0 }, platform);
 			vi.advanceTimersByTime(20);
 			tremble(c, ws, 20, 4);
 			const before = positions(platform).length;
-			end(c, ws);
+			await end(c, ws);
 			vi.advanceTimersByTime(1000);
 			expect(positions(platform).slice(before)).toEqual(last);
 			c.destroy();

@@ -373,9 +373,10 @@ describe('postgres replay (integration)', () => {
 			await replay.publishBatch(platform, [add('chat', 8), add('news', 1), add('chat', 9)]);
 			expect(await stored('chat')).toEqual([2, 3, 4, 5, 6, 7, 8, 9]);
 			const epoch = await replay.currentEpoch('chat');
-			for (const version of [undefined, epoch]) {
-				expect((await replay.since('chat', 0, version)).map(r => r.seq)).toEqual([5, 6, 7, 8, 9]);
+			for (const [cursor, version] of [[0], [4, epoch]]) {
+				expect((await replay.since('chat', cursor, version)).map(r => r.seq)).toEqual([5, 6, 7, 8, 9]);
 			}
+			expect(await replay.since('chat', 0, epoch)).toBeNull();
 			for (const position of [3, 4]) {
 				const truncated = position === 3;
 				const read = await replay.read('chat', position, epoch);

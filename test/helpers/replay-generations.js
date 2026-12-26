@@ -160,8 +160,10 @@ export function replayGenerationCases(fixture) {
 			expect(await replay.since(name, cursor, epoch), 'after ' + cursor).toEqual(complete ? events : null);
 			if (complete) kept.push(events.length);
 		}
-		expect(kept).toEqual([5, 4, 3, 2, 1, 0]);
-		expect((await replay.since(name, 0)).map(m => m.seq)).toEqual([4, 5, 6, 7, 8]);
+		// A real stream trims whole nodes, so it may hold more than the configured five.
+		const held = (await replay.since(name, 0)).map(m => m.seq);
+		expect(held.slice(-5)).toEqual([4, 5, 6, 7, 8]);
+		expect(kept).toEqual(Array.from({ length: held.length + 1 }, (_, i) => held.length - i));
 		expect(await replay.since(name, 9, epoch)).toEqual([]);
 	});
 	it('stores caller numbering exactly, rejects mixed writes and distinguishes gaps from loss', async () => {

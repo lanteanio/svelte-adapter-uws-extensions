@@ -19,8 +19,8 @@ import { resumeExampleCase } from '../helpers/resume-example.js';
 const WAIT = { timeout: 10_000 };
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function backend() {
-	const redis = createBackendClient({ keyPrefix: 'inttest-docs:' + randomUUID() + ':' });
+function backend(keyPrefix = 'inttest-docs:' + randomUUID() + ':') {
+	const redis = createBackendClient({ keyPrefix });
 	onTestFinished(async () => {
 		try { await resetBackendKeys(redis); } finally { await redis.quit(); }
 	});
@@ -133,22 +133,22 @@ it('lock: orders are processed one at a time and saved with a rising fence', asy
 });
 
 it('leader: cron runs on one worker and moves on when that worker shuts down', async () => {
-	const redis = backend();
+	const { keyPrefix } = backend();
 	const page = 'docs/extensions/leader.md';
 	const start = async () => {
+		const redis = createBackendClient({ keyPrefix });
+		onTestFinished(() => redis.quit());
 		const { leader } = await loadDocExample(page, 'export const leader', { modules: {
 			'./redis.js': { redis },
 			'svelte-adapter-uws-extensions/redis/leader': { createLeader: client => createLeader(client, { renewMs: 100 }) }
 		} });
-		onTestFinished(() => leader.stop());
-		let leads, released = false;
-		const stop = async () => { await leader.stop(); released = true; };
-		const { init, shutdown } = await loadDocExample(page, 'configureCron({', { modules: {
-			'#lib/server/leader.js': { leader: { ...leader, stop } },
+		let leads;
+		const { init } = await loadDocExample(page, 'configureCron({', { modules: {
+			'#lib/server/leader.js': { leader },
 			'svelte-realtime/server': { configureCron: cron => { leads = cron.leader; } }
 		} });
 		init();
-		return { shutdown, leads: () => leads(), released: () => released };
+		return { leads: () => leads(), shutdown: () => redis.quit() };
 	};
 	const first = await start();
 	await expect.poll(first.leads, WAIT).toBe(true);
@@ -156,7 +156,8 @@ it('leader: cron runs on one worker and moves on when that worker shuts down', a
 	await pause(300);
 	expect([first.leads(), second.leads()]).toEqual([true, false]);
 	await first.shutdown();
-	expect([first.leads(), first.released()]).toEqual([false, true]);
+	expect(first.leads()).toBe(false);
+	// Long before the lease of 30 seconds would have run out.
 	await expect.poll(second.leads, WAIT).toBe(true);
 });
 

@@ -59,7 +59,7 @@ describe('redis leader (integration)', () => {
 			return own;
 		};
 		const sent = (own) => vi.spyOn(own.redis, 'sendCommand').mock;
-		const scripts = (mock) => mock.calls.filter(([command]) => command.name === 'evalsha').length;
+		const scripts = (mock) => mock.calls.filter(([{ name }]) => name === 'eval' || name === 'evalsha').length;
 		const lease = (leader) => client.redis.get(leader.key);
 
 		afterEach(async () => {
