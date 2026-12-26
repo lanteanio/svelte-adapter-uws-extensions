@@ -291,21 +291,16 @@ export function createPresence(client, options = {}) {
 		// Generated keys use __conn:<scope>:<counter>. Escape the __conn:
 		// prefix on all selected keys, including ones already starting with
 		// __conn:user:, so a selected key can never equal a generated one.
-		return key.startsWith('__conn:') ? '__conn:user:' + key : key;
+		// A roster key is also a property name of a plain object in every
+		// snapshot and diff, where __proto__ would name the prototype and the
+		// entry vanish. Such a person gets the same escape, not a key of the
+		// connection, or purgeUser() could not find them.
+		return key.startsWith('__conn:') || key === '__proto__' || key === 'constructor' || key === 'prototype' ? '__conn:user:' + key : key;
 	}
 
 	function resolveSelectedKey(data) {
 		if (data && (typeof data === 'object' || typeof data === 'function') && Object.prototype.hasOwnProperty.call(data, keyField) && data[keyField] != null) {
-			const key = String(data[keyField]);
-			// A roster key is a plain-object property name in every snapshot,
-			// diff and accumulator downstream. `__proto__` there would target
-			// the prototype instead of the roster (the entry silently vanishes
-			// from state and diffs), so a user whose keyField carries one of
-			// these falls back to a connection-scoped key, exactly as the
-			// adapter's presence plugin does.
-			if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
-				return escapeSelectedKey(key);
-			}
+			return escapeSelectedKey(String(data[keyField]));
 		}
 		return null;
 	}

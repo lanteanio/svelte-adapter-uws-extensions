@@ -385,7 +385,7 @@ describe('presence roster keys', () => {
 		const keys = Object.keys(stateFrame.data);
 		expect(keys).toHaveLength(1);
 		expect(keys[0]).not.toBe('__proto__');
-		expect(keys[0].startsWith('__conn:')).toBe(true);
+		expect(keys[0]).toBe('__conn:user:__proto__');
 		await presence.destroy?.();
 	});
 });

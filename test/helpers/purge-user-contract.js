@@ -312,6 +312,15 @@ const questions = {
 		expect(await left()).toEqual(['none special', ...NEAR]);
 		expect(await store.purgeUser(null, SPECIAL)).toBe(1);
 		expect(await left()).toEqual(NEAR);
+	},
+
+	async 'erases a user whose id is a name of every object'({ store, ...harness }) {
+		const names = ['__proto__', 'constructor', 'prototype', 'toString', '__conn:user:constructor'];
+		const left = await seed(harness, names.flatMap(name => [[name, null, name], ['acme ' + name, 'acme', name]]));
+		for (const name of names) expect(await store.purgeUser('acme', name), name).toBe(1);
+		expect(await left()).toEqual(names);
+		for (const name of names) expect(await store.purgeUser(null, name), name).toBe(1);
+		expect(await left()).toEqual([]);
 	}
 };
 

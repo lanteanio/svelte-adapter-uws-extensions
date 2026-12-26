@@ -31,7 +31,9 @@ from Redis.
 Presence resolves the roster key from the selected data. The same key
 names the roster property on the wire and the hash field in Redis. A
 well-formed selected key starting with `__conn:` becomes `__conn:user:<key>`
-so it cannot collide with a generated connection key.
+so it cannot collide with a generated connection key. The ids `__proto__`,
+`constructor` and `prototype` get the same prefix, because clients use the key
+as the name of an object property. Pass the original id to `purgeUser()`.
 
 A `select` that leaves out the `key` field gives each tab an entry of its own,
 so a person with two tabs counts twice. The key is read from the selected data
