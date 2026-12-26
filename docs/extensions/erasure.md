@@ -148,11 +148,15 @@ An erasure with 0.6 also covers what 0.5 left in the same stores:
 | Store | What 0.5 left | Erased |
 | --- | --- | --- |
 | Redis replay, both storages | `replay:buf:<topic>`, `replay:streambuf:<topic>` | Yes, with `forgetUserId`. `clearTopic(topic)` deletes them too. |
-| Presence, cursors, rate limits | Keys without `{` | Yes. They also expire by themselves. |
-| PostgreSQL replay and tasks | Rows whose `user_id` is null | Yes. The erasure asks `forgetUserId` about each of these rows, so it reads all rows without a user. |
+| Presence, cursors, rate limits | Keys without `{` | Yes. They also expire by themselves. A cursor in a topic such as `{x}y`, which starts with `{` and does not end with `}`, only does that. |
+| PostgreSQL replay and tasks | Rows whose `user_id` is null | Yes, if `forgetUserId` can read the row. The erasure asks it about each of these rows, so it reads all rows without a user. |
 | PostgreSQL tasks with `forgetIdentity` | The same rows | No. The erasure rejects with `ERASURE_INCOMPLETE` while they exist. |
 | Sessions | Sessions nobody has used since the upgrade | **No, and the erasure does not say so.** The first use on 0.6 makes a session findable. The others end `ttl` after their last use, 24 hours by default. |
 | Idempotency, Redis and PostgreSQL | Results without a user | **No, and the erasure does not say so.** They expire, after 48 hours by default. |
+
+The erasure takes every Redis key that starts with `replay:buf:`,
+`replay:streambuf:`, `presence:` or `cursor:` for one of these stores. If your
+application has keys of its own under such a name, give the client a `keyPrefix`.
 
 If `forgetUserId` throws for an event or a task, it may be the user's. The
 erasure then removes the rest and rejects with `ERASURE_INCOMPLETE`, every time
