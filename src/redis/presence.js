@@ -2429,6 +2429,14 @@ export function createPresence(client, options = {}) {
 		return denial;
 	}
 
+	/**
+	 * A page of 0.5 asks before it subscribes, and the adapter keeps a refused
+	 * request until then. Out here it keeps the topic and not the whole frame.
+	 */
+	function answerSnapshotRequest(ws, topic, platform) {
+		return afterServerGrant(ws, topic, () => syncRoster(ws, topic, platform, true), '__presence:' + topic);
+	}
+
 	/** @returns {Promise<string | undefined>} the refusal, or nothing once the roster is sent */
 	async function openTap(ws, topic, platform, request) {
 		const denial = await authorizeObserver(ws, topic, platform);
@@ -3642,7 +3650,7 @@ export function createPresence(client, options = {}) {
 				if (env && env.type === 'presence-snapshot' && typeof env.topic === 'string') {
 					// It asks once, so it waits for a platform.subscribe that still runs.
 					// Never in sync(): a subscribe hook may call that for its own topic.
-					afterServerGrant(ws, env.topic, () => syncRoster(ws, env.topic, platform, true)).catch(() => { /* surfaced via breaker */ });
+					answerSnapshotRequest(ws, env.topic, platform).catch(() => { /* surfaced via breaker */ });
 					return true;
 				}
 				if (env && env.type === 'presence-update' && typeof env.topic === 'string' && env.fields && typeof env.fields === 'object') {

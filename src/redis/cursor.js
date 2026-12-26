@@ -1257,6 +1257,14 @@ export function createCursor(client, options = {}) {
 	}
 
 	/**
+	 * A page of 0.5 asks before it subscribes, and the adapter keeps a refused
+	 * request until then. Out here it keeps the topic and not the whole frame.
+	 */
+	function answerSnapshotRequest(ws, topic, platform) {
+		return afterServerGrant(ws, topic, () => observe(ws, topic, platform, true), '__cursor:' + topic);
+	}
+
+	/**
 	 * Record the grant and send the snapshot, downstream of `admitTap` only.
 	 *
 	 * A connection that only watches still needs the other instances'
@@ -2182,7 +2190,7 @@ export function createCursor(client, options = {}) {
 					// Fire-and-forget, so the rejection needs an owner here: an
 					// unhandled one terminates the worker. The client asks once, so the
 					// request waits for a platform.subscribe that still runs.
-					afterServerGrant(ws, data.topic, () => observe(ws, data.topic, platform, true)).catch(() => { /* snapshot is best-effort */ });
+					answerSnapshotRequest(ws, data.topic, platform).catch(() => { /* snapshot is best-effort */ });
 					return true;
 				}
 				// Client-reported viewport rect for culling. Routes ONLY to local

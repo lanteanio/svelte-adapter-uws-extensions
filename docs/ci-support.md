@@ -61,7 +61,8 @@ that connect real WebSocket clients:
   `membership-orders`, `platform-inventory`, `presence-capacity`, `presence-grace-reconnect`,
   `presence-grant`, `presence-join-takeback`, `presence-observer-parity`,
   `presence-observers`, `registry-tabs`, `registry-tabs-cap`,
-  `revocation-native`, `smooth-stalls`, `snapshot-rate-limit`,
+  `revocation-native`, `smooth-stalls`, `snapshot-before-subscribe`,
+  `snapshot-rate-limit`,
   `system-envelope`, `topic-generation`, `upgrade-admission-examples` and
   `watching-pages`, and of PostgreSQL `notify-subscribers`;
 - single cases of Redis `breaker-compatibility`, `cursor-purge-native`,
