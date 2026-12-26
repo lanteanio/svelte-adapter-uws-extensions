@@ -13,11 +13,17 @@ afterEach(async () => { for (const stop of cleanup.splice(0).reverse()) await st
 const target = new URL(process.env.INTEGRATION_POSTGRES_URL);
 const channel = 'inttest_start';
 
-/** A database address where PostgreSQL appears only with `arrive()`. */
-async function early(options, password = target.password) {
+/**
+ * A database address where PostgreSQL appears only with `arrive()`. Until then
+ * nobody listens, or with `closes` something takes each connection and ends it,
+ * like the published port of a container that is still starting.
+ */
+async function early(options, password = target.password, closes = false) {
 	const at = { host: target.hostname, port: Number(target.port) || 5432 };
 	const reserved = await outageProxy(at);
-	await reserved.down();
+	if (closes) reserved.cut();
+	else await reserved.down();
+	cleanup.push(() => reserved.down());
 	const records = captureRegistered();
 	cleanup.push(() => records.stop());
 	const url = new URL(target);
@@ -31,6 +37,7 @@ async function early(options, password = target.password) {
 		bridge,
 		seen: id => records.ids().filter(seen => seen === id).length,
 		async arrive() {
+			if (closes) return reserved.restore();
 			const proxy = await outageProxy(at, reserved.port);
 			cleanup.push(() => proxy.down());
 		}
@@ -60,8 +67,18 @@ it.each(modes)('waits for PostgreSQL in init and then listens (%s)', async (_nam
 	await expect.poll(() => receiver.published.map(({ event }) => event)).toContain('created');
 });
 
-it.each(modes)('ends the wait when PostgreSQL refuses the password (%s)', async (_name, options) => {
-	const { bridge, arrive } = await early(options, 'wrong');
+it.each(modes)('waits while the address ends every connection at once (%s)', async (_name, options) => {
+	const { bridge, seen, arrive } = await early(options, undefined, true);
+	const start = track(bridge.activate(platform(false)));
+	await delay(1000);
+	expect(start.state).toBe('pending');
+	await arrive();
+	await expect.poll(() => start.state, { timeout: 5000 }).toBe('done');
+	expect(seen(WAITING)).toBe(1);
+});
+
+it.each(modes.flatMap(([name, options]) => [[name, options, false], [name, options, true]]))('ends the wait when PostgreSQL refuses the password (%s, %#)', async (_name, options, closes) => {
+	const { bridge, arrive } = await early(options, 'wrong', closes);
 	const start = track(bridge.activate(platform(false)));
 	await delay(200);
 	await arrive();

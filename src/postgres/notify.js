@@ -19,7 +19,7 @@ import { createNotifyGaps } from './_notify-gaps.js';
 import { GAP_EVENT } from '../shared/source-gap.js';
 import { WRAPPED_PLATFORM } from '../shared/topic-generation.js';
 import { createBusValidator } from '../shared/bus-validate.js';
-import { setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, randomFloat, randomUuid, monotonicNow } from '../shared/runtime.js';
+import { setTimer, clearTimer, setImmediateTimer, setIntervalTimer, clearIntervalTimer, randomFloat, randomUuid, monotonicNow } from '../shared/runtime.js';
 import { ConnectionError, isNetworkFailure } from '../shared/errors.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -408,7 +408,10 @@ export function createNotifyBridge(client, options) {
 	function openEntry(epoch) {
 		const entry = { client: client.createClient(), generation: epoch, closing: null, stopping: false, failed: false, listening: false, confirmed: false };
 		entry.onError = (error) => handleError(entry, error);
-		entry.onEnd = () => handleError(entry, new Error('Postgres notification connection ended'));
+		entry.onEnd = () => {
+			entry.unexplained = !entry.failed;
+			handleError(entry, new Error('Postgres notification connection ended'));
+		};
 		entry.client.on('error', entry.onError);
 		entry.client.on('end', entry.onEnd);
 		conn = entry;
@@ -439,7 +442,13 @@ export function createNotifyBridge(client, options) {
 		// pg may leave connect() pending when end() interrupts startup. Stop our
 		// wait when closing, while retaining handlers for any late rejection.
 		return new Promise((resolve, reject) => {
-			const cancel = () => entry.failed ? reject(entry.failureError) : resolve();
+			const cancel = () => {
+				if (!entry.failed) resolve();
+				// pg emits `end` before the rejection it has already issued reaches us.
+				// Only that one says why, so it gets a turn to arrive.
+				else if (entry.unexplained) setImmediateTimer(() => reject(entry.failureError));
+				else reject(entry.failureError);
+			};
 			entry.cancelWait = cancel;
 			if (entry.stopping) { entry.cancelWait = null; cancel(); }
 			Promise.resolve(operation).then((value) => {
