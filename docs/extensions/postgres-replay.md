@@ -10,7 +10,7 @@ On one store instance, events published to the same topic are stored and handed 
 
 On the same instance, `clearTopic()` runs after earlier writes to its topic and before later ones, and `clear()` does the same for every topic. `purgeUser()` runs after all earlier writes but does not hold up later ones, so an event of that user published before the call resolves can be erased too. Await erasure to confirm that it succeeded.
 
-Await `publish()` and check its [outcome](../replay-publish-outcomes.md). A lost reply can leave the commit unknown. A live delivery or trim failure after persistence includes the stored sequence. Retrying an ordinary publish can duplicate an event.
+Await `publish()` and check its [outcome](../replay-publish-outcomes.md). A lost reply can leave the commit unknown. After an event that was not stored, [pages load again and older cursors are outdated](../replay-publish-outcomes.md#when-an-event-is-lost). A live delivery or trim failure after persistence includes the stored sequence. Retrying an ordinary publish can duplicate an event.
 
 `publishBatch()` keeps its boolean result. With `localFanoutOnStorageFailure: true`, a batch that was provably not stored is delivered live without sequence numbers, as for `publish()`. When the reply was lost the batch may be stored: it is not delivered, and the call rejects with `ReplayStorageError`. Without the option every storage failure rejects. Use single publishes when you need to tell a rejected write from an unknown commit.
 

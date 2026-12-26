@@ -294,7 +294,8 @@ it('recovers after an external pool never answers and ignores a very late acknow
 		await replay.ready();
 		await replay.seq('room');
 		setRuntimeEnv({ timers: {
-			set(cb, ms) { const handle = { cb, ms }; timers.add(handle); return handle; },
+			// Without the one that looks after the lost event later.
+			set(cb, ms) { const handle = { cb, ms }; if (ms !== 250) timers.add(handle); return handle; },
 			clear(handle) { timers.delete(handle); }
 		} });
 		let calls = 0, limit;
@@ -399,6 +400,8 @@ it('bounds a backlog of separate writes even if the driver stays silent', async 
 			clock: { monotonic: () => now },
 			timers: {
 				set(cb, ms) {
+					// The one that looks after the lost events later.
+					if (ms === 250) return { cb };
 					timeouts.push(ms);
 					fire = () => { now += ms; cb(); };
 					return { cb };
@@ -837,13 +840,14 @@ it.each([[3, 'broken', 1], [10, 'healthy', 4]])('counts writes stalled behind a 
 		await lock.query('BEGIN');
 		await lock.query(`LOCK TABLE ${table} IN SHARE MODE`);
 		let calls = 0;
-		intercept(db, (_, send) => { calls++; return send(); });
+		intercept(db, (statement, send) => { if (/^replay_publish/.test(statement.name)) calls++; return send(); });
 		const writes = [1, 2, 3, 4].map(seq => replay.publish(platform, 'room', 'step', seq, { seq }));
 		await Promise.all(writes);
 		expect(breaker.failures).toBe(Math.min(failureThreshold, 4));
 		expect(breaker.state).toBe(state);
 		expect(calls).toBe(sent);
-		expect(platform.published).toHaveLength(0);
+		// The pages can be told already, a new epoch needs only the counters.
+		expect(platform.published.filter(({ event }) => event !== '__realtime.gap')).toEqual([]);
 	} finally {
 		await lock.query('ROLLBACK');
 		lock.release();

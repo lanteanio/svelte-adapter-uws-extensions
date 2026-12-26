@@ -99,6 +99,12 @@ function openPeerTopics(platform) {
 	return topics;
 }
 
+/** The worker whose connections a platform publishes to, the same for a bus wrap and for every connection's platform. @param {any} platform */
+export function platformWorker(platform) {
+	try { return epochOwner(baseOf(platform)); }
+	catch { return platform; }
+}
+
 /** @param {any} platform */
 function coverAllTopics(platform) {
 	const owner = epochOwner(platform);

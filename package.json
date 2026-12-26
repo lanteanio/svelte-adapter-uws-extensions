@@ -18,6 +18,7 @@
 	"type": "module",
 	"imports": {
 		"#adapter-module/*": {
+			"bun": "./src/shared/adapter-modules/*.js",
 			"node-addons": { "module-sync": "./src/shared/adapter-native.js?*" },
 			"module-sync": "./src/shared/adapter-sync/*.js",
 			"production": "./src/shared/adapter-modules/*.js",

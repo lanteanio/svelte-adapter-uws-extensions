@@ -13,13 +13,17 @@ export function storageOutcome(error, rejected) {
 	return { outcome: rejected ? 'storage-rejected' : 'indeterminate', persisted: rejected ? false : null, broadcasted: false, phase: 'storage', error: redactCause(error) };
 }
 
-export async function reportedFanout(platform, publish, topic, event, data, options, seq, storageError) {
+/** Send a stored event, or without `seq` one that was not stored. Everything but `committed` goes to `losses`. */
+export async function reportedFanout(losses, platform, publish, topic, event, data, options, seq, storageError, given) {
+	let result;
 	try {
 		const broadcasted = Boolean(await publish.call(platform, topic, event, data, options));
-		if (seq === undefined) return { outcome: 'degraded', persisted: false, broadcasted, phase: 'complete', error: redactCause(storageError) };
-		return { outcome: 'committed', persisted: true, broadcasted, phase: 'complete', seq };
+		if (seq !== undefined) return { outcome: 'committed', persisted: true, broadcasted, phase: 'complete', seq };
+		result = { outcome: 'degraded', persisted: false, broadcasted, phase: 'complete', error: redactCause(storageError) };
 	} catch (error) {
-		if (seq === undefined) return { outcome: 'indeterminate', persisted: false, broadcasted: null, phase: 'fanout', error };
-		return { outcome: 'fanout-failed', persisted: true, broadcasted: null, phase: 'fanout', seq, error };
+		result = seq === undefined
+			? { outcome: 'indeterminate', persisted: false, broadcasted: null, phase: 'fanout', error }
+			: { outcome: 'fanout-failed', persisted: true, broadcasted: null, phase: 'fanout', seq, error };
 	}
+	return losses.report(platform, topic, given, result);
 }

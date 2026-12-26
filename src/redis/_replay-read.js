@@ -44,7 +44,7 @@ return {seq, current, 0, floor, ${stream
 `;
 }
 
-export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, stream = false }) {
+export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, outdated, stream = false }) {
 	const { keys } = topics;
 	const vacantTtl = ttl || VACANT_TTL_SECONDS;
 	const READ_SCRIPT = readScript(stream);
@@ -65,9 +65,9 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, s
 		const seq = await readStamped(topic, 'get', keys.seq(topic));
 		if (seq !== null) return parseInt(seq, 10);
 		const state = await redis.get(keys.vacant(topic));
-		const kept = /^d:\d+:(\d+)f?e?$/.exec(state ?? '');
+		const kept = /^d:\d+:(\d+)f?(?:o\d+)?e?$/.exec(state ?? '');
 		if (kept) return parseInt(kept[1], 10);
-		return state === 'c' || state?.startsWith('f:') ? parseInt(await redis.get(keys.seq(topic)) ?? '0', 10) : 0;
+		return state === 'c' || state?.startsWith('c:') || state?.startsWith('f:') ? parseInt(await redis.get(keys.seq(topic)) ?? '0', 10) : 0;
 	}
 	// A topic's current generation (EPOCH_SCRIPT): its seq space's epoch, or
 	// its vacant token while it has none, drawn and kept when `create` is set.
@@ -114,15 +114,17 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, s
 	/**
 	 * One epoch-aware read (READ_SCRIPT), with the topic's use stamp in the same
 	 * round trip when due. `create` is false for a read a client names.
-	 * @returns {Promise<{ seq: number, epoch: number | null, stale: boolean, floor: number | null, raw: any[] }>}
+	 * `lost`: an event is missing in it that no number tells.
+	 * @returns {Promise<{ lost: boolean, seq: number, epoch: number | null, stale: boolean, floor: number | null, raw: any[] }>}
 	 */
 	async function readGeneration(topic, sinceSeq, epoch, create, callerCursor = false, firstOnly = false) {
 		const presented = epoch === undefined || epoch === null ? '' : Number.isInteger(epoch) ? String(epoch) : 'invalid';
 		const name = evalCachedName(redis, READ_SCRIPT);
 		const args = [4, keys.seq(topic), bufKey(topic), keys.epoch(topic), keys.vacant(topic),
 			Number.isSafeInteger(sinceSeq) ? sinceSeq : Number.MAX_SAFE_INTEGER, presented, topics.drawEpoch(), vacantTtl, create ? '1' : '0', callerCursor ? '1' : '0', firstOnly ? '1' : '0'];
+		const before = outdated(topic);
 		const reply = await readStamped(topic, name, ...args);
-		return { seq: parseInt(reply[0], 10) || 0, epoch: parseEpoch(topic, reply[1]), stale: Number(reply[2]) === 1, floor: reply[3] === '' ? null : Number(reply[3]), raw: reply[4] };
+		return { lost: before || outdated(topic), seq: parseInt(reply[0], 10) || 0, epoch: parseEpoch(topic, reply[1]), stale: Number(reply[2]) === 1, floor: reply[3] === '' ? null : Number(reply[3]), raw: reply[4] };
 	}
 
 	return { currentEpoch, currentEpochs, currentSeq, readGeneration, readStamped };

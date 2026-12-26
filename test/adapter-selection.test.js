@@ -45,6 +45,34 @@ it.runIf(process.features.require_module)('loads every production entry with req
 	expect(result.status, result.stderr).toBe(0);
 });
 
+// Bun keeps the query of a target in the file name, which Node drops.
+it('names plain files for Bun, in the conditions of every version', () => {
+	const pick = (target, conditions) => {
+		if (typeof target === 'string') return target;
+		for (const [condition, inner] of Object.entries(target)) {
+			const found = condition === 'default' || conditions.includes(condition) ? pick(inner, conditions) : undefined;
+			if (found) return found;
+		}
+	};
+	const target = manifest.imports['#adapter-module/*'];
+	for (const added of [[], ['module-sync']]) {
+		expect(pick(target, ['bun', 'node', 'node-addons', 'import', ...added])).toBe('./src/shared/adapter-modules/*.js');
+	}
+	expect(pick(target, ['node', 'node-addons', 'import', 'module-sync'])).toContain('adapter-native.js');
+});
+
+const bun = spawnSync('bun', ['--version'], { encoding: 'utf8' }).status === 0;
+it.runIf(bun)('loads every entry on Bun', () => {
+	const result = spawnSync('bun', ['-e', `
+		const { name, exports: entries } = await Bun.file('./package.json').json();
+		for (const entry of Object.keys(entries)) {
+			if (!Object.keys(await import(name + entry.slice(1))).length) throw new Error(entry);
+		}
+		console.log('loaded');
+	`], { cwd: repo, encoding: 'utf8', env: { ...process.env, SVELTE_REALTIME_ADAPTER: 'svelte-adapter-uws' } });
+	expect(result.stdout.trim(), result.stderr).toBe('loaded');
+}, 30_000);
+
 function consumer(peers, selected, importOnly = false) {
 	const root = mkdtempSync(join(tmpdir(), 'extensions-adapters-'));
 	try {

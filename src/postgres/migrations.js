@@ -186,7 +186,9 @@ function lockDeadline() {
 }
 
 // Only a comparison of returned catalog data can confirm a schema difference.
-class SchemaDifference extends Error {}
+class SchemaDifference extends Error {
+	code = 'PG_SCHEMA_INCOMPATIBLE';
+}
 
 // Retain only our own guidance for aggregate reports. Components can also
 // throw arbitrary driver or application errors containing sensitive details.

@@ -135,7 +135,7 @@ it.each([
 	expect(settled).toBe(false);
 	await release();
 	const error = await ready;
-	if (message) expect(error.message).toContain(message);
+	if (message) expect(error).toMatchObject({ code: 'PG_SCHEMA_INCOMPATIBLE', message: expect.stringContaining(message) });
 	else expect(error).toBeNull();
 	expect(jobs.status().state).toBe(message ? 'failed' : 'ready');
 });
