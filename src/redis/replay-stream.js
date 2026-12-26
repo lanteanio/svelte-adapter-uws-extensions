@@ -27,7 +27,7 @@ import { ScriptWrite, evalWrite } from '../shared/script-write.js';
 import { trackWriteShutdown } from '../shared/redis-lifecycle.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook, sharedReplayOwner } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
-import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, DROPPED, OPENED, openSequence, SERVER_NOW, STAMP_REPLAY } from './_replay-sequence.js';
+import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, COUNTER_STATE, DROPPED, RENEWED, OPENED, openSequence, SERVER_NOW, STAMP_REPLAY } from './_replay-sequence.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
@@ -84,7 +84,8 @@ const wroteIdempotent = (reply) => reply?.[0] !== 'mode';
  * v1) and may carry a `topic` field (ignored).
  *
  * Generation-safe dedup: the dedup VALUE is `epoch:seq`, not a bare seq, so a hit
- * is honored only while the topic, dropped or not, still has that same epoch.
+ * is honored only while the topic, dropped or not, still has that same epoch,
+ * or got a new one after a lost event and had that one first.
  * If the seq space reset (clearTopic, or a topic forgotten after a day) between the original
  * publish and a retry, the cached seq belongs to a dead seq space - returning
  * it would point the client at an unrelated entry in the new numbering. Such a
@@ -125,8 +126,8 @@ local live = redis.call('exists', seqKey) == 1
 local state = redis.call('get', stateKey)
 if live and callerFloor(state) then return {'mode', redis.call('get', seqKey)} end
 -- A dropped topic goes on with its number and epoch, and its retries stay retries.
-local keptEpoch, keptSeq, keptMode
-if not live and state then keptEpoch, keptSeq, keptMode = string.match(state, ${DROPPED}) end
+local keptEpoch, keptSeq, keptMode, keptFirst
+if not live and state then keptEpoch, keptSeq, keptMode, keptFirst = string.match(state, ${DROPPED}) end
 if keptMode == 'f' then return {'mode', keptSeq} end
 local function confirmed()
   if not confirm then return end
@@ -135,7 +136,9 @@ end
 -- The epoch stays text for the dedup value: number formatting of a large
 -- epoch is not something the stored value should depend on.
 local epochText = keptEpoch or redis.call('get', epochKey) or '0'
-local curEpoch = tonumber(epochText)
+-- A new epoch after a lost event leaves the numbers alone, so earlier requests stay known.
+local first = live and string.match(state or '', ${RENEWED}) or keptFirst ~= '' and keptFirst or epochText
+local curEpoch = tonumber(first)
 local cached = redis.call('hget', idmpKey, requestId)
 if cached and (live or keptEpoch) then
   local sep = string.find(cached, ':', 1, true)
@@ -169,13 +172,14 @@ if not live then
   epochText = keptEpoch or (tonumber(state) and state) or createdEpoch(epochKey, ARGV[8])
   redis.call('set', epochKey, epochText)
   if keptEpoch and keptSeq ~= '0' then redis.call('set', seqKey, keptSeq) end
+  if not keptEpoch then first = epochText end
 end
-if state ~= 'c' then redis.call('set', stateKey, 'c') end
+${COUNTER_STATE}
 local seq = redis.call('incr', seqKey)
 local id = seq .. '-0'
 redis.call('xadd', bufKey, 'MAXLEN', '~', maxSize, id, 'v', '1', 'event', event, 'data', data)
 
-redis.call('hset', idmpKey, requestId, epochText .. ':' .. seq)
+redis.call('hset', idmpKey, requestId, first .. ':' .. seq)
 if idmpTtl > 0 then
   if hexpire then
     redis.call('hpexpire', idmpKey, idmpTtl * 1000, 'FIELDS', 1, requestId)
@@ -447,6 +451,7 @@ export function createStreamReplay(client, options = {}) {
 		}
 	});
 
+	const losses = topics.losses(epochCache);
 	const { currentEpoch, currentEpochs, currentSeq, readGeneration, readStamped } = createReplayReads({
 		redis, topics, epochCache, ttl, b, bufKey, stream: true
 	});
@@ -854,7 +859,7 @@ export function createStreamReplay(client, options = {}) {
 		// per-topic gap-fills): `createResumeHook` in shared/replay-helpers.js.
 		resumeHook() {
 			return createResumeHook({
-				currentEpochs,
+				currentEpochs: losses.epochs(currentEpochs),
 				// Forwards `reqId`, `epoch` and `preAuthorized` too. A 4-arity forwarder
 				// drops the flag, and `replay()` then re-runs the app's subscribe
 				// hook for every topic the hook just authorized - once more per
@@ -866,5 +871,5 @@ export function createStreamReplay(client, options = {}) {
 			});
 		}
 	};
-	return tracker;
+	return losses.guard(tracker);
 }

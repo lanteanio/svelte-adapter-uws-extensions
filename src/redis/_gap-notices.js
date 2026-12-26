@@ -1,6 +1,6 @@
 import { monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 
-import { GAP_EVENT, GAP_HOLD_MS, GAP_MIN_SPACING_MS, GAP_MAX_JITTER_MS } from '../shared/source-gap.js';
+import { GAP_EVENT, GAP_HOLD_MS, GAP_MIN_SPACING_MS, GAP_MAX_JITTER_MS, REPLAY_GAP } from '../shared/source-gap.js';
 export { GAP_EVENT, GAP_HOLD_MS, GAP_MIN_SPACING_MS, GAP_MAX_JITTER_MS };
 
 // A round waits GAP_HOLD_MS for further losses to merge into it, and
@@ -68,7 +68,9 @@ export function collectApplicationTopics(topics, out) {
  * instance were not. The topics are remembered, bounded, and `relay` carries
  * one notice per topic to the other instances once Redis takes relays again.
  * A receiving bus hands such a notice to peerLost(topic), which owes that
- * topic a notice there.
+ * topic a notice there. The notice of a replay store on another instance
+ * arrives the same way, so several stores that lose events of one topic have
+ * its subscribers here load once.
  *
  * Whatever is owed goes out in rounds: one notice per topic to this
  * instance's own subscribers, merged over GAP_HOLD_MS and spaced
@@ -101,8 +103,8 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 	// reconnect sweep so a stuck resubscribe cannot block peer-named rounds.
 	let restoring = false;
 	let sweepOwed = false;
-	/** @type {Set<string>} */
-	const reported = new Set();
+	/** @type {Map<string, object>} */
+	const reported = new Map();
 	/** @type {Set<string>} topics held when the bus started late */
 	const late = new Set();
 	/** @type {Set<Set<string>> | null} the same of every bus on this worker */
@@ -148,7 +150,7 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 			for (const other of waiting) if (other !== late) for (const topic of late) other.delete(topic);
 			for (const topic of late) named.push([topic, reconnected]);
 		}
-		for (const topic of reported) named.push([topic, dropped]);
+		for (const entry of reported) named.push(entry);
 		if (sweep) sweepOwed = false;
 		forgetLate();
 		reported.clear();
@@ -339,12 +341,12 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 		},
 		/**
 		 * Whether a relayed `__realtime.gap` envelope is a peer bus's own
-		 * notice. An event of that name with a sequence number is application
+		 * notice, or one of a peer's replay store. An event of that name with a sequence number is application
 		 * data (adapter PROTOCOL.md section 4.1), whatever source it names.
 		 * @param {{ s?: unknown, data?: any }} envelope
 		 */
 		isPeerNotice({ s, data }) {
-			return s === false && data?.source === source
+			return s === false && (data?.source === source || data?.source === REPLAY_GAP)
 				&& (data.reason === undefined || typeof data.reason === 'string');
 		},
 		/**
@@ -352,10 +354,11 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 		 * plugin, which cannot act on the notice, so it is not owed one.
 		 * The first GAP_MAX_LOST_TOPICS distinct peer-named topics count per round.
 		 * @param {unknown} topic
+		 * @param {any} [data] of the peer's notice
 		 */
-		peerLost(topic) {
+		peerLost(topic, data) {
 			if (!isApplicationTopic(topic)) return;
-			if (reported.size < GAP_MAX_LOST_TOPICS) reported.add(/** @type {string} */ (topic));
+			if (reported.size < GAP_MAX_LOST_TOPICS) reported.set(/** @type {string} */ (topic), data?.source === REPLAY_GAP ? data : dropped);
 			scheduleRound();
 		},
 		/**

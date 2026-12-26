@@ -65,9 +65,9 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, s
 		const seq = await readStamped(topic, 'get', keys.seq(topic));
 		if (seq !== null) return parseInt(seq, 10);
 		const state = await redis.get(keys.vacant(topic));
-		const kept = /^d:\d+:(\d+)f?e?$/.exec(state ?? '');
+		const kept = /^d:\d+:(\d+)f?(?:o\d+)?e?$/.exec(state ?? '');
 		if (kept) return parseInt(kept[1], 10);
-		return state === 'c' || state?.startsWith('f:') ? parseInt(await redis.get(keys.seq(topic)) ?? '0', 10) : 0;
+		return state === 'c' || state?.startsWith('c:') || state?.startsWith('f:') ? parseInt(await redis.get(keys.seq(topic)) ?? '0', 10) : 0;
 	}
 	// A topic's current generation (EPOCH_SCRIPT): its seq space's epoch, or
 	// its vacant token while it has none, drawn and kept when `create` is set.

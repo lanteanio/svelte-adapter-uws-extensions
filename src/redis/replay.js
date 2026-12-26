@@ -311,6 +311,7 @@ export function createReplay(client, options = {}) {
 		}
 	});
 
+	const losses = topics.losses(epochCache);
 	const { currentEpoch, currentEpochs, currentSeq, readGeneration, readStamped } = createReplayReads({
 		redis, topics, epochCache, ttl, b, bufKey
 	});
@@ -610,7 +611,7 @@ export function createReplay(client, options = {}) {
 		// per-topic gap-fills): `createResumeHook` in shared/replay-helpers.js.
 		resumeHook() {
 			return createResumeHook({
-				currentEpochs,
+				currentEpochs: losses.epochs(currentEpochs),
 				// Forwards `reqId`, `epoch` and `preAuthorized` too. A 4-arity forwarder
 				// drops the flag, and `replay()` then re-runs the app's subscribe
 				// hook for every topic the hook just authorized - once more per
@@ -622,5 +623,5 @@ export function createReplay(client, options = {}) {
 			});
 		}
 	};
-	return tracker;
+	return losses.guard(tracker);
 }

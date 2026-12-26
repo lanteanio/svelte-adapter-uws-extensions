@@ -1484,6 +1484,15 @@ export function mockPgClient(options = {}) {
 			deleteReplayTopics(removed);
 			return { rows: [], rowCount: removed.length };
 		}
+		// A new epoch after a lost event, unless the topic got one since then.
+		if (sql.startsWith('UPDATE') && sql.includes('clock_timestamp()') && sql.includes('RETURNING epoch')) {
+			const [topic, units, floor] = values, epoch = epochCounters.get(topic);
+			if (!seqCounters.has(topic)) return { rows: [], rowCount: 0 };
+			const at = Math.floor(now() / 10) % 4294967295;
+			if (callerFloors.has(topic)) callerFloors.set(topic, Math.max(callerFloors.get(topic), floor));
+			if ((at - (epoch - 1) + 4294967295) % 4294967295 + 1 >= units) epochCounters.set(topic, epoch === at + 1 ? epoch % 4294967295 + 1 : at + 1);
+			return { rows: [{ epoch: String(epochCounters.get(topic)) }], rowCount: 1 };
+		}
 		if (sql.includes('AS s (topic, epoch, vacant_until)')) {
 			const [topic, drawn, seconds] = values;
 			if (seqCounters.has(topic) && !vacantUntil.has(topic)) return { rows: [], rowCount: 0 };

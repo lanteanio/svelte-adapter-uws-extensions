@@ -52,6 +52,8 @@ import { createLruMap } from '../shared/lru-map.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { poolAtCapacity, replayAdmission } from './_pool-operations.js';
 import { createReplayQueue } from './_replay-queue.js';
+import { assertPgOpen } from './_client-lifecycle.js';
+import { createReplayLosses } from '../shared/replay-loss.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { withTransaction } from '../shared/pg-tx.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
@@ -450,7 +452,7 @@ export function createReplay(client, options = {}) {
 	// pass then removes it. Until that happens the epoch is still good, so that
 	// one comparison is enough for both: each publish prepares this expression.
 	const dropRow = `UPDATE ${seqTable} s SET vacant_until = CASE WHEN s.seq > 0 THEN now() ELSE now() + interval '1 day' END,
-		       caller_floor = CASE WHEN s.caller_floor IS NOT NULL THEN s.seq END`;
+		       caller_floor = CASE WHEN s.caller_floor IS NOT NULL THEN GREATEST(s.caller_floor, s.seq) END`;
 	const expired = (row) => `${row}.vacant_until <= now() - interval '${DROPPED_TOPIC_SECONDS} seconds'`;
 	const held = (row) => `(${row}.vacant_until IS NULL OR ${row}.vacant_until > now() - interval '${DROPPED_TOPIC_SECONDS} seconds')`;
 	const evictSql = `WITH cutoff AS (
@@ -1098,6 +1100,34 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
+	// A new epoch after an event that was not stored. The entries and the number
+	// stay, only cursors from before become outdated. Reads with a caller's number
+	// ignore the epoch, so there the floor goes up to the refused number.
+	// The new epoch is the server's time in units of 10 ms. When several servers
+	// lose events of one topic, the first new epoch after their last loss does for
+	// all of them. A drawn epoch looks that young once in a million times.
+	const NOW_UNITS = `floor(extract(epoch FROM clock_timestamp()) * 100)::bigint % 4294967295`;
+	async function renewEpoch(topic, lostMs, floor, slot) {
+		const res = await withBreaker(b, async () => {
+			await ensureTable(slot);
+			return client.query({
+				name: 'replay_renew_' + table,
+				text: `UPDATE ${seqTable} SET caller_floor = CASE WHEN caller_floor IS NOT NULL THEN GREATEST(caller_floor, $3::bigint) END,
+					       epoch = CASE WHEN (${NOW_UNITS} - (epoch - 1) + 4294967295) % 4294967295 + 1 < $2::bigint THEN epoch
+					                    WHEN epoch = ${NOW_UNITS} + 1 THEN epoch % 4294967295 + 1
+					                    ELSE ${NOW_UNITS} + 1 END
+					 WHERE topic = $1 RETURNING epoch`,
+				values: [topic, Math.floor(lostMs / 10), floor]
+			}, undefined, slot && { slot });
+		});
+		return res.rows.length ? Number(res.rows[0].epoch) : null;
+	}
+	const losses = createReplayLosses(async (topic, lostMs, floor) => {
+		// The breaker can belong to a newer client as well.
+		assertPgOpen(client);
+		return upkeep(renewEpoch, topic, lostMs, floor);
+	}, epochCache);
+
 	const { enqueue, erase, erasePast } = createReplayQueue(client, {
 		breaker: b, ensure: ensureTable, starting: schema.starting, opened: () => schema.ensure(), places, maxPending, maxPendingBytes, send, committed, refused, fallback: localFanoutOnStorageFailure
 	});
@@ -1472,7 +1502,7 @@ export function createReplay(client, options = {}) {
 		// per-topic gap-fills): `createResumeHook` in shared/replay-helpers.js.
 		resumeHook() {
 			return createResumeHook({
-				currentEpochs,
+				currentEpochs: losses.epochs(currentEpochs),
 				// Forwards `reqId`, `epoch` and `preAuthorized` too. A 4-arity forwarder
 				// drops the flag, and `replay()` then re-runs the app's subscribe
 				// hook for every topic the hook just authorized - once more per
@@ -1484,5 +1514,5 @@ export function createReplay(client, options = {}) {
 			});
 		}
 	};
-	return tracker;
+	return losses.guard(tracker);
 }

@@ -602,11 +602,11 @@ export function createPubSubBus(client, options = {}) {
 			if (!acceptInboundEnvelope(parsed)) return;
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc();
-			// A peer bus's gap notice: the topic is owed a notice here, which
+			// A gap notice of a peer's bus or replay store: the topic is owed a notice here, which
 			// goes out in this instance's next round, merged with every other
 			// report for it. Any other event of that name is delivered as is.
 			if (parsed.event === GAP_EVENT && gapNotices.isPeerNotice(parsed)) {
-				gapNotices.peerLost(parsed.topic);
+				gapNotices.peerLost(parsed.topic, parsed.data);
 				return;
 			}
 			// Re-apply the de-herd window (carried as `j`) and the origin's seq
