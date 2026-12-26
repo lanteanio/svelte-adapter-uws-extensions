@@ -93,6 +93,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- `redis/pubsub` and the other entries that load the adapter work on Bun 1.5.0. A server that imported one of them did not start there.
 - A burst of more than 100 `publish()` calls on PostgreSQL replay no longer loses events. The calls took a slot of `maxInFlight` even while they only waited for their topic, so the rest got `storage-rejected` and reached neither the store nor a page. They now [wait](docs/replay-topics.md#waits), and a burst leaves slots to the other stores on the same client. `maxPending` and `maxPendingBytes` bound what waits.
 - `activate()` of the PostgreSQL notification bridge in `init` also waits while the database address accepts connections and closes them at once, like the port of a container that is still starting. It rejected and ended the start of the server. See [starting while PostgreSQL is away](docs/extensions/notify.md#starting-while-postgresql-is-away).
 - A page that shows cursors or members only after the server has put it in the room with `cursors.attach` or `presence.join` sees the people at once. It saw nobody for up to 30 seconds where the page itself does not subscribe to the topic. This needs an adapter whose `checkSubscribe` takes `tap`; with an older one mount the store before the call. The mock platform answers `tap` in the same way.
