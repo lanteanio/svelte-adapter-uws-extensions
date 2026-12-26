@@ -37,7 +37,7 @@ export class CircuitBrokenError extends Error {
  * @property {number} [failureThreshold=5] - Consecutive failures before breaking
  * @property {number} [resetTimeout=30000] - Ms before transitioning from broken to probing
  * @property {number} [probeConcurrency=1] - In-flight probes admitted per probing window; the first success closes the circuit, any failure re-opens it
- * @property {number} [probeTimeout=60000] - Ms an admitted half-open probe may stay unsettled before the circuit re-opens (0 disables)
+ * @property {number} [probeTimeout] - Ms an admitted half-open probe may stay unsettled before the circuit re-opens (0 disables). Without it another call may probe after a minute
  * @property {(from: string, to: string, key: string) => void} [onStateChange] - Called on state transitions
  */
 
@@ -119,6 +119,9 @@ export function createCircuitBreaker(options = {}) {
 	const failureThreshold = options.failureThreshold ?? 5;
 	const resetTimeout = options.resetTimeout ?? 30000;
 	const probeConcurrency = options.probeConcurrency ?? 1;
+	// Without a limit of its own a slow probe still counts. After a minute one more
+	// call may probe beside it, so that a lost one cannot block recovery for good.
+	const lendsSlot = options.probeTimeout === undefined;
 	const probeTimeout = options.probeTimeout ?? 60000;
 	const onStateChange = options.onStateChange ?? null;
 
@@ -232,13 +235,14 @@ export function createCircuitBreaker(options = {}) {
 				s.probeBudget--;
 				const generation = s.generation;
 				let released = false;
-				let probeTimer = null;
+				let probeTimer = null, lent = false;
 				if (probeTimeout > 0 && !destroyed) {
 					if (!s.probeTimers) s.probeTimers = new Set();
 					probeTimer = setTimer(() => {
 						s.probeTimers?.delete(probeTimer);
 						probeTimer = null;
 						if (destroyed || s.generation !== generation || states.get(k) !== s || s.state !== 'probing') return;
+						if (lendsSlot) { lent = true; s.probeBudget++; return; }
 						clearProbeTimers(s);
 						s.probeBudget = 0;
 						transition(k, s, 'broken');
@@ -250,7 +254,7 @@ export function createCircuitBreaker(options = {}) {
 				const current = () => !released && !destroyed && s.generation === generation && states.get(k) === s;
 				const release = () => {
 					if (released) return;
-					if (current()) s.probeBudget++;
+					if (current() && !lent) s.probeBudget++;
 					released = true;
 					if (probeTimer !== null) {
 						clearTimer(probeTimer);

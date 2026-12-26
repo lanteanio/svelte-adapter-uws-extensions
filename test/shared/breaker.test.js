@@ -301,25 +301,52 @@ describe('circuit breaker', () => {
 			} finally { breaker.destroy(); vi.useRealTimers(); }
 		});
 
-		it('tests again after a minute when a probe is lost, unless the timeout is off', async () => {
+		it('lets another call probe after a minute when a probe is lost, unless the timeout is off', async () => {
 			vi.useFakeTimers();
 			try {
-				for (const [options, after] of [[{}, 'broken'], [{ probeTimeout: 0 }, 'probing']]) {
+				for (const options of [{}, { probeTimeout: 0 }]) {
 					const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 50, ...options });
 					breaker.failure(new Error('outage'));
 					await vi.advanceTimersByTimeAsync(50);
 					// A wrapper that drops the release function leaves the probe like this.
 					breaker.guard();
 					await vi.advanceTimersByTimeAsync(59_999);
-					expect(breaker.state).toBe('probing');
+					expect(() => breaker.guard()).toThrow(CircuitBrokenError);
 					await vi.advanceTimersByTimeAsync(1);
-					expect(breaker.state).toBe(after);
-					await vi.advanceTimersByTimeAsync(50);
-					if (after === 'broken') expect(() => breaker.guard()()).not.toThrow();
-					else expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+					expect(breaker.state).toBe('probing');
+					if (options.probeTimeout === 0) expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+					else expect(await withBreaker(breaker, async () => 'worked')).toBe('worked');
+					expect(breaker.state).toBe(options.probeTimeout === 0 ? 'probing' : 'healthy');
 					breaker.destroy();
 				}
 			} finally { vi.useRealTimers(); }
+		});
+
+		it('takes the result of a probe that needs longer than a minute, and lends its place only once', async () => {
+			vi.useFakeTimers();
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 50 });
+			try {
+				breaker.failure(new Error('outage'));
+				await vi.advanceTimersByTimeAsync(50);
+				const slow = Promise.withResolvers();
+				const probe = withBreaker(breaker, () => slow.promise);
+				await vi.advanceTimersByTimeAsync(60_500);
+				const second = breaker.guard();
+				expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+				second();
+				slow.resolve('worked');
+				expect(await probe).toBe('worked');
+				expect(breaker.state).toBe('healthy');
+				expect(() => breaker.guard()()).not.toThrow();
+
+				breaker.failure(new Error('outage'));
+				await vi.advanceTimersByTimeAsync(50);
+				const late = breaker.guard();
+				await vi.advanceTimersByTimeAsync(60_000);
+				late();
+				breaker.guard();
+				expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+			} finally { breaker.destroy(); vi.useRealTimers(); }
 		});
 
 		it('validates probeTimeout', () => {

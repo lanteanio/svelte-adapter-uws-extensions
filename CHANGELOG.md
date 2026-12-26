@@ -93,6 +93,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- A [circuit breaker](docs/extensions/breaker.md#options) without `probeTimeout` recovers when a probe is lost. One that nobody settles or gives back, for example behind a wrapper whose `guard()` returns nothing, kept the breaker in `probing` and refused every call until a restart. After a minute another call may now probe. The result of a slow probe still counts.
 - [`minMove`](docs/extensions/cursor.md) of the Redis cursor filters a trembling hand on screens of 60 Hz and less too. Nearly every one of its moves used to go out there, to the viewers and to the other servers. After a longer trembling, the place where it rests goes out after 100 ms of quiet, or twice `throttle` if that is more.
 - `since()` of the Redis and PostgreSQL replay stores with an `epoch` answers `null` when any message after the sequence is gone, as `read()` answers `complete: false`. It used to return the newer messages as if nothing were missing. See [replay methods](docs/extensions/redis-replay.md).
 - Pages that connect before the PostgreSQL notification bridge has run its first LISTEN load again once it listens. They kept missing the changes committed until then, and nothing told them. See [recovery](docs/extensions/notify.md#recovery-after-a-lost-connection).
@@ -402,7 +403,6 @@ links to individual options and examples.
 
 ### Changed
 
-- [`probeTimeout`](docs/extensions/breaker.md#options) of the circuit breaker now defaults to 60 seconds instead of off. A probe that nobody settles or gives back, for example behind a wrapper whose `guard()` returns nothing, kept the breaker in `probing` and refused every call until a restart. Now the circuit re-opens and tests again. If a guarded operation can take longer than a minute, set a higher `probeTimeout`, or `0` for the earlier behavior.
 - With metrics enabled, repeated values of a single label such as `topic` cost less in the built-in registry. A Redis cursor update between two sends takes over 40 % less time. This applies to metrics with up to 32 different values, and the default `mapTopic` returns one. The exported series are the same.
 - `deactivate()` on both Redis buses sends the relays still queued, then [gap notices](docs/relay-metrics.md) for those it could not send, before it closes the old subscriber. It used to discard the queue and close at once. A second call waits for the first. Allow it up to 2.5 seconds when Redis does not answer.
 - A Redis Cluster worker no longer waits out the whole [sync window](docs/extensions/crdt.md#when-a-write-can-proceed), 2 seconds by default, each time it takes over a document's write lease. It does so once after connecting and then waits only for the workers it knows.
