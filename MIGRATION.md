@@ -2969,6 +2969,11 @@ before production rollout.
 
 ## Rollback and fleet compatibility
 
+When the last 0.5 [leader](./docs/extensions/leader.md) stops, a 0.6 server takes
+over after up to 40 seconds with the default lease. Cron jobs due in that time are
+left out, so do not deploy across a minute that matters. Between servers of the
+same version a clean stop takes up to 10 seconds.
+
 Keep the pre-upgrade lockfile and artifact digests until the deployment passes
 its application canary. Roll back dependants in reverse order: realtime,
 extensions, then adapter. Stop producers and drain handlers first; restoring an
