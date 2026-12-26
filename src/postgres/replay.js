@@ -1099,7 +1099,7 @@ export function createReplay(client, options = {}) {
 	}
 
 	const { enqueue, erase, erasePast } = createReplayQueue(client, {
-		breaker: b, ensure: ensureTable, places, maxPending, maxPendingBytes, send, committed, refused, fallback: localFanoutOnStorageFailure
+		breaker: b, ensure: ensureTable, starting: schema.starting, opened: () => schema.ensure(), places, maxPending, maxPendingBytes, send, committed, refused, fallback: localFanoutOnStorageFailure
 	});
 
 	// Use the erasure's reserved checkout even if later publishes have

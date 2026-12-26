@@ -637,7 +637,11 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 	// on. The start holds no other reference to them.
 	const calls = new Set();
 	let lockedSince = null, joined = false;
+	// The slot of a start that no publish brought along.
+	let own;
 	function waiting(now) {
+		// Between two tries it is free for others. A try that finds it taken is repeated.
+		own?.release();
 		lockedSince ??= now;
 		for (const call of calls) {
 			if (now - Math.max(call.since, lockedSince) < LOCK_TIMEOUT_MS) continue;
@@ -681,7 +685,6 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 		if (complete) return Promise.resolve();
 		if (pending) return pending;
 		if (checkingCatalog) return checkingCatalog.then(() => ready(slot), () => ready(slot));
-		let own;
 		if (automatic && reserve && !slot) {
 			try { slot = own = reserve('connect'); }
 			catch (error) { return Promise.reject(error); }
@@ -701,6 +704,7 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 			.finally(() => {
 				pending = null;
 				own?.release();
+				own = undefined;
 				for (const call of calls) complete ? call.resolve() : call.reject(failure);
 				calls.clear();
 			});
@@ -712,6 +716,8 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 		// next ordinary operation.
 		ensure: automatic ? ensure : () => Promise.resolve(),
 		ready: () => ready(),
+		// Whether a start is running. It has a slot already, ensure() needs none.
+		starting: () => automatic && pending !== null,
 		recheck,
 		status
 	};

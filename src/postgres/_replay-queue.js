@@ -25,7 +25,7 @@ function direct(fn, ...args) { return fn(...args); }
 // its edges synchronously. Only the last predecessor to finish starts it.
 // `places` is the line for a slot of the pool, undefined on a client without
 // a limit. Only a call whose topics are free stands in it.
-export function createReplayQueue(client, { breaker, ensure, places, maxPending, maxPendingBytes, send, committed, refused, fallback }) {
+export function createReplayQueue(client, { breaker, ensure, starting, opened, places, maxPending, maxPendingBytes, send, committed, refused, fallback }) {
 	const tails = new Map();
 	let pending = 0, pendingBytes = 0;
 	const owned = ownsPgPool(client);
@@ -58,7 +58,7 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 		}
 	}
 
-	async function write(entries, binding) {
+	async function write(entries, binding, run) {
 		const first = entries[0];
 		const release = guardBreaker(breaker);
 		let timer;
@@ -73,10 +73,7 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 					reject(binding.expired);
 				}, ms);
 				timer?.unref?.();
-				ensure(first.slot).then(() => {
-					if (binding.expired) return;
-					return send(entries, binding, ms);
-				}).then(resolve, reject);
+				run(ms).then(resolve, reject);
 			});
 			admittedBreaker(breaker, release)?.success();
 			return result;
@@ -98,7 +95,9 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 		const binding = { bound: false, expired: null };
 		let result;
 		try {
-			result = await write(entries, binding);
+			result = await write(entries, binding, ms => ensure(entries[0].slot).then(() => {
+				if (!binding.expired) return send(entries, binding, ms);
+			}));
 		} catch (error) {
 			// A write that expired before its checkout can never bind.
 			const rejected = !binding.bound || refusedBeforeAdmission(error) || rejectedStatement(error);
@@ -118,7 +117,21 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 		committed(entries, result);
 	}
 
+	function refuse(entry, error) {
+		waiting?.delete(entry);
+		entry.resolve(entry.run(refused, entry, error, true));
+	}
+
 	async function publish(entries) {
+		// A store that is starting is waited for without a slot, which the
+		// start itself may need.
+		if (starting()) {
+			try { await write(entries, {}, opened); }
+			catch (error) {
+				for (const entry of entries) refuse(entry, error);
+				return;
+			}
+		}
 		// Share a statement only while the same timer would apply to
 		// everyone in it. A fresh arrival keeps its full attempt even
 		// when the preceding callers have spent most of their budget.
@@ -128,8 +141,7 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 			if (first.slot === null) {
 				try { first.slot = await places.wait(first.deadline - monotonicNow()); }
 				catch (error) {
-					waiting?.delete(first);
-					first.resolve(first.run(refused, first, error, true));
+					refuse(first, error);
 					i++;
 					continue;
 				}
@@ -155,6 +167,7 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 		const first = entries[0];
 		try {
 			if (first.erase) {
+				if (starting()) await opened();
 				const slot = await places?.take();
 				try { first.resolve(await first.run(first.erase, slot)); }
 				finally { slot?.release(); }
@@ -165,7 +178,7 @@ export function createReplayQueue(client, { breaker, ensure, places, maxPending,
 			} else {
 				// Dispatch resolves callers with their delivery promises. Only
 				// storage and the calls into the platform run inside the queue.
-				if (entries.length === 1 && (first.slot = places?.place()) !== null) {
+				if (entries.length === 1 && !starting() && (first.slot = places?.place()) !== null) {
 					waiting?.delete(first);
 					await first.run(dispatch, entries);
 				} else await publish(entries);
