@@ -2406,7 +2406,7 @@ export function createPresence(client, options = {}) {
 		const wait = limited ? snapshots?.request(ws, topic) : undefined;
 		if (wait === false) return 'RATE_LIMITED';
 		startHeartbeat();
-		let denial = 'FORBIDDEN';
+		let denial = 'FORBIDDEN', passed = limited && !wait;
 		await pendingSubscribe(ws, '__presence:' + topic, async lane => {
 			const request = {
 				topic, ended: false, admission: null, read: null,
@@ -2417,7 +2417,7 @@ export function createPresence(client, options = {}) {
 			requests.add(request);
 			pendingSyncs++;
 			try {
-				if (wait && !await wait) return false;
+				if (wait && !(passed = await wait)) return false;
 				denial = await openTap(ws, topic, platform, request);
 			} finally {
 				const released = request.cancelled ? cancelSync(ws, request) : finishSync(ws, request);
@@ -2425,6 +2425,7 @@ export function createPresence(client, options = {}) {
 			}
 			return !denial;
 		}, { inHook: !limited });
+		if (denial && passed) snapshots?.unserved(ws, topic);
 		return denial;
 	}
 

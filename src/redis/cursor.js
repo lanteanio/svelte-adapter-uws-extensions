@@ -1248,6 +1248,8 @@ export function createCursor(client, options = {}) {
 		if (denial !== null) {
 			// Releases what an earlier grant left behind when its tap is gone.
 			isMember(ws, room);
+			// Its turn came, so nothing was sent for it to cool down from.
+			if (limited && denial !== 'RATE_LIMITED') snapshots?.unserved(ws, room);
 			return denial === 'WS_CLOSED' || denial === WITHDRAWN ? 'FORBIDDEN' : denial;
 		}
 		await watchRoom(ws, room, platform);

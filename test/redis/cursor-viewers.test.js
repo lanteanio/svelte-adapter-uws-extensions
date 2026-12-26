@@ -168,10 +168,12 @@ it.runIf(uWS)('sends a viewer nothing when its grant is revoked while the reques
 	const app = await serve(redisCursor, { armed: true, snapshotRateLimit: { cooldownMs: 1000 } });
 	await app.move('member', 1);
 	const viewer = await app.open('viewer');
-	// Refused, but it starts the cooldown the second request waits for.
+	await app.server.platform.subscribe(viewer.ws, 'room');
+	// Served, which starts the cooldown the second request waits for.
 	viewer.ask();
 	await viewer.handled();
-	await app.server.platform.subscribe(viewer.ws, 'room');
+	const served = viewer.tap().length;
+	expect(served).toBeGreaterThan(0);
 	viewer.ask();
 	await viewer.handled();
 	app.server.platform.unsubscribe(viewer.ws, 'room');
@@ -179,7 +181,7 @@ it.runIf(uWS)('sends a viewer nothing when its grant is revoked while the reques
 	await viewer.handled(1100);
 	await app.move('member', 2);
 	await viewer.handled(40);
-	expect(viewer.tap()).toEqual([]);
+	expect(viewer.tap().slice(served)).toEqual([]);
 	expect(viewer.ws.getTopics()).toEqual(['room']);
 });
 

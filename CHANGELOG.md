@@ -93,6 +93,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- A page that asks for the [Redis presence list](docs/extensions/presence.md#snapshot-requests) or [cursors](docs/extensions/cursor.md#snapshot-requests) of a room before it may read it gets them at once when it asks again with permission. The refused request used to hold the next one back for 250 ms.
 - A [circuit breaker](docs/extensions/breaker.md#options) without `probeTimeout` recovers when a probe is lost. One that nobody settles or gives back, for example behind a wrapper whose `guard()` returns nothing, kept the breaker in `probing` and refused every call until a restart. After a minute another call may now probe. The result of a slow probe still counts.
 - [`minMove`](docs/extensions/cursor.md) of the Redis cursor filters a trembling hand on screens of 60 Hz and less too. Nearly every one of its moves used to go out there, to the viewers and to the other servers. After a longer trembling, the place where it rests goes out after 100 ms of quiet, or twice `throttle` if that is more.
 - `since()` of the Redis and PostgreSQL replay stores with an `epoch` answers `null` when any message after the sequence is gone, as `read()` answers `complete: false`. It used to return the newer messages as if nothing were missing. See [replay methods](docs/extensions/redis-replay.md).
