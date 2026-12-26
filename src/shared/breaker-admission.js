@@ -85,6 +85,26 @@ export async function sendRegardless(b, fn, key) {
 	}
 }
 
+/**
+ * Run a try that nobody waits for and that says little about the calls of the
+ * app. It only closes the circuit, if it was the probe, and never opens it.
+ */
+export async function tryBehind(b, fn) {
+	if (!b) return fn();
+	const release = guardBreaker(b);
+	const probe = stateOf(b) !== 'healthy';
+	try {
+		const result = await fn();
+		if (probe) admittedBreaker(b, release)?.success();
+		else release();
+		return result;
+	} catch (error) {
+		if (keepsProbe(b, release)) admittedBreaker(b, release)?.failure(error);
+		else release();
+		throw error;
+	}
+}
+
 export function guardBreaker(b, key, observe) {
 	// Older observers only implement success and failure. They record the
 	// outcome but have no admission decision or probe slot to release.

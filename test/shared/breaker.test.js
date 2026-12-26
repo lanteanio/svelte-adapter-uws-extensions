@@ -1,3 +1,4 @@
+import { tryBehind } from '../../src/shared/breaker-admission.js';
 import { subscribedWs } from '../helpers/mock-ws.js';
 import { guardBreaker, observeBreaker, sendRegardless } from '../../src/shared/breaker-admission.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
@@ -1651,5 +1652,26 @@ describe('cancelled breaker admissions', () => {
 		} finally {
 			breaker.destroy();
 		}
+	});
+});
+
+describe('tryBehind', () => {
+	it.each(['healthy', undefined])('gives every admission of a custom guard that counts back (state %s)', async (state) => {
+		let held = 0;
+		const counted = [], settle = (name) => () => { counted.push(name); held--; };
+		const breaker = {
+			state, success: settle('success'), failure: settle('failure'),
+			guard() {
+				held++;
+				let open = true;
+				return () => { if (open) held--; open = false; };
+			}
+		};
+		await tryBehind(breaker, async () => 1);
+		expect(held).toBe(0);
+		await expect(tryBehind(breaker, async () => { throw new Error('refused'); })).rejects.toThrow('refused');
+		expect(held).toBe(0);
+		// A breaker that does not say it is healthy may have let a probe through.
+		expect(counted).toEqual(state === 'healthy' ? [] : ['success']);
 	});
 });

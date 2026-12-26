@@ -4,7 +4,9 @@ import { DROPPED_TOPIC_SECONDS } from '../shared/replay-dropped.js';
 // Keep one state key per topic. A numeric token represents a vacant generation,
 // 'c' an active counter, 'f:<decimal>' a caller-numbered retention floor, and
 // 'd:<epoch>:<seq>' a dropped topic, with 'f' behind it when callers number it
-// and 'e' when its events were gone before.
+// and 'e' when its events were gone before. A counter that got a new epoch after
+// a lost event keeps its first one as 'c:<epoch>', and as 'o<epoch>' in the record
+// of a dropped topic: publishIdempotent knows its earlier requests by it.
 // A Cluster importing slot refuses EVAL when some declared keys are missing,
 // so a live topic must not carry a second key used only while it is vacant.
 export const CALLER_FLOOR = `
@@ -13,8 +15,10 @@ local function callerFloor(state)
   return false
 end
 `;
-/** Pattern of a dropped topic's state: epoch, number, and 'f' for a caller-numbered one. */
-export const DROPPED = "'^d:(%d+):(%d+)(f?)e?$'";
+/** Pattern of a dropped topic's state: epoch, number, 'f' for a caller-numbered one, and the first epoch if it had another. */
+export const DROPPED = "'^d:(%d+):(%d+)(f?)o?(%d*)e?$'";
+/** Pattern of a counter whose topic had another epoch before. */
+export const RENEWED = "'^c:(%d+)$'";
 
 // `last` is the topic's number, also of a dropped one. A topic whose events are
 // gone has lost everything up to it.
@@ -23,9 +27,9 @@ local given = ARGV[6]
 local current = redis.call('get', seqKey)
 local state = redis.call('get', stateKey)
 local floor = current and callerFloor(state)
-local last, keptEpoch, keptMode = current, nil, nil
+local last, keptEpoch, keptMode, keptFirst = current, nil, nil, nil
 if not current and state then
-  keptEpoch, last, keptMode = string.match(state, ${DROPPED})
+  keptEpoch, last, keptMode, keptFirst = string.match(state, ${DROPPED})
   if keptMode == 'f' then floor = last end
 end
 if last and last ~= '0' then
@@ -63,6 +67,13 @@ end
  */
 export const OPENED = "not current and (keptEpoch and string.sub(state, -1) ~= 'e' and 'returned' or 'created') or nil";
 
+/** Note that a topic has a counter, unless its state says so. Needs `live`, `state` and `keptFirst`. */
+export const COUNTER_STATE = `
+if state ~= 'c' and not (live and state and string.match(state, ${RENEWED})) then
+  redis.call('set', stateKey, keptFirst and keptFirst ~= '' and 'c:' .. keptFirst or 'c')
+end
+`;
+
 export const ALLOCATE_SEQUENCE = `
 local seqText
 local seqNum
@@ -72,7 +83,8 @@ if given ~= '' then
   if not floor then redis.call('set', stateKey, 'f:' .. string.format('%.0f', seqNum - 1)) end
   redis.call('set', seqKey, given, 'KEEPTTL')
 else
-  if state ~= 'c' then redis.call('set', stateKey, 'c') end
+  local live = current
+  ${COUNTER_STATE}
   seqNum = redis.call('incr', seqKey)
   seqText = seqNum < 9007199254740992 and string.format('%.0f', seqNum) or redis.call('get', seqKey)
 end

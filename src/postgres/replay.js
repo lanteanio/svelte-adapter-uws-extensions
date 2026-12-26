@@ -50,8 +50,11 @@ function drawEpoch() {
 }
 import { createLruMap } from '../shared/lru-map.js';
 import { withBreaker, pgFailure } from './_breaker.js';
+import { tryBehind } from '../shared/breaker-admission.js';
 import { poolAtCapacity, replayAdmission } from './_pool-operations.js';
 import { createReplayQueue } from './_replay-queue.js';
+import { assertPgOpen } from './_client-lifecycle.js';
+import { createReplayLosses } from '../shared/replay-loss.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { withTransaction } from '../shared/pg-tx.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
@@ -450,7 +453,7 @@ export function createReplay(client, options = {}) {
 	// pass then removes it. Until that happens the epoch is still good, so that
 	// one comparison is enough for both: each publish prepares this expression.
 	const dropRow = `UPDATE ${seqTable} s SET vacant_until = CASE WHEN s.seq > 0 THEN now() ELSE now() + interval '1 day' END,
-		       caller_floor = CASE WHEN s.caller_floor IS NOT NULL THEN s.seq END`;
+		       caller_floor = CASE WHEN s.caller_floor IS NOT NULL THEN GREATEST(s.caller_floor, s.seq) END`;
 	const expired = (row) => `${row}.vacant_until <= now() - interval '${DROPPED_TOPIC_SECONDS} seconds'`;
 	const held = (row) => `(${row}.vacant_until IS NULL OR ${row}.vacant_until > now() - interval '${DROPPED_TOPIC_SECONDS} seconds')`;
 	const evictSql = `WITH cutoff AS (
@@ -639,6 +642,7 @@ export function createReplay(client, options = {}) {
 	}
 
 	async function readGeneration(topic, sinceSeq, epoch, create, callerCursor = false, firstOnly = false) {
+		const before = losses.outdated(topic);
 		// An invalid presented type never compares equal to a real generation.
 		const presented = epoch == null ? null : Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : -1;
 		for (;;) {
@@ -672,7 +676,9 @@ export function createReplay(client, options = {}) {
 			}
 			if (!ordered) events.sort((a, b) => a.seq - b.seq);
 			const floor = head?.caller_floor == null ? null : Number(head.caller_floor);
-			return { events, seq: Number(head?.current_seq ?? 0), epoch: current, floor,
+			// An event is missing in it that no number tells.
+			const lost = before || losses.outdated(topic);
+			return { lost, events, seq: Number(head?.current_seq ?? 0), epoch: current, floor,
 				stale: !(callerCursor && floor !== null) && presented !== null && presented !== current };
 		}
 	}
@@ -824,7 +830,7 @@ export function createReplay(client, options = {}) {
 			return readGeneration(topic, replayFrom(sinceSeq, event), epoch, false);
 		});
 		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
-		if (read.stale) {
+		if (read.stale || read.lost) {
 			mTruncations?.inc({ topic: mt(topic) });
 			send('rehydrate', reqId == null ? { epoch: read.epoch } : { reqId, epoch: read.epoch });
 			return undefined;
@@ -980,7 +986,7 @@ export function createReplay(client, options = {}) {
 		const high = Number(multiple ? row?.new_high : row?.seq);
 		if (!Number.isSafeInteger(high) || high < entries.length || (multiple && row.topic !== first.topic)) {
 			const error = new Error('Invalid PostgreSQL replay publish acknowledgement');
-			for (const entry of entries) entry.resolve(storageOutcome(error, false));
+			for (const { platform, topic, given, resolve } of entries) resolve(losses.report(platform, topic, given, storageOutcome(error, false)));
 			return;
 		}
 		if (row.epoch != null) epochCacheSet(first.topic, parseInt(row.epoch, 10));
@@ -998,11 +1004,16 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
+	function lostBatch(platform, topics, stored) {
+		for (const topic of new Set(topics)) losses.lost(platform, topic, stored);
+	}
+
 	async function refused(entry, error, rejected) {
-		const { platform, topic, event, data, publish } = entry;
+		const { platform, topic, event, data, publish, given } = entry;
+		if (entry.batch) lostBatch(platform, entry.values[0], false);
 		if (!rejected || !localFanoutOnStorageFailure) {
 			if (entry.batch) throw new ReplayStorageError('publishBatch', error);
-			return storageOutcome(error, rejected);
+			return losses.report(platform, topic, given, storageOutcome(error, rejected));
 		}
 		if (entry.batch) {
 			const [topics, events] = entry.values;
@@ -1021,14 +1032,14 @@ export function createReplay(client, options = {}) {
 		}
 		mStorageFallbacks?.inc({ topic: mt(topic) });
 		warnStorageFallbackOnce(platform, error);
-		return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, error);
+		return reportedFanout(losses, platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, error, given);
 	}
 
 	async function deliver(entry, seq, epoch, created, trimRun) {
 		const { platform, publish, topic, event, data, given } = entry;
 		mPublishes?.inc({ topic: mt(topic) });
 		const delivery = numberedReplayOptions(seq, epoch);
-		const result = await reportedFanout(platform, publish, topic, event, data, delivery, seq);
+		const result = await reportedFanout(losses, platform, publish, topic, event, data, delivery, seq);
 		let eviction, trim;
 		if (created) eviction = await upkeep(enforceMaxTopics);
 		if (given !== undefined) trim = await upkeep(trimCallerTopic, topic);
@@ -1083,6 +1094,9 @@ export function createReplay(client, options = {}) {
 				}
 			}
 			return await delivered;
+		} catch (error) {
+			lostBatch(platform, topics, true);
+			throw error;
 		} finally {
 			if (created) await upkeep(enforceMaxTopics);
 			const trimTopics = [], cutoffs = [], trimEpochs = [];
@@ -1097,6 +1111,34 @@ export function createReplay(client, options = {}) {
 			if (trimTopics.length) await upkeep(trimTopicsTo, trimTopics, cutoffs, trimEpochs);
 		}
 	}
+
+	// A new epoch after an event that was not stored. The entries and the number
+	// stay, only cursors from before become outdated. Reads with a caller's number
+	// ignore the epoch, so there the floor goes up to the refused number.
+	// The new epoch is the server's time in units of 10 ms. When several servers
+	// lose events of one topic, the first new epoch after their last loss does for
+	// all of them. A drawn epoch looks that young once in four million times.
+	const NOW_UNITS = `floor(extract(epoch FROM clock_timestamp()) * 100)::bigint % 4294967295`;
+	async function renewEpoch(topic, lostMs, floor, slot) {
+		const res = await tryBehind(b, async () => {
+			await ensureTable(slot);
+			return client.query({
+				name: 'replay_renew_' + table,
+				text: `UPDATE ${seqTable} SET caller_floor = CASE WHEN caller_floor IS NOT NULL THEN GREATEST(caller_floor, $3::bigint) END,
+					       epoch = CASE WHEN (${NOW_UNITS} - (epoch - 1) + 4294967295) % 4294967295 + 1 < $2::bigint THEN epoch
+					                    WHEN epoch = ${NOW_UNITS} + 1 THEN epoch % 4294967295 + 1
+					                    ELSE ${NOW_UNITS} + 1 END
+					 WHERE topic = $1 RETURNING epoch`,
+				values: [topic, Math.floor(lostMs / 10), floor]
+			}, undefined, slot && { slot });
+		});
+		return res.rows.length ? Number(res.rows[0].epoch) : null;
+	}
+	const losses = createReplayLosses(async (topic, lostMs, floor) => {
+		// The breaker can belong to a newer client as well.
+		assertPgOpen(client);
+		return upkeep(renewEpoch, topic, lostMs, floor);
+	}, epochCache, maxTopics, 256);
 
 	const { enqueue, erase, erasePast } = createReplayQueue(client, {
 		breaker: b, ensure: ensureTable, starting: schema.starting, opened: () => schema.ensure(), places, maxPending, maxPendingBytes, send, committed, refused, fallback: localFanoutOnStorageFailure
@@ -1174,6 +1216,7 @@ export function createReplay(client, options = {}) {
 	const tracker = {
 		get features() { return features; },
 		sharedParticipantKeys: sharedOwner !== null,
+		tellsLostEvents: true,
 		ready: schema.ready,
 		status: schema.status,
 		recheck: schema.recheck,
@@ -1182,10 +1225,13 @@ export function createReplay(client, options = {}) {
 			assertPublishNames(topic, event);
 			// Serialize and size-check before the storage try-block. Caller-input
 			// failures must not enter the breaker or trigger local fan-out.
-			const payload = encodeReplayPayload(data, 'publish', maxDataBytes);
+			let payload, userId;
+			try { payload = encodeReplayPayload(data, 'publish', maxDataBytes); }
+			catch (error) { throw losses.refuse(platform, topic, given, error); }
 			const publish = replayPublisher(platform);
 			markReplayPlatform(platform);
-			const userId = ownerColumn(topic, event, data, payload);
+			try { userId = ownerColumn(topic, event, data, payload); }
+			catch (error) { throw losses.refuse(platform, topic, given, error); }
 			return enqueue({ platform, topic, event, data, given, payload, publish, userId });
 		},
 
@@ -1217,10 +1263,15 @@ export function createReplay(client, options = {}) {
 				}
 				// Same one-pass serialization and bound as publish().
 				data[i] = msg.data;
-				payloads[i] = encodeReplayPayload(data[i], 'publishBatch', maxDataBytes);
 				topics[i] = topic;
 				events[i] = event;
-				userIds[i] = ownerColumn(topic, event, data[i], payloads[i]);
+				try {
+					payloads[i] = encodeReplayPayload(data[i], 'publishBatch', maxDataBytes);
+					userIds[i] = ownerColumn(topic, event, data[i], payloads[i]);
+				} catch (error) {
+					lostBatch(platform, messages.map(message => message?.topic).filter(name => typeof name === 'string'), false);
+					throw error;
+				}
 				if (!drawn.has(topic)) drawn.set(topic, drawEpoch());
 				epochs[i] = drawn.get(topic);
 			}
@@ -1250,6 +1301,7 @@ export function createReplay(client, options = {}) {
 				await ensureTable();
 				return readGeneration(topic, lastSeenSeq, null, false, false, true);
 			});
+			if (read.lost) return { truncated: true, missingFrom: lastSeenSeq + 1 };
 			return replayGap(lastSeenSeq, read.seq, read.floor, read.events[0]?.seq);
 		},
 
@@ -1264,7 +1316,7 @@ export function createReplay(client, options = {}) {
 				return withBreaker(b, async () => {
 					await ensureTable();
 					const read = await readGeneration(topic, since, epoch, true);
-					if (read.stale) return null;
+					if (read.stale || read.lost) return null;
 					if (!safe) return [];
 					return replayLost(read, read.events, read.events.length, since) ? null : read.events;
 				});
@@ -1298,8 +1350,8 @@ export function createReplay(client, options = {}) {
 				return readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true, true);
 			});
 			const { seq, epoch: current } = result;
-			const events = valid && sinceSeq <= seq && !result.stale ? result.events : [];
-			const complete = valid && sinceSeq <= seq && !result.stale
+			const events = valid && sinceSeq <= seq && !result.stale && (!result.lost || epoch == null) ? result.events : [];
+			const complete = valid && sinceSeq <= seq && !result.stale && !result.lost
 				&& (epoch != null || result.floor !== null) && !replayLost(result, events, events.length, sinceSeq);
 			return { events, seq, epoch: current, complete };
 		},
@@ -1442,6 +1494,7 @@ export function createReplay(client, options = {}) {
 		},
 
 		destroy() {
+			losses.stop();
 			cleanup.stop();
 		},
 
@@ -1472,7 +1525,7 @@ export function createReplay(client, options = {}) {
 		// per-topic gap-fills): `createResumeHook` in shared/replay-helpers.js.
 		resumeHook() {
 			return createResumeHook({
-				currentEpochs,
+				currentEpochs: losses.epochs(currentEpochs),
 				// Forwards `reqId`, `epoch` and `preAuthorized` too. A 4-arity forwarder
 				// drops the flag, and `replay()` then re-runs the app's subscribe
 				// hook for every topic the hook just authorized - once more per

@@ -48,6 +48,8 @@ import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { allMasters, clusterTag, execMultiSlot, firstCommandError, isCluster, needsClusterTag } from '../shared/cluster.js';
 import { escapeScanLiteral, scanAndUnlink, scanEach } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
+import { tryBehind } from '../shared/breaker-admission.js';
+import { ConnectionError } from '../shared/errors.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
 import { monotonicNow, randomUuid, randomU32 } from '../shared/runtime.js';
@@ -55,7 +57,8 @@ import { describeValue } from '../shared/options.js';
 import { DROPPED_TOPIC_SECONDS, MAX_DROPPED_TOPICS, countReturns } from '../shared/replay-dropped.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
-import { CALLER_FLOOR, DROPPED, DROPPED_MS } from './_replay-sequence.js';
+import { CALLER_FLOOR, DROPPED, DROPPED_MS, RENEWED } from './_replay-sequence.js';
+import { createReplayLosses } from '../shared/replay-loss.js';
 
 /** Registry entries checked per eviction round. */
 const EVICTION_BATCH = 16;
@@ -153,6 +156,56 @@ if redis.call('exists', KEYS[1]) == 1 then
 end
 local epoch = vacantEpoch(KEYS[2], KEYS[3], ARGV[1], tonumber(ARGV[2]), ARGV[3] == '1')
 return epoch or ''
+`;
+
+/**
+ * Give a topic a new epoch after an event that was not stored. The entries and
+ * the number stay, only cursors from before become outdated. Callers read past
+ * the epoch, so the floor of a topic they number goes up to the refused number;
+ * a dropped one keeps no floor and starts as a vacant topic. A topic without
+ * any state gets one as a vacant topic, so the answer always follows a write. Returns the epoch.
+ *
+ * The new epoch is the server's time in units of 10 ms. When several servers
+ * lose events of one topic, the first new epoch after their last loss does for
+ * all of them. A drawn epoch looks that young once in four million times.
+ *
+ * KEYS[1] = seq, KEYS[2] = epoch, KEYS[3] = vacant token
+ * ARGV[1] = units since the loss, ARGV[2] = refused number, ARGV[3] = vacant token TTL seconds
+ */
+const RENEW_EPOCH_SCRIPT = `
+-- REPLAY_RENEW_EPOCH
+pcall(redis.replicate_commands)
+local live = redis.call('exists', KEYS[1]) == 1
+local state = redis.call('get', KEYS[3]) or ''
+local keptEpoch, keptSeq, keptMode, keptFirst = string.match(state, ${DROPPED})
+local old = live and (redis.call('get', KEYS[2]) or '0') or keptEpoch or tonumber(state) and state
+local t = redis.call('time')
+local at = (tonumber(t[1]) * 100 + math.floor(tonumber(t[2]) / 10000)) % 4294967295
+if old and (at - (tonumber(old) - 1)) % 4294967295 + 1 < tonumber(ARGV[1]) then return old end
+local epoch = string.format('%.0f', at + 1)
+if epoch == old then epoch = string.format('%.0f', (at + 1) % 4294967295 + 1) end
+if not live then
+  if not keptEpoch or keptMode == 'f' then
+    redis.call('set', KEYS[3], epoch, 'EX', ARGV[3])
+  else
+    local first = keptFirst ~= '' and keptFirst or keptEpoch
+    redis.call('set', KEYS[3], 'd:' .. epoch .. ':' .. keptSeq .. 'o' .. first .. (string.sub(state, -1) == 'e' and 'e' or ''), 'KEEPTTL')
+  end
+  return epoch
+end
+-- A key that an earlier version left out lives as long as the number.
+local left = redis.call('pttl', KEYS[1])
+local function keep(key, value)
+  redis.call('set', key, value, 'KEEPTTL')
+  if left > 0 and redis.call('pttl', key) < 0 then redis.call('pexpire', key, left) end
+end
+keep(KEYS[2], epoch)
+if string.sub(state, 1, 2) == 'f:' then
+  if tonumber(ARGV[2]) > tonumber(string.sub(state, 3)) then keep(KEYS[3], 'f:' .. ARGV[2]) end
+elseif not string.match(state, ${RENEWED}) then
+  keep(KEYS[3], 'c:' .. old)
+end
+return epoch
 `;
 
 /** Server time in ms, read by every script that stamps a use. */
@@ -287,8 +340,13 @@ if not seq and not (state and string.match(state, ${DROPPED})) then
 end
 if seq then
   ${CALLER_FLOOR}
-  local record = 'd:' .. (redis.call('get', KEYS[4]) or '0') .. ':' .. seq .. (callerFloor(state) and 'f' or '')
+  local first = string.match(state or '', ${RENEWED})
+  local floor = callerFloor(state)
+  local epoch = redis.call('get', KEYS[4]) or '0'
+  local record = 'd:' .. epoch .. ':' .. seq .. (floor and 'f' or first and 'o' .. first or '')
   if redis.call('exists', KEYS[2]) == 0 and redis.call('exists', KEYS[3]) == 0 then record = record .. 'e' end
+  -- A refused number above the last one would be forgotten, see REPLAY_RENEW_EPOCH.
+  if floor and tonumber(floor) > tonumber(seq) then record = epoch end
   redis.call('set', KEYS[6], record, 'EX', ${DROPPED_TOPIC_SECONDS})
 end
 return {0, redis.call('unlink', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]), 'd'}
@@ -840,6 +898,17 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 			sk, bufKey, ek, uk, vk, drawEpoch(), ttl)));
 	}
 
+	/** The lost events of a store, see shared/replay-loss.js. @param {{ set: (topic: string, epoch: number) => void }} epochCache */
+	function losses(epochCache) {
+		return createReplayLosses(async (topic, lostMs, floor) => {
+			// The breaker can belong to a newer client as well.
+			if (redis.status === 'end') throw new ConnectionError('redis', 'the connection has ended');
+			const epoch = await tryBehind(b, () => evalCached(redis, RENEW_EPOCH_SCRIPT, 3, keys.seq(topic), keys.epoch(topic), keys.vacant(topic),
+				Math.floor(lostMs / 10), floor, ttl || VACANT_TTL_SECONDS));
+			return Number(epoch);
+		}, epochCache, maxTopics);
+	}
+
 	const topicPrefixes = Object.keys(keys).map((name) => client.key('replay:' + name + ':{'));
 	const idempotencyPrefix = client.key('replay:idmp');
 
@@ -914,7 +983,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	}
 
 	return {
-		keys, seedKey, registryKey, remember, register, registerDelivery, opened, clear, reset, destroy, clearTopic, readStampDue, drawEpoch, appendEpoch,
+		keys, seedKey, registryKey, remember, register, registerDelivery, opened, clear, reset, destroy, clearTopic, losses, readStampDue, drawEpoch, appendEpoch,
 		touchCommand: () => evalCachedName(redis, TOUCH_SCRIPT)
 	};
 }

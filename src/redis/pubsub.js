@@ -602,11 +602,11 @@ export function createPubSubBus(client, options = {}) {
 			if (!acceptInboundEnvelope(parsed)) return;
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc();
-			// A peer bus's gap notice: the topic is owed a notice here, which
+			// A gap notice of a peer's bus or replay store: the topic is owed a notice here, which
 			// goes out in this instance's next round, merged with every other
 			// report for it. Any other event of that name is delivered as is.
 			if (parsed.event === GAP_EVENT && gapNotices.isPeerNotice(parsed)) {
-				gapNotices.peerLost(parsed.topic);
+				gapNotices.peerLost(parsed.topic, parsed.data);
 				return;
 			}
 			// Re-apply the de-herd window (carried as `j`) and the origin's seq
@@ -1258,6 +1258,7 @@ export function createPubSubBus(client, options = {}) {
 					}
 					const result = platform.publish(topic, event, data, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = relayTraced(singleEnvelope(topic, event, data, options), 1, traceContext);
+					if (result === false && scheduled && event === GAP_EVENT) gapNotices.refused(topic, data);
 					return scheduled && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
 				});
 			};
@@ -1417,6 +1418,7 @@ export function createPubSubBus(client, options = {}) {
 					if (signals.stamps) signals.stamp(env, processId);
 					const scheduled = scheduleRelay(stringifyRelayEnvelope(env), 1, topic);
 					// Recovery notices retry only when neither local delivery nor relay admission occurred.
+					if (result === false && scheduled && event === GAP_EVENT) gapNotices.refused(topic, data);
 					return scheduled && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
 				},
 				batch: typeof platform.batch === 'function' ? batch : undefined,

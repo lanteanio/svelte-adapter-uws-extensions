@@ -1,5 +1,7 @@
 /** Reserved unsequenced external-source notice, adapter PROTOCOL.md section 4.1. */
 export const GAP_EVENT = '__realtime.gap';
+/** Source of the notice of a replay store that lost an event. */
+export const REPLAY_GAP = 'replay';
 
 // Space out reloads when a connection repeatedly drops and comes back.
 export const GAP_HOLD_MS = 1000;

@@ -100,6 +100,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-REDIS-REPLAY-DROPPED-TOPICS-IN-USE](#extensions-err-redis-replay-dropped-topics-in-use) | `redis.replay.dropped-topics-in-use` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.replay event=redis.replay.dropped-topics-in-use severity=warn] Topics that the Redis replay store dropped past maxTopics keep getting events.` |
 | [EXTENSIONS-ERR-POSTGRES-REPLAY-TOPICS-OVER-CAP](#extensions-err-postgres-replay-topics-over-cap) | `postgres.replay.topics-over-cap` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.replay event=postgres.replay.topics-over-cap severity=warn] The Postgres replay table holds more topics than maxTopics, so the least recently used ones are being evicted with their history.` |
 | [EXTENSIONS-ERR-POSTGRES-REPLAY-DROPPED-TOPICS-IN-USE](#extensions-err-postgres-replay-dropped-topics-in-use) | `postgres.replay.dropped-topics-in-use` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.replay event=postgres.replay.dropped-topics-in-use severity=warn] Topics that the Postgres replay store dropped past maxTopics keep getting events.` |
+| [EXTENSIONS-ERR-REPLAY-LOST-TOPICS-OVER-CAP](#extensions-err-replay-lost-topics-over-cap) | `replay.lost-topics-over-cap` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.lost-topics-over-cap severity=error] A replay store lost events on more topics than it can remember, so the pages of the others are not told to load again.` |
 | [EXTENSIONS-ERR-REDIS-DEAD-LETTER-RETENTION-UNBOUNDED](#extensions-err-redis-dead-letter-retention-unbounded) | `redis.dead-letter.retention-unbounded` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.dead-letter event=redis.dead-letter.retention-unbounded severity=warn] A Redis dead-letter store was created with no ttlMs and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.` |
 | [EXTENSIONS-ERR-POSTGRES-DEAD-LETTER-RETENTION-UNBOUNDED](#extensions-err-postgres-dead-letter-retention-unbounded) | `postgres.dead-letter.retention-unbounded` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.dead-letter event=postgres.dead-letter.retention-unbounded severity=warn] A Postgres dead-letter store was created with no ttlMs and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.` |
 | [EXTENSIONS-ERR-RATELIMIT-STORE-FLOOR](#extensions-err-ratelimit-store-floor) | `redis.ratelimit.store-unreachable` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.ratelimit event=redis.ratelimit.store-unreachable severity=warn] The rate-limit store is unreachable; verdicts are decided on the in-process floor.` |
@@ -1108,6 +1109,18 @@ The adapter ships its own reference for its runtime at
 - **Next action:** Set maxTopics above the number of topics in use at the same time, on every instance. replay_topic_evictions_total shows how often topics are dropped.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-replay-dropped-topics-in-use`
 - **Runtime sources:** [src/postgres/replay.js](../src/postgres/replay.js)
+
+<a id="extensions-err-replay-lost-topics-over-cap"></a>
+## `EXTENSIONS-ERR-REPLAY-LOST-TOPICS-OVER-CAP`
+
+- **Code/event:** `replay.lost-topics-over-cap`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.lost-topics-over-cap severity=error] A replay store lost events on more topics than it can remember, so the pages of the others are not told to load again.`
+- **Cause:** Redis or PostgreSQL refused events of more topics than the store remembers at a time: 8192, or maxTopics if that is higher. The topics attribute is the limit.
+- **Consequence:** Pages of the topics past the limit, and clients that return to them, can keep old rows until the next change. Reported once per process.
+- **Automatic recovery:** The remembered topics get a new epoch and a gap notice once the store accepts writes again. The others do not.
+- **Next action:** Find out why the store refuses writes. Once it accepts them again, publish `__realtime.gap` on the topics that matter, or restart the server so that pages connect again. Set maxTopics to the number of topics in use.
+- **Runtime help:** `docs/errors.md#extensions-err-replay-lost-topics-over-cap`
+- **Runtime sources:** [src/shared/replay-loss.js](../src/shared/replay-loss.js)
 
 <a id="extensions-err-redis-dead-letter-retention-unbounded"></a>
 ## `EXTENSIONS-ERR-REDIS-DEAD-LETTER-RETENTION-UNBOUNDED`

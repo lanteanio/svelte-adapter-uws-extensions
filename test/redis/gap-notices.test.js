@@ -6,6 +6,7 @@ import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
+import { createReplay } from '../../src/redis/replay.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import {
@@ -529,6 +530,33 @@ describe('relayed events named like a gap notice', () => {
 			}
 		}
 	);
+});
+
+describe('notices of the replay stores of other servers', () => {
+	fakeTime();
+	it.each([['pubsub', createPubSubBus], ['sharded', createShardedBus]])('%s has a page load once for the losses of four servers', async (_name, factory) => {
+		const client = mockRedisClient(), viewer = mockPlatform(), bus = factory(client), servers = [];
+		await bus.activate(viewer);
+		await bus.follow?.('orders');
+		viewer.subscribe(mockWs({}), 'orders');
+		for (let i = 0; i < 4; i++) {
+			const platform = mockPlatform(), peer = factory(client), replay = createReplay(client);
+			await peer.activate(platform);
+			servers.push({ peer, replay, platform: peer.wrap(platform) });
+		}
+		try {
+			for (const { replay, platform } of servers) {
+				await expect(replay.publish(platform, 'orders', 'add', 1n)).rejects.toMatchObject({ code: 'REPLAY_SERIALIZATION_FAILED' });
+				await vi.advanceTimersByTimeAsync(200);
+			}
+			await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS - 1000);
+			expect(viewer.published).toEqual([expect.objectContaining({ topic: 'orders', event: GAP_EVENT,
+				data: { source: 'replay', reason: 'publish-incomplete' }, options: expect.objectContaining({ relay: false, seq: false }) })]);
+		} finally {
+			for (const { peer, replay } of servers) { replay.destroy(); await peer.deactivate(); }
+			await bus.deactivate();
+		}
+	});
 });
 
 describe('pubsub bus gap notices', () => {
