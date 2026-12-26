@@ -137,12 +137,9 @@ describe('counter-topic replay parity with the lead replay server', () => {
 		const followerPlatform = mockPlatform();
 		const leader = leadReplay.createReplay({ size: 2 });
 		const follower = factory();
-		// The pinned adapter's since() ignores the epoch and never answers null for a cursor whose entries are gone.
-		leader.publish(leaderPlatform, 'probe', 'msg', {});
-		const leadChecks = leader.since('probe', 0, leader.currentEpoch('probe') + 1) === null;
-		const sameSince = async (cursor, leaderEpoch, followerEpoch) => {
-			if (leadChecks) expect(await follower.since('room', cursor, followerEpoch)).toEqual(leader.since('room', cursor, leaderEpoch));
-		};
+		// The pinned adapter's since() returns what is left when the epoch matches, a newer one answers null once a message is gone.
+		for (const n of [1, 2, 3]) leader.publish(leaderPlatform, 'probe', 'msg', { n });
+		const leadReportsLoss = leader.since('probe', 0, leader.currentEpoch('probe')) === null;
 		const wire = (p, stripLegacyTruncated = false) => p.sent
 			.filter((s) => !stripLegacyTruncated || s.event !== 'truncated')
 			.map(({ topic, event, data }) => ({ topic, event, data }));
@@ -203,9 +200,9 @@ describe('counter-topic replay parity with the lead replay server', () => {
 
 			// since() honours matching, omitted and stale epochs.
 			for (const cursor of [0, 1, 2, 3, -1]) {
-				await sameSince(cursor, lEpoch, fEpoch);
-				await sameSince(cursor);
-				await sameSince(cursor, lEpoch + 1, fEpoch + 1);
+				if (leadReportsLoss) expect(await follower.since('room', cursor, fEpoch)).toEqual(leader.since('room', cursor, lEpoch));
+				expect(await follower.since('room', cursor)).toEqual(leader.since('room', cursor));
+				expect(await follower.since('room', cursor, fEpoch + 1)).toEqual(leader.since('room', cursor, lEpoch + 1));
 			}
 
 			// replay() wire frames and watermarks for matching, stale, trimmed, omitted and malformed cursors.
@@ -224,7 +221,7 @@ describe('counter-topic replay parity with the lead replay server', () => {
 			const fAfter = await follower.currentEpoch('room');
 			expect(fAfter).not.toBe(fEpoch);
 			expect(await follower.read('room', 0, fEpoch)).toEqual({ ...leader.read('room', 0, lEpoch), epoch: fAfter });
-			await sameSince(0, lEpoch, fEpoch);
+			expect(await follower.since('room', 0, fEpoch)).toEqual(leader.since('room', 0, lEpoch));
 			await compareWire('room', 2, 'r8', lEpoch, fEpoch, undefined);
 		} finally { follower.destroy?.(); }
 	});
