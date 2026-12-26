@@ -52,6 +52,8 @@ beforeAll(() => { client = createPgClient({ connectionString: process.env.INTEGR
 afterEach(async () => {
 	for (const item of stores.splice(0)) item.destroy();
 	resetRuntimeEnv();
+	// destroy() starts no new pass, but one may still run, and dropping its tables could deadlock with it.
+	await client.query('SELECT pg_advisory_xact_lock(1937134697, to_regclass($1)::oid::integer)', [table]);
 	await client.query(`DROP TABLE IF EXISTS ${table}, ${table}_purges, ${table}_scopes, ${table}_pages`);
 	await client.query(`DROP FUNCTION IF EXISTS ${table}_scopes_sync()`);
 	await client.query('DELETE FROM svti_schema_migrations WHERE table_name = $1', [table]);
