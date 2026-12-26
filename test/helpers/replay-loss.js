@@ -63,12 +63,14 @@ export function replayLossCases(open, wait) {
 		await refuse(true);
 		for (let i = 2; i < 5; i++) expect((await writer.publish(platform, 'stored', 'add', i)).outcome).toBe('storage-rejected');
 		expect((await sender.publish(platform, 'empty', 'add', 5)).outcome).toBe('degraded');
+		// Nobody ever asked for the epoch of this one, so the store knows nothing about it.
+		await writer.publish(platform, 'fresh', 'add', 6);
 		await wait(4500);
 		expect(gaps(platform)).toEqual([]);
 		expect(platform.published.map(({ data }) => data)).toEqual([1, 5]);
 		await refuse(false);
 		await wait(6000);
-		expect(gaps(platform).sort()).toEqual(['empty', 'stored']);
+		expect(gaps(platform).sort()).toEqual(['empty', 'fresh', 'stored']);
 		expect((await other.read('stored', 1, old.stored)).complete).toBe(false);
 		expect((await other.read('empty', 0, old.empty)).complete).toBe(false);
 		expect(await other.read('stored', 0, await other.currentEpoch('stored'))).toMatchObject({ complete: true, seq: 1 });

@@ -838,8 +838,7 @@ it.each([[3, 'broken', 1], [10, 'healthy', 4]])('counts writes stalled behind a 
 		await replay.ready();
 		await replay.seq('room');
 		await lock.query('BEGIN');
-		// The counters as well: a new epoch for the topic must not succeed and count.
-		await lock.query(`LOCK TABLE ${table}, ${table}_seq IN SHARE MODE`);
+		await lock.query(`LOCK TABLE ${table} IN SHARE MODE`);
 		let calls = 0;
 		intercept(db, (statement, send) => { if (/^replay_publish/.test(statement.name)) calls++; return send(); });
 		const writes = [1, 2, 3, 4].map(seq => replay.publish(platform, 'room', 'step', seq, { seq }));

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
+import { captureRegistered } from '../helpers/diagnostic-line.js';
 import { createReplay as createRedisReplay } from '../../src/redis/replay.js';
 import { createReplay as createPgReplay } from '../../src/postgres/replay.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
@@ -11,6 +14,7 @@ import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
 import { gaps, replayLossCases, replayLossRequestCases } from '../helpers/replay-loss.js';
 
+const FIRST_REPORTS = Symbol.for('svelte-adapter-uws-extensions.first-reports.v1');
 const wait = ms => vi.advanceTimersByTimeAsync(ms);
 beforeEach(() => { vi.useFakeTimers(); setRuntimeEnv({ clock: { now: () => Date.now(), monotonic: () => Date.now() } }); });
 afterEach(() => { resetRuntimeEnv(); vi.useRealTimers(); });
@@ -46,6 +50,28 @@ describe.each(Object.entries(kinds))('events lost by a %s replay store', (kind, 
 		expect(platform.sent.filter(({ topic }) => topic === '__replay:room').map(({ event }) => event)).toEqual(['rehydrate', 'rehydrate', 'rehydrate']);
 	});
 
+	it('leaves the breaker to the calls of the app', async () => {
+		const client = connect(), breaker = createCircuitBreaker({ failureThreshold: 3, resetTimeout: 3_600_000 }), platform = mockPlatform();
+		const store = create(client, { breaker });
+		stores.push(store);
+		await store.publish(platform, 'room', 'add', 1);
+		// The count of the topics that a store takes once.
+		await wait(5000);
+		breaker.failure(new Error('another call'));
+		await expect(store.publish(platform, 'room', 'add', 1n)).rejects.toMatchObject({ code: 'REPLAY_SERIALIZATION_FAILED' });
+		const run = client.redis ? ['evalsha', 'eval'] : ['query'], target = client.redis ?? client;
+		const real = run.map(name => target[name]);
+		let tries = 0;
+		for (const name of run) target[name] = async () => { tries++; throw new Error('READONLY'); };
+		await wait(30_000);
+		expect(tries).toBeGreaterThan(3);
+		expect([breaker.state, breaker.failures]).toEqual(['healthy', 1]);
+		run.forEach((name, i) => { target[name] = real[i]; });
+		await wait(10_000);
+		expect(gaps(platform)).toEqual(['room']);
+		expect(breaker.failures).toBe(1);
+	});
+
 	it('sends no command beside a publish that succeeds', async () => {
 		const { writer } = await open(), platform = mockPlatform();
 		for (let i = 0; i < 3; i++) await writer.publish(platform, 'room', 'add', i);
@@ -65,8 +91,8 @@ it('marks every topic of a refused batch', async () => {
 
 describe('the topics a store owes a new epoch', () => {
 	/** @param {(topic: string, lostMs: number, floor: number) => Promise<number | null>} renew */
-	function setup(renew) {
-		const losses = createReplayLosses(renew, new Map());
+	function setup(renew, ...limits) {
+		const losses = createReplayLosses(renew, new Map(), ...limits);
 		return { publish: (platform, topic, event, data, options) => losses.report(platform, topic, options?.seq, { outcome: 'storage-rejected', persisted: false }), destroy: losses.stop };
 	}
 
@@ -135,10 +161,75 @@ describe('the topics a store owes a new epoch', () => {
 		await peer.deactivate();
 	});
 
-	it('remembers 8192 topics', async () => {
-		const store = setup(async () => 1), platform = mockPlatform();
-		for (let i = 0; i < 8200; i++) await store.publish(platform, 'room' + i, 'add', 1);
+	it('sends a notice again that the platform refused, also behind a bus', async () => {
+		for (const create of [null, createPubSubBus, createShardedBus]) {
+			const store = setup(async () => 1), local = mockPlatform(), other = mockPlatform(), client = mockRedisClient();
+			const buses = create ? [create(client), create(client)] : [];
+			await buses[0]?.activate(local);
+			await buses[1]?.activate(other);
+			for (const [i, platform] of [local, other].entries()) {
+				const ws = mockWs({});
+				platform.subscribe(ws, 'room');
+				await buses[i]?.hooks?.subscribe?.(ws, 'room', { platform });
+			}
+			await wait(100);
+			const publish = local.publish, end = Date.now() + 5000;
+			local.publish = (topic, event, ...rest) => event === '__realtime.gap' && Date.now() < end ? false : publish.call(local, topic, event, ...rest);
+			await store.publish(buses[0]?.wrap(local) ?? local, 'room', 'add', 1);
+			await wait(4500);
+			expect(gaps(local)).toEqual([]);
+			await wait(30_000);
+			expect([gaps(local), gaps(other)]).toEqual([['room'], create ? ['room'] : []]);
+			store.destroy();
+			for (const bus of buses) await bus.deactivate();
+		}
+	});
+
+	it('does not send a notice again that nobody is there for', async () => {
+		const store = setup(async () => 1), calls = [];
+		await store.publish({ publish: topic => { calls.push(topic); return false; }, subscribers: () => 0 }, 'room', 'add', 1);
+		await wait(60_000);
+		expect(calls).toEqual(['room']);
+	});
+
+	it('asks for a few topics at a time while the store refuses, and for all soon after', async () => {
+		let calls = 0, away = true;
+		const store = setup(async () => { calls++; if (away) throw new Error('away'); return 1; }), platform = mockPlatform();
+		for (let i = 0; i < 8000; i++) await store.publish(platform, 'room' + i, 'add', 1);
+		await wait(10_000);
+		calls = 0;
+		await wait(60_000);
+		expect(calls).toBeGreaterThan(200);
+		expect(calls).toBeLessThan(1000);
+		away = false;
 		await wait(12_000);
-		expect(gaps(platform)).toHaveLength(8192);
+		expect(new Set(gaps(platform)).size).toBe(8000);
+	});
+
+	it('keeps to the limit of tries at once', async () => {
+		let open = 0, most = 0;
+		const store = setup(() => { most = Math.max(most, ++open); return new Promise(resolve => { setTimeout(() => { open--; resolve(1); }, 2000); }); }, 0, 20), platform = mockPlatform();
+		for (let i = 0; i < 100; i++) await store.publish(platform, 'room' + i, 'add', 1);
+		await wait(20_000);
+		expect(most).toBe(20);
+		expect(gaps(platform)).toHaveLength(100);
+	});
+
+	it.each([[undefined, 8192], [9000, 9000]])('remembers 8192 topics or as many as the store keeps (maxTopics %s), and says so once past that', async (maxTopics, kept) => {
+		delete globalThis[FIRST_REPORTS];
+		const sink = captureRegistered();
+		try {
+			const store = setup(async () => 1, maxTopics), platform = mockPlatform();
+			for (let i = 0; i < kept; i++) await store.publish(platform, 'room' + i, 'add', 1);
+			expect(sink.ids()).toEqual([]);
+			for (let i = 0; i < 8; i++) await store.publish(platform, 'more' + i, 'add', 1);
+			expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REPLAY_LOST_TOPICS_OVER_CAP]);
+			expect(sink.records[0].attributes).toEqual({ topics: kept });
+			await wait(12_000);
+			expect(gaps(platform)).toHaveLength(kept);
+		} finally {
+			sink.stop();
+			delete globalThis[FIRST_REPORTS];
+		}
 	});
 });
