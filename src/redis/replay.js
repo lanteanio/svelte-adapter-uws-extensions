@@ -43,7 +43,7 @@ import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
-import { decodeSortedSetMember, replayHasHole, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
+import { decodeSortedSetMember, replayHasHole, replayLost, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
 import { sendReplay } from '../shared/send-burst.js';
 import { eraseReplayUser } from './_replay-maintenance.js';
 import { userIdExtractor } from '../shared/forget-identity.js';
@@ -517,9 +517,8 @@ export function createReplay(client, options = {}) {
 				const read = await withBreaker(b, () => readGeneration(topic, since, epoch, true));
 				if (read.stale) return null;
 				if (!safe) return [];
-				// Nothing is left of what came after the cursor.
-				if (read.raw.length === 0 && since < (read.floor ?? read.seq)) return null;
-				return decodeMembers(topic, read.raw);
+				const events = decodeMembers(topic, read.raw);
+				return replayLost(read, events, read.raw.length, since) ? null : events;
 			}
 			const bk = bufKey(topic);
 			const raw = await withBreaker(b, () => readStamped(topic, 'zrangebyscore', bk, since + 1, '+inf'));
@@ -536,9 +535,7 @@ export function createReplay(client, options = {}) {
 			const answer = { events: [], seq: read.seq, epoch: read.epoch ?? 0, complete: false };
 			if (!valid || sinceSeq > read.seq || read.stale) return answer;
 			answer.events = decodeMembers(topic, read.raw);
-			answer.complete = read.floor !== null
-				? sinceSeq >= read.floor && answer.events.length === read.raw.length
-				: epoch != null && !replayHasHole(answer.events, sinceSeq, read.seq);
+			answer.complete = (epoch != null || read.floor !== null) && !replayLost(read, answer.events, read.raw.length, sinceSeq);
 			return answer;
 		},
 

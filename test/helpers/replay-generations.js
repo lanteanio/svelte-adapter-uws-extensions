@@ -149,6 +149,21 @@ export function replayGenerationCases(fixture) {
 		expect(result.complete).toBe(result.events.length === 7);
 		expect((await replay.read(topic, 6, epoch)).complete).toBe(true);
 	});
+	it('answers since() with an epoch from the messages read() calls complete', async () => {
+		const { replay, platform } = fixture();
+		const name = 'since-loss';
+		for (let i = 1; i <= 8; i++) await replay.publish(platform, name, 'msg', i);
+		const epoch = await replay.currentEpoch(name);
+		const kept = [];
+		for (let cursor = 0; cursor <= 8; cursor++) {
+			const { events, complete } = await replay.read(name, cursor, epoch);
+			expect(await replay.since(name, cursor, epoch), 'after ' + cursor).toEqual(complete ? events : null);
+			if (complete) kept.push(events.length);
+		}
+		expect(kept).toEqual([5, 4, 3, 2, 1, 0]);
+		expect((await replay.since(name, 0)).map(m => m.seq)).toEqual([4, 5, 6, 7, 8]);
+		expect(await replay.since(name, 9, epoch)).toEqual([]);
+	});
 	it('stores caller numbering exactly, rejects mixed writes and distinguishes gaps from loss', async () => {
 		const { replay, platform } = fixture();
 		const name = 'caller-seq';
@@ -160,7 +175,9 @@ export function replayGenerationCases(fixture) {
 		}
 		expect(await replay.seq(name)).toBe(Number.MAX_SAFE_INTEGER);
 		const expected = [base + 4, base + 6, base + 8, base + 14, Number.MAX_SAFE_INTEGER];
-		expect((await replay.since(name, 0, epoch)).map(m => m.seq)).toEqual(expected);
+		expect((await replay.since(name, base + 2, epoch)).map(m => m.seq)).toEqual(expected);
+		expect(await replay.since(name, base, epoch)).toBeNull();
+		expect((await replay.since(name, base)).map(m => m.seq)).toEqual(expected);
 		for (const supplied of [undefined, epoch + 1]) {
 			const older = await replay.read(name, base, supplied);
 			expect(older).toMatchObject({ seq: Number.MAX_SAFE_INTEGER, epoch, complete: false });

@@ -66,7 +66,7 @@ import { identityTuple, isTenantId, userIdExtractor } from '../shared/forget-ide
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
-import { replayHasHole, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
+import { replayHasHole, replayLost, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
 import { sendReplay } from '../shared/send-burst.js';
 import { DROPPED_TOPIC_SECONDS, MAX_DROPPED_TOPICS, countReturns } from '../shared/replay-dropped.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
@@ -1221,8 +1221,7 @@ export function createReplay(client, options = {}) {
 					const read = await readGeneration(topic, since, epoch, true);
 					if (read.stale) return null;
 					if (!safe) return [];
-					// Nothing is left of what came after the cursor.
-					return read.events.length === 0 && since < (read.floor ?? read.seq) ? null : read.events;
+					return replayLost(read, read.events, read.events.length, since) ? null : read.events;
 				});
 			}
 			const res = await withBreaker(b, async () => {
@@ -1255,8 +1254,8 @@ export function createReplay(client, options = {}) {
 			});
 			const { seq, epoch: current } = result;
 			const events = valid && sinceSeq <= seq && !result.stale ? result.events : [];
-			const complete = valid && sinceSeq <= seq && !result.stale && (result.floor !== null
-				? sinceSeq >= result.floor : epoch != null && !replayHasHole(events, sinceSeq, seq));
+			const complete = valid && sinceSeq <= seq && !result.stale
+				&& (epoch != null || result.floor !== null) && !replayLost(result, events, events.length, sinceSeq);
 			return { events, seq, epoch: current, complete };
 		},
 

@@ -40,7 +40,7 @@ import { SHARED_TOPIC_NS } from '../shared/tenant-topic.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
-import { decodeStreamFields, replayHasHole, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
+import { decodeStreamFields, replayHasHole, replayLost, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
 import { sendReplay } from '../shared/send-burst.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -764,9 +764,8 @@ export function createStreamReplay(client, options = {}) {
 				const read = await withBreaker(b, () => readGeneration(topic, since, epoch, true));
 				if (read.stale) return null;
 				if (!safe) return [];
-				// Nothing is left of what came after the cursor.
-				if (read.raw.length === 0 && since < (read.floor ?? read.seq)) return null;
-				return decodeMembers(topic, read.raw);
+				const events = decodeMembers(topic, read.raw);
+				return replayLost(read, events, read.raw.length, since) ? null : events;
 			}
 			const bk = bufKey(topic);
 			const raw = await withBreaker(b, () => readStamped(topic, 'xrange', bk, '(' + since + '-0', '+'));
@@ -783,9 +782,7 @@ export function createStreamReplay(client, options = {}) {
 			const answer = { events: [], seq: read.seq, epoch: read.epoch ?? 0, complete: false };
 			if (!valid || sinceSeq > read.seq || read.stale) return answer;
 			answer.events = decodeMembers(topic, read.raw);
-			answer.complete = read.floor !== null
-				? sinceSeq >= read.floor && answer.events.length === read.raw.length
-				: epoch != null && !replayHasHole(answer.events, sinceSeq, read.seq);
+			answer.complete = (epoch != null || read.floor !== null) && !replayLost(read, answer.events, read.raw.length, sinceSeq);
 			return answer;
 		},
 

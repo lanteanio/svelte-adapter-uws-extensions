@@ -99,6 +99,20 @@ export function replayHasHole(entries, sinceSeq, currentSeq) {
 }
 
 /**
+ * Whether the store has lost a message after `since`: one below the lowest
+ * position a caller-numbered topic still covers, or one missing from the run of
+ * a counter. An entry that cannot be decoded is lost as well.
+ *
+ * @param {{ seq: number, floor: number | null }} read
+ * @param {ReadonlyArray<{ seq: number }>} entries
+ * @param {number} stored - entries before decoding
+ * @param {number} since
+ */
+export function replayLost({ seq, floor }, entries, stored, since) {
+	return floor !== null ? since < floor || entries.length < stored : since < seq && replayHasHole(entries, since, seq);
+}
+
+/**
  * Where a replay reads from. `platform.publish()` numbers its messages apart
  * from the buffer, so a client that names its last message is checked against
  * the entry at `sinceSeq`, which the same read brings.

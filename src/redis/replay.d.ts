@@ -297,8 +297,9 @@ export interface RedisReplayBuffer {
 
 	/**
 	 * Get all buffered messages after a given sequence number. With an epoch the
-	 * answer is `null` when the epoch is another one, or when none of the missed
-	 * messages is left.
+	 * answer is `null` when the epoch is another one, or when a message after
+	 * `since` was trimmed, expired or dropped, also if newer ones are left. Load
+	 * the state again then.
 	 */
 	since(topic: string, since: number): Promise<BufferedMessage[]>;
 	since(topic: string, since: number, epoch: number | null | undefined): Promise<BufferedMessage[] | null>;

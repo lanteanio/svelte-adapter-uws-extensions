@@ -93,6 +93,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- `since()` of the Redis and PostgreSQL replay stores with an `epoch` answers `null` when any message after the sequence is gone, as `read()` answers `complete: false`. It used to return the newer messages as if nothing were missing. See [replay methods](docs/extensions/redis-replay.md).
 - Pages that connect before the PostgreSQL notification bridge has run its first LISTEN load again once it listens. They kept missing the changes committed until then, and nothing told them. See [recovery](docs/extensions/notify.md#recovery-after-a-lost-connection).
 - A user who leaves a page while the WebSocket stays open takes their [Redis cursor](docs/extensions/cursor.md#viewers-who-do-not-join) along, on every instance. It used to stand still on every other screen until the tab closed. The cursor leaves a room whenever the connection loses that room or its `__cursor:` topic. `cursors.detach()` removes it too, so `remove()` after it is no longer needed.
 - A short lifetime no longer makes connected people disappear between two heartbeats. With only `ttlSeconds: 20`, Redis presence and the connection registry lost everybody for 10 of every 30 seconds. Topic broadcasts with a short `presenceTtlMs` and publish rates with a short `staleAfter` had the same gap. The [heartbeat now follows the lifetime](docs/factory-options.md#a-lifetime-and-its-heartbeat), and the lifetime follows a long heartbeat.
