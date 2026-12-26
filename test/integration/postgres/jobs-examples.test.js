@@ -47,11 +47,14 @@ describe('documented job queue examples', () => {
 				return methods.claim(...args);
 			} },
 			sendEmail: async (payload, options) => { await send(payload, options); log.sent.push([payload, options.idempotencyKey]); },
-			// Record the deadline of each send and keep it short.
-			AbortSignal: { timeout: ms => { log.deadlines.push(ms); return AbortSignal.timeout(200); } },
 			console: { error: (_label, error) => log.errors.push(error.message) },
-			// Record each pause and keep it short.
-			setTimeout: (done, ms) => { log.events.push(ms); setTimeout(done, 20); }
+			// Record the deadline of each send and each pause, and keep them short.
+			setTimeout: (done, ms) => {
+				if (ms !== 20_000) { log.events.push(ms); return setTimeout(done, 20); }
+				const timer = setTimeout(done, 200);
+				log.deadlines.push(timer.hasRef() && ms);
+				return timer;
+			}
 		} });
 		workerLoop();
 		return { ...log, stop: () => { running = false; return stopped; } };

@@ -56,9 +56,15 @@ export async function workerLoop() {
         continue;
       }
       // Stop waiting after 20 s, well before the 30 s claim runs out.
-      const signal = AbortSignal.timeout(20000);
+      const controller = new AbortController();
+      const { signal } = controller;
+      let timer;
       const timeout = new Promise((_, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason));
+        // AbortSignal.timeout() would not keep a process alive that only waits here.
+        timer = setTimeout(() => {
+          controller.abort(new Error('sendEmail took longer than 20 s'));
+          reject(signal.reason);
+        }, 20000);
       });
       const send = async () => sendEmail(job.payload, { idempotencyKey: String(job.id), signal });
       try {
@@ -68,6 +74,8 @@ export async function workerLoop() {
         // Keep the claim, so the retry waits for the timeout plus this time.
         await jobs.extend(job, job.attempts * 5000);
         continue;
+      } finally {
+        clearTimeout(timer);
       }
       await jobs.complete(job);
     } catch (err) {
