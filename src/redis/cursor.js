@@ -64,7 +64,7 @@ import { MAX_CURSOR_WS, MAX_CURSOR_TOPICS } from '../shared/caps.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { WsClosedError, SubscribeDeniedError, operationError } from '../shared/errors.js';
 import { isFramableTopic } from '../shared/frame-topic.js';
-import { removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
+import { removeWsSubscription, hasWsSubscription, observerLane, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import cursorPlugin from '#adapter-module/plugins/cursor';
 import subscriptions from '#adapter-module/subscriptions';
 const { createCursorWireCodec } = cursorPlugin;
@@ -1112,7 +1112,7 @@ export function createCursor(client, options = {}) {
 	 * @param {any} ws
 	 * @param {string} topic
 	 * @param {any} platform
-	 * @param {{ requireGrant?: boolean }} [options] - `OBSERVER_LANE` for the
+	 * @param {{ requireGrant?: boolean, tap?: string }} [options] - `observerLane` for the
 	 *   lanes that answer "may this connection SEE what it already holds?".
 	 *   Omitted on the grant-establishing lanes, where requiring the grant to
 	 *   exist already would deny every legitimate join.
@@ -1138,7 +1138,7 @@ export function createCursor(client, options = {}) {
 	 * @param {any} ws
 	 * @param {string} topic
 	 * @param {any} platform
-	 * @param {{ requireGrant?: boolean }} [options]
+	 * @param {{ requireGrant?: boolean, tap?: string }} [options]
 	 * @returns {Promise<string | true | null>}
 	 */
 	async function checkVerdict(ws, topic, platform, options) {
@@ -1165,7 +1165,7 @@ export function createCursor(client, options = {}) {
 	 * @param {any} ws
 	 * @param {string} topic
 	 * @param {any} platform
-	 * @param {{ requireGrant?: boolean }} [options]
+	 * @param {{ requireGrant?: boolean, tap?: string }} [options]
 	 * @param {Promise<boolean>} [wait] - the turn a rate-limited request waits
 	 *   for in the tap's pending lane, so leaving the room or the tap ends it.
 	 * @param {boolean} [inHook] - the call can come from the subscribe hook of the topic
@@ -1244,7 +1244,7 @@ export function createCursor(client, options = {}) {
 		const room = /** @type {string} */ (topic);
 		const wait = limited ? snapshots?.request(ws, room) : undefined;
 		if (wait === false) return 'RATE_LIMITED';
-		const denial = await admitTap(ws, room, platform, OBSERVER_LANE, wait, inHook);
+		const denial = await admitTap(ws, room, platform, observerLane('__cursor:' + room), wait, inHook);
 		if (denial !== null) {
 			// Releases what an earlier grant left behind when its tap is gone.
 			isMember(ws, room);
@@ -2159,7 +2159,7 @@ export function createCursor(client, options = {}) {
 			async subscribe(ws, topic, { platform, authorizationOnly }) {
 				if (!topic.startsWith('__cursor:')) return;
 				const realTopic = topic.slice('__cursor:'.length);
-				if (authorizationOnly) return invalidTopicReason(realTopic) ? 'INVALID_TOPIC' : await authorizeTopic(ws, realTopic, platform, OBSERVER_LANE) ?? undefined;
+				if (authorizationOnly) return invalidTopicReason(realTopic) ? 'INVALID_TOPIC' : await authorizeTopic(ws, realTopic, platform, { requireGrant: true }) ?? undefined;
 				// The adapter only routes a client wire-subscribe to a `__`
 				// topic when the app opted into `allowSystemTopicSubscribe`.
 				// A client asking for the tap channel observes the room, so

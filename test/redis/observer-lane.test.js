@@ -5,7 +5,6 @@ import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
 import { createPresence } from '../../src/redis/presence.js';
 import { createCursor } from '../../src/redis/cursor.js';
 import { createReplay } from '../../src/redis/replay.js';
-import { OBSERVER_LANE } from '../../src/shared/ws-subscriptions.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -33,8 +32,7 @@ describe('observer lane: which lanes ask to SEE rather than to be granted', () =
 		const presence = createPresence(mockRedisClient('ol1:'), { key: 'id', select: (u) => ({ id: u.id }) });
 		await presence.sync(mockWs({ id: 'watcher' }), 'room', platform);
 
-		expect(laneOf(platform, 'room')).toEqual([OBSERVER_LANE]);
-		expect(laneOf(platform, 'room')[0]).toEqual({ requireGrant: true });
+		expect(laneOf(platform, 'room')).toEqual([{ requireGrant: true, tap: '__presence:room' }]);
 		presence.destroy();
 	});
 
@@ -56,7 +54,7 @@ describe('observer lane: which lanes ask to SEE rather than to be granted', () =
 		});
 		await cursors.snapshot(mockWs({ id: 'watcher' }), 'board', platform);
 
-		expect(laneOf(platform, 'board')).toEqual([OBSERVER_LANE]);
+		expect(laneOf(platform, 'board')).toEqual([{ requireGrant: true, tap: '__cursor:board' }]);
 		cursors.destroy();
 	});
 
@@ -82,7 +80,7 @@ describe('observer lane: which lanes ask to SEE rather than to be granted', () =
 		await store.replay(subscribedWs('room', { id: 'alice' }), 'room', 0, platform);
 		await sleep(10);
 
-		expect(laneOf(platform, 'room')).toEqual([OBSERVER_LANE]);
+		expect(laneOf(platform, 'room')).toEqual([{ requireGrant: true }]);
 		store.destroy?.();
 	});
 

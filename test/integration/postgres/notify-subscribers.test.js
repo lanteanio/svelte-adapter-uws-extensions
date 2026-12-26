@@ -262,8 +262,9 @@ it.runIf(nativeTestServer)('reloads an open page on the first successful LISTEN 
 	target.port = String(proxy.port);
 	proxy.loseRepliesTo('LISTEN "' + channel + '"');
 	const a = await worker(target.href);
-	await expect(a.activate()).rejects.toThrow();
-	expect(proxy.lost).toBe(1);
+	// Rejects, or waits when the adapter has no platform.ready.
+	const started = a.activate().catch(() => {});
+	await expect.poll(() => proxy.lost, wait).toBe(1);
 	const page = await openPage(a.server, 'new');
 	await db.query("INSERT INTO orders(customer) VALUES ('new')");
 	expect(page.ids).toEqual([]);
@@ -272,6 +273,7 @@ it.runIf(nativeTestServer)('reloads an open page on the first successful LISTEN 
 	await Promise.all(page.loads);
 	expect(page.gaps[0].data).toEqual({ source: 'postgres-notify', reason: 'reconnect' });
 	expect(page.ids).toEqual([1]);
+	await started;
 });
 
 it.runIf(nativeTestServer)('reloads a page that subscribed before the first LISTEN, but none that comes later', async () => {

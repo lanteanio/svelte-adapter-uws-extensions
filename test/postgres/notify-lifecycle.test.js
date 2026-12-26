@@ -180,6 +180,17 @@ describe('Postgres notification session lifecycle', () => {
 		expect(state.clients[1].queryCall).toHaveBeenCalledWith('LISTEN "lifecycle"');
 	});
 
+	it('reports why the startup was interrupted when the end of the connection is seen first', async () => {
+		const refused = Object.assign(new Error('password authentication failed'), { code: '28P01' }), connect = deferred();
+		state.connect = () => connect.promise;
+		const { bridge, platform } = setup({ autoReconnect: false });
+		const activation = bridge.activate(platform);
+		await tick();
+		connect.reject(refused);
+		state.clients[0].emit('end');
+		await expect(activation).rejects.toMatchObject({ code: '28P01' });
+	});
+
 	it('starts follower election polling after an initial connection failure recovers', async () => {
 		state.connect = () => Promise.reject(new Error('initial failure'));
 		state.query = () => Promise.resolve({ rows: [{ acquired: false }] });
@@ -218,6 +229,7 @@ describe('Postgres notification session lifecycle', () => {
 			await vi.advanceTimersByTimeAsync(30);
 			const fresh = withBreaker(breaker, () => reply.promise);
 			state.clients[0].emit(event, new Error('connection lost'));
+			await vi.advanceTimersByTimeAsync(0);
 			await failed;
 			expect(breaker.state).toBe('probing');
 			reply.resolve(42);
