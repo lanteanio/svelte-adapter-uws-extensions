@@ -99,7 +99,7 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 				await importSlotKeys(mastersById, slot, fromId, toId);
 				await finishSlotMigration(mastersById, slot, fromId, toId);
 				if (queuedPing) {
-					await waitFor(() => !subscriber.condition.subscriber);
+					await waitFor(() => !subscriber.condition.subscriber.channels('ssubscribe').length);
 					expect(subscriber.commandQueue.length).toBe(1);
 				}
 			} finally {

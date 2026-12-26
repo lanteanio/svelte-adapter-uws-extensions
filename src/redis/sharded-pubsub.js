@@ -1326,6 +1326,11 @@ export function createShardedBus(client, options = {}) {
 			enumerable: true,
 			get() { return subscriber; },
 			set(value) {
+				// The last channel is gone. Stay in subscriber mode with an empty
+				// set, or ioredis takes a later unsubscribe frame as the reply to
+				// the next command. Redis 8.12 also acknowledges each channel of
+				// a slot that moved away, which older versions answer with MOVED.
+				if (value === false && typeof subscriber?.del === 'function') return;
 				subscriber = value;
 				if (typeof value?.del !== 'function') return;
 				const remove = value.del;

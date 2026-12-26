@@ -1826,6 +1826,34 @@ describe('sharded bus reconcile concurrency, health pendingChannels, and relay e
 		}
 	});
 
+	// Redis 8.12 acknowledges each channel of an unsubscribe after the notice of
+	// the slot move, so one frame more arrives than the command has channels.
+	it('gives an unsubscribe frame after the last channel its own place in the command queue', async () => {
+		const client = mockRedisClient();
+		const node = client.redis.duplicate();
+		const sub = node.duplicate();
+		client.redis.nodes = () => [node];
+		node.cluster = async command => command === 'MYID' ? 'master' : [[0, 16383, ['127.0.0.1', 6379, 'master']]];
+		node.duplicate = () => sub;
+		sub.status = 'ready';
+		sub.condition = {};
+		const queue = [{ command: { name: 'ssubscribe', args: ['uws:sharded:next'] } }];
+		sub.commandQueue = { peekAt: index => queue[index], unshift: entry => { queue.unshift(entry); } };
+		sub.once = (event, listener) => { if (event === 'connect') listener(); };
+		const bus = createShardedBus(client);
+		try {
+			await bus.activate(mockPlatform());
+			await bus.follow('room');
+			sub.condition.subscriber = { set: { ssubscribe: {} }, del() {} };
+			sub.condition.subscriber = false;
+			expect(sub.condition.subscriber).toBeTruthy();
+			sub.condition.subscriber.del('sunsubscribe', 'uws:sharded:gone');
+			expect(queue.map(entry => entry.command.name)).toEqual([undefined, 'ssubscribe']);
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
 	it('bounds concurrent cluster ssubscribe calls during large slot migrations and migrates all channels', async () => {
 		const client = mockRedisClient();
 		const nodeA = client.redis.duplicate();
