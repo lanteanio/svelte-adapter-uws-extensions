@@ -50,6 +50,7 @@ function drawEpoch() {
 }
 import { createLruMap } from '../shared/lru-map.js';
 import { withBreaker, pgFailure } from './_breaker.js';
+import { tryBehind } from '../shared/breaker-admission.js';
 import { poolAtCapacity, replayAdmission } from './_pool-operations.js';
 import { createReplayQueue } from './_replay-queue.js';
 import { assertPgOpen } from './_client-lifecycle.js';
@@ -1119,7 +1120,7 @@ export function createReplay(client, options = {}) {
 	// all of them. A drawn epoch looks that young once in four million times.
 	const NOW_UNITS = `floor(extract(epoch FROM clock_timestamp()) * 100)::bigint % 4294967295`;
 	async function renewEpoch(topic, lostMs, floor, slot) {
-		const res = await withBreaker(b, async () => {
+		const res = await tryBehind(b, async () => {
 			await ensureTable(slot);
 			return client.query({
 				name: 'replay_renew_' + table,
@@ -1137,7 +1138,7 @@ export function createReplay(client, options = {}) {
 		// The breaker can belong to a newer client as well.
 		assertPgOpen(client);
 		return upkeep(renewEpoch, topic, lostMs, floor);
-	}, epochCache);
+	}, epochCache, maxTopics, 256);
 
 	const { enqueue, erase, erasePast } = createReplayQueue(client, {
 		breaker: b, ensure: ensureTable, starting: schema.starting, opened: () => schema.ensure(), places, maxPending, maxPendingBytes, send, committed, refused, fallback: localFanoutOnStorageFailure

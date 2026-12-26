@@ -48,6 +48,7 @@ import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { allMasters, clusterTag, execMultiSlot, firstCommandError, isCluster, needsClusterTag } from '../shared/cluster.js';
 import { escapeScanLiteral, scanAndUnlink, scanEach } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
+import { tryBehind } from '../shared/breaker-admission.js';
 import { ConnectionError } from '../shared/errors.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
@@ -161,8 +162,8 @@ return epoch or ''
  * Give a topic a new epoch after an event that was not stored. The entries and
  * the number stay, only cursors from before become outdated. Callers read past
  * the epoch, so the floor of a topic they number goes up to the refused number;
- * a dropped one keeps no floor and starts as a vacant topic. Returns the epoch,
- * or '' for a topic without one.
+ * a dropped one keeps no floor and starts as a vacant topic. A topic without
+ * any state gets one as a vacant topic, so the answer always follows a write. Returns the epoch.
  *
  * The new epoch is the server's time in units of 10 ms. When several servers
  * lose events of one topic, the first new epoch after their last loss does for
@@ -178,10 +179,9 @@ local live = redis.call('exists', KEYS[1]) == 1
 local state = redis.call('get', KEYS[3]) or ''
 local keptEpoch, keptSeq, keptMode, keptFirst = string.match(state, ${DROPPED})
 local old = live and (redis.call('get', KEYS[2]) or '0') or keptEpoch or tonumber(state) and state
-if not old then return '' end
 local t = redis.call('time')
 local at = (tonumber(t[1]) * 100 + math.floor(tonumber(t[2]) / 10000)) % 4294967295
-if (at - (tonumber(old) - 1)) % 4294967295 + 1 < tonumber(ARGV[1]) then return old end
+if old and (at - (tonumber(old) - 1)) % 4294967295 + 1 < tonumber(ARGV[1]) then return old end
 local epoch = string.format('%.0f', at + 1)
 if epoch == old then epoch = string.format('%.0f', (at + 1) % 4294967295 + 1) end
 if not live then
@@ -903,10 +903,10 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 		return createReplayLosses(async (topic, lostMs, floor) => {
 			// The breaker can belong to a newer client as well.
 			if (redis.status === 'end') throw new ConnectionError('redis', 'the connection has ended');
-			const epoch = await withBreaker(b, () => evalCached(redis, RENEW_EPOCH_SCRIPT, 3, keys.seq(topic), keys.epoch(topic), keys.vacant(topic),
+			const epoch = await tryBehind(b, () => evalCached(redis, RENEW_EPOCH_SCRIPT, 3, keys.seq(topic), keys.epoch(topic), keys.vacant(topic),
 				Math.floor(lostMs / 10), floor, ttl || VACANT_TTL_SECONDS));
-			return epoch === '' ? null : Number(epoch);
-		}, epochCache);
+			return Number(epoch);
+		}, epochCache, maxTopics);
 	}
 
 	const topicPrefixes = Object.keys(keys).map((name) => client.key('replay:' + name + ':{'));

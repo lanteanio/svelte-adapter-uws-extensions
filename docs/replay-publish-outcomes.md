@@ -47,9 +47,9 @@ An event that was not stored takes no number, so the numbers of a topic show no 
 | `fanout-failed`, a replication that was not confirmed, `retention-failed` that was not sent | no, the event is stored | yes |
 | A refused number (`REPLAY_SEQ_MODE`, `REPLAY_SEQ_NOT_INCREASING`) or a call with wrong arguments | no | no |
 
-Both happen a second after the loss, or as soon as the store accepts writes again. The store tries after 1, 3 and 7 seconds and then every 8, through its breaker. No page is told before that: its loader usually reads the same database and would fail. The server that lost the event treats older cursors of the topic as outdated at once.
+Both happen a second after the loss, or as soon as the store accepts writes again. The store tries after 1, 3 and 7 seconds and then every 8. While it refuses, a server asks for 16 topics a second at most, so with many topics a try can come later. The tries wait while the breaker is open and do not count as failures of it. No page is told before that: its loader usually reads the same database and would fail. The server that lost the event treats older cursors of the topic as outdated at once.
 
-A topic gets at most one notice in ten seconds from a server. Buses merge the notices of other servers, so a page loads at most twice in ten seconds however many servers lose events. A publish that succeeds sends no extra command.
+A topic gets at most one notice in ten seconds from each worker of a server that lost events of it. A bus merges the notices of the other servers into one. A page can therefore load a few times in ten seconds if several workers lose events of its topic at that moment. A notice that an egress limit refuses is sent again. A publish that succeeds sends no extra command.
 
 On a [caller-numbered topic](replay-topics.md#caller-numbered-topics) the new epoch alone would not be enough, because `read` ignores it there. Its floor also goes up to the refused number, so no cursor below that number is complete. The refused number itself can be published again.
 
@@ -57,8 +57,9 @@ The stores say so with `tellsLostEvents: true`. `svelte-realtime` reports a shar
 
 What this does not cover:
 
-- The marks are in the memory of the process, for up to 8192 topics. A server that ends before the store accepts writes again loses them.
+- The marks are in the memory of the process, for up to 8192 topics or `maxTopics`, if that is higher. Past the limit the store reports [`EXTENSIONS-ERR-REPLAY-LOST-TOPICS-OVER-CAP`](errors.md#extensions-err-replay-lost-topics-over-cap) once. A server that ends before the store accepts writes again loses them.
 - A client that returns to another server before the new epoch keeps its old rows until the notice.
+- While servers of `0.6.0-next.66` or older run beside newer ones on the same Redis, `publishIdempotent` can store a repeated request a second time after a new epoch, because the older server does not know that the epoch was renewed. Update all servers, or let the retry window of the producers pass, before you rely on it.
 - The event itself is gone. Pages show what their loader reads. For a value that only the buffer holds, that is the last stored one, so publish it again.
 
 ## Redis shutdown

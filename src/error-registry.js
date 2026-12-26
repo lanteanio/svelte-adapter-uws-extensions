@@ -106,6 +106,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	REDIS_REPLAY_DROPPED_TOPICS_IN_USE: 'EXTENSIONS-ERR-REDIS-REPLAY-DROPPED-TOPICS-IN-USE',
 	POSTGRES_REPLAY_TOPICS_OVER_CAP: 'EXTENSIONS-ERR-POSTGRES-REPLAY-TOPICS-OVER-CAP',
 	POSTGRES_REPLAY_DROPPED_TOPICS_IN_USE: 'EXTENSIONS-ERR-POSTGRES-REPLAY-DROPPED-TOPICS-IN-USE',
+	REPLAY_LOST_TOPICS_OVER_CAP: 'EXTENSIONS-ERR-REPLAY-LOST-TOPICS-OVER-CAP',
 	REDIS_DEAD_LETTER_RETENTION_UNBOUNDED: 'EXTENSIONS-ERR-REDIS-DEAD-LETTER-RETENTION-UNBOUNDED',
 	POSTGRES_DEAD_LETTER_RETENTION_UNBOUNDED: 'EXTENSIONS-ERR-POSTGRES-DEAD-LETTER-RETENTION-UNBOUNDED',
 	RATELIMIT_STORE_FLOOR: 'EXTENSIONS-ERR-RATELIMIT-STORE-FLOOR',
@@ -975,6 +976,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'None; this is configuration.',
 		nextAction: 'Set maxTopics above the number of topics in use at the same time, on every instance. replay_topic_evictions_total shows how often topics are dropped.',
 		sources: ['src/postgres/replay.js'], anchor: 'extensions-err-postgres-replay-dropped-topics-in-use'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.REPLAY_LOST_TOPICS_OVER_CAP,
+		event: 'replay.lost-topics-over-cap', component: 'runtime.replay', severity: 'error',
+		problemPrefix: 'A replay store lost events on more topics than it can remember, so the pages of the others are not told to load again.',
+		cause: 'Redis or PostgreSQL refused events of more topics than the store remembers at a time: 8192, or maxTopics if that is higher. The topics attribute is the limit.',
+		consequence: 'Pages of the topics past the limit, and clients that return to them, can keep old rows until the next change. Reported once per process.',
+		automaticRecovery: 'The remembered topics get a new epoch and a gap notice once the store accepts writes again. The others do not.',
+		nextAction: 'Find out why the store refuses writes. Once it accepts them again, publish `__realtime.gap` on the topics that matter, or restart the server so that pages connect again. Set maxTopics to the number of topics in use.',
+		sources: ['src/shared/replay-loss.js'], anchor: 'extensions-err-replay-lost-topics-over-cap'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_DEAD_LETTER_RETENTION_UNBOUNDED,

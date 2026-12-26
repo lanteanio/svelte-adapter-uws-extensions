@@ -362,6 +362,18 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 			scheduleRound();
 		},
 		/**
+		 * The other instances get this notice, but the platform refused it for the
+		 * subscribers here, for example at an egress limit.
+		 * @param {unknown} topic
+		 * @param {any} data of the notice
+		 */
+		refused(topic, data) {
+			const target = platform();
+			if (!isApplicationTopic(topic) || (typeof target?.subscribers === 'function' && !(target.subscribers(topic) > 0))) return;
+			if (reported.size < GAP_MAX_LOST_TOPICS) reported.set(/** @type {string} */ (topic), data);
+			scheduleRound();
+		},
+		/**
 		 * Relays for these topics did not reach Redis.
 		 * @param {string | ReadonlyArray<string | { topic?: unknown }> | null | undefined} topics
 		 * @param {number} [submitted] Generation that issued the Redis command.

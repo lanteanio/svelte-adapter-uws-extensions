@@ -1258,6 +1258,7 @@ export function createPubSubBus(client, options = {}) {
 					}
 					const result = platform.publish(topic, event, data, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = relayTraced(singleEnvelope(topic, event, data, options), 1, traceContext);
+					if (result === false && scheduled && event === GAP_EVENT) gapNotices.refused(topic, data);
 					return scheduled && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
 				});
 			};
@@ -1417,6 +1418,7 @@ export function createPubSubBus(client, options = {}) {
 					if (signals.stamps) signals.stamp(env, processId);
 					const scheduled = scheduleRelay(stringifyRelayEnvelope(env), 1, topic);
 					// Recovery notices retry only when neither local delivery nor relay admission occurred.
+					if (result === false && scheduled && event === GAP_EVENT) gapNotices.refused(topic, data);
 					return scheduled && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
 				},
 				batch: typeof platform.batch === 'function' ? batch : undefined,
