@@ -54,6 +54,37 @@ export function rejectedStatement(error) {
 		&& !/^(?:08|57P|40003|XX)/.test(code);
 }
 
+const guardedPools = new WeakSet();
+/** @type {WeakMap<object, unknown>} connection -> what ended it, undefined while it lives */
+const losses = new WeakMap();
+
+/**
+ * Listen for the end of every connection of `pool`, for as long as it exists.
+ *
+ * pg-pool takes its own listener off when it hands a connection out, and a
+ * promise tells the caller only after other events have run. When PostgreSQL
+ * ends the connection in between, an `error` event without a listener would
+ * stop the process. A pool of the application can already have connections, so
+ * those are met when they are handed out.
+ *
+ * @param {any} pool
+ * @param {boolean} owned
+ */
+export function guardConnections(pool, owned) {
+	if (guardedPools.has(pool) || typeof pool.on !== 'function') return;
+	guardedPools.add(pool);
+	pool.on(owned ? 'connect' : 'acquire', (client) => {
+		if (losses.has(client) || typeof client?.on !== 'function') return;
+		losses.set(client, undefined);
+		client.on('error', (error) => { if (losses.get(client) === undefined) losses.set(client, error); });
+	});
+}
+
+/** What ended a connection of a guarded pool, or undefined. @param {any} client */
+export function connectionLoss(client) {
+	return losses.get(client);
+}
+
 function labelsForOperation(operation) {
 	return {
 		active: Object.freeze({ operation }),

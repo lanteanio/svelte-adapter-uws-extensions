@@ -253,13 +253,7 @@ async function applyMigrations(client, options, slot, wait) {
 		throw error;
 	});
 	if (!connection) return false;
-	let disconnected = null;
-	const onError = error => { disconnected = error; };
-	connection.on?.('error', onError);
-	const query = (text, values, timeoutMs = statementTimeoutMs + 1000) => {
-		if (disconnected) return Promise.reject(disconnected);
-		return connection.query({ text, values, query_timeout: timeoutMs });
-	};
+	const query = (text, values, timeoutMs = statementTimeoutMs + 1000) => connection.query({ text, values, query_timeout: timeoutMs });
 	const ddl = (text, index) => query(text).catch(async error => {
 		if (error && typeof error === 'object') {
 			if (error.code === '57014' || (error.code === 'OPERATION_TIMEOUT' && error.cause?.code === '57014')) boundedDdl.add(error);
@@ -348,7 +342,7 @@ async function applyMigrations(client, options, slot, wait) {
 		await validateCatalog({ query }, schema);
 		return true;
 	} finally {
-		if (lockAcquired && !disconnected) {
+		if (lockAcquired) {
 			try {
 				await connection.query({ text: `SELECT pg_advisory_unlock(${LOCK})`, query_timeout: 5000 });
 			} catch {
@@ -358,8 +352,7 @@ async function applyMigrations(client, options, slot, wait) {
 		// Discard this checkout, including its timeout settings and session lock,
 		// on success or any failure. No session state can leak to runtime queries.
 		// One that only read goes back to the pool.
-		connection.release(!unchanged || disconnected !== null);
-		connection.removeListener?.('error', onError);
+		connection.release(!unchanged);
 	}
 }
 

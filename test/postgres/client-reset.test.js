@@ -37,11 +37,18 @@ const failure = (code, severity = 'ERROR') => message('E', 'S' + severity, 'V' +
  * `statements` holds what arrived ('X' for the driver's goodbye), `ends` how
  * each connection ended. A statement naming `silent` gets no answer, one
  * naming `refused` an error, and the first one naming `fatal` ends its session.
+ * The first answer to `last`, a statement or 'login', carries the end of the
+ * session with it, so that the driver reads both in one turn.
  */
-async function fakePostgres({ secure = false, listen = { port: 0, host: '127.0.0.1' }, silent = 'silent', refused = 'refused', fatal, login } = {}) {
+async function fakePostgres({ secure = false, listen = { port: 0, host: '127.0.0.1' }, silent = 'silent', refused = 'refused', fatal, login, last } = {}) {
 	const sockets = new Set();
 	const statements = [];
 	const ends = [];
+	function answer(socket, text, ...parts) {
+		if (last === undefined || !text.includes(last)) return socket.write(Buffer.concat(parts));
+		last = undefined;
+		socket.end(Buffer.concat([...parts, failure('57P01', 'FATAL')]));
+	}
 	function serve(raw) {
 		sockets.add(raw);
 		let end;
@@ -70,7 +77,7 @@ async function fakePostgres({ secure = false, listen = { port: 0, host: '127.0.0
 					}
 					if (!started) {
 						started = true;
-						const welcome = () => socket.write(Buffer.concat([message('R', Buffer.alloc(4)), message('Z', Buffer.from('I'))]));
+						const welcome = () => answer(socket, 'login', message('R', Buffer.alloc(4)), message('Z', Buffer.from('I')));
 						if (login) login.then(welcome);
 						else welcome();
 						continue;
@@ -88,7 +95,7 @@ async function fakePostgres({ secure = false, listen = { port: 0, host: '127.0.0
 					const failed = text.includes(refused);
 					if (/^BEGIN/.test(text)) status = 'T';
 					if (/^(COMMIT|ROLLBACK)/.test(text)) status = 'I';
-					socket.write(Buffer.concat([failed ? failure('23505') : message('C', 'OK 0'), message('Z', Buffer.from(status))]));
+					answer(socket, text, failed ? failure('23505') : message('C', 'OK 0'), message('Z', Buffer.from(status)));
 				}
 			});
 		}
@@ -359,4 +366,46 @@ it('returns a connection of the native driver, which has no socket, the way it a
 		vi.doUnmock('pg');
 		vi.resetModules();
 	}
+});
+
+describe('a connection that PostgreSQL ends', () => {
+	const ended = { name: 'ConnectionError', code: 'CONNECTION_FAILED', cause: { code: '57P01' } };
+	const clients = {
+		'its own pool': { last: 'tcp_keepalives_idle', open },
+		'a pool of the application': {
+			last: 'login',
+			open(port) {
+				const pool = new pg.Pool({ connectionString: 'postgres://test:test@127.0.0.1:' + port + '/test', max: 1 });
+				pool.on('error', () => {});
+				cleanup.push(() => pool.end());
+				return createPgClient({ pool });
+			}
+		}
+	};
+
+	describe.each(Object.keys(clients))('of %s', (kind) => {
+		it.each(['connect', 'transaction'])('before the caller has it rejects the %s, and the next one works', async (use) => {
+			const { last, open } = clients[kind];
+			const server = await fakePostgres({ last });
+			const client = open(server.port);
+			const run = use === 'connect'
+				? async () => (await client.connect()).release()
+				: () => withTransaction(client, (tx) => tx.query('UPDATE ok'));
+			await expect(run()).rejects.toMatchObject(ended);
+			expect(server.statements.filter((text) => !text.includes('tcp_keepalives_idle'))).toEqual([]);
+			await run();
+			expect(client.pool.totalCount).toBe(1);
+		});
+
+		it('between two statements rejects the next one with the reason', async () => {
+			const server = await fakePostgres({ last: 'first' });
+			const client = clients[kind].open(server.port);
+			const checkout = await client.connect();
+			await checkout.query('UPDATE first');
+			await vi.waitFor(() => expect(server.ends).toHaveLength(1));
+			await expect(checkout.query('UPDATE ok')).rejects.toMatchObject(ended);
+			checkout.release();
+			await client.query('UPDATE ok');
+		});
+	});
 });

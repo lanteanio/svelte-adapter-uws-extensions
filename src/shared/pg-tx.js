@@ -16,11 +16,9 @@
  * or ROLLBACK) is released WITH the error so the pool destroys it
  * instead of handing it to a later checkout.
  *
- * pg-pool removes its idle-client `error` listener on checkout, and pg emits
- * `error` when the backend ends the connection, so a checked-out client with
- * no listener turns a dropped connection into an uncaught exception. One is
- * attached for the lifetime of the checkout; the statement in flight still
- * rejects with the failure.
+ * A connection that ends during the transaction is reported once. The
+ * statement in flight, or the next one, rejects with the failure. The client
+ * keeps the process alive (see guardConnections() in _pool-operations.js).
  *
  * @module svelte-adapter-uws-extensions/shared/pg-tx
  */

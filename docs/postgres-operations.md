@@ -93,7 +93,9 @@ primary (a DNS name, virtual IP or provider endpoint). Every store writes, and
 `pg_notify` and the migration ledger need a primary, so none of them can run
 against a read replica. During a failover, queries fail with connection errors
 that the store breakers count; pooled connections that broke are discarded and
-replaced on later checkouts. Automatic migration retries connection failures,
+replaced on later checkouts. The error is a `ConnectionError` with the code
+`CONNECTION_FAILED`, also when a connection ends just as it is handed out. Repeat
+the call then. Only after a failed `COMMIT` check first whether it took effect. Automatic migration retries connection failures,
 including temporary name resolution while the endpoint moves. Notification
 bridges reconnect, confirm the new session and LISTEN again; advisory locks die
 with the old primary, so one follower takes leadership. Notifications committed

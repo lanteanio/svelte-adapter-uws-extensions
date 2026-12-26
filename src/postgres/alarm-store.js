@@ -364,10 +364,8 @@ export function createAlarmStore(client, options = {}) {
 			await withBreaker(b, async () => {
 				await ensureTable();
 				const connection = await withTimeoutSignal(10000, signal => client.connect({ signal }));
-				let failed = true, disconnected = null;
-				const onError = error => { disconnected = error; };
-				connection.on?.('error', onError);
-				const query = text => disconnected ? Promise.reject(disconnected) : connection.query({ text, query_timeout: 11000 });
+				let failed = true;
+				const query = text => connection.query({ text, query_timeout: 11000 });
 				try {
 					await query('BEGIN ISOLATION LEVEL READ COMMITTED');
 					await query("SET LOCAL statement_timeout = '10000ms'; SET LOCAL lock_timeout = '5000ms'");
@@ -386,7 +384,6 @@ export function createAlarmStore(client, options = {}) {
 					throw error;
 				} finally {
 					connection.release(failed);
-					connection.removeListener?.('error', onError);
 				}
 			});
 		},

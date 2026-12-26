@@ -10,7 +10,7 @@
 import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboard.js';
 import pg from 'pg';
 import { registerPgLifecycle, settlePgWork } from './_client-lifecycle.js';
-import { createPoolOperations, isPgTimeout, replayAdmission, stripPreparedName } from './_pool-operations.js';
+import { connectionLoss, createPoolOperations, guardConnections, isPgTimeout, replayAdmission, stripPreparedName } from './_pool-operations.js';
 import { createPoolClient } from './_pool-client.js';
 import { withTimeoutSignal } from './_timeout-signal.js';
 import { ConnectionError, TimeoutError, isNetworkFailure, nameAndCodeOnly } from '../shared/errors.js';
@@ -23,6 +23,9 @@ import { POOLER_INDICATOR, detectTransactionPooler } from './migrations.js';
 export { migrate, validateSchema, postgresMigrations, postgresReadiness } from './migrations.js';
 
 const { Pool, Client } = pg;
+
+/** What pg answers on a connection that has ended. */
+const NOT_QUERYABLE = 'Client has encountered a connection error and is not queryable';
 
 /**
  * @typedef {Object} PgClientOptions
@@ -183,6 +186,7 @@ export function createPgClient(opts) {
 		pool = externalPool;
 	}
 
+	guardConnections(pool, ownedPool);
 	const operations = createPoolOperations(pool, maxInFlight, opts.metrics, postgresFailure, preparedStatements);
 
 	let ended = false;
@@ -281,6 +285,11 @@ export function createPgClient(opts) {
 		 */
 		async connect(options) {
 			const client = await operations.connect(options);
+			const loss = connectionLoss(client);
+			if (loss !== undefined) {
+				client.release(loss);
+				throw postgresFailure(loss);
+			}
 			if (poolFailedAt !== null) reportPoolRecovered();
 			try {
 				return wrapClientQuery(client, preparedStatements, true);
@@ -401,6 +410,9 @@ function wrapClientQuery(client, preparedStatements = true, pooled = false) {
 		if (typeof client.query !== 'function') return client;
 		state = { stripPrepared: false, checkoutToken: 0, activeToken: 0 };
 		const rawQuery = client.query.bind(client);
+		// pg refuses every statement after the end of a connection without
+		// saying what ended it.
+		const failure = (error) => postgresFailure(error?.message === NOT_QUERYABLE ? connectionLoss(client) ?? error : error);
 		// Swapped FIRST, and deliberately unguarded. A FROZEN client throws here;
 		// connect() then releases the checkout and rethrows, because redaction is
 		// genuinely impossible for that client and failing loudly beats handing
@@ -411,11 +423,11 @@ function wrapClientQuery(client, preparedStatements = true, pooled = false) {
 			}
 			const last = args[args.length - 1];
 			if (typeof last === 'function') {
-				args[args.length - 1] = (err, res) => last(err ? postgresFailure(err) : err, res);
+				args[args.length - 1] = (err, res) => last(err ? failure(err) : err, res);
 				return rawQuery(...args);
 			}
 			const out = rawQuery(...args);
-			return out && typeof out.catch === 'function' ? out.catch(redactAndRethrow) : out;
+			return out && typeof out.catch === 'function' ? out.catch((error) => { throw failure(error); }) : out;
 		};
 		// Marked only after the swap succeeded, and never at the cost of a throw.
 		// A SEALED (or otherwise non-extensible) client accepts the swap above
@@ -471,7 +483,7 @@ function postgresFailure(error) {
 			return new TimeoutError('postgres', querying ? 'query' : 'connection', undefined, cause);
 		}
 		if (isNetworkFailure(code) || (typeof code === 'string' && /^(?:08[0-9A-Z]{3}|57P0[123])$/.test(code))
-			|| (!code && (cause?.message === 'Connection terminated unexpectedly' || cause?.message === 'Connection terminated'))) {
+			|| (!code && (cause?.message === 'Connection terminated unexpectedly' || cause?.message === 'Connection terminated' || cause?.message === NOT_QUERYABLE))) {
 			return new ConnectionError('postgres', 'connection failed', cause);
 		}
 	} catch { /* a foreign pool may reject with an unreadable object */ }
