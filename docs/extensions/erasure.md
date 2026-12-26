@@ -57,10 +57,10 @@ The idempotency stores compare the whole tenant instead of a topic prefix. A dir
 
 <!-- doc-code: ambient names="createDeadLetter,createDistributedSession,createReplay,createTaskRunner,pg,redis" -->
 ```js
-const session = createDistributedSession(redis, { forgetUserId: (data) => data.userId });
+const session = createDistributedSession(redis, { forgetUserId: (data) => data?.userId });
 const dlq     = createDeadLetter(redis,         { forgetUserId: (rec) => rec.data?.userId });
-const replay  = createReplay(redis,             { forgetUserId: ({ data }) => data.userId });
-const tasks   = createTaskRunner(pg,            { forgetUserId: (input) => input.userId });
+const replay  = createReplay(redis,             { forgetUserId: ({ data }) => data?.userId });
+const tasks   = createTaskRunner(pg,            { forgetUserId: (input) => input?.userId });
 ```
 
 With the extractor, the session indexes each token per user at write time, the Redis DLQ / replay buffers scan their bounded collections at purge time, and the Postgres dead-letter / replay / task stores stamp a `user_id` column at write time and `DELETE WHERE` (tables forward-migrate via `ADD COLUMN IF NOT EXISTS`). Without it, `purgeUser` on those stores erases nothing, except the [room owner entries](#room-owner-entries) of a replay buffer. The extractor returns the user ID; a finite number or bigint counts as its text, so `live.forget('42')` finds `42`, and `null`, `undefined` or `''` means no user. For any other result the session store refuses the write, and the other stores keep the record without a user and [warn once](../errors.md#extensions-err-forget-user-id-invalid). The session store and the task runner also accept `forgetIdentity(payload) => ({ tenantId, userId })` instead, and the registry `identifyIdentity`: these store the exact tenant-qualified identity, erase only it, and reject with `legacyResidue: true` while records written without it may still hold the user ([tenant-qualified erasure identity](../tenant-erasure-identity.md)).
@@ -153,6 +153,14 @@ An erasure with 0.6 also covers what 0.5 left in the same stores:
 | PostgreSQL tasks with `forgetIdentity` | The same rows | No. The erasure rejects with `ERASURE_INCOMPLETE` while they exist. |
 | Sessions | Sessions nobody has used since the upgrade | **No, and the erasure does not say so.** The first use on 0.6 makes a session findable. The others end `ttl` after their last use, 24 hours by default. |
 | Idempotency, Redis and PostgreSQL | Results without a user | **No, and the erasure does not say so.** They expire, after 48 hours by default. |
+
+If `forgetUserId` throws for an event or a task, it may be the user's. The
+erasure then removes the rest and rejects with `ERASURE_INCOMPLETE`, every time
+until that is repaired. On PostgreSQL the message names the table, how many rows
+it is about and the first one. Let the function return `null` for a row that
+names no user, as `({ data }) => data?.userId` does for an event without data. It
+is asked again at each erasure, so old rows need no change. A row that no
+function can read has to be deleted by hand.
 
 For a user you have to erase right after the upgrade, repeat the erasure once the
 last two have expired.

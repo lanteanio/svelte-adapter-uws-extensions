@@ -973,7 +973,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// their exact identity.
 	async function deleteByUser(userId, ownerOf, transactionScope) {
 		// Rows that 0.5 stored name no user, so the extractor reads them now.
-		const earlier = [];
+		const earlier = [], unread = { count: 0, first: null };
 		for (let after = '00000000-0000-0000-0000-000000000000', rows; rows?.length !== 0; after = rows.at(-1)?.id) {
 			({ rows } = await client.query({
 				name: 'tasks_unstamped_' + table,
@@ -982,14 +982,19 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 				        ORDER BY svti_tasks_id LIMIT ${UNSTAMPED_PAGE}`,
 				values: [after]
 			}));
-			for (const row of rows) if (ownerOf(decodeJsonb(row.input), row.name) === userId) earlier.push(row.id);
+			for (const row of rows) {
+				try { if (ownerOf(decodeJsonb(row.input), row.name) === userId) earlier.push(row.id); } catch {
+					unread.first ??= row.id;
+					unread.count++;
+				}
+			}
 		}
 		return withTransaction(client, async tx => {
 			await tx.query(`SELECT pg_advisory_xact_lock(${FENCE_KEY(1)})`, [table, JSON.stringify([null, userId])]);
 			const removed = await deleteUserRows(tx, userId);
-			if (!earlier.length) return removed;
+			if (!earlier.length) return { removed, unread };
 			const res = await tx.query(`DELETE FROM ${table} WHERE svti_tasks_id = ANY($1::uuid[]) AND user_id IS NULL`, [earlier]);
-			return removed + res.rowCount;
+			return { removed: removed + res.rowCount, unread };
 		}, { isolation: 'read committed' }, transactionScope);
 	}
 

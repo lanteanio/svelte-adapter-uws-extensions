@@ -62,7 +62,7 @@ import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
 import { SHARED_TOPIC_NS, tenantTopicSql, topicInTenant } from '../shared/tenant-topic.js';
 import { OWNER_TOPIC_SUFFIX, isRoomOwnerEvent, roomOwnerKey } from '../shared/room-owner-event.js';
-import { identityTuple, isTenantId, userIdExtractor } from '../shared/forget-identity.js';
+import { identityTuple, isTenantId, unreadableErasure, userIdExtractor } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
@@ -1130,9 +1130,9 @@ export function createReplay(client, options = {}) {
 	}
 
 	// Events that 0.5 stored name no user, so the extractor reads them now. One
-	// it cannot read stays without a user, as when it is published.
+	// it cannot read may be this user's.
 	async function unstampedEvents(tenantId, userId, slot) {
-		const ids = [];
+		const ids = [], unread = { count: 0, first: null };
 		let unscoped = false;
 		for (let after = 0, rows; rows?.length !== 0; after = rows.at(-1)?.id) {
 			({ rows } = await client.query(
@@ -1147,10 +1147,13 @@ export function createReplay(client, options = {}) {
 					const owns = ownsEvent(message, tenantId, userId, forgetUserId, options.forgetTenantId);
 					if (owns) ids.push(id);
 					else unscoped ||= owns === null;
-				} catch { /* extractor best-effort */ }
+				} catch {
+					unread.first ??= id;
+					unread.count++;
+				}
 			}
 		}
-		return { ids, unscoped };
+		return { ids, unscoped, unread };
 	}
 
 	const tracker = {
@@ -1354,10 +1357,11 @@ export function createReplay(client, options = {}) {
 					) SELECT count(*)::bigint AS removed, ${unscoped} AS unscoped FROM removed_replay`,
 					forgetUserId ? [named, stamps[0], scope.value, stamps[1], stamps[2], entries] : [named], slot && { slot }
 				);
-				return { removed: res.rows[0].removed, unscoped: res.rows[0].unscoped || earlier?.unscoped };
+				return { removed: res.rows[0].removed, unscoped: res.rows[0].unscoped || earlier?.unscoped, unread: earlier?.unread };
 			}));
 			const removed = Number(result?.removed) || 0;
 			if (result?.unscoped) throw unscopedReplayErasure('postgres replay', removed);
+			if (result?.unread?.count) throw unreadableErasure('postgres replay', table, pkCol, result.unread, removed);
 			return removed;
 		},
 

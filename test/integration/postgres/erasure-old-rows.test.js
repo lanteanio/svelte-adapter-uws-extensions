@@ -8,7 +8,7 @@ import { mockPlatform } from '../../helpers/mock-platform.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 
 const REPLAY = 'svti_replay_old_rows', TASKS = 'svti_tasks_old_rows';
-const author = ({ data }) => data.author;
+const author = ({ data }) => data?.author;
 let client, stores;
 
 const replay = options => {
@@ -76,4 +76,24 @@ it('erases the tasks that 0.5 stored', async () => {
 	stores.push(runner);
 	expect(await runner.purgeUser(null, 'ann')).toBe(50);
 	expect((await client.query(`SELECT input->>'user' AS owner, count(*)::int AS n FROM ${TASKS} GROUP BY 1`)).rows).toEqual([{ owner: 'bob', n: 100 }]);
+});
+
+it('rejects over rows that the extractor cannot read, and says how to go on', async () => {
+	await storeOld('room', { by: { id: 'ann' } }, { said: 1 }, null);
+	await storeOld('@t/acme/room', { said: 1 });
+	const broken = replay({ forgetUserId: ({ data }) => data.by.id });
+	const failed = { code: 'ERASURE_INCOMPLETE', erasureIncomplete: true };
+	await expect(broken.purgeUser(null, 'ann')).rejects.toMatchObject({ ...failed, removed: 1, message: expect.stringMatching(new RegExp('2 row\\(s\\) without a user in ' + REPLAY + ' .*first: ' + REPLAY + '_id = 2\\)')) });
+	await expect(broken.purgeUser(null, 'bob')).rejects.toMatchObject({ ...failed, removed: 0 });
+	expect(await replay({ forgetUserId: ({ data }) => data?.by?.id }).purgeUser(null, 'ann')).toBe(0);
+
+	const task = createTaskRunner(client, { table: TASKS, recoveryInterval: 0, cleanupInterval: 0, dispatchInterval: 0, forgetUserId: input => input.by.id });
+	stores.push(task);
+	await task.ready();
+	const ids = [randomUUID(), randomUUID()];
+	for (const [i, input] of [{ by: { id: 'ann' } }, { said: 1 }].entries()) {
+		await client.query(`INSERT INTO ${TASKS} (svti_tasks_id, name, input, status, fence, fence_expires_at) VALUES ($1, 'mail', $2, 'committed', $3, now())`, [ids[i], JSON.stringify(input), randomUUID()]);
+	}
+	await expect(task.purgeUser(null, 'ann')).rejects.toMatchObject({ ...failed, removed: 1, message: expect.stringContaining('svti_tasks_id = ' + ids[1]) });
+	expect((await client.query(`SELECT svti_tasks_id AS id FROM ${TASKS}`)).rows).toEqual([{ id: ids[1] }]);
 });

@@ -78,7 +78,7 @@ import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { MAX_TASK_HANDLERS, MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { readIdentity, purgeIdentity, legacyResidueError, isTenantId, userIdExtractor } from '../shared/forget-identity.js';
+import { readIdentity, purgeIdentity, legacyResidueError, unreadableErasure, isTenantId, userIdExtractor } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import {
 	POSTGRES_TRACE_ATTRIBUTES,
@@ -1795,10 +1795,11 @@ export function createTaskRunner(client, options = {}) {
 				return removed;
 			}
 			await sql.ensureTable();
-			const removed = await withBreaker(b, transactionScope => sql.deleteByUser(userId, (input, name) => _taskStamp(input, name).userId, transactionScope));
+			const { removed, unread } = await withBreaker(b, transactionScope => sql.deleteByUser(userId, forgetUserId, transactionScope));
 			// A raw user id is global. The composed store's tenant-specific
 			// purge cannot reach slots written without a tenant.
 			if (tenantId != null && idempotency?.purgeUser) await idempotency.purgeUser(null, userId);
+			if (unread.count) throw unreadableErasure('postgres tasks', table, 'svti_tasks_id', unread, removed);
 			return removed;
 		},
 

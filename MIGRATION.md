@@ -1489,7 +1489,9 @@ versions/checksums. Await this gate before serving traffic.
 ### Erasing what 0.5 stored
 
 **Action.** Give replay stores and task runners `forgetUserId` before you rely on
-`live.forget` or `purgeUser`. An erasure then also finds the user in rows that 0.5
+`live.forget` or `purgeUser`. It must not throw for an event or a task without a
+user: write `({ data }) => data?.userId`, or erasures reject with
+`ERASURE_INCOMPLETE`. An erasure then also finds the user in rows that 0.5
 stored. Two things it cannot find, and it does not report them: sessions nobody
 has used since the upgrade (gone after 24 hours by default) and stored results of
 idempotent calls (48 hours). Repeat an erasure from the first two days after they

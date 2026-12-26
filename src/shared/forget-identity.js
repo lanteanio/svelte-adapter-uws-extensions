@@ -163,3 +163,20 @@ export function legacyResidueError(code, message, removed) {
 	/** @type {any} */ (error).removed = removed;
 	return error;
 }
+
+/**
+ * An erasure that met rows the application's extractor throws for. They may
+ * hold the user, so it cannot report success. Every later erasure meets them
+ * too, hence the way out in the text.
+ * @param {string} store
+ * @param {string} table
+ * @param {string} column - its primary key
+ * @param {{ count: number, first: unknown }} unread
+ * @param {number} removed
+ */
+export function unreadableErasure(store, table, column, unread, removed) {
+	return Object.assign(operationError('ERASURE_INCOMPLETE',
+		`${store}: cannot tell whose ${unread.count} row(s) without a user in ${table} are, because forgetUserId or forgetTenantId throws for them ` +
+		`(first: ${column} = ${unread.first}). Return null from it for a row that names no user, then repeat the erasure`),
+	{ erasureIncomplete: true, removed });
+}
