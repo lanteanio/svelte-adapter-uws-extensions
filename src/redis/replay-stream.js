@@ -531,6 +531,7 @@ export function createStreamReplay(client, options = {}) {
 	const tracker = {
 		get features() { return features; },
 		sharedParticipantKeys: sharedOwner !== null,
+		tellsLostEvents: true,
 		destroy() { losses.stop(); topics.destroy(); writer?.destroy(); },
 		async publishIdempotent(platform, topic, event, data, opts) {
 			assertPublishNames(topic, event);

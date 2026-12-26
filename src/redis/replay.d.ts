@@ -236,6 +236,8 @@ export interface RedisReplayBuffer {
 	readonly features: typeof features;
 	/** True with both `forgetUserId` and `forgetTenantId`: `purgeUser` then tells tenants apart on shared (`@s/...`) topics. */
 	readonly sharedParticipantKeys: boolean;
+	/** After an event that was not stored, older cursors are outdated and the pages of its topic are told to load again. */
+	readonly tellsLostEvents: true;
 	/** Release owned scan and replication sockets and reject outstanding replicated writes. Idempotent. */
 	destroy(): void;
 	/**

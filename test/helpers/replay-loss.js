@@ -18,9 +18,10 @@ export const gaps = platform => platform.published.filter(({ event }) => event =
  */
 export function replayLossCases(open, wait) {
 	it('has the pages load again and calls no older cursor complete after an event that is too large', async () => {
-		const { writer, other } = await open(), platform = mockPlatform();
+		const { writer, sender, other } = await open(), platform = mockPlatform();
 		await writer.publish(platform, 'flag', 'set', true);
 		await writer.publish(platform, 'log', 'add', 1, { seq: 10 });
+		expect([writer.tellsLostEvents, sender.tellsLostEvents]).toEqual([true, true]);
 		const topics = ['flag', 'log', 'empty'], old = {};
 		for (const topic of topics) old[topic] = await other.currentEpoch(topic);
 		await expect(writer.publish(platform, 'flag', 'set', LARGE)).rejects.toMatchObject(TOO_LARGE);

@@ -53,6 +53,8 @@ A topic gets at most one notice in ten seconds from a server. Buses merge the no
 
 On a [caller-numbered topic](replay-topics.md#caller-numbered-topics) the new epoch alone would not be enough, because `read` ignores it there. Its floor also goes up to the refused number, so no cursor below that number is complete. The refused number itself can be published again.
 
+The stores say so with `tellsLostEvents: true`. `svelte-realtime` reports a shared store without it at startup. A wrapper that is not a copy of the store has to pass it on.
+
 What this does not cover:
 
 - The marks are in the memory of the process, for up to 8192 topics. A server that ends before the store accepts writes again loses them.

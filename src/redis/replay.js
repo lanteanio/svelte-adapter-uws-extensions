@@ -393,6 +393,7 @@ export function createReplay(client, options = {}) {
 	const tracker = {
 		get features() { return features; },
 		sharedParticipantKeys: sharedOwner !== null,
+		tellsLostEvents: true,
 		destroy() { losses.stop(); topics.destroy(); writer?.destroy(); },
 		async publish(platform, topic, event, data, options) {
 			const given = publishSeq(options);

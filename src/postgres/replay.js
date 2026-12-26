@@ -1215,6 +1215,7 @@ export function createReplay(client, options = {}) {
 	const tracker = {
 		get features() { return features; },
 		sharedParticipantKeys: sharedOwner !== null,
+		tellsLostEvents: true,
 		ready: schema.ready,
 		status: schema.status,
 		recheck: schema.recheck,
