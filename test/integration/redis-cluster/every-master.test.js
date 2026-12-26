@@ -63,9 +63,9 @@ const LIBRARY = '#!lua name=' + 'everymaster' + "\nredis.register_function('ever
 it('refuses or completes an erasure while a master is lost, and leaves nothing when repeated after the takeover', async () => {
 	const prefix = 'inttest-every-master:' + randomUUID() + ':';
 	const admin = clusterClient();
-	const slot = keySlot(prefix + 'any');
-	const [first, last, master, replica] = await replicatedRange(admin, slot);
-	expect(topics.some(topic => first <= keySlot('{' + topic + '}') && keySlot('{' + topic + '}') <= last)).toBe(true);
+	// The master of a topic, whatever ranges it owns.
+	const slot = keySlot('{' + topics[0] + '}');
+	const [, , master, replica] = await replicatedRange(admin, slot);
 	admin.disconnect();
 	// Only this client loses the master.
 	const proxy = await outageProxy(natMap[address(master)]);

@@ -38,10 +38,11 @@ it.each([
 	cleanup.push(() => admin.disconnect());
 	const owner = instance(prefix), platform = mockPlatform();
 	const slot = keySlot(prefix + '__push:' + owner.registry.instanceId);
-	const [first, last, master, replica] = await replicatedRange(admin, slot);
-	// The lookup must not depend on the master that dies.
+	const [, , master, replica] = await replicatedRange(admin, slot);
+	// The lookup must not depend on the master that dies, which can own several ranges.
+	const slots = await admin.cluster('SLOTS');
 	let userId = 'user';
-	while (first <= keySlot(prefix + 'conns:' + userId) && keySlot(prefix + 'conns:' + userId) <= last) userId += 'x';
+	while (address(rangeOf(slots, keySlot(prefix + 'conns:' + userId))[2]) === address(master)) userId += 'x';
 	await owner.registry.hooks.open(mockWs({ userId, [WS_SESSION_ID]: 'socket' }), { platform });
 
 	// Only the sender loses this master, so the other suites keep a whole cluster.
@@ -105,12 +106,12 @@ it('does not keep reading the slot map while a killed master has no successor', 
 	const slots = await nodes[0].cluster('SLOTS');
 
 	// The receiver must not listen on the master that dies.
-	let owner, slot, first, last, master, replica, listensOn;
+	let owner, slot, master, replica, listensOn;
 	do {
 		owner = instance(prefix);
 		const channel = prefix + '__push:' + owner.registry.instanceId;
 		slot = keySlot(channel);
-		[first, last, master, replica] = rangeOf(slots, slot);
+		[, , master, replica] = rangeOf(slots, slot);
 		await owner.registry.hooks.open(mockWs({}), { platform: mockPlatform() });
 		await expect.poll(async () => {
 			const listening = await Promise.all(nodes.map(async node => (await node.pubsub('NUMSUB', channel))[1] > 0));
@@ -118,7 +119,7 @@ it('does not keep reading the slot map while a killed master has no successor', 
 		}).toBeDefined();
 	} while (listensOn === portOf(master));
 	let userId = 'user';
-	while (first <= keySlot(prefix + 'conns:' + userId) && keySlot(prefix + 'conns:' + userId) <= last) userId += 'x';
+	while (address(rangeOf(slots, keySlot(prefix + 'conns:' + userId))[2]) === address(master)) userId += 'x';
 	const platform = mockPlatform();
 	await owner.registry.hooks.open(mockWs({ userId, [WS_SESSION_ID]: 'socket' }), { platform });
 	const origin = instance(prefix, { clusterRetryStrategy: () => 100 });
