@@ -124,8 +124,8 @@ describe('cluster clock leader key', () => {
 		expect(sets.some(([k]) => k === 'clock:leader-offset')).toBe(false);
 	});
 
-	// `stamp()` and `consistent()` each take their OWN `wallEpoch()` reading,
-	// so on wall time the difference is the offset plus however much real time
+	// `stamp()` and `consistent()` each take their OWN reading of the wall and
+	// the monotonic clock, so on real time the difference is the offset plus however much real time
 	// passed between the two calls - which is 0ms almost always and 1ms when a
 	// millisecond boundary happens to fall in between. That is a coin flip, and
 	// it was observed failing. Pinning the injectable clock seam (the mock
@@ -133,7 +133,7 @@ describe('cluster clock leader key', () => {
 	// makes the assertion about the offset and nothing else.
 	function withPinnedClock(fn) {
 		return async () => {
-			setRuntimeEnv({ clock: { wallEpoch: () => 1_700_000_000_000, now: () => 1_700_000_000_000 } });
+			setRuntimeEnv({ clock: { wallEpoch: () => 1_700_000_000_000, monotonic: () => 1_000_000 } });
 			try { await fn(); } finally { resetRuntimeEnv(); }
 		};
 	}
