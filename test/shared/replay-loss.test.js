@@ -7,7 +7,8 @@ import { createReplayLosses } from '../../src/shared/replay-loss.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
-import { subscribedWs } from '../helpers/mock-ws.js';
+import { createPubSubBus } from '../../src/redis/pubsub.js';
+import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
 import { gaps, replayLossCases, replayLossRequestCases } from '../helpers/replay-loss.js';
 
 const wait = ms => vi.advanceTimersByTimeAsync(ms);
@@ -118,6 +119,20 @@ describe('the topics a store owes a new epoch', () => {
 		expect([gaps(first), gaps(second)]).toEqual([['room'], []]);
 		await wait(12_000);
 		expect([gaps(first), gaps(second)]).toEqual([['room'], ['room']]);
+	});
+
+	it('tells a topic through the bus if any of its events went there', async () => {
+		const store = setup(async () => 1), local = mockPlatform(), other = mockPlatform(), client = mockRedisClient();
+		const [bus, peer] = [createPubSubBus(client), createPubSubBus(client)];
+		await bus.activate(local);
+		await peer.activate(other);
+		other.subscribe(mockWs({}), 'room');
+		await store.publish(bus.wrap(local), 'room', 'add', 1);
+		await store.publish(Object.create(local), 'room', 'add', 1);
+		await wait(4000);
+		expect([gaps(local), gaps(other)]).toEqual([['room'], ['room']]);
+		await bus.deactivate();
+		await peer.deactivate();
 	});
 
 	it('remembers 8192 topics', async () => {

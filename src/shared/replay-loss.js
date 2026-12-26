@@ -4,7 +4,7 @@
 // every cursor of it outdated, and its pages are told to load again.
 import { clearTimer, monotonicNow, setTimer } from './runtime.js';
 import { GAP_EVENT, GAP_HOLD_MS, GAP_MAX_JITTER_MS, GAP_MIN_SPACING_MS, REPLAY_GAP } from './source-gap.js';
-import { platformWorker } from './topic-generation.js';
+import { WRAPPED_PLATFORM, platformWorker } from './topic-generation.js';
 
 // Most topics remembered at a time, as many as the buses remember.
 const MAX_LOST_TOPICS = 8192;
@@ -71,7 +71,11 @@ export function createReplayLosses(renew, epochCache) {
 			topics.set(topic, entry);
 		}
 		entry.owed = true;
-		if (typeof platform?.publish === 'function') entry.platforms.set(platformWorker(platform), platform);
+		if (typeof platform?.publish === 'function') {
+			// The platform of a bus reaches the pages of this worker and those of the others.
+			const worker = platformWorker(platform);
+			if (platform[WRAPPED_PLATFORM] || !entry.platforms.get(worker)?.[WRAPPED_PLATFORM]) entry.platforms.set(worker, platform);
+		}
 		if (!stored) {
 			entry.outdated = true;
 			entry.lostAt = at;
