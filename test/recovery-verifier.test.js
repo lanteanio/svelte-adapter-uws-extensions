@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,6 +56,78 @@ it('runs the command without the optional PostgreSQL dependency installed', () =
 		expect(JSON.parse(redisOnly.stderr).reason).toBe('redis_url_required');
 	} finally {
 		if (linked) unlinkSync(dependency);
+		rmSync(fixture, { recursive: true, force: true });
+	}
+}, 70000);
+
+/**
+ * Three nodes that name each other as the masters of a Cluster and hold back
+ * the answer to INFO, with which ioredis asks whether a node is ready.
+ */
+async function standInCluster({ silent = false, stopped = false } = {}) {
+	const sockets = new Set();
+	const bulk = (text) => '$' + Buffer.byteLength(text) + '\r\n' + text + '\r\n';
+	const servers = await Promise.all([0, 1, 2].map(async () => {
+		const server = createServer((socket) => {
+			sockets.add(socket);
+			let read = '';
+			socket.on('error', () => {});
+			socket.on('close', () => sockets.delete(socket));
+			socket.on('data', (chunk) => {
+				read += chunk;
+				for (let match; (match = /^\*(\d+)\r\n((?:\$\d+\r\n[^\r]*\r\n)*)/.exec(read));) {
+					const words = match[2].split('\r\n').filter((_, i) => i % 2 === 1);
+					if (words.length < Number(match[1])) return;
+					read = read.slice(match[0].length);
+					const command = words.slice(0, 2).join(' ').toLowerCase();
+					if (command === 'cluster slots') socket.write(slots);
+					else if (command === 'cluster info') { if (!silent) socket.write(bulk('cluster_state:ok')); }
+					else if (words[0] === 'info') setTimeout(() => socket.write(bulk('loading:0')), 50);
+					else if (words[0] === 'scan') socket.write('*2\r\n' + bulk('0') + '*0\r\n');
+					else socket.write('+OK\r\n');
+				}
+			});
+		});
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+		return server;
+	}));
+	const ports = servers.map((server) => server.address().port);
+	const last = [5460, 10922, 16383];
+	const slots = '*3\r\n' + ports.map((port, i) =>
+		'*3\r\n:' + (i ? last[i - 1] + 1 : 0) + '\r\n:' + last[i] + '\r\n*3\r\n' + bulk('127.0.0.1') + ':' + port + '\r\n' + bulk('node' + i)).join('');
+	const close = (server) => new Promise((resolve) => server.close(resolve));
+	if (stopped) await close(servers.pop());
+	return {
+		url: 'redis://127.0.0.1:' + ports[0],
+		async close() {
+			for (const socket of sockets) socket.destroy();
+			await Promise.all(servers.map(close));
+		}
+	};
+}
+
+it.each([
+	{ nodes: 'that answer late', cluster: {}, exit: 0, report: { ok: true, complete: true } },
+	{ nodes: 'of which one is stopped', cluster: { stopped: true }, exit: 1, report: { ok: false, complete: false, reason: expect.any(String) } },
+	{ nodes: 'that never say whether the Cluster works', cluster: { silent: true }, exit: 1, report: { ok: false, complete: false, reason: 'deadline_reached' } }
+])('ends with a report on a Cluster with nodes $nodes', async ({ cluster, exit, report }) => {
+	const fixture = mkdtempSync(join(tmpdir(), 'recovery-cluster-'));
+	const nodes = await standInCluster(cluster);
+	try {
+		const scope = join(fixture, 'scope.json');
+		writeFileSync(scope, JSON.stringify({ schemaVersion: 1, timeoutMs: 3000, redis: { keyPrefix: '', families: ['sessions'], cluster: true } }));
+		const tool = fileURLToPath(new URL('../docs/tools/recovery-verify.mjs', import.meta.url));
+		for (let run = 0; run < 3; run++) {
+			const { code, stdout, stderr } = await new Promise((resolve) => {
+				execFile(process.execPath, [tool, scope], { windowsHide: true, timeout: 20000, env: { ...process.env, RECOVERY_REDIS_URL: nodes.url } },
+					(error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }));
+			});
+			expect({ code, output: stdout + stderr }).toEqual({ code: exit, output: expect.stringContaining('"ok"') });
+			const result = JSON.parse(stdout || stderr);
+			expect(result.redis && !result.reason ? { reason: result.redis.reason, ...result } : result).toMatchObject(report);
+		}
+	} finally {
+		await nodes.close();
 		rmSync(fixture, { recursive: true, force: true });
 	}
 }, 70000);

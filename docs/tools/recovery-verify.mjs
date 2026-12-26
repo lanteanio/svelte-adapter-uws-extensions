@@ -534,8 +534,9 @@ async function verifyAlarmExecutions(roles, { committed, current, floors }, conf
 	}
 	return ok;
 }
-export async function runVerification(config, clients) {
-	const selected = validateConfig(config), deadline = performance.now() + selected.timeoutMs;
+export async function runVerification(config, clients, deadline) {
+	const selected = validateConfig(config);
+	deadline ??= performance.now() + selected.timeoutMs;
 	const remaining = () => { if (performance.now() >= deadline) fail('deadline_reached'); };
 	const report = { schemaVersion: 1, package: pkg.name, packageVersion: pkg.version, manifestSha256,
 		claim: 'Selected storage invariants only; backup freshness, complete application recovery and RTO/RPO require a host drill.' };
@@ -560,12 +561,40 @@ export async function connectPostgresRecovery(client) {
 	await client.connect();
 	await client.query({ text: 'SET SESSION default_transaction_read_only = on', query_timeout: 6000 });
 }
+// ioredis can give up on a Cluster without settling connect().
+async function connectCluster(cluster) {
+	let onEnd;
+	const ended = new Promise((_, reject) => { onEnd = () => reject(Object.assign(new Error('cluster ended'), { recoveryCode: 'backend_read_failed' })); });
+	cluster.once('end', onEnd);
+	try { await Promise.race([cluster.connect(), ended]); }
+	finally { cluster.removeListener('end', onEnd); }
+}
 async function main() {
+	// Only a written report that says ok may end with 0, whatever else ends
+	// the process.
+	process.exitCode = 1;
 	const args = process.argv.slice(2);
 	if (args.length !== 1) fail('usage_config_file_required');
 	const config = JSON.parse(readFileSync(args[0], 'utf8'));
-	const selected = validateConfig(config), clients = {};
+	const selected = validateConfig(config), clients = {}, deadline = performance.now() + selected.timeoutMs;
+	let timer;
+	const expired = new Promise((_, reject) => {
+		timer = setTimeout(() => {
+			clients.postgres?.connection?.stream.destroy();
+			reject(Object.assign(new Error('deadline'), { recoveryCode: 'deadline_reached' }));
+		}, selected.timeoutMs);
+	});
 	try {
+		const report = await Promise.race([verify(), expired]);
+		process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+		if (report.ok) process.exitCode = 0;
+	} finally {
+		clearTimeout(timer);
+		clients.redis?.disconnect();
+		await clients.postgres?.end().catch(() => {});
+	}
+
+	async function verify() {
 		if (selected.postgres) {
 			if (!process.env.RECOVERY_POSTGRES_URL) fail('postgres_url_required');
 			const { default: pg } = await import('pg');
@@ -582,20 +611,17 @@ async function main() {
 			if (config.redis.cluster === true) {
 				if (!['','/','/0'].includes(url.pathname)) fail('cluster_database_must_be_zero');
 				clients.redis = new Redis.Cluster([{ host: url.hostname, port: Number(url.port || 6379) }], {
-					lazyConnect: true, enableOfflineQueue: false, clusterRetryStrategy: () => null,
-					redisOptions: { ...options, lazyConnect: false, username: decodeURIComponent(url.username) || undefined,
+					// ioredis asks a master for its state while that one may still be
+					// connecting, so the question has to be able to wait.
+					lazyConnect: true, enableOfflineQueue: true, clusterRetryStrategy: () => null,
+					redisOptions: { ...options, lazyConnect: false, enableOfflineQueue: true, username: decodeURIComponent(url.username) || undefined,
 						password: decodeURIComponent(url.password) || undefined, ...(url.protocol === 'rediss:' ? { tls: {} } : {}) }
 				});
 			} else clients.redis = new Redis(process.env.RECOVERY_REDIS_URL, options);
 			clients.redis.on('error', () => {});
-			await clients.redis.connect();
+			await (config.redis.cluster === true ? connectCluster(clients.redis) : clients.redis.connect());
 		}
-		const report = await runVerification(config, clients);
-		process.stdout.write(JSON.stringify(report, null, 2) + '\n');
-		if (!report.ok) process.exitCode = 1;
-	} finally {
-		clients.redis?.disconnect();
-		await clients.postgres?.end().catch(() => {});
+		return runVerification(config, clients, deadline);
 	}
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

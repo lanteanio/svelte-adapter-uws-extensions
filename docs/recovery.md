@@ -140,7 +140,8 @@ The tool never constructs stores, migrates schema, refreshes TTLs, claims work
 or repairs data. Its connections have finite command and connection deadlines.
 Redis Cluster mode starts from the configured seed and scans every primary that
 owns slots. If one cannot be reached, the result is `complete: false` with the
-reason `incomplete_topology` or `backend_read_failed`.
+reason `incomplete_topology`, `backend_read_failed` or `deadline_reached`. The
+time limit `timeoutMs` starts before the first connection, on any backend.
 
 PostgreSQL checks table presence, column types, valid index leading columns,
 serial counters, replay sequence authority, dead-letter scope counts, alarm generation
@@ -194,8 +195,9 @@ families, and ambiguous hash roles, fail verification too.
 
 ## Interpret the report
 
-Exit 0 means every selected check completed and passed. Exit 1 means at least
-one failed or could not complete. complete: false and a bounded reason such as
+Exit 0 means every selected check completed and passed, and the report on stdout
+says `ok: true`. Exit 1 means at least one failed or could not complete, or the
+command ended before it could write a report. complete: false and a bounded reason such as
 key_limit_reached, member_limit_reached, topology_changed, incomplete_topology or
 backend_read_failed never certify recovery. Raise a limit deliberately, resolve the reported
 condition, and rerun against the same isolated restore.
