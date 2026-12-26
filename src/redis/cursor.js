@@ -335,6 +335,7 @@ export function createCursor(client, options = {}) {
 		finitePosition,
 		minMove,
 		settleMs,
+		tremblingMs,
 		bpEnabled,
 		bpMaxBufferedBytes,
 		viewportEnabled,
@@ -678,7 +679,7 @@ export function createCursor(client, options = {}) {
 	 * Per-topic local cursor state. Drives the per-(ws,topic) throttle and the
 	 * post-disconnect timer cleanup. The Redis snapshot is the cross-replica
 	 * source of truth; this map is the local-replica cache.
-	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, renew: boolean, stored: boolean, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settleTimer?: any, removing?: boolean, deleting?: Promise<void> }>>}
+	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, renew: boolean, stored: boolean, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settled?: boolean, settleTimer?: any, removing?: boolean, deleting?: Promise<void> }>>}
 	 */
 	const topics = new Map();
 
@@ -1689,16 +1690,18 @@ export function createCursor(client, options = {}) {
 							const e = topicMap.get(key);
 							if (!e) return;
 							e.settleTimer = null;
+							e.settled = true;
 							const p = finitePosition(e.data);
 							if (p && (!e.lastSentPos || p.x !== e.lastSentPos.x || p.y !== e.lastSentPos.y)) {
 								e.lastBroadcast = monotonicNow();
 								e.lastSentPos = p;
 								broadcast(topic, key, e.user, e.data, platform);
 							}
-						}, settleMs);
+						}, entry.settled ? tremblingMs : settleMs);
 					}
 					return;
 				}
+				entry.settled = false;
 			}
 
 			entry.data = data;

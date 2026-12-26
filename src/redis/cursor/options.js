@@ -51,6 +51,7 @@ function defaultCursorSelect(obj) {
  * @property {(data: any) => ({ x: number, y: number } | null)} finitePosition
  * @property {number} minMove
  * @property {number} settleMs
+ * @property {number} tremblingMs
  * @property {boolean} bpEnabled
  * @property {number} bpMaxBufferedBytes
  * @property {boolean} viewportEnabled
@@ -155,11 +156,14 @@ export function resolveCursorOptions(options = {}) {
 	// coordinate scale (1 board unit can be many on-screen pixels when zoomed in).
 	const minMove = options.minMove ?? 0;
 
-	// Debounce delay before the jitter filter flushes a settled cursor's final
-	// position. Tracks the per-cursor throttle cadence (the rate the app already
-	// accepts); falls back to one ~60 Hz frame when throttling is off. Only used
-	// when minMove > 0.
+	// Quiet time before the jitter filter sends where a cursor rests. After a real
+	// move it follows the per-cursor throttle cadence (one ~60 Hz frame when
+	// throttling is off), because a smoothing viewer draws the cursor on at its last
+	// speed until then. Once the rest position is out, a hand that goes on trembling
+	// waits several frames of a slow screen: a client sends one move per frame, so
+	// anything shorter would take each of them for the end of the movement.
 	const settleMs = throttleMs > 0 ? throttleMs : 16;
+	const tremblingMs = Math.max(100, 2 * throttleMs);
 
 	if (typeof throttleMs !== 'number' || !Number.isFinite(throttleMs) || throttleMs < 0) {
 		throw new Error('redis cursor: throttle must be a non-negative number');
@@ -267,6 +271,7 @@ export function resolveCursorOptions(options = {}) {
 		finitePosition,
 		minMove,
 		settleMs,
+		tremblingMs,
 		bpEnabled,
 		bpMaxBufferedBytes,
 		viewportEnabled,

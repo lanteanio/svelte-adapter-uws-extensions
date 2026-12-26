@@ -93,6 +93,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- [`minMove`](docs/extensions/cursor.md) of the Redis cursor filters a trembling hand on screens of 60 Hz and less too. Nearly every one of its moves used to go out there, to the viewers and to the other servers. After a longer trembling, the place where it rests goes out after 100 ms of quiet, or twice `throttle` if that is more.
 - `since()` of the Redis and PostgreSQL replay stores with an `epoch` answers `null` when any message after the sequence is gone, as `read()` answers `complete: false`. It used to return the newer messages as if nothing were missing. See [replay methods](docs/extensions/redis-replay.md).
 - Pages that connect before the PostgreSQL notification bridge has run its first LISTEN load again once it listens. They kept missing the changes committed until then, and nothing told them. See [recovery](docs/extensions/notify.md#recovery-after-a-lost-connection).
 - A user who leaves a page while the WebSocket stays open takes their [Redis cursor](docs/extensions/cursor.md#viewers-who-do-not-join) along, on every instance. It used to stand still on every other screen until the tab closed. The cursor leaves a room whenever the connection loses that room or its `__cursor:` topic. `cursors.detach()` removes it too, so `remove()` after it is no longer needed.

@@ -2788,8 +2788,77 @@ describe('redis cursor', () => {
 			c.update(ws, 'board', { x: 7, y: 0 }, platform); // 3 < 5 vs the SETTLED {4,0} -> dropped
 			// Had the settle not re-anchored, 7 vs the stale {0,0} would be >= 5 and deliver now.
 			expect(positions(platform)).toEqual([{ x: 0, y: 0 }, { x: 4, y: 0 }]);
-			vi.advanceTimersByTime(16);                      // {7,0} then settles against {4,0}
+			vi.advanceTimersByTime(100);                     // {7,0} then settles against {4,0}
 			expect(positions(platform)).toEqual([{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 7, y: 0 }]);
+			c.destroy();
+		});
+
+		/** Move by 1 to 2 units around 500, one move every `dt` ms, and let the last `dt` pass too. */
+		function tremble(c, ws, dt, moves) {
+			for (let i = 0; i < moves; i++) {
+				c.update(ws, 'board', { x: 500 + [1, 2, 0, -1, 2, 1][i % 6], y: 0 }, platform);
+				vi.advanceTimersByTime(dt);
+			}
+		}
+
+		it.each([17, 20, 33])('sends one position while a hand trembles on a screen with a frame every %i ms, and one when it rests', (dt) => {
+			const c = createCursor(client, { topicThrottle: 0, snapshotIntervalMs: 0, minMove: 4 });
+			const ws = mockWs({ id: 'A' });
+			c.update(ws, 'board', { x: 500, y: 0 }, platform);
+			vi.advanceTimersByTime(dt);
+			tremble(c, ws, dt, 60);
+			expect(positions(platform)).toEqual([{ x: 500, y: 0 }, { x: 501, y: 0 }]);
+			c.update(ws, 'board', { x: 499, y: 0 }, platform);
+			vi.advanceTimersByTime(99);
+			expect(positions(platform)).toHaveLength(2);
+			vi.advanceTimersByTime(1);
+			expect(positions(platform).slice(2)).toEqual([{ x: 499, y: 0 }]);
+			vi.advanceTimersByTime(1000);
+			expect(positions(platform)).toHaveLength(3);
+			c.destroy();
+		});
+
+		it('waits twice the throttle for a trembling hand to rest', () => {
+			const c = createCursor(client, { topicThrottle: 0, snapshotIntervalMs: 0, minMove: 4, throttle: 200 });
+			const ws = mockWs({ id: 'A' });
+			c.update(ws, 'board', { x: 500, y: 0 }, platform);
+			c.update(ws, 'board', { x: 501, y: 0 }, platform);
+			vi.advanceTimersByTime(200);
+			c.update(ws, 'board', { x: 502, y: 0 }, platform);
+			vi.advanceTimersByTime(399);
+			expect(positions(platform)).toEqual([{ x: 500, y: 0 }, { x: 501, y: 0 }]);
+			vi.advanceTimersByTime(1);
+			expect(positions(platform).at(-1)).toEqual({ x: 502, y: 0 });
+			c.destroy();
+		});
+
+		it('sends a fifth of a slow drag, and where it ends', () => {
+			const c = createCursor(client, { topicThrottle: 0, snapshotIntervalMs: 0, minMove: 10 });
+			const ws = mockWs({ id: 'A' });
+			for (let x = 1; x <= 100; x++) {
+				c.update(ws, 'board', { x, y: 0 }, platform);
+				vi.advanceTimersByTime(20);
+			}
+			vi.advanceTimersByTime(100);
+			expect(positions(platform).length).toBeLessThanOrEqual(20);
+			expect(positions(platform).at(-1)).toEqual({ x: 100, y: 0 });
+			c.destroy();
+		});
+
+		it.each([
+			['a real move', (c, ws) => c.update(ws, 'board', { x: 900, y: 0 }, platform), [{ x: 900, y: 0 }]],
+			['a removal', (c, ws) => { void c.remove(ws, platform); }, []],
+			['clear()', (c) => { void c.clear(); }, []]
+		])('ends the wait of a trembling cursor on %s', (_, end, last) => {
+			const c = tracker(4);
+			const ws = mockWs({ id: 'A' });
+			c.update(ws, 'board', { x: 500, y: 0 }, platform);
+			vi.advanceTimersByTime(20);
+			tremble(c, ws, 20, 4);
+			const before = positions(platform).length;
+			end(c, ws);
+			vi.advanceTimersByTime(1000);
+			expect(positions(platform).slice(before)).toEqual(last);
 			c.destroy();
 		});
 

@@ -124,9 +124,11 @@ export interface RedisCursorOptions {
 	 * Minimum movement (Chebyshev distance in the units `position` returns)
 	 * from the last broadcast position before a cursor move is fanned out and
 	 * relayed across instances. A burst of sub-threshold wobble around a point
-	 * is dropped at ingest; when movement stops, a debounced settle delivers
-	 * the final resting position once (so a still cursor is never stranded at a
-	 * stale point, and an exact repeat stays dropped). Measured against what
+	 * is dropped at ingest; when movement stops, the final resting
+	 * position is delivered once (so a still cursor is never stranded at a
+	 * stale point, and an exact repeat stays dropped): `throttle` ms (at least
+	 * one frame of 60 Hz) after a real move, and after a longer trembling when it
+	 * has been quiet for 100 ms, or twice `throttle` if that is more. Measured against what
 	 * the subscriber last saw, so a slow drift still delivers every `minMove`
 	 * units. 0 (default) disables the filter. For integer-pixel cursor data,
 	 * `minMove: 1` drops exact-repeat frames at no visual cost; raise to 2-4 to
