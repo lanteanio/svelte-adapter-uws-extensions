@@ -67,6 +67,10 @@ stored is lost.
    Upgrade the adapter replay client together with this package. Cold
    subscribe acknowledgements omit `epoch` without reading the replay store.
    See [Replay epochs are opaque random integers](#replay-epochs-are-opaque-random-integers).
+   A Redis topic now also gets a new epoch
+   [after an event that was not stored](docs/replay-publish-outcomes.md#when-an-event-is-lost).
+   A worker of an older version left running does not know that, and its
+   `publishIdempotent` then stores a repeated request a second time.
 5. **Multiple adapters and CommonJS.** When more than one adapter is
    installed, set `SVELTE_REALTIME_ADAPTER` in the environment before static
    imports and builds. On Node `require()` of an entry keeps working, on Bun

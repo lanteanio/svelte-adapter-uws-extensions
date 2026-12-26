@@ -846,7 +846,8 @@ it.each([[3, 'broken', 1], [10, 'healthy', 4]])('counts writes stalled behind a 
 		expect(breaker.failures).toBe(Math.min(failureThreshold, 4));
 		expect(breaker.state).toBe(state);
 		expect(calls).toBe(sent);
-		expect(platform.published).toHaveLength(0);
+		// The pages can be told already, a new epoch needs only the counters.
+		expect(platform.published.filter(({ event }) => event !== '__realtime.gap')).toEqual([]);
 	} finally {
 		await lock.query('ROLLBACK');
 		lock.release();
