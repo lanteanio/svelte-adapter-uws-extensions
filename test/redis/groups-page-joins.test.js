@@ -67,9 +67,9 @@ describe.runIf(knowsPageJoins)('a membership of the page and one of server code'
 	});
 
 	it.each([
-		['before it subscribed the socket', 'hlen', unsubscribe, false],
+		['before it subscribed the socket', 'hlen', unsubscribe, 'RATE_LIMITED'],
 		['after it subscribed the socket', 'hgetall', unsubscribe, undefined],
-		['and the hook of the application runs late', 'hgetall', ws => group.hooks.unsubscribe(ws, TOPIC, { platform }), false]
+		['and the hook of the application runs late', 'hgetall', ws => group.hooks.unsubscribe(ws, TOPIC, { platform }), 'RATE_LIMITED']
 	])('stays when the page comes and goes during the join of server code, %s', async (_label, command, leavePage, answer) => {
 		open({ onJoin: () => {}, maxMembers: 5 });
 		const ws = mockWs(), held = hold(command);
@@ -90,7 +90,7 @@ describe.runIf(knowsPageJoins)('a membership of the page and one of server code'
 		const joining = group.join(ws, platform, 'admin'), gone = unsubscribe(ws);
 		expect(ws.isSubscribed(TOPIC)).toBe(false);
 		read.release();
-		expect([await page, await joining]).toEqual([false, true]);
+		expect([await page, await joining]).toEqual(['RATE_LIMITED', true]);
 		await gone;
 		expect([group.has(ws), ws.isSubscribed(TOPIC), await roster()]).toEqual([true, true, ['admin']]);
 	});
@@ -102,7 +102,7 @@ describe.runIf(knowsPageJoins)('a membership of the page and one of server code'
 		await read.reached;
 		const gone = unsubscribe(ws), second = subscribe(ws);
 		read.release();
-		expect([await first, await second]).toEqual([false, undefined]);
+		expect([await first, await second]).toEqual(['RATE_LIMITED', undefined]);
 		await gone;
 		expect([group.has(ws), await roster()]).toEqual([true, ['member']]);
 		await unsubscribe(ws);

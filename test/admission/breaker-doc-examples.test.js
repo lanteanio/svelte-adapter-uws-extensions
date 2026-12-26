@@ -180,6 +180,8 @@ describe('documented admission, breaker, and replay examples', () => {
 
 			const originalEval = client.redis.eval.bind(client.redis);
 			client.redis.eval = async (...args) => {
+				// The store reserves room for its topics in scripts of their own.
+				if (!args.some(arg => String(arg).includes('lost reply'))) return originalEval(...args);
 				client.redis.eval = originalEval;
 				await originalEval(...args);
 				const err = new Error('Connection is closed.');

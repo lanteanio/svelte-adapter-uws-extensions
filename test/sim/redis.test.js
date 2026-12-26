@@ -1,5 +1,4 @@
 import { describe, it, expect, vi } from 'vitest';
-import { WsClosedError } from '../../src/shared/errors.js';
 import { runRedisSim, replayRedisSim, runPgSim, replayPgSim } from '../../src/sim.js';
 
 // Decoded data frames a client received for a topic+event.
@@ -171,18 +170,21 @@ describe('runRedisSim - presence (cross-instance roster convergence)', () => {
 	});
 
 	it('does not record WsClosedError as a failed hook when a client closes during its join', async () => {
+		// Reads the user at the start of a join.
+		const select = vi.fn(({ id }) => ({ id }));
 		const result = await runRedisSim({
 			instances: 1, clients: 0, topics: ['secret'], plugins: ['presence'], seed: 'presence-close-during-join',
+			pluginOptions: { presence: { select } },
 			handler: { upgrade: () => ({ id: 'u1' }) }, authorizeWireSubscribe: false,
 			scenario: async (api) => {
-				const join = vi.spyOn(api.instance(0).presence, 'join');
+				select.mockClear();
 				const c = api.instance(0).connect();
 				await api.advance();
 				c.subscribe('secret');
 				c.close();
 				await api.advance();
-				expect(join).toHaveBeenCalledOnce();
-				await expect(join.mock.results[0].value).rejects.toThrow(WsClosedError);
+				expect(select).toHaveBeenCalledOnce();
+				expect(await api.instance(0).presence.count('secret')).toBe(0);
 			}
 		});
 		expect(result.invariantViolations).toEqual([]);

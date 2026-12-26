@@ -41,7 +41,6 @@ const NO_USER_DATA = {
 	'postgres/notify': 'relays notifications and stores nothing',
 	'redis/aggregate-generations': 'numbers per aggregate topic',
 	'redis/clock': 'reads the server clock',
-	'redis/cluster-lifecycle': 'opens and ends the cluster client',
 	'redis/clock-skew': 'compares clocks and stores nothing',
 	'redis/dead-letter-page': 'scripts of the dead-letter store',
 	'redis/emergency-scale': 'one factor for the fleet',

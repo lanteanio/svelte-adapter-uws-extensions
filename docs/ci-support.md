@@ -65,9 +65,9 @@ that connect real WebSocket clients:
   `system-envelope`, `topic-generation`, `upgrade-admission-examples` and
   `watching-pages`, and of PostgreSQL `notify-subscribers`;
 - single cases of Redis `breaker-compatibility`, `cursor-purge-native`,
-  `doc-examples`, `notify`, `presence`, `presence-recovery`,
+  `doc-examples`, `presence`, `presence-recovery`,
   `ratelimit-doc-outage`, `relay-queue`, `replay`, `replay-stream`, `session`
-  and `sharded-pubsub`.
+  and `sharded-pubsub`, and of PostgreSQL `notify` and `replay`.
 
 ## Server lines
 
