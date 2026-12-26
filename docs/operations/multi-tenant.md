@@ -155,6 +155,8 @@ export async function message(ws, { data }) {
 }
 ```
 
+With an `upgrade` hook, a client gets no topic until your app [allows it](authorization.md#client-subscriptions-behind-an-upgrade-hook). Decide by the `tenantId` on the socket there as well.
+
 A handler that pulls extensions from the wrong tenant's stack -- e.g. by reading `tenantId` from the wire payload instead of from `ws.getUserData()` -- defeats the isolation. Treat the tenantId on the socket as the trust anchor; `ws.getUserData().tenantId` is server-trusted because you put it there in `upgrade()`. The same trust contract as `live.push` ([Trust model](https://github.com/lanteanio/svelte-realtime#server-initiated-push)) applies here.
 
 ## Costs

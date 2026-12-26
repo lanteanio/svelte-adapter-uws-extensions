@@ -113,6 +113,8 @@ export function upgrade() {
 }
 ```
 
+If your app had no `upgrade` hook before, adding one also means that your app has to [allow the topics clients subscribe to](../operations/authorization.md#client-subscriptions-behind-an-upgrade-hook).
+
 Rejections count under `admission_rejected_total{reason="CLOCK_TRIPPED"}`. Any object with a `tripped(): boolean` surface satisfies the `clock` option.
 
 ### Options
