@@ -632,9 +632,6 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 		|| ['55P03', '57014', '57P01', '57P02', '57P03', 'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH', 'EAI_AGAIN'].includes(error?.code));
 	let state = 'idle', failure = null, pending = null, complete = false, retryAt = 0, retryDelay = 0;
 	let observation = null, checkingCatalog = null;
-	// If ready() starts first, its checkout and the first queued write
-	// can use the same slot in turn, even with maxInFlight set to one.
-	let startupSlot;
 	// Ordinary calls and rechecks that wait for the start. While that waits for
 	// the lock, each of them waits `LOCK_TIMEOUT_MS` at most, and the start goes
 	// on. The start holds no other reference to them.
@@ -661,12 +658,6 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 		joined = true;
 		return new Promise((resolve, reject) => { calls.add({ since: monotonicNow(), resolve, reject }); });
 	}
-	function reserveWrite() {
-		if (!startupSlot) return reserve();
-		const slot = startupSlot;
-		startupSlot = undefined;
-		return slot;
-	}
 	const status = () => observation ? { ...observation } : { state, error: failure };
 
 	function recheck() {
@@ -690,8 +681,9 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 		if (complete) return Promise.resolve();
 		if (pending) return pending;
 		if (checkingCatalog) return checkingCatalog.then(() => ready(slot), () => ready(slot));
+		let own;
 		if (automatic && reserve && !slot) {
-			try { slot = startupSlot = reserve('connect'); }
+			try { slot = own = reserve('connect'); }
 			catch (error) { return Promise.reject(error); }
 		}
 		observation = null;
@@ -708,8 +700,7 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 			})
 			.finally(() => {
 				pending = null;
-				startupSlot?.release();
-				startupSlot = undefined;
+				own?.release();
 				for (const call of calls) complete ? call.resolve() : call.reject(failure);
 				calls.clear();
 			});
@@ -720,7 +711,6 @@ export function createStoreSchema(client, store, table, automatic, reserve) {
 		// repair. Transient connection, admission and lock failures retry on the
 		// next ordinary operation.
 		ensure: automatic ? ensure : () => Promise.resolve(),
-		reserve: reserve && reserveWrite,
 		ready: () => ready(),
 		recheck,
 		status

@@ -131,6 +131,8 @@ const TOPIC_RETENTION_STATEMENTS = 64;
  * @property {boolean} [autoMigrate=true] - Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready().
  * @property {number} [cleanupInterval=60000] - Maximum jitter delay between bounded maintenance passes (ms). 0 disables.
  * @property {number} [maxDataBytes=262144] - Positive-integer byte cap on one JSON-encoded payload, including each publishBatch entry.
+ * @property {number} [maxPending=100000] - Publishes and batches this store holds at once, waiting or being written. Further ones are refused.
+ * @property {number} [maxPendingBytes=268435456] - UTF-8 bytes these may add up to. One that finds no other is always taken.
  * @property {number} [maxTopics=100] - Max topics holding replay state in this table, across every instance sharing it. Creating a topic past the cap evicts the least recently used topic (publishes, clearTopic and reads count as use)'s events and sequence row.
  */
 
@@ -164,6 +166,8 @@ const validateOptions = defineOptions({
 	cleanupInterval: option.known,
 	localFanoutOnStorageFailure: option.known,
 	maxDataBytes: option.known,
+	maxPending: option.positiveInteger,
+	maxPendingBytes: option.positiveInteger,
 	forgetUserId: option.known,
 	forgetTenantId: option.known,
 	breaker: option.collaborator,
@@ -228,6 +232,8 @@ export function createReplay(client, options = {}) {
 		throw new Error(`postgres replay: maxTopics must be a positive integer, got ${describeValue(options.maxTopics)}`);
 	}
 	const maxTopics = options.maxTopics || 100;
+	const maxPending = options.maxPending ?? 100_000;
+	const maxPendingBytes = options.maxPendingBytes ?? 268_435_456;
 	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
 		throw new Error('postgres replay: forgetUserId must be a function ({ topic, event, data }) => userId');
 	}
@@ -289,7 +295,8 @@ export function createReplay(client, options = {}) {
 		? m?.counter('replay_storage_fallbacks_total', 'Publishes that fell back to local fanout when storage failed', ['topic'])
 		: null;
 
-	const schema = createStoreSchema(client, 'replay', table, autoMigrate, replayAdmission.get(client));
+	const places = replayAdmission.get(client);
+	const schema = createStoreSchema(client, 'replay', table, autoMigrate, places?.reserve);
 	// The first operation after the schema is ready also counts the topic rows
 	// once to report a store already over the cap. On a bounded client
 	// finish the count before sending the first operation, including
@@ -298,7 +305,7 @@ export function createReplay(client, options = {}) {
 		await schema.ensure(slot);
 		if (!topicCountReported) {
 			const count = reportTopicCount(slot);
-			if (replayAdmission.has(client) || poolAtCapacity(client)) await count;
+			if (places || poolAtCapacity(client)) await count;
 		}
 	}
 
@@ -693,7 +700,7 @@ export function createReplay(client, options = {}) {
 	// event rows from the new generation.
 	// Shared by publish and publishBatch so both reuse one prepared statement
 	// (same name requires byte-identical text).
-	async function trimTopicsTo(topics, cutoffs, epochs) {
+	async function trimTopicsTo(topics, cutoffs, epochs, slot) {
 		try {
 			await client.query({
 				name: 'replay_trim_set_' + table,
@@ -705,7 +712,7 @@ export function createReplay(client, options = {}) {
 				)
 				DELETE FROM ${table} r USING stale WHERE r.${pkCol} = stale.${pkCol}`,
 				values: [topics, cutoffs, epochs]
-			});
+			}, undefined, slot && { slot });
 		} catch (error) {
 			// Non-fatal: the next scheduled trim retries with a
 			// higher cutoff. With cleanupInterval: 0, persistent trim
@@ -714,7 +721,7 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
-	async function trimCallerTopic(topic) {
+	async function trimCallerTopic(topic, slot) {
 		try {
 			await client.query({
 				name: 'replay_caller_trim_' + table,
@@ -728,11 +735,19 @@ export function createReplay(client, options = {}) {
 				) UPDATE ${seqTable} SET caller_floor = GREATEST(caller_floor, (SELECT max(seq) FROM removed))
 				    WHERE topic = $1 AND EXISTS (SELECT 1 FROM removed)`,
 				values: [topic, maxSize]
-			});
+			}, undefined, slot && { slot });
 		} catch (error) {
 			// A later publish or cleanup retries the count-based trim.
 			return { error };
 		}
+	}
+
+	// Upkeep after a publish stands in line for a slot like the next write, so
+	// that a burst cannot have it refused.
+	async function upkeep(run, ...args) {
+		const slot = await places?.take();
+		try { return await run(...args, slot); }
+		finally { slot?.release(); }
 	}
 
 	// Enforce maxTopics after a publish created a topic row. Like the trim, a
@@ -974,7 +989,7 @@ export function createReplay(client, options = {}) {
 		if (first.given !== undefined) callerTopics.set(first.topic, opened === 0);
 		let trim;
 		const trimRun = needsTrim(high, entries.length)
-			? () => trim ??= trimTopicsTo([first.topic], [high - maxSize], [row.epoch])
+			? () => trim ??= upkeep(trimTopicsTo, [first.topic], [high - maxSize], [row.epoch])
 			: null;
 		for (let i = 0; i < entries.length; i++) {
 			const seq = high - entries.length + 1 + i;
@@ -1015,8 +1030,8 @@ export function createReplay(client, options = {}) {
 		const delivery = numberedReplayOptions(seq, epoch);
 		const result = await reportedFanout(platform, publish, topic, event, data, delivery, seq);
 		let eviction, trim;
-		if (created) eviction = await enforceMaxTopics();
-		if (given !== undefined) trim = await trimCallerTopic(topic);
+		if (created) eviction = await upkeep(enforceMaxTopics);
+		if (given !== undefined) trim = await upkeep(trimCallerTopic, topic);
 		else if (trimRun && seq > maxSize) trim = await trimRun();
 		if (trim || eviction) {
 			const errors = [result, eviction, trim].filter(value => value && 'error' in value).map(value => value.error);
@@ -1069,7 +1084,7 @@ export function createReplay(client, options = {}) {
 			}
 			return await delivered;
 		} finally {
-			if (created) await enforceMaxTopics();
+			if (created) await upkeep(enforceMaxTopics);
 			const trimTopics = [], cutoffs = [], trimEpochs = [];
 			for (const { topic, epoch, n } of res.rows) {
 				const high = highs.get(topic);
@@ -1079,12 +1094,12 @@ export function createReplay(client, options = {}) {
 					trimEpochs.push(epoch);
 				}
 			}
-			if (trimTopics.length) await trimTopicsTo(trimTopics, cutoffs, trimEpochs);
+			if (trimTopics.length) await upkeep(trimTopicsTo, trimTopics, cutoffs, trimEpochs);
 		}
 	}
 
 	const { enqueue, erase, erasePast } = createReplayQueue(client, {
-		breaker: b, ensure: ensureTable, reserve: schema.reserve, send, committed, refused, fallback: localFanoutOnStorageFailure
+		breaker: b, ensure: ensureTable, places, maxPending, maxPendingBytes, send, committed, refused, fallback: localFanoutOnStorageFailure
 	});
 
 	// Use the erasure's reserved checkout even if later publishes have

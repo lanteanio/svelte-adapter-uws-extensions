@@ -1,13 +1,13 @@
 import { ConnectionError, TimeoutError } from '../shared/errors.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
-import { monotonicNow } from '../shared/runtime.js';
+import { clearTimer, monotonicNow, setTimer } from '../shared/runtime.js';
 
 // Registry facades may return the same gauges. Each gauge owns its collector;
 // scrape each pool once without retaining otherwise unreachable pools.
 const poolCollectors = new WeakMap();
 const atCapacity = Symbol.for('svti.pg.atCapacity');
-const capacityRefusal = Symbol.for('svti.pg.capacityRefusal');
+const refusedAdmission = Symbol.for('svti.pg.capacityRefusal');
 
 // Passed as `slot` by writes that belong to work already admitted, such as
 // the result of a task whose handler has finished. They count toward the
@@ -15,8 +15,17 @@ const capacityRefusal = Symbol.for('svti.pg.capacityRefusal');
 // its symbol, because a bundler can keep a second copy of this module.
 export const pastLimit = Object.freeze({ slot: Symbol.for('svti.pg.pastLimit') });
 
-// A replay call reserves one of the same slots as query() and connect().
+// Replay takes the same slots as query() and connect(), but waits in line for
+// one instead of being refused.
 export const replayAdmission = new WeakMap();
+
+/** An error that refusedBeforeAdmission() recognizes. */
+export function capacityRefusal(message) {
+	const error = new ConnectionError('postgres', message);
+	error.code = 'PG_CAPACITY_EXCEEDED';
+	Object.defineProperty(error, refusedAdmission, { value: true });
+	return error;
+}
 
 export function poolAtCapacity(client) {
 	return client.query[atCapacity]?.() ?? false;
@@ -25,7 +34,7 @@ export function poolAtCapacity(client) {
 // A driver or proxy can report a similarly named error after a write.
 // Only a wrapper refusal proves that the query never reached the pool.
 export function refusedBeforeAdmission(error) {
-	return error?.[capacityRefusal] === true;
+	return error?.[refusedAdmission] === true;
 }
 
 // PostgreSQL rolls back a failed autocommit statement. pg exposes the
@@ -108,10 +117,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 
 	function capacityError(operation) {
 		countRejection(operationLabels[operation].capacity);
-		const error = new ConnectionError('postgres', 'maximum outstanding pool operations reached');
-		error.code = 'PG_CAPACITY_EXCEEDED';
-		Object.defineProperty(error, capacityRefusal, { value: true });
-		return error;
+		return capacityRefusal('maximum outstanding pool operations reached');
 	}
 	// A slot can cover startup, a grouped write and a single retry in turn.
 	// If a deadline wins, the last driver operation still owns the slot
@@ -119,23 +125,69 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 	class Reservation {
 		active = false;
 		released = false;
+		constructor() {
+			reserved++;
+			inFlight++;
+		}
 
 		release() {
 			if (this.released) return;
 			this.released = true;
-			if (!this.active) inFlight--;
+			if (!this.active) vacate();
 		}
 	}
-	function reserve(operation = 'query') {
-		if (inFlight >= maxInFlight) throw capacityError(operation);
-		inFlight++;
-		return new Reservation();
+	// More statements at once than connections would only wait in the driver,
+	// where a burst over many topics would take every slot from other callers.
+	const maxReserved = Math.min(maxInFlight, pool.options?.max > 0 ? pool.options.max : maxInFlight);
+	let reserved = 0, first = null, last = null;
+	const replay = {
+		// Refused at the limit, for a start that nobody has queued.
+		reserve(operation) {
+			if (inFlight >= maxInFlight) throw capacityError(operation);
+			return new Reservation();
+		},
+		// Null when the caller has to wait.
+		place() {
+			return first === null && reserved < maxReserved && inFlight < maxInFlight ? new Reservation() : null;
+		},
+		wait(ms) {
+			return new Promise((resolve, reject) => {
+				const turn = { resolve, timer: undefined, next: null };
+				if (ms !== Infinity) {
+					turn.timer = setTimer(() => {
+						turn.resolve = null;
+						while (first !== null && first.resolve === null) first = first.next;
+						reject(new TimeoutError('postgres', 'replay queue'));
+					}, Math.max(0, Math.ceil(ms)));
+					turn.timer?.unref?.();
+				}
+				if (first === null) first = turn;
+				else last.next = turn;
+				last = turn;
+			});
+		},
+		// For work without a deadline of its own.
+		take() { return replay.place() ?? replay.wait(Infinity); }
+	};
+	function leave() {
+		inFlight--;
+		while (first !== null && reserved < maxReserved && inFlight < maxInFlight) {
+			const { resolve, timer } = first;
+			first = first.next;
+			if (resolve === null) continue;
+			if (timer !== undefined) clearTimer(timer);
+			resolve(new Reservation());
+		}
+	}
+	function vacate() {
+		reserved--;
+		leave();
 	}
 
 	// Shared settlement callbacks keep the normal bounded path allocation-free
 	// apart from the promise reaction already needed for error redaction.
-	function settled(value) { inFlight--; return value; }
-	function failed(error) { inFlight--; throw redactError(error); }
+	function settled(value) { leave(); return value; }
+	function failed(error) { leave(); throw redactError(error); }
 	function rethrow(error) { throw redactError(error); }
 
 	function record(operation, started, error, rejectedOperation) {
@@ -158,20 +210,21 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			countRejection(operationLabels[operation].aborted);
 			return Promise.reject(signal.reason === undefined ? new DOMException('PostgreSQL operation aborted', 'AbortError') : signal.reason);
 		}
-		const reserved = slot instanceof Reservation && !slot.active && !slot.released;
-		if (reserved) slot.active = true;
+		const ours = slot instanceof Reservation && !slot.active && !slot.released;
+		if (ours) slot.active = true;
 		else {
 			if (maxInFlight && inFlight >= maxInFlight && slot !== pastLimit.slot) return Promise.reject(capacityError(operation));
 			inFlight++;
 		}
 		function free() {
-			if (reserved) slot.active = false;
-			if (!reserved || slot.released) inFlight--;
+			if (!ours) return leave();
+			slot.active = false;
+			if (slot.released) vacate();
 		}
 		if (!signal && !metrics) {
 			try {
 				const pending = operation === 'query' ? pool.query(text, values) : pool.connect();
-				if (!reserved) return pending.then(settled, failed);
+				if (!ours) return pending.then(settled, failed);
 				return pending.then(value => { free(); return value; }, error => { free(); throw redactError(error); });
 			} catch (error) {
 				free();
@@ -218,7 +271,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 	}
 
 	const operations = {
-		replay: reserve,
+		replay,
 		query(text, values, options) {
 			let input = text;
 			if (!preparedStatements) {
@@ -234,7 +287,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 				if (inFlight >= maxInFlight) return Promise.reject(capacityError('query'));
 				inFlight++;
 				try { return pool.query(input, values).then(settled, failed); }
-				catch (error) { inFlight--; return Promise.reject(redactError(error)); }
+				catch (error) { leave(); return Promise.reject(redactError(error)); }
 			}
 			return run('query', input, values, options?.signal, options?.slot);
 		},

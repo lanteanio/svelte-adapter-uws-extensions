@@ -54,8 +54,14 @@ it('distinguishes confirmed storage rejection, fallback and partial transport fa
 	expect((await durable.read('new', 1)).events).toHaveLength(1);
 });
 
-it('distinguishes local admission refusal from an unacknowledged write in both delivery modes', async () => {
+it('waits for a full client and refuses only what exceeds maxPending, in both delivery modes', async ({ onTestFinished }) => {
 	const platform = { publish: vi.fn(() => true) };
+	const durable = createReplay(client, { table, size: 1, cleanupInterval: 0, maxPending: 1 });
+	const available = createReplay(client, { table, size: 1, cleanupInterval: 0, maxPending: 1, localFanoutOnStorageFailure: true });
+	onTestFinished(() => { durable.destroy(); available.destroy(); });
+	await durable.ready();
+	await available.ready();
+	let waiting;
 	const blocker = await client.connect();
 	try {
 		await blocker.query('BEGIN');
@@ -63,6 +69,7 @@ it('distinguishes local admission refusal from an unacknowledged write in both d
 		const query = vi.spyOn(client.pool, 'query');
 		const occupied = client.query('SELECT pg_advisory_xact_lock(903171)');
 		try {
+			waiting = [durable, available].map((store, i) => store.publish(platform, 'first:' + i, 'ok', i));
 			await expect(durable.publish(platform, 'busy', 'ok', 1)).resolves.toMatchObject({
 				outcome: 'storage-rejected', persisted: false, broadcasted: false, error: { code: 'PG_CAPACITY_EXCEEDED' }
 			});
@@ -78,6 +85,7 @@ it('distinguishes local admission refusal from an unacknowledged write in both d
 			await occupied;
 		}
 	} finally { blocker.release(); }
+	for (const write of waiting) await expect(write).resolves.toMatchObject({ outcome: 'committed', seq: 1 });
 	expect((await durable.read('busy', 0)).events).toEqual([]);
 	await expect(durable.publish(platform, 'busy', 'ok', 1)).resolves.toMatchObject({
 		outcome: 'committed', persisted: true, broadcasted: true, seq: 1

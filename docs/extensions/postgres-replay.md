@@ -99,6 +99,8 @@ The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` 
 | `maxTopics` | `100` | Max topics holding replay state in the table, across every instance; past it the least recently used topic (publishes and reads count) loses its events. Set it above the number of topics in use at the same time ([topic limit](../replay-topics.md)) |
 | `autoMigrate` | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
 | `cleanupInterval` | `60000` | Maximum jitter delay between bounded cleanup passes in ms (0 disables); [retention limits](../postgres-retention.md) |
+| `maxPending` | `100000` | Publishes and batches this store holds at once, [waiting](../replay-topics.md#waits) or being written. Further ones get `storage-rejected` |
+| `maxPendingBytes` | `268435456` | UTF-8 bytes they may add up to |
 | `forgetUserId` | - | `({ topic, event, data }) => userId`: names the author of an event so that `purgeUser` can erase it ([right to erasure](erasure.md)) |
 | `forgetTenantId` | - | `({ topic, event, data }) => tenantId`, or `null` for an author without a tenant. Needed beside `forgetUserId` for [shared topics with tenants](erasure.md#shared-replay-topics); setting both makes `sharedParticipantKeys` true |
 

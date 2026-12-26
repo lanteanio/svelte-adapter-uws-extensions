@@ -41,6 +41,19 @@ export interface PgReplayOptions {
 	 */
 	maxDataBytes?: number;
 	/**
+	 * Publishes and batches this store holds at once, waiting for their topic or
+	 * a connection or being written. Further ones are refused with
+	 * `PG_CAPACITY_EXCEEDED` before anything is stored.
+	 * @default 100000
+	 */
+	maxPending?: number;
+	/**
+	 * UTF-8 bytes (topics, event names, encoded data and user ids) those may add
+	 * up to. A publish that finds no other one is taken whatever its size.
+	 * @default 268435456
+	 */
+	maxPendingBytes?: number;
+	/**
 	 * Max number of topics holding replay state in the table, as in the core
 	 * replay plugin: creating a topic past the cap deletes the events of the
 	 * least recently used one. That topic goes on with its number and epoch for

@@ -65,7 +65,7 @@ This verifies the server floor, not schema readiness, migration privileges, pool
 | `options.connectionTimeoutMillis` | `10000` | Maximum wait for pool checkout or a new connection. On owned pools, an `onConnect` hook has this same limit starting when the hook runs. |
 | `options.query_timeout` | `30000` | Driver query read deadline after checkout. The statement [can have run](#after-a-query-timeout). |
 | `options.statement_timeout` | `30000` | PostgreSQL execution deadline per statement. |
-| `maxInFlight` | `100` | Total unsettled wrapper `query()` and `connect()` operations, including [reserved replay writes](replay-topics.md#waits). |
+| `maxInFlight` | `100` | Total unsettled wrapper `query()` and `connect()` operations, including replay writes, which [wait for a slot](replay-topics.md#waits) instead of being refused. |
 
 Each setting accepts `0` to disable its bound. Timeout values must be integers from `0` through `2147483647` milliseconds; `maxInFlight` must be a non-negative safe integer. Choose overrides for long migrations or deliberate long-running statements; finite deadlines are a behavior change from the driver's unlimited defaults. Pool checkout and query execution are separate phases, so a query can consume both budgets. Configure timeout opt-outs on the factory's `options`; node-postgres does not treat a per-query `query_timeout: 0` as an override of a positive pool default.
 

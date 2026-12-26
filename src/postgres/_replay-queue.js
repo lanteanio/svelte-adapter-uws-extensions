@@ -4,23 +4,30 @@ import { TimeoutError } from '../shared/errors.js';
 import { clearTimer, monotonicNow, setTimer } from '../shared/runtime.js';
 import { pgFailure } from './_breaker.js';
 import { assertPgOpen, holdPgClose, onPgShutdown, ownsPgPool } from './_client-lifecycle.js';
-import { refusedBeforeAdmission, rejectedStatement } from './_pool-operations.js';
+import { capacityRefusal, refusedBeforeAdmission, rejectedStatement } from './_pool-operations.js';
 
 const RETRY_SINGLY = Symbol('retry rolled-back group');
 const GROUP_EVENTS = 100;
 const GROUP_BYTES = 1024 * 1024;
 
-function bytes(entry) {
-	return Buffer.byteLength(entry.topic) + Buffer.byteLength(entry.event) +
-		Buffer.byteLength(entry.payload) + Buffer.byteLength(entry.userId ?? '');
+function bytes({ batch, topic, event, payload, userId, values }) {
+	if (!batch) return Buffer.byteLength(topic) + Buffer.byteLength(event) + Buffer.byteLength(payload) + Buffer.byteLength(userId ?? '');
+	let total = 0;
+	for (let i = 0; i < values[0].length; i++) {
+		total += bytes({ topic: values[0][i], event: values[1][i], payload: values[2][i], userId: values[3][i] });
+	}
+	return total;
 }
 
 function direct(fn, ...args) { return fn(...args); }
 
 // Each edge points from an earlier call to a later one. A batch adds all
 // its edges synchronously. Only the last predecessor to finish starts it.
-export function createReplayQueue(client, { breaker, ensure, reserve, send, committed, refused, fallback }) {
+// `places` is the line for a slot of the pool, undefined on a client without
+// a limit. Only a call whose topics are free stands in it.
+export function createReplayQueue(client, { breaker, ensure, places, maxPending, maxPendingBytes, send, committed, refused, fallback }) {
 	const tails = new Map();
+	let pending = 0, pendingBytes = 0;
 	const owned = ownsPgPool(client);
 	const options = client.pool?.options;
 	const queryMs = options?.query_timeout > 0 ? Number(options.query_timeout) : 30000;
@@ -95,19 +102,19 @@ export function createReplayQueue(client, { breaker, ensure, reserve, send, comm
 		} catch (error) {
 			// A write that expired before its checkout can never bind.
 			const rejected = !binding.bound || refusedBeforeAdmission(error) || rejectedStatement(error);
-			for (const entry of entries) entry.slot?.release();
+			entries[0].slot?.release();
 			for (const entry of entries) entry.resolve(entry.run(refused, entry, error, rejected));
 			return;
 		}
+		// A platform callback may itself publish, even with maxInFlight one.
+		entries[0].slot?.release();
 		if (result === RETRY_SINGLY) {
 			for (const entry of entries) {
-				try { await entry.run(dispatch, [entry]); }
+				try { await entry.run(publish, [entry]); }
 				catch (error) { entry.reject(error); }
 			}
 			return;
 		}
-		// A platform callback may itself publish, even with maxInFlight one.
-		for (const entry of entries) entry.slot?.release();
 		committed(entries, result);
 	}
 
@@ -116,14 +123,25 @@ export function createReplayQueue(client, { breaker, ensure, reserve, send, comm
 		// everyone in it. A fresh arrival keeps its full attempt even
 		// when the preceding callers have spent most of their budget.
 		for (let i = 0; i < entries.length;) {
+			const first = entries[i];
+			first.slot = places?.place();
+			if (first.slot === null) {
+				try { first.slot = await places.wait(first.deadline - monotonicNow()); }
+				catch (error) {
+					waiting?.delete(first);
+					first.resolve(first.run(refused, first, error, true));
+					i++;
+					continue;
+				}
+			}
 			const now = monotonicNow();
 			const budget = entry => Math.max(0, Math.min(timeout, Math.ceil(entry.deadline - now)));
-			const ms = budget(entries[i]);
+			const ms = budget(first);
 			let end = i + 1;
 			while (end < entries.length && budget(entries[end]) === ms) end++;
 			const group = end === entries.length && !i ? entries : entries.slice(i, end);
 			if (waiting) for (const entry of group) waiting.delete(entry);
-			await entries[i].run(dispatch, group);
+			await first.run(dispatch, group);
 			i = end;
 		}
 	}
@@ -137,8 +155,9 @@ export function createReplayQueue(client, { breaker, ensure, reserve, send, comm
 		const first = entries[0];
 		try {
 			if (first.erase) {
-				try { first.resolve(await first.run(first.erase, first.slot)); }
-				finally { first.slot?.release(); }
+				const slot = await places?.take();
+				try { first.resolve(await first.run(first.erase, slot)); }
+				finally { slot?.release(); }
 			} else if (first.error) {
 				// An unsequenced fallback still has a place in live delivery.
 				first.resolve(first.run(refused, first, first.error, true));
@@ -146,14 +165,15 @@ export function createReplayQueue(client, { breaker, ensure, reserve, send, comm
 			} else {
 				// Dispatch resolves callers with their delivery promises. Only
 				// storage and the calls into the platform run inside the queue.
-				if (entries.length === 1) {
-					waiting?.delete(first);
-					await first.run(dispatch, entries);
-				} else await publish(entries);
+				await publish(entries);
 			}
 		} catch (error) {
 			for (const entry of entries) entry.reject(error);
 		} finally {
+			if (job.bytes) {
+				pending -= entries.length;
+				pendingBytes -= job.bytes;
+			}
 			if (barrier === job) barrier = undefined;
 			for (const topic of topics) {
 				if (tails.get(topic) === job) tails.delete(topic);
@@ -168,13 +188,20 @@ export function createReplayQueue(client, { breaker, ensure, reserve, send, comm
 	}
 
 	function enqueue(entry, topics = [entry.topic], behindAll = false) {
+		const size = entry.erase ? 0 : bytes(entry);
 		try {
 			assertPgOpen(client);
-			entry.slot = reserve?.();
+			if (size && pending && (pending >= maxPending || pendingBytes + size > maxPendingBytes)) {
+				throw capacityRefusal('too many replay publishes are waiting');
+			}
 		} catch (error) {
 			if (entry.erase) throw error;
 			if (!fallback || (!barrier && !topics.some(topic => tails.has(topic)))) return refused(entry, error, true);
 			entry.error = error;
+		}
+		if (size && !entry.error) {
+			pending++;
+			pendingBytes += size;
 		}
 		const result = Promise.withResolvers();
 		entry.resolve = result.resolve;
@@ -186,7 +213,7 @@ export function createReplayQueue(client, { breaker, ensure, reserve, send, comm
 		const groupable = !entry.erase && !entry.error && !entry.batch && entry.given === undefined;
 		const tail = groupable && tails.get(entry.topic);
 		if (tail?.waiting && tail.groupable && tail.entries.length < GROUP_EVENTS) {
-			const total = tail.bytes + bytes(entry);
+			const total = tail.bytes + size;
 			if (total <= GROUP_BYTES) {
 				entry.run = AsyncLocalStorage.snapshot();
 				waiting?.add(entry);
@@ -196,7 +223,7 @@ export function createReplayQueue(client, { breaker, ensure, reserve, send, comm
 			}
 		}
 
-		const job = { entries: [entry], topics, groupable, bytes: 0, next: [], waiting: 0 };
+		const job = { entries: [entry], topics, groupable, bytes: entry.error ? 0 : size, next: [], waiting: 0 };
 		function after(prior) {
 			if (!prior) return;
 			prior.next.push(job);
@@ -222,7 +249,6 @@ export function createReplayQueue(client, { breaker, ensure, reserve, send, comm
 		}
 		if (job.waiting) {
 			entry.run = AsyncLocalStorage.snapshot();
-			if (groupable) job.bytes = bytes(entry);
 			if (!entry.erase && !entry.error) waiting?.add(entry);
 		} else {
 			entry.run = direct;

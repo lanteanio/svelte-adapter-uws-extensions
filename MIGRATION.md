@@ -2024,6 +2024,11 @@ wrapper admission; configure the original pool and opt into `maxInFlight`
 explicitly. See [pool operation bounds](./docs/postgres-support.md#pool-operation-bounds)
 for cancellation, capacity accounting, metrics and direct-pool bypasses.
 
+Replay publishes are not refused at this limit. They [wait](./docs/replay-topics.md#waits)
+as in 0.5, up to 100,000 of them or 256 MiB for each store (`maxPending`,
+`maxPendingBytes`). A `publish()` past that resolves with `storage-rejected`
+and stores nothing, where 0.5 had no limit.
+
 PgBouncer rejects the default `statement_timeout` startup parameter unless its
 configuration accounts for it, in both session and transaction modes. Configure
 a finite backend-role deadline and use `options: { statement_timeout: 0 }` to

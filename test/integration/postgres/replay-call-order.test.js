@@ -90,21 +90,6 @@ function burst(n, replay = store) {
 	return Array.from({ length: n }, (_, i) => replay.publish(platform, 'room', 'step', i));
 }
 
-it('admits 100 calls on an owned pool and refuses only the overflow', async () => {
-	const writes = captureWrites();
-	const pending = burst(101);
-	await expect(pending.pop()).resolves.toMatchObject({
-		outcome: 'storage-rejected', persisted: false, error: { code: 'PG_CAPACITY_EXCEEDED' }
-	});
-	const results = await Promise.all(pending);
-	expect(results.map(r => r.seq)).toEqual(Array.from({ length: 100 }, (_, i) => i + 1));
-	expect(writes.map(r => r.name)).toEqual([single, batch]);
-	expect(writes[1].values[0]).toHaveLength(99);
-	expect((await store.since('room', 0)).map(r => r.data)).toEqual(Array.from({ length: 100 }, (_, i) => i));
-	expect(platform.published).toHaveLength(100);
-	await expect(store.publish(platform, 'room', 'step', 101)).resolves.toMatchObject({ seq: 101 });
-});
-
 it('bounds each statement but accepts 1000 calls on an external pool of one', async () => {
 	const pool = new pg.Pool({ connectionString: process.env.INTEGRATION_POSTGRES_URL, max: 1 });
 	const db = createPgClient({ pool });
@@ -372,7 +357,7 @@ it('drains queued writes and batches on an owned pool of one before closing it',
 	} finally { gate.resolve(); replay.destroy(); await db.end(); }
 });
 
-it('shares a configured limit across stores and releases admission before calling the platform', async () => {
+it('waits for a slot another store holds, which is free again before the platform is called', async () => {
 	const metrics = createMetrics();
 	const db = createPgClient({ pool: client.pool, maxInFlight: 1, metrics });
 	const first = createReplay(db, options);
@@ -389,13 +374,11 @@ it('shares a configured limit across stores and releases admission before callin
 			}
 		};
 		const pending = first.publish(target, 'room', 'step', 0);
-		await expect(other.publishBatch(platform, [message('other', 0)])).rejects.toMatchObject({
-			code: 'REPLAY_STORAGE_FAILED', cause: { code: 'PG_CAPACITY_EXCEEDED' }
-		});
+		await expect(other.publishBatch(platform, [message('other', 0)])).resolves.toBe(true);
 		await expect(pending).resolves.toMatchObject({ outcome: 'committed', seq: 1, broadcasted: true });
 		expect(live).toEqual([0, 1]);
-		expect(metrics.serialize()).toContain('postgres_admission_rejected_total{operation="query",reason="capacity"} 1');
-		await expect(other.publish(platform, 'other', 'step', 1)).resolves.toMatchObject({ seq: 1 });
+		expect(metrics.serialize()).not.toContain('reason="capacity"');
+		await expect(other.publish(platform, 'other', 'step', 1)).resolves.toMatchObject({ seq: 2 });
 	} finally { first.destroy(); other.destroy(); await db.end(); }
 });
 
@@ -576,33 +559,30 @@ it('keeps the first topic count inside the reservation while checkout is blocked
 			next = [1, 2, 3].map(n => replay.publish(platform, 'room', 'step', n));
 		} finally { lease.release(); }
 		const results = await Promise.all([first, ...next]);
-		expect(results.slice(0, 3).map(r => r.seq)).toEqual([1, 2, 3]);
-		expect(results[3]).toMatchObject({ persisted: false, error: { code: 'PG_CAPACITY_EXCEEDED' } });
-		expect(await replay.seq('room')).toBe(3);
+		expect(results.map(r => r.seq)).toEqual([1, 2, 3, 4]);
 	} finally { replay.destroy(); await db.end(); }
 });
 
-it('reserves the whole admitted burst against competing reads', async () => {
+it('leaves the slots a burst does not need to competing reads', async () => {
 	const db = createPgClient({ connectionString, autoShutdown: false, options: { max: 1 } });
 	const replay = createReplay(db, options);
 	try {
 		await replay.ready();
 		await replay.seq('room');
 		const lease = await db.connect();
-		const writes = burst(100, replay);
+		const writes = [...burst(100, replay), ...Array.from({ length: 100 }, (_, i) => replay.publish(platform, 'pending:' + i, 'step', 0))];
 		const reads = Promise.allSettled(Array.from({ length: 99 }, () => replay.seq('other')));
 		await delay(25);
 		lease.release();
 		const results = await Promise.all(writes);
-		expect(results.filter(r => r.persisted)).toHaveLength(100);
-		expect((await reads).every(r => r.reason?.code === 'PG_CAPACITY_EXCEEDED')).toBe(true);
+		expect(results.every(r => r.outcome === 'committed')).toBe(true);
+		expect((await reads).every(r => r.status === 'fulfilled')).toBe(true);
 		expect(await replay.seq('room')).toBe(100);
 	} finally { replay.destroy(); await db.end(); }
 });
 
 it.each([false, true])('orders live capacity fallback behind accepted writes (batch %s)', async batched => {
-	const db = createPgClient({ pool: client.pool, maxInFlight: 2 });
-	const replay = createReplay(db, { ...options, localFanoutOnStorageFailure: true });
+	const replay = createReplay(client, { ...options, maxPending: 2, localFanoutOnStorageFailure: true });
 	try {
 		await replay.ready();
 		await replay.seq('room');
@@ -614,6 +594,63 @@ it.each([false, true])('orders live capacity fallback behind accepted writes (ba
 		expect(platform.published.filter(r => r.topic === 'room').map(r => [r.data, r.options.seq]))
 			.toEqual([[0, 1], [1, 2], [2, false]]);
 		expect(await replay.seq('room')).toBe(2);
+	} finally { replay.destroy(); }
+});
+
+it.each([[1, 5000], [8, 5000], [480, 480]])('stores a burst over %i topic(s) that is larger than the limit of the client (%i publishes)', async (count, total) => {
+	const db = createPgClient({ connectionString, autoShutdown: false });
+	const replay = createReplay(db, { ...options, size: total, maxTopics: 1000 });
+	try {
+		const names = Array.from({ length: count }, (_, i) => 'burst:' + i);
+		const results = Promise.all(Array.from({ length: total }, (_, i) => replay.publish(platform, names[i % count], 'step', i)));
+		// Everybody else on the client still gets a slot.
+		await expect(Promise.all(Array.from({ length: 50 }, () => db.query('SELECT 1')))).resolves.toHaveLength(50);
+		expect((await results).filter(r => r.outcome !== 'committed')).toEqual([]);
+		const wanted = names.map((_, topic) => Array.from({ length: total / count }, (_, i) => topic + i * count));
+		const live = names.map(() => []), stored = names.map(() => []);
+		for (const { topic, data } of platform.published) live[topic.slice(6)].push(data);
+		for (const { topic, data } of (await client.query(`SELECT topic, data FROM ${table} ORDER BY seq`)).rows) stored[topic.slice(6)].push(data);
+		expect(live).toEqual(wanted);
+		expect(stored).toEqual(wanted);
+	} finally { replay.destroy(); await db.end(); }
+});
+
+it('trims and evicts in a burst without a refused statement', async () => {
+	const db = createPgClient({ connectionString, autoShutdown: false, maxInFlight: 10 });
+	const replay = createReplay(db, { ...options, size: 5, maxTopics: 5 });
+	try {
+		const results = await Promise.all([
+			...Array.from({ length: 200 }, (_, i) => replay.publish(platform, 'counted', 'step', i, { seq: i + 1 })),
+			...Array.from({ length: 200 }, (_, i) => replay.publish(platform, 'topic:' + i, 'step', i))
+		]);
+		expect(results.filter(r => r.outcome !== 'committed')).toEqual([]);
+	} finally { replay.destroy(); await db.end(); }
+});
+
+it.each([['maxPending', { maxPending: 3 }], ['maxPendingBytes', { maxPendingBytes: 30 }]])('refuses what exceeds %s and takes publishes again afterwards', async (_, limit) => {
+	const replay = createReplay(client, { ...options, ...limit });
+	try {
+		// Ten bytes each: "room", "step" and two digits.
+		const results = await Promise.all([10, 11, 12, 13, 14].map(data => replay.publish(platform, 'room', 'step', data)));
+		expect(results.map(r => r.outcome)).toEqual(['committed', 'committed', 'committed', 'storage-rejected', 'storage-rejected']);
+		expect(results[3]).toMatchObject({ persisted: false, broadcasted: false, error: { code: 'PG_CAPACITY_EXCEEDED' } });
+		await expect(replay.publishBatch(platform, [message('room', 15), message('other', 16)])).resolves.toBe(true);
+		// One that finds the store idle goes through whatever its size.
+		await expect(replay.publish(platform, 'room', 'step', 'x'.repeat(100))).resolves.toMatchObject({ outcome: 'committed', seq: 5 });
+		expect(platform.published.map(r => r.data)).toEqual([10, 11, 12, 15, 16, 'x'.repeat(100)]);
+	} finally { replay.destroy(); }
+});
+
+it('gives up waiting for a slot after its deadline', async () => {
+	const db = createPgClient({ connectionString, autoShutdown: false, maxInFlight: 1, options: { connectionTimeoutMillis: 200, query_timeout: 200 } });
+	const replay = createReplay(db, options);
+	try {
+		await replay.ready();
+		await replay.seq('room');
+		const held = db.query({ text: 'SELECT pg_sleep(1.5)', query_timeout: 5000 });
+		await expect(replay.publish(platform, 'room', 'step', 0)).resolves.toMatchObject({ outcome: 'storage-rejected', error: { code: 'OPERATION_TIMEOUT' } });
+		await held;
+		await expect(replay.publish(platform, 'room', 'step', 1)).resolves.toMatchObject({ outcome: 'committed', seq: 1 });
 	} finally { replay.destroy(); await db.end(); }
 });
 
@@ -846,16 +883,16 @@ it.each([false, true])('uses one slot across cold startup, count, erasure and pu
 	} finally { replay.destroy(); await db.end(); }
 });
 
-it('retains the admission limit through a grouped rollback and releases all slots', async () => {
-	const db = createPgClient({ pool: client.pool, maxInFlight: 4, metrics: createMetrics() });
+it('releases its slot after a grouped rollback', async () => {
+	const db = createPgClient({ pool: client.pool, maxInFlight: 1, metrics: createMetrics() });
 	const replay = createReplay(db, options);
 	try {
 		const pending = [0, 1, refused, 3].map(data => replay.publish(platform, 'room', step(data), data));
-		await expect(db.connect().then(lease => lease.release())).rejects.toMatchObject({ code: 'PG_CAPACITY_EXCEEDED' });
 		const results = await Promise.all(pending);
 		expect(results.map(r => r.seq)).toEqual([1, 2, undefined, 3]);
 		expect(results[2].error.code).toBe('22021');
 		expect((await Promise.all(burst(4, replay))).map(r => r.seq)).toEqual([4, 5, 6, 7]);
+		await expect(db.query('SELECT 1')).resolves.toMatchObject({ rowCount: 1 });
 	} finally { replay.destroy(); await db.end(); }
 });
 
