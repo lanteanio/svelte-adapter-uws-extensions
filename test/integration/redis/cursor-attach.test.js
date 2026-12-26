@@ -165,26 +165,25 @@ describe('cursor attach on real servers', () => {
 		outsider.send(subscribe('__cursor:canvas'));
 		await outsider.until({ type: 'subscribe-denied', topic: '__cursor:canvas', reason: 'FORBIDDEN' });
 
-		// The server itself let this one in, so the rule is not asked again.
+		// The server itself let this one in. The refusal takes nothing away.
 		const guest = await b.server.connect('guest');
 		await b.cursor.attach(guest.ws, 'canvas', b.server.platform);
 		guest.send(subscribe('__cursor:canvas'));
-		await guest.until({ type: 'subscribed', topic: '__cursor:canvas' });
+		await guest.until({ type: 'subscribe-denied', topic: '__cursor:canvas' });
 		mover.send(move('canvas', 2));
 		await vi.waitFor(() => expect(xs(guest)).toContain(2));
 		expect(outsider.of('__cursor:canvas').filter((frame) => frame.event)).toEqual([]);
 	});
 
-	it('refuses a connection that is detached while its own subscribe waits', async () => {
-		const b = await startOpen((cursor, ws, topic, ctx) => topic === 'canvas' ? false : cursor.hooks.subscribe(ws, topic, ctx));
+	it('does not open a refused room to a connection that is detached before its own subscribe lands', async () => {
+		const b = await startOpen(async (cursor, ws, topic, ctx) => {
+			if (topic === 'canvas') return false;
+			const answer = await cursor.hooks.subscribe(ws, topic, ctx);
+			cursor.detach(ws, 'canvas', ctx.platform);
+			return answer;
+		});
 		const guest = await b.server.connect('guest');
 		await b.cursor.attach(guest.ws, 'canvas', b.server.platform);
-		const list = b.cursor.list;
-		b.cursor.list = async (topic) => {
-			const cursors = await list(topic);
-			b.cursor.detach(guest.ws, topic, b.server.platform);
-			return cursors;
-		};
 		guest.send(subscribe('__cursor:canvas'));
 		await guest.until({ type: 'subscribe-denied', topic: '__cursor:canvas', reason: 'FORBIDDEN' });
 		expect(guest.ws.isSubscribed('__cursor:canvas')).toBe(false);

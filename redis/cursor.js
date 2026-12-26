@@ -800,19 +800,14 @@ export function createCursor(client, options = {}) {
 		// A subscribe hook that calls this for its own topic would ask itself
 		// forever. The check that called it decides.
 		if (inWatchCheck(ws, topic)) return;
-		// The server already let an attached connection in.
-		const attached = hasCursorMembership(ws, topic);
-		if (!attached) {
-			const denial = await checkWatch(ws, topic, platform);
-			if (denial) return denial;
-		}
+		// Asked for an attached connection too: the adapter subscribes only after
+		// this returns, and would open the room again to one detached by then.
+		const denial = await checkWatch(ws, topic, platform);
+		if (denial) return denial;
 		// As in attach(): a watcher needs the moves of the other instances.
 		ensureSubscriber(platform);
 		if (subscriberReady) await subscriberReady;
-		const cursors = await tracker.list(topic);
-		// Detached while this waited: nobody asked the rule for this one.
-		if (attached && !hasCursorMembership(ws, topic)) return 'FORBIDDEN';
-		sendCursors(ws, topic, cursors, platform);
+		await tracker.snapshot(ws, topic, platform);
 	}
 
 	/** @type {RedisCursorTracker} */
