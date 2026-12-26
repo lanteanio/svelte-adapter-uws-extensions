@@ -26,7 +26,11 @@ export interface RedisGroupOptions {
 	 * `undefined` to accept it unchanged. Throwing also fails closed.
 	 */
 	onJoin?: (ws: WebSocket<any>, role: GroupRole) => GroupRole | false | void;
-	/** Called after a member leaves. */
+	/**
+	 * Called after a member leaves, and after a join that others heard of was
+	 * cancelled, but not for a visitor whom `onJoin` let in but who never
+	 * became a member.
+	 */
 	onLeave?: (ws: WebSocket<any>, role: GroupRole) => void;
 	/** Called when a join is rejected because the group is full. */
 	onFull?: (ws: WebSocket<any>, role: GroupRole) => void;
@@ -98,8 +102,12 @@ export interface RedisGroup {
 	 *
 	 * `subscribe` auto-joins when the client subscribes to this group's internal
 	 * topic `__group:{name}`, and resolves `false` when the group is full or
-	 * closed. `__group:` is a registered plugin namespace, as for the adapter's
-	 * groups plugin: the client subscribe reaches this hook without
+	 * closed. A client that leaves the group and joins it again within 250 ms
+	 * joins when that time is over. It resolves `'RATE_LIMITED'` when the client
+	 * left before its join was done, and `false` when `leave()` took it out.
+	 *
+	 * `__group:` is a registered plugin namespace, as for the adapter's groups
+	 * plugin: the client subscribe reaches this hook without
 	 * `allowSystemTopicSubscribe` and under an armed `authorizeWireSubscribe`
 	 * gate, and it lands only when `join()` subscribed the socket.
 	 * `unsubscribe` auto-leaves when the client unsubscribes (requires core v0.4.0+).
@@ -119,7 +127,7 @@ export interface RedisGroup {
 	 * ```
 	 */
 	hooks: {
-		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<false | void>;
+		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<false | 'RATE_LIMITED' | void>;
 		unsubscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<void>;
 		close(ws: WebSocket<any>, ctx: { platform: Platform }): Promise<void>;
 	};

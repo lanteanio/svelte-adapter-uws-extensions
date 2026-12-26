@@ -44,6 +44,7 @@
  */
 
 import { types } from 'node:util';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import {
@@ -281,6 +282,27 @@ function fitsFlatData(data, limit) {
 		if (bytes > limit) return false;
 	}
 	return bytes <= limit;
+}
+
+/**
+ * The attach() calls whose check is around the running code. attach() asks the
+ * application's subscribe hook, and a hook that calls attach() for the topic it
+ * is deciding would be asked again by its own call until the stack is full. A
+ * list of the pairs being checked would not do: an attach() from another
+ * message would find its pair there and report success before the answer.
+ * `refused` is undefined until the check has answered.
+ * @type {AsyncLocalStorage<{ ws: any, topic: string, outer: any, refused: string | symbol | null | undefined }>}
+ */
+const attachChecks = new AsyncLocalStorage();
+
+/** The answer to an attach() in a hook whose subscribe was taken back: nothing to open, and nobody to tell. */
+const WITHDRAWN = Symbol('withdrawn');
+
+/** The attach() for this connection and topic whose check led to the running code. */
+function askingAttach(ws, topic) {
+	let attach = attachChecks.getStore();
+	while (attach && (attach.ws !== ws || attach.topic !== topic)) attach = attach.outer;
+	return attach;
 }
 
 /**
@@ -1059,12 +1081,14 @@ export function createCursor(client, options = {}) {
 	 * that cannot authorize is refused before the socket is looked at, and
 	 * the check's own denial reason is answered even when the socket closed
 	 * while the check ran. Only a refusal without a reason reports the
-	 * closed socket.
+	 * closed socket. Without `options` it is a call of server code, which can
+	 * come from the application's subscribe hook for the topic. The check then
+	 * runs that hook once more, and the tap goes with the subscribe.
 	 * @param {any} ws
 	 * @param {string} topic
 	 * @param {any} platform
 	 * @param {{ requireGrant?: boolean }} [options]
-	 * @returns {Promise<string | null>}
+	 * @returns {Promise<string | typeof WITHDRAWN | null>}
 	 */
 	async function admitTap(ws, topic, platform, options) {
 		if (!platform || typeof platform.checkSubscribe !== 'function') return 'FORBIDDEN';
@@ -1091,7 +1115,7 @@ export function createCursor(client, options = {}) {
 				if (hasWsSubscription(ws, topic)) return true;
 				approvedWithoutMembership = !held || holdsRoom(ws, topic) !== false;
 				return false;
-			});
+			}, { runsHook: options === undefined });
 			return (base.allowed && base.live) || approvedWithoutMembership;
 		}
 
@@ -1108,7 +1132,8 @@ export function createCursor(client, options = {}) {
 			if (reason !== null) return reason;
 			return isSubscriptionSettled(ws) ? 'WS_CLOSED' : 'FORBIDDEN';
 		}
-		const { allowed, live } = await pendingSubscribe(ws, tap, land);
+		const { allowed, live, withdrawn } = await pendingSubscribe(ws, tap, land, { inHook: options === undefined });
+		if (withdrawn) return WITHDRAWN;
 		return allowed && live ? null : refusal();
 	}
 
@@ -1378,12 +1403,29 @@ export function createCursor(client, options = {}) {
 			// a platform that may not validate names itself.
 			const invalid = invalidTopicReason(topic);
 			if (invalid) throw new TypeError('cursor.attach: ' + invalid);
+			const asking = askingAttach(ws, topic);
+			// Called from the hook that is deciding the topic: the attach that
+			// asked it grants the tap once it has answered.
+			if (asking && asking.refused === undefined) return;
 			// Authorize BEFORE granting any membership. Subscribing first and
 			// checking afterwards would leave a denied connection subscribed to
 			// __cursor:{topic} (receiving every broadcast) and holding the
 			// membership the frame gate checks, so the denial would withhold
 			// only the snapshot.
-			const denial = await admitTap(ws, topic, platform);
+			// A hook that did not wait for its attach gets here after its answer.
+			// Asking it again would never end, so the answer counts for this call.
+			let denial = asking ? asking.refused : null;
+			if (denial === null) {
+				if (asking && hasWsSubscription(ws, '__cursor:' + topic)) return;
+				const attach = { ws, topic, outer: attachChecks.getStore(), refused: undefined };
+				denial = 'FORBIDDEN';
+				try {
+					denial = await attachChecks.run(attach, () => admitTap(ws, topic, platform));
+				} finally {
+					attach.refused = denial;
+				}
+			}
+			if (denial === WITHDRAWN) return;
 			if (denial === 'WS_CLOSED') {
 				mAttachesAborted?.inc({ topic: mt(topic), reason: 'ws_closed' });
 				throw new WsClosedError('cursor.attach', topic);

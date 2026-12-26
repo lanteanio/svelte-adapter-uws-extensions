@@ -108,7 +108,7 @@ describe('ratelimit emergency scale', () => {
 			await limiter.emergency.clear();
 			const named = createRateLimit(client, { points: 10, interval: 60000, keyBy: () => 'emergency' });
 			await named.consume(mockWs());
-			const bucket = client.key('v2:ratelimit:[null,"emergency"]');
+			const bucket = client.key('v2:ratelimit:10/60000/0:[null,"emergency"]');
 			expect(await client.redis.exists(bucket)).toBe(1);
 			expect(await client.redis.exists(legacy)).toBe(0);
 			await named.clear();
@@ -384,8 +384,8 @@ describe('composite ratelimit', () => {
 			await composite.consume(mockWs({ user: 'u1', ip: '1.2.3.4', org: 'acme' }));
 			const keys = [...client._hashes.keys()].filter((k) => k.includes('ratelimitc')).sort();
 			expect(keys).toEqual([
-				'test:v1:ratelimitc:{t:acme}:account\0u1',
-				'test:v1:ratelimitc:{t:acme}:ip\x001.2.3.4'
+				'test:v1:ratelimitc:{t:acme}:account:2/60000/0\0u1',
+				'test:v1:ratelimitc:{t:acme}:ip:3/60000/0\x001.2.3.4'
 			]);
 		});
 	});

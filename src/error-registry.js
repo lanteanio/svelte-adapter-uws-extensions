@@ -111,6 +111,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	REGISTRY_INDEX_BUCKET: 'EXTENSIONS-ERR-REGISTRY-INDEX-BUCKET',
 	REGISTRY_USER_INDEX: 'EXTENSIONS-ERR-REGISTRY-USER-INDEX',
 	REGISTRY_ID_INVALID: 'EXTENSIONS-ERR-REGISTRY-ID-INVALID',
+	SESSION_UPGRADE_ANSWER: 'EXTENSIONS-ERR-SESSION-UPGRADE-ANSWER',
 	RELAY_EXPIRED: 'EXTENSIONS-ERR-RELAY-EXPIRED',
 	PUBSUB_RELAY_BURST: 'EXTENSIONS-ERR-PUBSUB-RELAY-BURST',
 	PUBSUB_SYSTEM_CHANNEL_REFUSED: 'EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED',
@@ -1017,6 +1018,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'None; a connection that returns a usable id is registered.',
 		nextAction: 'Return the text of the id, for example String(user._id) for a MongoDB ObjectId. A finite number or bigint is registered as its text; null, undefined, an empty string and false mean that the connection has no id.',
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-id-invalid'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.SESSION_UPGRADE_ANSWER,
+		event: 'redis.session.upgrade-answer.empty', component: 'runtime.redis.session', severity: 'error',
+		problemPrefix: 'The upgrade hook given to withHooks() returned a value that names no user, so the connection was refused with 401.',
+		cause: 'The hook answered null, undefined, 0, NaN or an empty string, bare or as the user data of upgradeResponse(). Those are the answers of a lookup that found nobody. The message names the type of the answer.',
+		consequence: 'The client cannot open its WebSocket, and no session is loaded for it. Reported at most once a minute for each withHooks() call.',
+		automaticRecovery: 'None. The client retries by reconnecting, which runs the hook again.',
+		nextAction: 'Return an object to accept, {} for a visitor without user data, and false to refuse.',
+		sources: ['src/redis/session.js'], anchor: 'extensions-err-session-upgrade-answer'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.RELAY_EXPIRED,

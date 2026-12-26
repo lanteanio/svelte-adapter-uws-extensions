@@ -13,6 +13,7 @@ import { mockWs } from '../helpers/mock-ws.js';
 import { createLocalIndex } from '../../src/redis/presence/local-index.js';
 import { createPresence, WsClosedError } from '../../src/redis/presence.js';
 import { createPresence as createMemoryPresence } from 'svelte-adapter-uws/plugins/presence';
+import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
@@ -2686,7 +2687,7 @@ describe('redis presence', () => {
 			expect(state.data).toEqual({ '1': { id: '1', name: 'Alice' } });
 		});
 
-		it('collapses a same-tick update into the join roster (durable rides, transient dropped)', async () => {
+		it('collapses a same-tick update into the join roster (durable rides, transient follows as an update)', async () => {
 			const lp = mockPlatform();
 			const local = createPresence(client, {
 				key: 'id',
@@ -2705,7 +2706,7 @@ describe('redis presence', () => {
 			const diffs = lp.published.filter((p) => p.event === 'diff');
 			expect(diffs).toHaveLength(1);
 			expect(diffs[0].data.joins).toEqual({ '1': { id: '1', name: 'Alice', color: 'red' } });
-			expect(diffs[0].data.updates).toBeUndefined();
+			expect(diffs[0].data.updates).toEqual({ '1': { typing: true } });
 			local.destroy();
 		});
 
@@ -3183,6 +3184,217 @@ describe('redis presence - wire presence-snapshot rate limiting', () => {
 		} finally {
 			limited.destroy();
 		}
+	});
+
+	describe('repeated joins', () => {
+		const later = (ms) => new Promise((r) => setTimeout(r, ms));
+		const enter = (ws, topic = 'room', on = presence) => on.hooks.subscribe(ws, topic, { platform });
+		const exit = (ws, topic = 'room', on = presence) => on.hooks.unsubscribe(ws, topic, { platform });
+		const rosters = (ws) => platform.sent.filter((s) => s.ws === ws && s.event === 'state').length;
+
+		it('joins at once the first time and after the cooldown, and in between when it is over', async () => {
+			const ws = mockWs({ id: 'a' });
+			await enter(ws);
+			expect(rosters(ws)).toBe(1);
+			await exit(ws);
+			const publish = vi.spyOn(client.redis, 'publish');
+			const second = enter(ws);
+			await later(20);
+			expect([rosters(ws), await presence.count('room'), publish.mock.calls.length]).toEqual([1, 0, 0]);
+			mono += 250;
+			await second;
+			expect([rosters(ws), await presence.count('room')]).toEqual([2, 1]);
+			mono += 250;
+			await exit(ws);
+			await enter(ws);
+			expect(rosters(ws)).toBe(3);
+		});
+
+		it('asks Redis for nothing when the client is gone before its turn', async () => {
+			for (const end of ['unsubscribe', 'leave', 'leave one topic', 'close', 'clear']) {
+				const ws = mockWs({ id: 'a' });
+				await enter(ws);
+				await exit(ws);
+				const publish = vi.spyOn(client.redis, 'publish');
+				const second = enter(ws);
+				if (end === 'unsubscribe') await exit(ws);
+				else if (end === 'leave') await presence.leave(ws, platform);
+				else if (end === 'leave one topic') await presence.leave(ws, platform, 'room');
+				else if (end === 'close') await presence.hooks.close(ws, { platform, code: 1006 });
+				else await presence.clear();
+				expect(await second, end).toBe('RATE_LIMITED');
+				mono += 1000;
+				await later(20);
+				expect([rosters(ws), await presence.count('room')], end).toEqual([1, 0]);
+				if (end !== 'clear') expect(publish, end).not.toHaveBeenCalled();
+				publish.mockRestore();
+			}
+		});
+
+		it('lets the subscribes that wait for one topic share the turn, and refuses one that finds the queue full', async () => {
+			const ws = mockWs({ id: 'a' });
+			await enter(ws);
+			await exit(ws);
+			const both = [enter(ws), enter(ws)];
+			mono += 250;
+			expect(await Promise.all(both)).toEqual([undefined, undefined]);
+			expect([rosters(ws), await presence.count('room')]).toEqual([2, 1]);
+
+			const slow = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, maxTopicsPerConnection: 1, snapshotRateLimit: { burst: 1, refillPerSec: 0.001 } });
+			try {
+				const other = mockWs({ id: 'b' });
+				await enter(other, 'first', slow);
+				await exit(other, 'first', slow);
+				const waiting = Array.from({ length: 512 }, (_, i) => enter(other, 'full-' + i, slow));
+				expect(await enter(other, 'one-more', slow)).toBe('RATE_LIMITED');
+				await slow.hooks.close(other, { platform, code: 1006 });
+				expect(new Set(await Promise.all(waiting))).toEqual(new Set(['RATE_LIMITED']));
+			} finally {
+				slow.destroy();
+			}
+		});
+
+		it('joins every topic a connection may hold at once, and a repeated subscribe of a member costs nothing', async () => {
+			const limited = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, maxTopicsPerConnection: 30, snapshotRateLimit: { burst: 1 } });
+			try {
+				const ws = mockWs({ id: 'a' });
+				for (let round = 0; round < 3; round++) await Promise.all(Array.from({ length: 30 }, (_, i) => enter(ws, 'many-' + i, limited)));
+				expect(await limited.count('many-29')).toBe(1);
+				expect(rosters(ws)).toBe(30);
+			} finally {
+				limited.destroy();
+			}
+		});
+
+		describe('of a client that says something meanwhile', () => {
+			let said;
+			afterEach(() => said?.destroy());
+			/** A client whose second join waits for its turn. */
+			async function waiting(options) {
+				said?.destroy();
+				said = createPresence(client, {
+					heartbeat: 60000, ttlSeconds: 180, select: (ud) => ({ id: ud.id }),
+					clientUpdateFields: ['tool', 'status', 'typing'], transient: ['typing'], ...options
+				});
+				const ws = mockWs({ id: 'a' }), topic = 'said-' + Math.random();
+				await enter(ws, topic, said);
+				await exit(ws, topic, said);
+				said.flushDiffs();
+				platform.reset();
+				return {
+					ws, topic, joined: enter(ws, topic, said),
+					say: (fields) => said.hooks.message(ws, { data: { type: 'presence-update', topic, fields }, platform }),
+					/** What other members were told, and what Redis keeps. */
+					async seen() {
+						await later(20);
+						said.flushDiffs();
+						const told = platform.published.filter((f) => f.event === 'diff').map((f) => f.data);
+						return [told.flatMap((diff) => [diff.joins.a, diff.updates?.a]).filter(Boolean), await said.list(topic)];
+					}
+				};
+			}
+
+			it('keeps the fields for its turn, and tells them with the join', async () => {
+				const { ws, topic, joined, say, seen } = await waiting();
+				say({ tool: 'pen', status: 'here' });
+				say({ tool: 'brush', role: 'admin', typing: true });
+				await said.update(ws, topic, { status: 'away' }, platform);
+				expect(await seen()).toEqual([[], []]);
+				mono += 250;
+				expect(await joined).toBeUndefined();
+				expect(await seen()).toEqual([[{ id: 'a', tool: 'brush', status: 'away' }, { typing: true }], [{ id: 'a', tool: 'brush', status: 'away' }]]);
+				// They belong to that join. The next one starts without them.
+				await exit(ws, topic, said);
+				mono += 250;
+				await enter(ws, topic, said);
+				expect((await seen())[1]).toEqual([{ id: 'a' }]);
+			});
+
+			it('keeps what comes while the join asks Redis, in the order it was said', async () => {
+				const { joined, say, seen } = await waiting();
+				say({ tool: 'pen', status: 'here' });
+				const release = [];
+				const read = client.redis.hgetall.bind(client.redis);
+				vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async (key) => {
+					await new Promise((resolve) => release.push(resolve));
+					return read(key);
+				});
+				mono += 250;
+				await expect.poll(() => release.length).toBe(1);
+				say({ tool: 'brush' });
+				release[0]();
+				expect(await joined).toBeUndefined();
+				expect((await seen())[1]).toEqual([{ id: 'a', tool: 'brush', status: 'here' }]);
+			});
+
+			it('gives them to the join of server code that comes first', async () => {
+				const { ws, topic, joined, say, seen } = await waiting();
+				say({ tool: 'pen' });
+				await said.join(ws, topic, platform);
+				expect((await seen())[1]).toEqual([{ id: 'a', tool: 'pen' }]);
+				say({ tool: 'brush' });
+				mono += 250;
+				await joined;
+				expect((await seen())[1]).toEqual([{ id: 'a', tool: 'brush' }]);
+			});
+
+			it('forgets them with the join they were meant for', async () => {
+				for (const end of ['unsubscribe', 'leave', 'close', 'clear', 'topic lost']) {
+					const { ws, topic, joined, say, seen } = await waiting();
+					say({ tool: 'pen' });
+					if (end === 'unsubscribe') await exit(ws, topic, said);
+					else if (end === 'leave') await said.leave(ws, platform);
+					else if (end === 'close') await said.hooks.close(ws, { platform, code: 1006 });
+					else if (end === 'clear') await said.clear();
+					else trackedSubscribe(ws, topic) && trackedUnsubscribe(ws, topic);
+					expect(await joined, end).toBe('RATE_LIMITED');
+					mono += 1000;
+					expect(await enter(end === 'close' ? mockWs({ id: 'a' }) : ws, topic, said), end).toBeUndefined();
+					expect((await seen())[1], end).toEqual([{ id: 'a' }]);
+				}
+			});
+
+			it('keeps no more of them than one update may hold', async () => {
+				// {"tool":"xxxxxxx"} has 18 bytes.
+				const { joined, say, seen } = await waiting({ maxFieldsBytes: 18 });
+				say({ tool: 'x'.repeat(8) });
+				say({ tool: 'x'.repeat(7) });
+				say({ status: 1 });
+				say({ tool: 'y'.repeat(7) });
+				mono += 250;
+				await joined;
+				expect((await seen())[1]).toEqual([{ id: 'a', tool: 'y'.repeat(7) }]);
+			});
+		});
+
+		it('keeps every join immediate with false, and a direct join always', async () => {
+			const unlimited = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, snapshotRateLimit: false });
+			try {
+				const ws = mockWs({ id: 'a' });
+				for (let i = 0; i < 5; i++) {
+					await enter(ws, 'open', unlimited);
+					await exit(ws, 'open', unlimited);
+					await presence.join(ws, 'direct', platform);
+					await presence.leave(ws, platform, 'direct');
+				}
+				expect(rosters(ws)).toBe(10);
+			} finally {
+				unlimited.destroy();
+			}
+		});
+
+		it('paces a subscribe to the tap like a snapshot request', async () => {
+			const ws = mockWs({ id: 'viewer' });
+			expect(await enter(ws, '__presence:room')).toBeUndefined();
+			expect(rosters(ws)).toBe(1);
+			await exit(ws, '__presence:room');
+			const second = enter(ws, '__presence:room');
+			await later(20);
+			expect(rosters(ws)).toBe(1);
+			mono += 250;
+			expect(await second).toBeUndefined();
+			expect(rosters(ws)).toBe(2);
+		});
 	});
 
 	it('validates snapshotRateLimit options and allows disabling with false', async () => {

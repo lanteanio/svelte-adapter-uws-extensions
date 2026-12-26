@@ -14,7 +14,7 @@
  */
 
 import { adapterModule } from './adapter.js';
-const { trackedSubscribe, trackedUnsubscribe, markSideEffectHooks } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
+const { observeSubscriptionRemovals, trackedSubscribe, trackedUnsubscribe, markSideEffectHooks } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
 
 export const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
 
@@ -27,6 +27,36 @@ export const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
  */
 export function addWsSubscription(ws, topic) {
 	return trackedSubscribe(ws, topic);
+}
+
+/**
+ * Take a turn of a rate limiter for a client's subscribe. Every subscribe that
+ * waits for one topic shares the turn, and the adapter decides about each.
+ *
+ * The answer is false when the turn is refused, or when the connection lost
+ * `wireTopic` while it waited. The caller has to refuse the subscribe then: an
+ * older subscribe that is undone also takes the topic back, and the adapter
+ * would admit the newer one, whose turn that ended as well.
+ *
+ * @param {import('./snapshot-rate-limit.js').SnapshotRateLimit} turns
+ * @param {any} ws
+ * @param {string} topic
+ * @param {string} wireTopic - the name the connection holds the topic under
+ * @returns {boolean | Promise<boolean>}
+ */
+export function takeTurn(turns, ws, topic, wireTopic) {
+	const turn = turns.request(ws, topic, true);
+	if (!turn) return turn === undefined;
+	let lost = false;
+	const stop = observeSubscriptionRemovals(ws, (removed) => {
+		if (removed !== wireTopic) return;
+		lost = true;
+		turns.cancel(ws, topic);
+	});
+	return turn.then((admitted) => {
+		stop?.();
+		return admitted && !lost;
+	});
 }
 
 /**

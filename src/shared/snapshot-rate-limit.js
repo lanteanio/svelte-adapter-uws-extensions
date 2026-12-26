@@ -17,7 +17,10 @@ export const SNAPSHOT_RATE_LIMIT_KEYS = new Set(['cooldownMs', 'burst', 'refillP
 
 /**
  * @typedef {{
- *   request(ws: any, topic: string): false | Promise<boolean> | undefined,
+ *   request(ws: any, topic: string, shared?: boolean): false | Promise<boolean> | undefined,
+ *   waiting(ws: any, topic: string): Record<string, any> | undefined,
+ *   cancel(ws: any, topic: string): void,
+ *   unserved(ws: any, topic: string): void,
  *   close(ws: any): void,
  *   clear(): void
  * }} SnapshotRateLimit
@@ -28,20 +31,22 @@ export const SNAPSHOT_RATE_LIMIT_KEYS = new Set(['cooldownMs', 'burst', 'refillP
  *
  * @param {string} label - Factory error prefix (e.g. `'redis presence'`).
  * @param {boolean | { cooldownMs?: number, burst?: number, refillPerSec?: number }} [option]
+ * @param {number} [minBurst] - The burst is never smaller than this.
  * @returns {SnapshotRateLimit | null} null when the option is `false`
  */
-export function createSnapshotRateLimit(label, option) {
+export function createSnapshotRateLimit(label, option, minBurst = 1) {
 	if (option === false) return null;
 	if (option !== undefined && option !== true && (!option || typeof option !== 'object' || Array.isArray(option))) {
 		throw new Error(`${label}: snapshotRateLimit must be a boolean or an object`);
 	}
 	const settings = option === true ? undefined : option;
 	const cooldownMs = settings?.cooldownMs ?? 250;
-	const burst = settings?.burst ?? 240;
+	let burst = settings?.burst ?? 240;
 	const refillPerSec = settings?.refillPerSec ?? 40;
 	if (!Number.isFinite(cooldownMs) || cooldownMs < 0) throw new Error(`${label}: snapshotRateLimit.cooldownMs must be a non-negative finite number`);
 	timerCeiling()(`${label}: snapshotRateLimit.cooldownMs`, cooldownMs);
 	if (!Number.isSafeInteger(burst) || burst < 1) throw new Error(`${label}: snapshotRateLimit.burst must be a positive integer`);
+	burst = Math.max(burst, minBurst);
 	if (!Number.isFinite(refillPerSec) || refillPerSec <= 0) throw new Error(`${label}: snapshotRateLimit.refillPerSec must be a positive number`);
 
 	const capacity = Math.min(4096, Math.max(512, burst * 2));
@@ -82,7 +87,7 @@ export function createSnapshotRateLimit(label, option) {
 		bucket.timer = null;
 		scheduled.delete(bucket);
 		const now = monotonicNow();
-		for (const [topic, resolve] of bucket.waiting) {
+		for (const [topic, { resolve }] of bucket.waiting) {
 			const wait = delay(bucket, topic, now);
 			if (wait > 0) schedule(bucket, now, wait);
 			else {
@@ -101,7 +106,7 @@ export function createSnapshotRateLimit(label, option) {
 		if (!scheduled.delete(bucket)) return;
 		clearTimer(bucket.timer);
 		bucket.timer = null;
-		for (const resolve of bucket.waiting.values()) resolve(false);
+		for (const { resolve } of bucket.waiting.values()) resolve(false);
 		bucket.waiting.clear();
 	}
 
@@ -110,8 +115,10 @@ export function createSnapshotRateLimit(label, option) {
 		 * Nothing when the request can run now, a promise when it has to wait
 		 * for its turn, or false when too many topics wait on this socket. The
 		 * promise answers false once a newer request or a close replaced it.
+		 * With `shared`, all requests that wait for one topic take the same turn,
+		 * for a caller who has to answer each of them.
 		 */
-		request(ws, topic) {
+		request(ws, topic, shared = false) {
 			const now = monotonicNow();
 			let bucket = sockets.get(ws);
 			if (!bucket) {
@@ -121,17 +128,41 @@ export function createSnapshotRateLimit(label, option) {
 			// A store can unsubscribe and subscribe again while waiting.
 			// Keep the newest subscription check at the original deadline.
 			const previous = bucket.waiting.get(topic);
-			if (previous) {
-				previous(false);
-				return new Promise(resolve => bucket.waiting.set(topic, resolve));
-			}
-			const wait = delay(bucket, topic, now);
-			if (!wait) return;
-			if (bucket.waiting.size === capacity) return false;
-			return new Promise(resolve => {
-				bucket.waiting.set(topic, resolve);
+			if (previous && shared) return previous.promise;
+			if (!previous) {
+				const wait = delay(bucket, topic, now);
+				if (!wait) return;
+				if (bucket.waiting.size === capacity) return false;
 				schedule(bucket, now, wait);
-			});
+			}
+			const turn = Promise.withResolvers();
+			bucket.waiting.set(topic, turn);
+			previous?.resolve(false);
+			return turn.promise;
+		},
+		/**
+		 * The turn that is waited for on one topic, or undefined. It is gone as soon
+		 * as it comes or is cancelled, with whatever the caller has noted on it.
+		 */
+		waiting(ws, topic) {
+			return sockets.get(ws)?.waiting.get(topic);
+		},
+		/** Drop the waiting request for one topic; the others keep their turn. */
+		cancel(ws, topic) {
+			const bucket = sockets.get(ws);
+			const turn = bucket?.waiting.get(topic);
+			if (!turn) return;
+			if (bucket.waiting.size === 1) return cancel(bucket);
+			bucket.waiting.delete(topic);
+			turn.resolve(false);
+		},
+		/**
+		 * A request that could run did not send anything, so its topic has
+		 * nothing to cool down from. The token stays spent, which bounds them.
+		 */
+		unserved(ws, topic) {
+			const bucket = sockets.get(ws);
+			if (bucket?.topics.delete(topic) && bucket.waiting.has(topic)) schedule(bucket, monotonicNow(), 0);
 		},
 		close(ws) {
 			const bucket = sockets.get(ws);

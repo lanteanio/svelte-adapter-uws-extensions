@@ -75,6 +75,38 @@ describe.runIf(nativeTestServer)('client snapshot requests', () => {
 		}
 	});
 
+	it.runIf(hashFieldTtl)('paces the joins of a client that leaves and joins a room in turn', async () => {
+		const client = createBackendClient({ keyPrefix: 'join-limit:' + randomUUID() + ':' });
+		onTestFinished(async () => { try { await resetBackendKeys(client); } finally { await client.quit(); } });
+		const tracker = create.presence(client);
+		onTestFinished(() => tracker.destroy());
+		const { subscribe, unsubscribe, message, close } = tracker.hooks;
+		const server = await createTestServer({ authorizeWireSubscribe: false, handler: { upgrade: ({ headers }) => ({ id: headers['x-id'] }), subscribe, unsubscribe, message, close } });
+		onTestFinished(() => server.close());
+		const publish = vi.spyOn(client.redis, 'publish');
+		const turner = await connect(server, 'turner');
+		const rosters = () => turner.frames.filter(f => f.event === 'state').length;
+		const begun = performance.now();
+		for (let round = 1; round <= 5; round++) {
+			turner.send('subscribe', 'room');
+			await poll(rosters).toBe(round);
+			turner.send('unsubscribe', 'room');
+		}
+		expect(performance.now() - begun).toBeGreaterThan(900);
+		await poll(() => tracker.count('room')).toBe(0);
+
+		// Gone before its turn: the other instances hear nothing.
+		const published = publish.mock.calls.length;
+		for (let i = 0; i < 50; i++) {
+			turner.send('subscribe', 'room');
+			turner.send('unsubscribe', 'room');
+		}
+		await turner.subscribe('marker');
+		await sleep(400);
+		expect(await tracker.count('room')).toBe(0);
+		expect(publish.mock.calls.filter(([channel]) => channel.includes('room')).length).toBe(published);
+	});
+
 	it.each(trackers)('serves the %s subscription that replaced one with a pending request', async (kind, first) => {
 		// Longer than a slow machine needs between two messages.
 		const { server } = await start(kind, { snapshotRateLimit: { cooldownMs: 1500 } });

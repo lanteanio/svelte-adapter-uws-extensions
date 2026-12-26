@@ -33,6 +33,7 @@ import { withBreaker } from '../shared/breaker.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { createEmergencyScaleReader } from './emergency-scale.js';
 import { defineOptions, option } from '../shared/options.js';
+import { clientBucketKey } from '../shared/client-ip.js';
 
 /** Refill interval for a per-minute budget, in milliseconds. */
 const MINUTE_MS = 60000;
@@ -163,6 +164,7 @@ const validateOptions = defineOptions({
  * export async function upgrade({ remoteAddress }) {
  *   if (!(await bucket.admit(remoteAddress, platform?.protection))) return false;
  *   // ... normal auth / session work ...
+ *   return {};
  * }
  * ```
  */
@@ -195,7 +197,7 @@ export function createUpgradeBucket(client, options) {
 
 	return {
 		async admit(ip, posture) {
-			const key = String(ip == null ? 'unknown' : ip);
+			const key = clientBucketKey(String(ip == null ? 'unknown' : ip));
 			const budget = resolve(posture);
 
 			let result;
@@ -230,7 +232,7 @@ export function createUpgradeBucket(client, options) {
 		},
 
 		async reset(ip) {
-			const key = String(ip == null ? 'unknown' : ip);
+			const key = clientBucketKey(String(ip == null ? 'unknown' : ip));
 			try {
 				await withBreaker(b, () => redis.del(bucketKey(key)));
 			} catch {
@@ -345,7 +347,7 @@ export function createLocalUpgradeBucket(options) {
 
 	return {
 		async admit(ip, posture) {
-			const key = String(ip == null ? 'unknown' : ip);
+			const key = clientBucketKey(String(ip == null ? 'unknown' : ip));
 			const budget = resolve(posture);
 			let e = entries.get(key);
 			if (!e) {
@@ -391,7 +393,7 @@ export function createLocalUpgradeBucket(options) {
 		},
 
 		async reset(ip) {
-			const key = String(ip == null ? 'unknown' : ip);
+			const key = clientBucketKey(String(ip == null ? 'unknown' : ip));
 			const e = entries.get(key);
 			if (e?.next) unlink(e);
 			entries.delete(key);

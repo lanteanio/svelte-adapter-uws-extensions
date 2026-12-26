@@ -74,7 +74,7 @@ import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS, MAX_
 import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
-import { addWsSubscription, hasWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
+import { addWsSubscription, hasWsSubscription, removeWsSubscription, takeTurn, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { adapterModule } from '../shared/adapter.js';
 const { createPresenceWireCodec } = await adapterModule('plugins/presence', () => import('svelte-adapter-uws/plugins/presence'));
 const { pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
@@ -239,7 +239,7 @@ export function createPresence(client, options = {}) {
 		emit, emitTo, instanceId, redis, keyspaceNotifications, maxEnvelopeBytes, ensureRedis74, b, mt,
 		mJoins, mJoinsAborted, mLeaves, mHeartbeats, mTotalOnline, mHeartbeatLatency,
 		mKeyspaceCleanups, mDiffFrames, mDiffCoalesced, mSelfPreserveActive, mSelfPreserveHeld,
-		mSelfPreserveActivations, selfPreservation, snapshots, wsTopics, localCounts,
+		mSelfPreserveActivations, selfPreservation, snapshots, joins, wsTopics, localCounts,
 		localData, syncObservers, syncCounts, topicHashKey, userHashKey, pendingHashKey, leaseHashKey, eventChannel,
 		readRoster, hgetallInflight
 	} = ctx;
@@ -1311,6 +1311,9 @@ export function createPresence(client, options = {}) {
 	// UTF-8 needs at most three bytes per UTF-16 code unit.
 	const safeEnvelopeChars = Math.floor(maxEnvelopeBytes / 3);
 	const safeFieldsChars = Math.floor(maxFieldsBytes / 3);
+	// What arrives for a join that has not landed goes through update() as one object
+	// afterwards. Its JSON is one byte longer than the count of its fields.
+	const maxEarlyFieldsBytes = Math.min(maxFieldsBytes - 1, maxTotalFieldsBytes);
 	// Internal relay metadata keeps selected identity separate from durable
 	// fields that may shadow it. The public data member remains old-peer readable;
 	// true means that public data is already the complete selected identity.
@@ -1711,6 +1714,7 @@ export function createPresence(client, options = {}) {
 	 */
 	async function leaveAll(ws, platform, graceful = false, retireHolds = !graceful) {
 		snapshots?.close(ws);
+		joins?.close(ws);
 		// Step 1: synchronous cleanup of all local state before any async
 		// work. Prevents the heartbeat from refreshing dead entries and
 		// lets concurrent join() calls detect the closed ws via wsTopics.
@@ -2052,7 +2056,7 @@ export function createPresence(client, options = {}) {
 				if (released) await released;
 			}
 			return !denial;
-		});
+		}, { inHook: !limited });
 		return denial;
 	}
 
@@ -2103,13 +2107,51 @@ export function createPresence(client, options = {}) {
 		}
 	}
 
+	function holdsMemberTap(ws, topic) {
+		try { return typeof ws.isSubscribed !== 'function' || ws.isSubscribed('__presence:' + topic); }
+		catch { return true; }
+	}
+
+	/**
+	 * A member whose topic was taken away and granted again before its leave ran
+	 * is still in the roster, but the adapter closed its presence channel with
+	 * the topic. Open the channel again and send what the member missed.
+	 */
+	async function reopenMemberTap(ws, topic, reservation, platform) {
+		const presenceTopic = '__presence:' + topic;
+		if (!addWsSubscription(ws, presenceTopic)) return leaveTopic(ws, platform, topic);
+		await pendingSubscribe(ws, presenceTopic, () => true);
+		let roster;
+		try {
+			roster = await withBreaker(b, () => beginRoster(topic, reservation));
+		} catch (err) {
+			endRoster(reservation);
+			await leaveTopic(ws, platform, topic);
+			throw err;
+		}
+		const changes = endRoster(reservation);
+		if (wsTopics.get(ws)?.get(topic) !== reservation) return;
+		const state = rosterState(topic, roster.entries, roster.shared, changes);
+		try {
+			emitTo(ws, presenceTopic, 'state', state, platform);
+		} catch {
+			// WebSocket closed before send
+		}
+	}
+
+	/** Another join of a connection that is in the room already, or on its way into it. */
+	async function rejoin(ws, topic, member, platform) {
+		if (!member.committed) member.repeated = true;
+		else if (!holdsMemberTap(ws, topic)) await reopenMemberTap(ws, topic, member, platform);
+	}
+
 	/**
 	 * Run a join in the adapter's pending lane for its roster tap, so that an
 	 * unsubscribe is noticed before the tap is there. An older snapshot request
 	 * can also be refused meanwhile, and the adapter then takes back a tap that
 	 * no other attempt holds or has confirmed.
 	 */
-	async function joinTopic(ws, topic, platform) {
+	async function joinTopic(ws, topic, platform, early = null) {
 		if (typeof topic !== 'string') throw new TypeError('Topic must be a string');
 		if (!isFramableTopic(topic)) throw new TypeError('Topic must not contain quotes, backslashes, control characters, or unpaired surrogates');
 		// The adapter can account for a derived tap longer than 256 units
@@ -2121,21 +2163,23 @@ export function createPresence(client, options = {}) {
 			return;
 		}
 		startHeartbeat();
-		if (wsTopics.get(ws)?.has(topic)) return;
+		const member = wsTopics.get(ws)?.get(topic);
+		if (member) return rejoin(ws, topic, member, platform);
 		let ran = false;
 		await pendingSubscribe(ws, '__presence:' + topic, async (lane) => {
 			ran = true;
-			await joinRoom(ws, topic, platform, lane);
+			await joinRoom(ws, topic, platform, lane, early);
 			return wsTopics.get(ws)?.has(topic) === true;
 		});
 		// The adapter runs nothing for a closed socket or one at its limit of
 		// pending subscribes.
-		if (!ran) await joinRoom(ws, topic, platform);
+		if (!ran) await joinRoom(ws, topic, platform, undefined, early);
 	}
 
-	async function joinRoom(ws, topic, platform, lane, attempt = 0) {
+	async function joinRoom(ws, topic, platform, lane, early, attempt = 0) {
 			let connTopics = wsTopics.get(ws);
-			if (connTopics && connTopics.has(topic)) return;
+			const member = connTopics?.get(topic);
+			if (member) return rejoin(ws, topic, member, platform);
 			if (connTopics && connTopics.size >= maxTopicsPerConnection) return;
 
 			const selected = select(ws.getUserData());
@@ -2221,7 +2265,7 @@ export function createPresence(client, options = {}) {
 			// connection; a per-connection fallback key is never held.
 			const matchable = selectedKey !== null;
 			const owner = reserveOwner(counts, key);
-			const reservation = { key, data, committed: false, matchable, owner };
+			const reservation = { key, data, committed: false, matchable, owner, early };
 			connTopics.set(topic, reservation);
 			indexAdd(topic, key, ws);
 			counts.set(key, prevCount + 1);
@@ -2317,7 +2361,7 @@ export function createPresence(client, options = {}) {
 					throw err;
 				}
 				cancelAdmission();
-				return joinRoom(ws, topic, platform, lane, attempt + 1);
+				return joinRoom(ws, topic, platform, lane, reservation.early, attempt + 1);
 			};
 
 			let entries, shared;
@@ -2549,6 +2593,7 @@ export function createPresence(client, options = {}) {
 			// client decoder handles both implementations.
 			const roster = endRoster(reservation);
 			if (wsTopics.get(ws)?.get(topic) !== reservation) return;
+			if (reservation.repeated && !holdsMemberTap(ws, topic)) return reopenMemberTap(ws, topic, reservation, platform);
 			if (!hasWsSubscription(ws, presenceTopic)) return;
 			const state = rosterState(topic, entries, shared, roster);
 			const own = localData.get(topic)?.get(key);
@@ -2560,10 +2605,68 @@ export function createPresence(client, options = {}) {
 			}
 	}
 
+	/**
+	 * Join, and hand the fields that arrived meanwhile to the member it became. Until
+	 * it has landed, update() collects them: on the turn that the join waits for, then
+	 * on its reservation. They end with either.
+	 * @param {any} ws
+	 * @param {string} topic
+	 * @param {any} platform
+	 * @param {Record<string, any>} [turn] - the turn of the client's join, waited for or still waiting
+	 */
+	async function joinWithFields(ws, topic, platform, turn) {
+		const before = wsTopics.get(ws)?.get(topic);
+		const early = turn?.early;
+		if (early) turn.early = undefined;
+		try {
+			await joinTopic(ws, topic, platform, early);
+		} finally {
+			const member = wsTopics.get(ws)?.get(topic);
+			if (member !== before && member?.committed) {
+				const { early } = member;
+				member.early = undefined;
+				if (early) tracker.update(ws, topic, early.fields, platform).catch(() => { /* surfaced via breaker */ });
+			}
+		}
+	}
+
+	/**
+	 * Join for a client's subscribe. Each join sends the whole roster, writes to
+	 * Redis and tells every instance, and so does the leave, so a client that
+	 * leaves and joins in turn waits its cooldown out before Redis is asked.
+	 * Leaving the topic, losing it or closing the socket cancels the wait, and
+	 * then nobody hears of that join. A subscribe whose join did not happen is
+	 * refused, because the topic would be held without a place in the roster.
+	 * @param {any} ws
+	 * @param {string} topic
+	 * @param {any} platform
+	 * @param {string} [wireTopic] - the name the connection holds the topic under
+	 * @returns {Promise<string | undefined>} the reason the subscribe is refused
+	 */
+	async function joinFromClient(ws, topic, platform, wireTopic = topic) {
+		const connTopics = wsTopics.get(ws);
+		const member = connTopics?.get(topic);
+		// These joins do nothing, so they cost nothing.
+		const idle = topic.startsWith('__') || (member ? !member.committed || holdsMemberTap(ws, topic) : connTopics?.size >= maxTopicsPerConnection);
+		const admitted = idle || !joins || takeTurn(joins, ws, topic, wireTopic);
+		const turn = admitted === true ? undefined : joins.waiting(ws, topic);
+		if (admitted !== true && !await admitted) return 'RATE_LIMITED';
+		try {
+			await joinWithFields(ws, topic, platform, turn);
+		} catch (err) {
+			// The connection gave the topic back, or closed, while the join waited
+			// for Redis. Nothing was joined, and the adapter would log a rejected
+			// hook as an error, once for each such subscribe.
+			if (!(err instanceof WsClosedError)) throw err;
+			return 'RATE_LIMITED';
+		}
+	}
+
 	/** @type {RedisPresenceTracker} */
 	const tracker = {
 		join(ws, topic, platform) {
-			return joinTopic(ws, topic, platform);
+			// Server code can join while the client's own join still waits.
+			return joinWithFields(ws, topic, platform, joins?.waiting(ws, topic));
 		},
 
 		releaseHeld(topic, key) {
@@ -2576,7 +2679,10 @@ export function createPresence(client, options = {}) {
 		},
 
 		async leave(ws, platform, topic) {
-			if (topic !== undefined) return leaveTopic(ws, platform, topic);
+			if (topic !== undefined) {
+				joins?.cancel(ws, topic);
+				return leaveTopic(ws, platform, topic);
+			}
 			return leaveAll(ws, platform);
 		},
 
@@ -2604,16 +2710,16 @@ export function createPresence(client, options = {}) {
 				if (!accepted) return;
 			}
 			// Resolve the user this connection represents on the topic from local
-			// state. A connection that is not present (never joined, or its join
-			// has not committed localData yet during an async gap) is a silent
-			// no-op - presence is best-effort. The update applies to the user (per
-			// dedup key), so any of a multi-tab user's connections may set it.
-			const connTopics = wsTopics.get(ws);
-			const connEntry = connTopics && connTopics.get(topic);
-			if (!connEntry) return;
-			const key = connEntry.key;
-			const topicData = localData.get(topic);
-			const entry = topicData && topicData.get(key);
+			// state. A connection that is not present is a silent no-op - presence
+			// is best-effort. The update applies to the user (per dedup key), so any
+			// of a multi-tab user's connections may set it. A join that waits, for its
+			// turn or for Redis, collects them, but one of a user who is present lets
+			// them through unless it has some already.
+			const connEntry = wsTopics.get(ws)?.get(topic);
+			const key = connEntry?.key;
+			const member = connEntry && localData.get(topic)?.get(key);
+			const join = connEntry ? (connEntry.early || (connEntry.early === null && !member) ? connEntry : undefined) : joins?.waiting(ws, topic);
+			const entry = join ? (join.early ??= { fields: null, fieldsBytes: 0 }) : member;
 			if (!entry) return;
 			let inputJSON;
 			try {
@@ -2674,12 +2780,13 @@ export function createPresence(client, options = {}) {
 			if (!any || (snapshot && exceedsDepth(snapshot, MAX_PROJECTION_DEPTH))) return;
 			const changed = changedDurable && changedTransient ? { ...changedDurable, ...changedTransient } : (changedDurable || changedTransient);
 
-			if (totalBytes > maxTotalFieldsBytes) return;
+			if (totalBytes > (join ? maxEarlyFieldsBytes : maxTotalFieldsBytes)) return;
 			for (const k of Object.keys(changed)) {
 				entry.fields[k] = changed[k];
 				if (entry.fieldRevisions) entry.fieldRevisions[k] = (entry.fieldRevisions[k] || 0) + 1;
 			}
 			entry.fieldsBytes = totalBytes;
+			if (join) return;
 
 			// Normally the local diff is queued immediately. During recovery
 			// let Redis reject writes from erased tabs before they can affect
@@ -2965,6 +3072,7 @@ export function createPresence(client, options = {}) {
 		async clear() {
 			clearing++;
 			snapshots?.clear();
+			joins?.clear();
 			try {
 				const releases = [];
 				for (const ws of syncing.keys()) {
@@ -3016,6 +3124,7 @@ export function createPresence(client, options = {}) {
 			refreshTopics.stop();
 			destroyed = true;
 			snapshots?.clear();
+			joins?.clear();
 			for (const ws of syncing.keys()) cancelSyncs(ws);
 			hgetallInflight.clear();
 			restoring.clear();
@@ -3045,7 +3154,7 @@ export function createPresence(client, options = {}) {
 		// over the topic decision and disarm the server-grant gate. It still
 		// refuses a `__presence:` subscribe it cannot authorize.
 		hooks: markSideEffectHooks({
-			async subscribe(ws, topic, { platform, authorizationOnly }) {
+			async subscribe(ws, topic, { platform, authorizationOnly, wireTopic }) {
 				if (topic.startsWith('__presence:')) {
 					const realTopic = topic.slice('__presence:'.length);
 					// A name presence never tracks has no roster to observe;
@@ -3056,9 +3165,9 @@ export function createPresence(client, options = {}) {
 					// not `false` or a string as ALLOW, so swallowing it would
 					// withhold the roster while still subscribing the socket
 					// to the tap channel and feeding it every later diff.
-					return await syncRoster(ws, realTopic, platform);
+					return await syncRoster(ws, realTopic, platform, true);
 				}
-				if (!authorizationOnly) await tracker.join(ws, topic, platform);
+				if (!authorizationOnly) return joinFromClient(ws, topic, platform, wireTopic);
 			},
 			message(ws, { data, msg, platform }) {
 				let env = msg && typeof msg === 'object' ? msg : null;

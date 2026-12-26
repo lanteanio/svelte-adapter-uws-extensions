@@ -65,7 +65,7 @@ describe('redis ratelimit', () => {
 			await lim.consume(mockWs({ ip: '1.2.3.4', org: 'a' }));
 			await lim.consume(mockWs({ ip: '1.2.3.4', org: 'b' }));
 			const rlKeys = [...client._hashes.keys()].filter((k) => k.includes('ratelimit')).sort();
-			expect(rlKeys).toEqual(['test:v2:ratelimit:["a","1.2.3.4"]', 'test:v2:ratelimit:["b","1.2.3.4"]']);
+			expect(rlKeys).toEqual(['test:v2:ratelimit:5/1000/0:["a","1.2.3.4"]', 'test:v2:ratelimit:5/1000/0:["b","1.2.3.4"]']);
 		});
 
 		it('gives two tenants on the SAME ip independent buckets', async () => {
@@ -82,7 +82,7 @@ describe('redis ratelimit', () => {
 			await lim.consume(mockWs({ ip: '1.1.1.1', org: 'a' }));
 			await lim.consume(mockWs({ ip: '1.1.1.1', org: 'b' }));
 			await lim.clear('a');
-			expect([...client._hashes.keys()].filter((k) => k.includes('ratelimit'))).toEqual(['test:v2:ratelimit:["b","1.1.1.1"]']);
+			expect([...client._hashes.keys()].filter((k) => k.includes('ratelimit'))).toEqual(['test:v2:ratelimit:5/1000/0:["b","1.1.1.1"]']);
 			await lim.clear();
 			expect([...client._hashes.keys()].filter((k) => k.includes('ratelimit'))).toEqual([]);
 		});
@@ -97,7 +97,7 @@ describe('redis ratelimit', () => {
 			// and then wipe every OTHER tenant's buckets.
 			await expect(lim.clear('')).rejects.toThrow(/needs a non-empty tenant id/);
 			expect([...client._hashes.keys()].filter((k) => k.includes('ratelimit')).sort())
-				.toEqual(['test:v2:ratelimit:["a","1.1.1.1"]', 'test:v2:ratelimit:["b","1.1.1.1"]']);
+				.toEqual(['test:v2:ratelimit:5/1000/0:["a","1.1.1.1"]', 'test:v2:ratelimit:5/1000/0:["b","1.1.1.1"]']);
 		});
 
 		it('reset(key, tenant) targets the tenant-scoped bucket', async () => {
@@ -106,12 +106,12 @@ describe('redis ratelimit', () => {
 			await lim.consume(mockWs({ ip: '5.5.5.5', org: 'b' }));
 			await lim.reset('5.5.5.5', 'a');
 			const rlKeys = [...client._hashes.keys()].filter((k) => k.includes('ratelimit'));
-			expect(rlKeys).toEqual(['test:v2:ratelimit:["b","5.5.5.5"]']);
+			expect(rlKeys).toEqual(['test:v2:ratelimit:5/1000/0:["b","5.5.5.5"]']);
 		});
 
 		it('no tenant resolver uses the null tuple scope', async () => {
 			await limiter.consume(mockWs({ ip: '2.2.2.2' }));
-			expect([...client._hashes.keys()].filter((k) => k.includes('ratelimit'))).toEqual(['test:v2:ratelimit:[null,"2.2.2.2"]']);
+			expect([...client._hashes.keys()].filter((k) => k.includes('ratelimit'))).toEqual(['test:v2:ratelimit:5/1000/0:[null,"2.2.2.2"]']);
 		});
 
 		it('rejects a tenant id containing the NUL delimiter (injection-safety)', async () => {
@@ -146,7 +146,7 @@ describe('redis ratelimit', () => {
 			const allKeys = [...client._hashes.keys()];
 			const rlKeys = allKeys.filter((k) => k.includes('ratelimit'));
 			expect(rlKeys).toHaveLength(1);
-			expect(rlKeys[0]).toBe('test:v2:ratelimit:[null,"1.2.3.4"]');
+			expect(rlKeys[0]).toBe('test:v2:ratelimit:5/1000/0:[null,"1.2.3.4"]');
 		});
 
 		it('clear() only scans versioned keys', async () => {
@@ -959,7 +959,7 @@ describe('redis ratelimit', () => {
 		it('does not mutate an existing bucket', async () => {
 			const ws = mockWs({ ip: '1.2.3.4' });
 			await limiter.consume(ws, 2); // remaining 3
-			const key = 'test:v2:ratelimit:[null,"1.2.3.4"]';
+			const key = 'test:v2:ratelimit:5/1000/0:[null,"1.2.3.4"]';
 			const before = new Map(client._hashes.get(key));
 			const r = await limiter.peek(ws);
 			expect(r.remaining).toBe(2); // 3 - 1, without spending
@@ -1045,7 +1045,7 @@ describe('redis ratelimit', () => {
 			const def = createRateLimit(client, { points: 3, interval: 60000 });
 			const win = createRateLimit(client, { points: 3, interval: 60000, refill: 'window' });
 			await def.consume(mockWs({ ip: '1.2.3.4' }));
-			expect([...client._hashes.keys()]).toContain('test:v2:ratelimit:[null,"1.2.3.4"]');
+			expect([...client._hashes.keys()]).toContain('test:v2:ratelimit:3/60000/0:[null,"1.2.3.4"]');
 			// A window-mode consume on the SAME ip shares that bucket.
 			const r = await win.consume(mockWs({ ip: '1.2.3.4' }));
 			expect(r.remaining).toBe(1); // 3 - 1(def) - 1(win)

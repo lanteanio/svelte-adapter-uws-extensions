@@ -40,6 +40,8 @@ import { renewCoverageWithoutGT } from '../shared/redis-coverage.js';
 import { defineOptions, option, wholeExpiry } from '../shared/options.js';
 import { randomBytes, wallEpoch, monotonicNow } from '../shared/runtime.js';
 import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
+import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { readIdentity, purgeIdentity, sameIdentity, identityKey, identityTuple, tupleIdentity, legacyResidueError } from '../shared/forget-identity.js';
 import { synchronous } from '../shared/callbacks.js';
 
@@ -1348,17 +1350,46 @@ export function createDistributedSession(client, options = {}) {
 	 * session load), then the session is loaded (LOAD-ONLY) and attached to the
 	 * connection; close persists the session then runs your close.
 	 *
+	 * Your upgrade answers as it does without the store: an object accepts and
+	 * `false` refuses. `null`, `undefined`, `0`, `NaN` and `''`, bare or as the
+	 * user data of `upgradeResponse()`, refuse as well, because they are what a
+	 * lookup that found nobody answers.
+	 *
 	 * @param {{ upgrade?: Function, close?: Function }} [userHooks]
 	 */
 	function withHooks(userHooks = {}) {
 		const userUpgrade = userHooks && userHooks.upgrade;
 		const userClose = userHooks && userHooks.close;
+		let emptyAnswerReportedAt = -Infinity;
+		// Any client can repeat the request behind it, so one line a minute.
+		const reportEmptyAnswer = (answer) => {
+			const now = monotonicNow();
+			if (now - emptyAnswerReportedAt < 60_000) return;
+			emptyAnswerReportedAt = now;
+			const kind = answer === null ? 'null'
+				: answer === undefined ? 'undefined'
+				: answer === '' ? 'an empty string'
+				: 'the number ' + answer;
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SESSION_UPGRADE_ANSWER, {
+				detail: ' It returned ' + kind + '. Return an object to accept, {} for a visitor without user data, and false to refuse.'
+			});
+		};
 		return {
 			async upgrade(ctx) {
 				let result;
 				if (typeof userUpgrade === 'function') {
 					result = await userUpgrade(ctx);
-					if (result === false) return false; // app rejected: no session load
+					const answer = result !== null && typeof result === 'object' && Object.getOwnPropertyDescriptor(result, UPGRADE_RESPONSE_BRAND)?.value === true
+						? result.userData
+						: result;
+					// App rejected, or its lookup found nobody: no session load. Refused
+					// here, because an adapter older than this rule opens on null.
+					if (!answer) {
+						if (answer !== false) reportEmptyAnswer(answer);
+						return false;
+					}
+					// Text, a number or `true` is no answer. The adapter says so.
+					if (typeof answer !== 'object' && typeof answer !== 'function') return result;
 				}
 				// Normalize the base userData to attach to, preserving an
 				// upgradeResponse() wrapper if the app returned one.

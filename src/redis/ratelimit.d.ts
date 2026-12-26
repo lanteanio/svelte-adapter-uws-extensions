@@ -37,6 +37,11 @@ export type RateLimitKey = string | number | bigint | boolean | null | undefined
  */
 export type RateLimitAdminKey = string | number | bigint | boolean | null;
 
+/**
+ * A limiter keeps its buckets under its own `points`, `interval` and
+ * `blockDuration`. Limiters on one client share allowances, bans, `reset` and
+ * `clear` only when all three are equal.
+ */
 export interface RedisRateLimitOptions {
 	/** In-memory-only bucket limit. Redis ignores a positive integer and warns once. Invalid values throw at construction. */
 	maxBuckets?: number;
@@ -60,6 +65,10 @@ export interface RedisRateLimitOptions {
 	 * global bucket. Set ADDRESS_HEADER (and XFF_DEPTH) so the real client IP is resolved, or pass
 	 * an explicit keyBy. The limiter logs a one-shot warning the first time it denies on a
 	 * loopback/private key while ADDRESS_HEADER is unset.
+	 *
+	 * An IPv6 address counts as its /64 network (6to4: /48), as in the adapter's built-in limits.
+	 * `consumeKey`, `peekKey`, `reset`, `ban` and `unban` apply the same rule to a key that is an
+	 * address. Keys of a `keyBy` function are used as they are.
 	 *
 	 * In 'connection' mode each WebSocket object gets its own bucket, as in the in-memory limiter,
 	 * and the bucket is scoped to the process that owns the socket. Its Redis key carries an
@@ -92,7 +101,7 @@ export interface RedisRateLimitOptions {
 	 * shares one allowance across all principals of a tenant; consume/peek require
 	 * a non-empty tenant id from the resolver or adapter attribution. reset/ban/unban
 	 * select the tenant's aggregate by their tenant argument and ignore their key.
-	 * Budget modes use separate Redis key spaces; clear only affects this mode.
+	 * Budget modes use separate Redis key spaces; clear only affects this limiter.
 	 * @default 'principal'
 	 */
 	budget?: 'principal' | 'tenant';
@@ -223,7 +232,7 @@ export interface RedisRateLimiter {
 	 * a `TypeError`.
 	 */
 	unban(key: RateLimitAdminKey, tenant?: string | null): Promise<void>;
-	/** Reset all state, or only one tenant's buckets when a tenant id is given. */
+	/** Reset the buckets of this limiter, or only one tenant's when a tenant id is given. */
 	clear(tenant?: string | null): Promise<void>;
 	/** The fleet-wide emergency scale surface (shared across every limiter on this client). */
 	emergency: RateLimitEmergency;
@@ -241,7 +250,11 @@ export function createRateLimit(client: RedisClient | RedisClusterClient, option
  */
 export function createRateLimitEmergency(client: RedisClient | RedisClusterClient): RateLimitEmergency;
 
-/** One dimension of a composite rate limit. */
+/**
+ * One dimension of a composite rate limit. Its buckets are kept under its name
+ * and its limits, so limiters that name a dimension alike but limit it
+ * differently count separately.
+ */
 export interface CompositeDimension {
 	/** Budget per interval for this dimension. Positive integer. */
 	points: number;
@@ -345,7 +358,7 @@ export interface CompositeRateLimiter {
 	 * with a `TypeError`.
 	 */
 	unban(dimension: string, key: RateLimitAdminKey, tenant?: string | null): Promise<void>;
-	/** Clear buckets (one tenant's hash-tag space, or the whole composite key space). */
+	/** Clear the buckets of this limiter's dimensions, for one tenant or for all of them. */
 	clear(tenant?: string | null): Promise<void>;
 	/** The fleet-wide emergency scale surface (the same shared key the single-dimension limiter reads). */
 	emergency: RateLimitEmergency;

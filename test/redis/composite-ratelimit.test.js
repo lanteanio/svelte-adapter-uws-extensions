@@ -257,7 +257,7 @@ describe('composite ratelimit connection keys', () => {
 		const buckets = [...client._hashes.keys()].filter((k) => k.includes('__conn:'));
 		expect(buckets).toHaveLength(2);
 		for (const bucket of buckets) {
-			expect(bucket).toMatch(/^test-conn:v1:ratelimitc:\{t:\}:conn:"\\u0000\\u0000__conn:[0-9a-f]{16}:1"$/);
+			expect(bucket).toMatch(/^test-conn:v1:ratelimitc:\{t:\}:conn:3\/60000\/30000:"\\u0000\\u0000__conn:[0-9a-f]{16}:1"$/);
 		}
 	});
 
@@ -285,7 +285,7 @@ describe('composite ratelimit keyBy results', () => {
 	});
 	/** The key part of every bucket of one dimension, as stored. */
 	const stored = (client, dimension) => {
-		const prefix = ':' + dimension;
+		const prefix = ':' + dimension + (dimension === 'account' ? ':2/60000/0' : ':100/60000/0');
 		return [...client._hashes.keys()]
 			.map((k) => k.slice(k.indexOf('}:') + 1))
 			.filter((k) => k.startsWith(prefix + '\0') || k.startsWith(prefix + ':'))

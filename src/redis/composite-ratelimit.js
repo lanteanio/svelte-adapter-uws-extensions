@@ -42,6 +42,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { defineOptions, option } from '../shared/options.js';
+import { clientBucketKey } from '../shared/client-ip.js';
 import {
 	customKeyPrincipal,
 	encodeEscapedKey,
@@ -351,7 +352,7 @@ export function createCompositeRateLimit(client, options) {
 	if (names.length > 8) {
 		throw new Error('redis composite ratelimit: at most 8 dimensions are supported per check');
 	}
-	/** @type {Array<{ name: string, points: number, interval: number, blockDuration: number, keyBy: any, keySurface: string }>} */
+	/** @type {Array<{ name: string, points: number, interval: number, blockDuration: number, keyBy: any, slot: string, keySurface: string }>} */
 	const dimList = [];
 	for (const name of names) {
 		if (!DIM_NAME_RE.test(name)) {
@@ -376,6 +377,10 @@ export function createCompositeRateLimit(client, options) {
 		}
 		dimList.push({
 			name, points: d.points, interval: d.interval, blockDuration, keyBy: synchronous(d.keyBy),
+			// The dimension's part of every bucket key. With the limits in it, two
+			// limiters that name a dimension alike but limit it differently keep
+			// separate buckets.
+			slot: name + ':' + d.points + '/' + d.interval + '/' + blockDuration,
 			// How a refused keyBy result names this dimension.
 			keySurface: "redis composite ratelimit: dimension '" + name + "' keyBy"
 		});
@@ -433,7 +438,7 @@ export function createCompositeRateLimit(client, options) {
 		}
 		const ud = typeof ws.getUserData === 'function' ? ws.getUserData() : null;
 		const raw = ud ? String(ud.remoteAddress || ud.ip || ud.address || 'unknown') : 'unknown';
-		return encodeEscapedKey(raw);
+		return encodeEscapedKey(clientBucketKey(raw));
 	}
 
 	// One hash tag per (tenant) check groups every dimension key onto one
@@ -457,18 +462,20 @@ export function createCompositeRateLimit(client, options) {
 		// tenants and encode their exact JavaScript string inside it.
 		return tenantId.isWellFormed() ? '{t:' + tenantId + '}' : '{u:' + JSON.stringify(tenantId) + '}';
 	}
-	function dimBucketKey(tag, dimName, key) {
+	function dimBucketKey(tag, slot, key) {
 		// Old keys always used NUL after the dimension. Use a separate
 		// separator for anonymous and escaped keys to avoid reading old rows.
 		const suffix = key.charCodeAt(0) === 0 || !key.isWellFormed() ? ':' + JSON.stringify(key) : '\0' + key;
-		return client.key(SCRIPT_VERSION + ':ratelimitc:' + tag + ':' + dimName + suffix);
+		return client.key(SCRIPT_VERSION + ':ratelimitc:' + tag + ':' + slot + suffix);
 	}
 	function adminDimBucketKey(tenantId, dimName, key, op) {
 		const tag = tagFor(tenantId, 'passed to ' + op);
+		const { slot, keyBy } = dimList.find((x) => x.name === dimName);
+		// With keyBy 'ip' an address names the bucket its client is charged to.
 		const principal = typeof key === 'string'
-			? key
+			? (keyBy === 'ip' ? clientBucketKey(key) : key)
 			: customKeyPrincipal(key, `redis composite ratelimit: ${op} takes a key that is`);
-		return dimBucketKey(tag, dimName, encodeEscapedKey(principal));
+		return dimBucketKey(tag, slot, encodeEscapedKey(principal));
 	}
 	function requestBucketKeys(ws) {
 		const tenantId = tenant ? tenant(ws) : null;
@@ -476,10 +483,10 @@ export function createCompositeRateLimit(client, options) {
 		const firstKey = resolveDimKey(first, ws);
 		const tag = tagFor(tenantId);
 		const keys = new Array(dimList.length);
-		keys[0] = dimBucketKey(tag, first.name, firstKey);
+		keys[0] = dimBucketKey(tag, first.slot, firstKey);
 		for (let i = 1; i < dimList.length; i++) {
 			const dimension = dimList[i];
-			keys[i] = dimBucketKey(tag, dimension.name, resolveDimKey(dimension, ws));
+			keys[i] = dimBucketKey(tag, dimension.slot, resolveDimKey(dimension, ws));
 		}
 		return keys;
 	}
@@ -750,8 +757,8 @@ export function createCompositeRateLimit(client, options) {
 		},
 
 		/**
-		 * Clear buckets. With a tenant id, only that tenant's hash-tag space;
-		 * without, the whole composite key space.
+		 * Clear the buckets of this limiter's dimensions. With a tenant id, only
+		 * in that tenant's hash-tag space; without, in every tenant's.
 		 * @param {string | null} [tenantId]
 		 */
 		async clear(tenantId) {
@@ -765,9 +772,14 @@ export function createCompositeRateLimit(client, options) {
 			if (tenantId != null && /[*?[\]\\]/.test(tenantId)) {
 				throw new Error('redis composite ratelimit: clear tenant id must not contain glob metacharacters (* ? [ ] \\)');
 			}
-			const prefix = SCRIPT_VERSION + ':ratelimitc:' + (tenantId != null ? tag + ':' : '');
-			const pattern = escapeScanLiteral(client.key(prefix)) + '*';
-			await withBreaker(b, () => scanAndUnlink(redis, pattern));
+			const head = escapeScanLiteral(client.key(SCRIPT_VERSION + ':ratelimitc:')) +
+				(tenantId != null ? escapeScanLiteral(tag) : '{*}');
+			for (const d of dimList) {
+				// NUL or a colon ends the slot (see dimBucketKey), so a slot that
+				// only starts with this one is not matched.
+				const pattern = head + escapeScanLiteral(':' + d.slot) + '[\0:]*';
+				await withBreaker(b, () => scanAndUnlink(redis, pattern));
+			}
 		},
 
 		// The same fleet-wide emergency factor surface the single-dimension
