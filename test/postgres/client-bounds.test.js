@@ -217,7 +217,7 @@ describe('PostgreSQL pool admission and deadlines', () => {
 		await expect(client.connect()).rejects.toHaveProperty('code', 'PG_CAPACITY_EXCEEDED');
 		const acquired = { release: vi.fn(), query: vi.fn() };
 		pending.resolve(acquired);
-		await Promise.resolve();
+		await new Promise(setImmediate);
 		expect(acquired.release).toHaveBeenCalledTimes(1);
 		controller.abort();
 		pool.connect.mockResolvedValue(acquired);
@@ -311,7 +311,7 @@ describe('PostgreSQL pool admission and deadlines', () => {
 		controller.abort();
 		await expect(result).rejects.toHaveProperty('name', 'AbortError');
 		pending.reject(new Error('late checkout failure'));
-		await Promise.resolve();
+		await new Promise(setImmediate);
 		const acquired = { release: vi.fn() };
 		pool.connect.mockResolvedValue(acquired);
 		await expect(client.connect()).resolves.toBe(acquired);
