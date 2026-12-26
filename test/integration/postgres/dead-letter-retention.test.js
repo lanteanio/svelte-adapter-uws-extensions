@@ -23,7 +23,8 @@ function timers() {
 		timers: {
 			set(cb, ms) {
 				// Two replicas can start together, and one then waits for the other.
-				if (ms <= 250) return setTimeout(cb, ms);
+				// A follow-up pass comes after 1 ms and would run beside the ticks below.
+				if (ms > 1 && ms <= 250) return setTimeout(cb, ms);
 				const handle = { cb, ms };
 				if (ms === 10000) ticks.push(handle);
 				return handle;
