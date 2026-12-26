@@ -98,4 +98,55 @@ describe.runIf(nativeTestServer && hashFieldTtl)('a page that asks for the lists
 		page.hook.resolve();
 		await expect.poll(page.lists).toEqual(BOTH);
 	});
+
+	it('keeps the list of a page whose request is refused while its own join runs', async () => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const client = createBackendClient({ keyPrefix: 'running:' + randomUUID() + ':' });
+		const presence = createPresence(client, { key: 'id', binary: false });
+		onTestFinished(async () => {
+			await presence.destroy();
+			try { await resetBackendKeys(client); } finally { await client.quit(); }
+		});
+		const asked = Promise.withResolvers(), verdict = Promise.withResolvers();
+		const server = await createTestServer({ authorizeWireSubscribe: false, handler: {
+			upgrade: ({ headers }) => ({ id: headers['x-id'] }),
+			subscribe: presence.hooks.subscribe,
+			unsubscribe: presence.hooks.unsubscribe,
+			message(ws, ctx) {
+				const checkSubscribe = () => {
+					asked.resolve();
+					return verdict.promise;
+				};
+				return presence.hooks.message(ws, { ...ctx, msg: ctx.msg, data: ctx.data, platform: Object.create(ctx.platform, { checkSubscribe: { value: checkSubscribe } }) });
+			},
+			close: presence.hooks.close
+		} });
+		onTestFinished(() => server.close());
+		async function connect(id) {
+			const socket = server.track(new WebSocket(server.wsUrl, { headers: { 'x-id': id } })), frames = [];
+			const receive = frame => { if (frame.type === 'batch') frame.events.forEach(receive); else frames.push(frame); };
+			socket.on('message', data => receive(JSON.parse(data.toString())));
+			await once(socket, 'open');
+			return { socket, ws: [...server.wsConnections].find(ws => ws.getUserData().id === id), events: event => frames.filter(frame => frame.topic === '__presence:room' && frame.event === event) };
+		}
+		const { socket, ws, events } = await connect('ann');
+		socket.send(JSON.stringify({ type: 'presence-snapshot', topic: 'room' }));
+		await asked.promise;
+		// The refusal comes right after the join has opened the channel and before
+		// Redis has answered it.
+		const open = ws.subscribe.bind(ws);
+		ws.subscribe = topic => {
+			const opened = open(topic);
+			if (topic === '__presence:room') verdict.resolve('FORBIDDEN');
+			return opened;
+		};
+		socket.send(JSON.stringify({ type: 'subscribe', topic: 'room', ref: 1 }));
+		await expect.poll(() => events('state').length).toBe(1);
+		await expect.poll(() => ws.isSubscribed('room')).toBe(true);
+		expect(ws.isSubscribed('__presence:room')).toBe(true);
+		const other = await connect('bob');
+		other.socket.send(JSON.stringify({ type: 'subscribe', topic: 'room', ref: 1 }));
+		await expect.poll(() => events('diff').some(({ data }) => data.joins?.bob)).toBe(true);
+		expect(events('state')).toHaveLength(1);
+	});
 });

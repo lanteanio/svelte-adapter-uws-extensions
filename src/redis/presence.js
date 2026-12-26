@@ -2419,6 +2419,7 @@ export function createPresence(client, options = {}) {
 			try {
 				if (wait && !(passed = await wait)) return false;
 				denial = await openTap(ws, topic, platform, request);
+				if (denial && limited && await joinedMeanwhile(ws, topic) && !request.cancelled) denial = undefined;
 			} finally {
 				const released = request.cancelled ? cancelSync(ws, request) : finishSync(ws, request);
 				if (released) await released;
@@ -2427,6 +2428,18 @@ export function createPresence(client, options = {}) {
 		}, { inHook: !limited });
 		if (denial && passed) snapshots?.unserved(ws, topic);
 		return denial;
+	}
+
+	/**
+	 * A page can ask while its own join still runs, which is before it holds the
+	 * room. The join sends the list as well. Refusing the request would take the
+	 * tap away from the join, and the page would hear of no change any more.
+	 */
+	async function joinedMeanwhile(ws, topic) {
+		const running = wsTopics.get(ws)?.get(topic)?.join.running;
+		if (running === undefined) return false;
+		try { await running; } catch { return false; }
+		return wsTopics.get(ws)?.get(topic)?.committed === true && holdsMemberTap(ws, topic);
 	}
 
 	/**
