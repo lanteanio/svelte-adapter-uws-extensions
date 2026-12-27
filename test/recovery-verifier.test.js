@@ -96,7 +96,7 @@ async function standInCluster({ silent = false, stopped = false } = {}) {
 	const slots = '*3\r\n' + ports.map((port, i) =>
 		'*3\r\n:' + (i ? last[i - 1] + 1 : 0) + '\r\n:' + last[i] + '\r\n*3\r\n' + bulk('127.0.0.1') + ':' + port + '\r\n' + bulk('node' + i)).join('');
 	const close = (server) => new Promise((resolve) => server.close(resolve));
-	if (stopped) await close(servers.pop());
+	if (stopped) await close(stopped === 'seed' ? servers.shift() : servers.pop());
 	return {
 		url: 'redis://127.0.0.1:' + ports[0],
 		async close() {
@@ -108,7 +108,8 @@ async function standInCluster({ silent = false, stopped = false } = {}) {
 
 it.each([
 	{ nodes: 'that answer late', cluster: {}, exit: 0, report: { ok: true, complete: true } },
-	{ nodes: 'of which one is stopped', cluster: { stopped: true }, exit: 1, report: { ok: false, complete: false, reason: expect.any(String) } },
+	{ nodes: 'whose seed is stopped', cluster: { stopped: 'seed' }, exit: 1, report: { ok: false, complete: false, reason: 'backend_read_failed' } },
+	{ nodes: 'of which a peer is stopped', cluster: { stopped: 'peer' }, exit: 1, report: { ok: false, complete: false, reason: expect.stringMatching(/^(incomplete_topology|backend_read_failed|deadline_reached)$/) } },
 	{ nodes: 'that never say whether the Cluster works', cluster: { silent: true }, exit: 1, report: { ok: false, complete: false, reason: 'deadline_reached' } }
 ])('ends with a report on a Cluster with nodes $nodes', async ({ cluster, exit, report }) => {
 	const fixture = mkdtempSync(join(tmpdir(), 'recovery-cluster-'));

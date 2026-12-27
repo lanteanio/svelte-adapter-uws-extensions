@@ -142,6 +142,8 @@ Redis Cluster mode starts from the configured seed and scans every primary that
 owns slots. If one cannot be reached, the result is `complete: false` with the
 reason `incomplete_topology`, `backend_read_failed` or `deadline_reached`. The
 time limit `timeoutMs` starts before the first connection, on any backend.
+If the seed cannot supply the slot map, the command writes `backend_read_failed`
+to stderr unless the time limit expires first.
 
 PostgreSQL checks table presence, column types, valid index leading columns,
 serial counters, replay sequence authority, dead-letter scope counts, alarm generation
