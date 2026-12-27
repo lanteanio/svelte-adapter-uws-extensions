@@ -8,6 +8,7 @@ import { createPublishRateAggregator } from '../../../src/redis/publish-rate.js'
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
+import { shardedPubsub } from '../helpers/capabilities.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
 import { captureRegistered } from '../../helpers/diagnostic-line.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -52,9 +53,10 @@ it.skipIf(isClusterBackend()).each(buses)('%s waits for Redis in init and then r
 	expect(start.state).toBe('pending');
 	expect(seen('EXTENSIONS-ERR-REDIS-START-WAITING')).toBe(1);
 	await arrive();
-	await expect.poll(() => start.state, { timeout: 5000 }).toBe('done');
+	const supported = create !== createShardedBus || shardedPubsub;
+	await expect.poll(() => start.state, { timeout: 5000 }).toBe(supported ? 'done' : 'SHARDED_REDIS_VERSION_UNSUPPORTED');
 	expect(seen('EXTENSIONS-ERR-REDIS-START-WAITING')).toBe(1);
-	expect(seen('redis.start.continued')).toBe(1);
+	expect(seen('redis.start.continued')).toBe(supported ? 1 : 0);
 	await bus.deactivate();
 });
 
@@ -106,6 +108,11 @@ it.skipIf(isClusterBackend())('a function library loads as soon as Redis is ther
 	await delay(300);
 	expect(load.state).toBe('pending');
 	await arrive();
+	if (!shardedPubsub) {
+		// Function libraries and sharded subscriptions both require Redis 7.
+		await expect.poll(() => load.state, { timeout: 5000 }).toMatch(/requires Redis 7 or newer/);
+		return;
+	}
 	await expect.poll(() => load.state, { timeout: 5000 }).toBe('done');
 	expect(await library.call('inttest_start_v')).toBe(7);
 	await library.delete();
