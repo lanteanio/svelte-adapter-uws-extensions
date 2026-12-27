@@ -2,6 +2,9 @@
 
 [Package overview](../../README.md) | [Redis client setup](redis.md)
 
+Use Redis 7.4 or newer, or Valkey 9.0 or newer. Presence needs per-field
+expiry. On earlier versions the subscription to `chat` is refused.
+
 Use one Redis client for all three extensions. In this public chat example
 each new connection gets a temporary ID. Use a verified account ID instead
 when you want to find the same person after they reconnect.

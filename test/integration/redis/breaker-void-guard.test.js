@@ -3,6 +3,7 @@
 // answer from Redis. The other users of the shared breaker must recover.
 import { afterAll, describe, expect, it } from 'vitest';
 import { isClusterBackend } from '../helpers/backend.js';
+import { hashFieldTtl } from '../helpers/capabilities.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { mockWs } from '../../helpers/mock-ws.js';
@@ -22,6 +23,9 @@ const operations = {
 		cleanup.push(() => presence.destroy());
 		const ws = mockWs({ id: 'ann' });
 		ws.getBufferedAmount = () => { throw new Error('closed'); };
+		if (!hashFieldTtl) {
+			return () => expect(presence.join(ws, 'room', mockPlatform())).rejects.toThrow(/requires Redis 7.4\+ or Valkey 9.0\+/);
+		}
 		return () => expect(presence.join(ws, 'room', mockPlatform())).rejects.toMatchObject({ code: 'WS_CLOSED' });
 	},
 	async groups(client, breaker) {
@@ -79,6 +83,12 @@ describe.skipIf(isClusterBackend())('a custom guard that returns nothing', () =>
 		await expect.poll(() => shared.state, { interval: 5 }).toBe('probing');
 
 		await operation();
+		if (name === 'presence' && !hashFieldTtl) {
+			// The version check fails before the socket check and gives a verdict.
+			await expect.poll(() => ping().catch(() => {})).toBe('PONG');
+			expect(transitions).toEqual(['broken', 'probing', 'broken', 'probing', 'healthy']);
+			return;
+		}
 		// The operation took the probe and gave no verdict.
 		expect(shared.state).toBe('probing');
 		expect(() => shared.guard()).toThrow();

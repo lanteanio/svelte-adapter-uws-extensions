@@ -9,7 +9,7 @@ import { createPresence } from '../../../src/redis/presence.js';
 import { createConnectionRegistry } from '../../../src/redis/registry.js';
 import { loadDocExample } from '../../helpers/doc-example.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
-import { nativeTestServer } from '../helpers/capabilities.js';
+import { hashFieldTtl, nativeTestServer } from '../helpers/capabilities.js';
 
 it.runIf(nativeTestServer)('greets the room for an application message only, not for frames of the presence client', async () => {
 	const name = 'inttest-combined:' + crypto.randomUUID();
@@ -41,6 +41,12 @@ it.runIf(nativeTestServer)('greets the room for an application message only, not
 	await new Promise((resolve, reject) => { peer.once('open', resolve); peer.once('error', reject); });
 	const greetings = () => frames.filter(frame => frame.topic === 'chat' && frame.event === 'greeting');
 	peer.send(JSON.stringify({ type: 'subscribe', topic: 'chat', ref: 1 }));
+	if (!hashFieldTtl) {
+		await vi.waitFor(() => expect(frames).toContainEqual({ type: 'subscribe-denied', topic: 'chat', ref: 1, reason: 'INTERNAL_ERROR' }));
+		expect(frames.some(frame => frame.type === 'subscribed')).toBe(false);
+		expect(await redis.redis.exists(redis.key('presence:topic:{chat}'))).toBe(0);
+		return;
+	}
 	await vi.waitFor(() => expect(frames.some(frame => frame.type === 'subscribed')).toBe(true));
 
 	vi.stubGlobal('window', globalThis);
