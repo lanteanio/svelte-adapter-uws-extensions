@@ -64,7 +64,8 @@ When you pass `leader.isLeader` itself to svelte-realtime, a cron job runs once 
 - A job that the old leader has started does not run again on the new one, neither after a clean stop nor after a crash.
 - A job that came due after the old leader stopped runs on the new one, if that leads before the minute ends. After a crash a waiting follower skips that job because a note can be missing. A newly started leader still checks the current minute.
 - A job with seconds in its schedule is never made up for.
-- A server that dies between the note and the end of the job leaves the job unfinished. No other server repeats it.
+- A job counts as started when Redis records it. If the server dies or loses leadership before the reply, the job can be left undone. No other server repeats it.
+- During a rolling upgrade, a worker that does not recognize the `cron` release marker can wait for the lease to expire, as after a crash.
 - If Redis does not answer within half a second, the job runs without a note, and [`EXTENSIONS-ERR-LEADER-CLAIM`](../errors.md#extensions-err-leader-claim) reports it. A change of leader in the same minute can then repeat it.
 
 This costs one script call for each job that runs, and nothing for a tick without one. It needs this release and the svelte-realtime release that goes with it on both the old and the new server, so the deploy that brings them can still run a job twice. A function of your own such as `() => leader.isLeader()`, or a leader of your own, elects a server as before but leaves no notes.
