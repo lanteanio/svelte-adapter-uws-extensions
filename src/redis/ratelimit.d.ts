@@ -203,9 +203,10 @@ export interface RedisRateLimiter {
 	 */
 	reset(key: RateLimitAdminKey, tenant?: string | null): Promise<void>;
 	/**
-	 * Right-to-erasure: clear a user's bucket. Meaningful only when `keyBy`
-	 * resolves to the userId; a no-op for ip/connection buckets. Counters-only,
-	 * so no PII is involved. In tenant-budget mode there is no user-owned bucket;
+	 * Clear a user's current and earlier buckets and return the number
+	 * removed across versions. Register only limiters keyed by user ID.
+	 * The match is literal, even for an IP address with the same spelling.
+	 * In tenant-budget mode there is no user-owned bucket;
 	 * returns 0 without resetting the shared allowance.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
