@@ -259,8 +259,14 @@ export function createLeader(client, options = {}) {
 		const now = monotonicNow();
 		return now < leaseDeadline && now >= leadFrom;
 	};
-	const cron = { claim, onLead: null };
-	Object.defineProperty(isLeader, CRON_SLOTS, { value: cron });
+	// The scheduler installs its callback from outside the bundle. Keep the
+	// binding mutable even when the bundler sees no assignment to onLead.
+	let onLead = null;
+	Object.defineProperty(isLeader, CRON_SLOTS, { value: {
+		claim,
+		get onLead() { return onLead; },
+		set onLead(callback) { onLead = callback; }
+	} });
 	let canCatchUp = false;
 	// Until then a successor cannot tell every job that ran from one that did not.
 	let unclaimedUntil = 0;
@@ -402,7 +408,7 @@ export function createLeader(client, options = {}) {
 				else {
 					_isLeader = true;
 					mAcquired?.inc({ key_class: keyClass });
-					if (isLeader()) cron.onLead?.();
+					if (isLeader()) onLead?.();
 				}
 			}
 		} catch (err) {
@@ -469,7 +475,7 @@ export function createLeader(client, options = {}) {
 			const now = monotonicNow();
 			const waiting = now < leadFrom || seenUntil > 0 || (ledUntil > 0 && now >= ledUntil);
 			if ((_isLeader || mayHoldLease) && !waiting) {
-				const marker = cron.onLead && now >= unclaimedUntil ? 'cron' : '';
+				const marker = onLead && now >= unclaimedUntil ? 'cron' : '';
 				try {
 					// A final release must still free an owned lease during an
 					// outage. It reports no shared breaker verdict.

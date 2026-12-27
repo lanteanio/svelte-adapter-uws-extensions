@@ -62,7 +62,7 @@ Call `leader.stop()` yourself in two cases:
 When you pass `leader.isLeader` itself to svelte-realtime, a cron job runs once per minute across a change of leader. The leader notes each job in Redis as it starts it, in the key `<key>:cron:<job>` for two minutes, and a server that begins to lead asks for that note.
 
 - A job that the old leader has started does not run again on the new one, neither after a clean stop nor after a crash.
-- A job that came due after the old leader stopped runs on the new one, if that leads before the minute ends. After a crash a waiting follower skips that job because a note can be missing. A newly started leader still checks the current minute.
+- A job that came due after the old leader stopped runs on the new one, if that leads before the minute ends. For example, if the leader stops at 08:59:59 and its successor takes over at 09:00:05, the successor runs a `0 9 * * *` job at 09:00:05. After a crash a waiting follower skips that job because a note can be missing. A newly started leader still checks the current minute.
 - A job with seconds in its schedule is never made up for.
 - A job counts as started when Redis records it. If the server dies or loses leadership before the reply, the job can be left undone. No other server repeats it.
 - During a rolling upgrade, a worker that does not recognize the `cron` release marker can wait for the lease to expire, as after a crash.

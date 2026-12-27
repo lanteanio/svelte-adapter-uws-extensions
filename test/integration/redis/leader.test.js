@@ -11,6 +11,7 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createLeader } from '../../../src/redis/leader.js';
+import { withCommonJsBundle } from '../../helpers/commonjs-bundle.js';
 import { createRedisClient, createRedisClusterClient } from '../../../src/redis/index.js';
 import { clusterClient } from '../helpers/cluster-client.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
@@ -521,9 +522,9 @@ describe('redis leader (integration)', () => {
 	describe('cron jobs across a change of leader', () => {
 		const MINUTE = Date.UTC(2026, 0, 1, 9);
 		const opened = [];
-		const server = async (options = {}) => {
+		const server = async (options = {}, elect = createLeader) => {
 			const own = createBackendClient({ keyPrefix: 'inttest-leader:' });
-			const leader = createLeader(own, { leaseMs: 900, renewMs: 300, ...options });
+			const leader = elect(own, { leaseMs: 900, renewMs: 300, ...options });
 			const cron = leader.isLeader[Symbol.for('svelte-realtime.cron-slots.v1')];
 			const led = vi.fn();
 			cron.onLead = led;
@@ -559,6 +560,25 @@ describe('redis leader (integration)', () => {
 			expect(await next.cron.claim('jobs/mail', MINUTE + 60_000, false)).toBe(true);
 			// The same claim sent again, as ioredis does after a lost connection.
 			expect(await next.cron.claim('jobs/mail', MINUTE + 60_000, false)).toBe(true);
+		});
+
+		it('hands the minute across a clean stop of a bundled server', async () => {
+			await withCommonJsBundle('redis/leader', async ({ createLeader: bundled }) => {
+				const old = await server({}, bundled);
+				await waitFor(old.leader.isLeader);
+				const next = await server({}, bundled);
+				await waitFor(async () => await next.leader.currentLeader() === old.leader.instanceId);
+				expect(await old.cron.claim('jobs/mail', MINUTE, false)).toBe(true);
+				expect(await old.cron.claim('jobs/seconds', MINUTE + 59_000, false)).toBe(true);
+				await old.own.quit();
+				await waitFor(next.leader.isLeader);
+				expect(next.led).toHaveBeenCalledTimes(1);
+				expect(await next.cron.claim('jobs/mail', MINUTE, true)).toBe(false);
+				expect(await next.cron.claim('jobs/mail', MINUTE + 60_000, true)).toBe(true);
+				await next.own.quit();
+				const third = await leading();
+				expect(await third.cron.claim('jobs/mail', MINUTE + 60_000, true)).toBe(false);
+			});
 		});
 
 		it('makes up for a missed job after a clean stop, not after a crash', async () => {
