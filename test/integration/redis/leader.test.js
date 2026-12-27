@@ -11,7 +11,10 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createLeader } from '../../../src/redis/leader.js';
-import { withCommonJsBundle } from '../../helpers/commonjs-bundle.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { rollup } from 'rollup';
 import { createRedisClient, createRedisClusterClient } from '../../../src/redis/index.js';
 import { clusterClient } from '../helpers/cluster-client.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
@@ -563,7 +566,21 @@ describe('redis leader (integration)', () => {
 		});
 
 		it('hands the minute across a clean stop of a bundled server', async () => {
-			await withCommonJsBundle('redis/leader', async ({ createLeader: bundled }) => {
+			// The adapter bundles the server with Rollup. The scheduler that sets
+			// onLead lives outside this module, so its assignment is invisible here.
+			const dir = await mkdtemp(join(process.cwd(), 'leader-bundle-'));
+			try {
+				const file = join(dir, 'leader.mjs');
+				const bundle = await rollup({
+					input: 'src/redis/leader.js',
+					external: [/^node:/, 'ioredis']
+				});
+				try {
+					await bundle.write({ file, format: 'esm' });
+				} finally {
+					await bundle.close();
+				}
+				const { createLeader: bundled } = await import(pathToFileURL(file).href);
 				const old = await server({}, bundled);
 				await waitFor(old.leader.isLeader);
 				const next = await server({}, bundled);
@@ -578,7 +595,9 @@ describe('redis leader (integration)', () => {
 				await next.own.quit();
 				const third = await leading();
 				expect(await third.cron.claim('jobs/mail', MINUTE + 60_000, true)).toBe(false);
-			});
+			} finally {
+				await rm(dir, { recursive: true, force: true });
+			}
 		});
 
 		it('makes up for a missed job after a clean stop, not after a crash', async () => {
