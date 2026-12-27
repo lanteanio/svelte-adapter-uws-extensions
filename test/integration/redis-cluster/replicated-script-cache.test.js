@@ -17,23 +17,31 @@ afterEach(async () => {
 });
 
 async function targets() {
-	const slots = await redis.cluster('SLOTS');
-	// After a promotion or a slot move, the first two connections need not
-	// own two of the first few topic names. Take two owners from this map.
-	const owners = [...new Set(slots.map(range => range[2][2]))].slice(0, 2);
-	expect(owners).toHaveLength(2);
-	const nodes = new Map(await Promise.all(redis.nodes('all').map(async node => [await node.cluster('MYID'), node])));
-	return owners.map(id => {
-		const node = nodes.get(id);
-		expect(node).toBeDefined();
+	// After a promotion or a slot move, a primary can have just one slot or
+	// still be waiting for its replica. Both writes below need a replica.
+	let owners;
+	await expect.poll(async () => {
+		const slots = (await redis.cluster('SLOTS')).filter(range => range.length > 3);
 		const names = new Map();
-		for (let i = 0; i < 16384 && names.size < 2; i++) {
+		owners = [];
+		for (let i = 0; i < 16384 && owners.length < 2; i++) {
 			const name = 'mixed-' + i;
 			const slot = keySlot(name);
-			if (slotOwner(slots, slot) === id) names.set(slot, name);
+			const id = slotOwner(slots, slot);
+			if (!id) continue;
+			if (!names.has(id)) names.set(id, new Map());
+			const pair = names.get(id);
+			if (pair.size === 2) continue;
+			pair.set(slot, name);
+			if (pair.size === 2) owners.push([id, ...pair.values()]);
 		}
-		expect(names.size).toBe(2);
-		const [topic, other] = names.values();
+		return owners.length;
+	}, { timeout: 20000 }).toBe(2);
+
+	const nodes = new Map(await Promise.all(redis.nodes('all').map(async node => [await node.cluster('MYID'), node])));
+	return owners.map(([id, topic, other]) => {
+		const node = nodes.get(id);
+		expect(node).toBeDefined();
 		expect(keySlot(topic)).not.toBe(keySlot(other));
 		return { node, topic, other };
 	});
