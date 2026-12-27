@@ -111,13 +111,14 @@ async function withRollback(run, options = {}, redisOptions = {}) {
 				return reply;
 			};
 		}
-		async function followUnassigned() {
+		async function followUnassigned(beforeRestore) {
 			const slot = keySlot(prefix + spare);
 			const node = nodes[1];
 			expect(await node.cluster('COUNTKEYSINSLOT', slot)).toBe(0);
 			await node.cluster('DELSLOTS', slot);
 			try {
 				await bus.follow(spare);
+				await beforeRestore();
 			} finally {
 				await node.cluster('ADDSLOTS', slot);
 			}
@@ -194,19 +195,32 @@ describe.skipIf(!shardedPubsub)('sharded rollback on Redis Cluster', () => {
 		await withRollback(async ({ bus, prefix, fresh, marker, cleanup, channels, move, discovered, delivered, followUnassigned, spare }) => {
 			const topic = mode === 'CLUSTERDOWN' ? spare : marker;
 			const requests = traceChannel(cleanup, prefix + topic);
-			if (mode === 'CLUSTERDOWN') {
-				await followUnassigned();
-				expect(requests).toContain('CLUSTERDOWN');
-				requests.length = 0;
+			let full;
+			async function fill() {
+				// Fill the connection before making repair possible. Buffer the
+				// writes until Redis serves every slot again.
+				cleanup.stream.pause();
+				cleanup.stream.cork();
+				full = bus.followBatch(fresh.slice(0, 64));
+				await until(() => cleanup.commandQueue.length === 64);
 			}
-			cleanup.stream.pause();
-			const full = bus.followBatch(fresh.slice(0, 64));
-			// The bus may still read the slot map after the cluster was down.
-			await until(() => cleanup.commandQueue.length === 64);
-			if (mode === 'slot move') await move(topic, 2, 1);
-			await until(() => discovered(topic));
-			await bus.unfollow(topic);
-			cleanup.stream.resume();
+			try {
+				if (mode === 'CLUSTERDOWN') {
+					await followUnassigned(async () => {
+						expect(requests).toContain('CLUSTERDOWN');
+						requests.length = 0;
+						await fill();
+					});
+				} else {
+					await fill();
+					await move(topic, 2, 1);
+				}
+				await until(() => discovered(topic));
+				await bus.unfollow(topic);
+			} finally {
+				cleanup.stream.uncork();
+				cleanup.stream.resume();
+			}
 			await full;
 			await cleanup.ping();
 			await delivered(1, fresh[0]);
