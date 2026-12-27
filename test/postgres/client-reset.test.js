@@ -420,7 +420,7 @@ describe('a connection that PostgreSQL ends', () => {
 			'that answers a callback and a promise': (pool) => ({
 				async connect(callback) {
 					const connection = await pool.connect();
-					callback(undefined, connection);
+					callback?.(undefined, connection);
 					return connection;
 				}
 			})
