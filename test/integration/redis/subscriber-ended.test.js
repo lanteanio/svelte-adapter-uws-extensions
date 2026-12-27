@@ -99,7 +99,7 @@ describe('bus subscribers that end for good (integration)', () => {
 		const name = uniqueName('restore');
 		const channel = 'inttest-restore:' + name;
 		const password = uniqueName('password');
-		await server.acl('SETUSER', name, 'on', '>' + password, '+@all', '&' + channel);
+		await server.acl('SETUSER', name, 'on', '>' + password, '+@all', 'resetchannels', '&' + channel);
 		cleanups.push(() => server.acl('DELUSER', name));
 		const proxy = await outageProxy(server.options);
 		cleanups.push(() => proxy.down());
@@ -155,7 +155,7 @@ describe('bus subscribers that end for good (integration)', () => {
 		const name = uniqueName('release');
 		const password = uniqueName('password');
 		const kept = name + ':kept', denied = name + ':denied', next = name + ':next';
-		await server.acl('SETUSER', name, 'on', '>' + password, '+@all', '&' + name + ':*');
+		await server.acl('SETUSER', name, 'on', '>' + password, '+@all', 'resetchannels', '&' + name + ':*');
 		cleanups.push(() => server.acl('DELUSER', name));
 		const sub = openSubscriber({
 			duplicate: options => server.duplicate({
