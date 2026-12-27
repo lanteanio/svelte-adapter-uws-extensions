@@ -847,8 +847,12 @@ export function mockPlatform({ sockets } = {}) {
 			if (grants.get(ws) === topic) grants.delete(ws);
 			const subs = ud?.[WS_SUBSCRIPTIONS];
 			if (!(subs instanceof Set) || !subs.has(topic)) {
-				if (!ws._closed) trackedUnsubscribe(ws, topic);
-				return false;
+				if (ws._closed) return false;
+				// A socket may have joined directly with ws.subscribe().
+				let held = false;
+				try { held = typeof topic === 'string' && !!ws.isSubscribed?.(topic); }
+				catch { return false; }
+				return trackedUnsubscribe(ws, topic) && held;
 			}
 			if (ws._closed) {
 				p.closedWsAborts++;

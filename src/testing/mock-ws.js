@@ -1,6 +1,26 @@
 import { isUtf8 } from 'node:buffer';
 import { types } from 'node:util';
-import { WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
+import subscriptions from '#adapter-module/subscriptions';
+import { knowsPageJoins, removeWsSubscription, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
+import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
+
+/** The adapter lets one registered prefix precede a full-length topic. */
+function acceptsTopic(topic) {
+	if (typeof topic !== 'string' || !topic || topic.length > 2 * MAX_WIRE_TOPIC_UNITS || !isFramableTopic(topic)) return false;
+	if (topic.length <= MAX_WIRE_TOPIC_UNITS) return true;
+	const prefixes = [];
+	for (const name of ['derived-topic-prefixes', 'plugin-owned-topic-prefixes']) {
+		const set = globalThis[Symbol.for('adapter-uws.' + name)];
+		if (set instanceof Set) for (const prefix of set) {
+			if (typeof prefix === 'string' && prefix) prefixes.push(prefix);
+		}
+	}
+	return prefixes.some(prefix => {
+		if (!topic.startsWith(prefix) || prefix.length > MAX_WIRE_TOPIC_UNITS) return false;
+		const base = topic.slice(prefix.length);
+		return base.length <= MAX_WIRE_TOPIC_UNITS && isFramableTopic(base) && !prefixes.some(other => base.startsWith(other));
+	});
+}
 
 /**
  * Create a mock WebSocket that mimics the uWS/vite wrapper API.
@@ -46,8 +66,27 @@ export function mockWs(userData = {}) {
 	}
 	return {
 		getUserData: () => userData,
-		subscribe: (topic) => { assertOpen(); topics.add(topicName(topic)); return true; },
-		unsubscribe: (topic) => { assertOpen(); return topics.delete(topicName(topic)); },
+		subscribe(topic) {
+			if (!acceptsTopic(topic)) throw new TypeError('Invalid WebSocket subscription topic');
+			assertOpen();
+			topics.add(topic);
+			return true;
+		},
+		unsubscribe(topic) {
+			assertOpen();
+			const name = topicName(topic);
+			if (!topics.delete(name)) return false;
+			// A tracked leave already removes the registry entry. On a
+			// direct leave drop it here too, after native delivery ends.
+			const subs = userData[WS_SUBSCRIPTIONS];
+			if (subs?.has(name) && subs.recording !== name) {
+				// Older adapters also call this method during rollback,
+				// which must not cancel an independent pending join.
+				if (knowsPageJoins) removeWsSubscription(this, name);
+				else subscriptions.releaseSubscription(this, name);
+			}
+			return true;
+		},
 		isSubscribed: (topic) => { assertOpen('isSubscribed'); return topics.has(topicName(topic)); },
 		getTopics: () => { assertOpen('getTopics'); return [...topics]; },
 		send: sent,
