@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import { parse } from 'yaml';
@@ -22,9 +23,24 @@ describe('scheduled external documentation checks', () => {
 		expect((await crawlUrl('https://example.com/gone', { fetchImpl: async () => new Response('<title>404 - Page not found</title>', { headers: { 'content-type': 'text/html' } }) })).ok).toBe(false);
 		expect(looksLikeSoft404('<h1>How to handle 404 responses</h1>')).toBe(false);
 	});
-	it('names a page behind a rate limit without failing', async () => {
-		expect(await crawlUrl('https://example.com/busy', { fetchImpl: async () => new Response('', { status: 429 }) })).toMatchObject({ ok: true, kind: 'rate-limited' });
-	});
+	it('paces requests to one site and fails on a rate limit or a missing page', async () => {
+		const times = [];
+		const site = createServer((req, res) => {
+			times.push(Date.now());
+			res.writeHead(req.url === '/busy' ? 429 : req.url === '/gone' ? 404 : 200);
+			res.end();
+		});
+		await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+		try {
+			const root = 'http://127.0.0.1:' + site.address().port;
+			const results = await crawlExternalLinks(['/busy', '/gone', '/ok'].map(path => root + path), { allowPrivate: true });
+			expect(results.map(r => [r.ok, r.kind])).toEqual([[false, 'rate-limited'], [false, 'http-error'], [true, 'ok']]);
+			expect(times).toHaveLength(3);
+			expect(times[2] - times[0]).toBeGreaterThan(1000);
+		} finally {
+			await new Promise(resolve => site.close(resolve));
+		}
+	}, 10000);
 
 	it('recognizes only an exact sign-in redirect for an authenticated GitHub form', async () => {
 		const form = 'https://github.com/lanteanio/svelte-adapter-uws-extensions/issues/new?template=bug_report.yml';
@@ -54,9 +70,9 @@ describe('scheduled external documentation checks', () => {
 
 	it('bounds concurrent requests and retains input order', async () => {
 		let active = 0, peak = 0;
-		const urls = Array.from({ length: 7 }, (_, i) => 'https://example.com/' + i);
+		const urls = Array.from({ length: 7 }, (_, i) => 'https://site' + i + '.example.com/');
 		const result = await crawlExternalLinks(urls, { concurrency: 2, fetchImpl: async () => { active++; peak = Math.max(peak, active); await new Promise((resolve) => setTimeout(resolve, 2)); active--; return new Response('ok'); } });
-		expect(peak).toBeLessThanOrEqual(2);
+		expect(peak).toBe(2);
 		expect(result.map((entry) => entry.url)).toEqual(urls);
 	});
 	it('keeps external requests off push and pull request runs', () => {

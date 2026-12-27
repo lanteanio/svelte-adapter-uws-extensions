@@ -4,6 +4,8 @@ The documentation check reads fenced examples directly from the [README](../READ
 
 Run `npm run check:links` to validate local links and headings in every tracked or packaged Markdown file. Links to this repository's `main` branch are checked against the local `origin/main` reference; the command says so when it has to skip them.
 
+The scheduled `npm run check:links:external` check spaces requests to each site one second apart. HTTP 429 means the checker reached the rate limit. The check fails and lists the unchecked link. Wait for the limit to clear before running it again.
+
 | Class | Validation |
 | --- | --- |
 | `executed` | The complete module runs in a fresh Node process against the extracted `npm pack` tarball. Exported handlers are defined, not automatically invoked. |
