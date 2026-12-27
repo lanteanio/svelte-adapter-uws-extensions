@@ -18,13 +18,25 @@ afterEach(async () => {
 
 async function targets() {
 	const slots = await redis.cluster('SLOTS');
-	const names = Array.from({ length: 64 }, (_, i) => 'mixed-' + i);
-	return Promise.all(redis.nodes('master').slice(0, 2).map(async node => {
-		const id = await node.cluster('MYID');
-		const [topic, other] = names.filter(name => slotOwner(slots, keySlot(name)) === id);
+	// After a promotion or a slot move, the first two connections need not
+	// own two of the first few topic names. Take two owners from this map.
+	const owners = [...new Set(slots.map(range => range[2][2]))].slice(0, 2);
+	expect(owners).toHaveLength(2);
+	const nodes = new Map(await Promise.all(redis.nodes('all').map(async node => [await node.cluster('MYID'), node])));
+	return owners.map(id => {
+		const node = nodes.get(id);
+		expect(node).toBeDefined();
+		const names = new Map();
+		for (let i = 0; i < 16384 && names.size < 2; i++) {
+			const name = 'mixed-' + i;
+			const slot = keySlot(name);
+			if (slotOwner(slots, slot) === id) names.set(slot, name);
+		}
+		expect(names.size).toBe(2);
+		const [topic, other] = names.values();
 		expect(keySlot(topic)).not.toBe(keySlot(other));
 		return { node, topic, other };
-	}));
+	});
 }
 
 // Count the commands on the server even when another store has already
