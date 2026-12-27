@@ -14,6 +14,7 @@ import { hashFieldTtl, nativeTestServer } from '../helpers/capabilities.js';
 it.runIf(nativeTestServer)('greets the room for an application message only, not for frames of the presence client', async () => {
 	const name = 'inttest-combined:' + crypto.randomUUID();
 	const redis = createBackendClient({ keyPrefix: name + ':' });
+	const rosterKey = redis.key('presence:topic:{chat}');
 	const cleanups = [];
 	onTestFinished(async () => {
 		try { for (const cleanup of cleanups.reverse()) await cleanup(); } finally {
@@ -44,7 +45,7 @@ it.runIf(nativeTestServer)('greets the room for an application message only, not
 	if (!hashFieldTtl) {
 		await vi.waitFor(() => expect(frames).toContainEqual({ type: 'subscribe-denied', topic: 'chat', ref: 1, reason: 'INTERNAL_ERROR' }));
 		expect(frames.some(frame => frame.type === 'subscribed')).toBe(false);
-		expect(await redis.redis.exists(redis.key('presence:topic:{chat}'))).toBe(0);
+		expect(await redis.redis.exists(rosterKey)).toBe(0);
 		return;
 	}
 	await vi.waitFor(() => expect(frames.some(frame => frame.type === 'subscribed')).toBe(true));
@@ -59,6 +60,7 @@ it.runIf(nativeTestServer)('greets the room for an application message only, not
 	cleanups.push(presence('chat').subscribe(users => { roster = users; }));
 	await vi.waitFor(() => expect(roster).toHaveLength(2), 5000);
 	const before = roster.map(user => user.id);
+	expect((await redis.redis.hkeys(rosterKey)).sort()).toEqual([...before].sort());
 	connection.simulateOffline();
 	connection.resumeOnline();
 	await vi.waitFor(() => {
