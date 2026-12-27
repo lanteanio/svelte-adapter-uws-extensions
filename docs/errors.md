@@ -70,6 +70,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-LEADER-TICK](#extensions-err-leader-tick) | `redis.leader.tick.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.leader event=redis.leader.tick.failed severity=error] A Redis leader election tick failed; leadership is fail-closed.` |
 | [EXTENSIONS-ERR-LEADER-READ-CURRENT](#extensions-err-leader-read-current) | `redis.leader.read-current.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.leader event=redis.leader.read-current.failed severity=warn] The current Redis leader could not be read.` |
 | [EXTENSIONS-ERR-LEADER-RELEASE](#extensions-err-leader-release) | `redis.leader.release.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.leader event=redis.leader.release.failed severity=warn] The Redis leader lease could not be released; it expires by TTL.` |
+| [EXTENSIONS-ERR-LEADER-CLAIM](#extensions-err-leader-claim) | `redis.leader.claim.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.leader event=redis.leader.claim.failed severity=warn] The leader could not note in Redis that it starts a cron job.` |
 | [EXTENSIONS-ERR-PRESENCE-HEARTBEAT-PUBLISH](#extensions-err-presence-heartbeat-publish) | `redis.presence.heartbeat.publish-failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.presence event=redis.presence.heartbeat.publish-failed severity=warn] A presence heartbeat could not be published for one or more topics; the TTL refresh and the other topics went ahead.` |
 | [EXTENSIONS-ERR-PRESENCE-KEYSPACE-SUBSCRIBER](#extensions-err-presence-keyspace-subscriber) | `redis.presence.keyspace-subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.presence event=redis.presence.keyspace-subscriber.failed severity=error] A presence keyspace-notification subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-PRESENCE-KEYSPACE-SUBSCRIBE](#extensions-err-presence-keyspace-subscribe) | `redis.presence.keyspace-subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.presence event=redis.presence.keyspace-subscribe.failed severity=warn] The presence keyspace cleanup could not subscribe to key-deletion events.` |
@@ -746,6 +747,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** The lease expires on its own; no other instance can accidentally release someone else's lease.
 - **Next action:** Nothing unless the failover delay is unacceptable; then check Redis connectivity during shutdown.
 - **Runtime help:** `docs/errors.md#extensions-err-leader-release`
+- **Runtime sources:** [src/redis/leader.js](../src/redis/leader.js)
+
+<a id="extensions-err-leader-claim"></a>
+## `EXTENSIONS-ERR-LEADER-CLAIM`
+
+- **Code/event:** `redis.leader.claim.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.leader event=redis.leader.claim.failed severity=warn] The leader could not note in Redis that it starts a cron job.`
+- **Cause:** Redis refused the claim of a svelte-realtime cron job or did not answer it within 500 ms. A Redis user with restricted keys may lack access to leader:cron:* under the lease key.
+- **Consequence:** The job ran all the same. If another server takes over within the same minute, it can run the job once more. With late=true the job came due while no server led, and it was left out. Reported once per failure streak; a claim that succeeds re-arms it.
+- **Automatic recovery:** The next job claims again.
+- **Next action:** Check Redis connectivity and the key patterns of the Redis user.
+- **Runtime help:** `docs/errors.md#extensions-err-leader-claim`
 - **Runtime sources:** [src/redis/leader.js](../src/redis/leader.js)
 
 <a id="extensions-err-presence-heartbeat-publish"></a>

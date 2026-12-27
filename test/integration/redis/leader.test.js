@@ -11,6 +11,10 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createLeader } from '../../../src/redis/leader.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { rollup } from 'rollup';
 import { createRedisClient, createRedisClusterClient } from '../../../src/redis/index.js';
 import { clusterClient } from '../helpers/cluster-client.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
@@ -515,6 +519,149 @@ describe('redis leader (integration)', () => {
 			} finally {
 				await Promise.all([clientA.quit(), clientB.quit()]);
 			}
+		});
+	});
+
+	describe('cron jobs across a change of leader', () => {
+		const MINUTE = Date.UTC(2026, 0, 1, 9);
+		const opened = [];
+		const server = async (options = {}, elect = createLeader) => {
+			const own = createBackendClient({ keyPrefix: 'inttest-leader:' });
+			const leader = elect(own, { leaseMs: 900, renewMs: 300, ...options });
+			const cron = leader.isLeader[Symbol.for('svelte-realtime.cron-slots.v1')];
+			const led = vi.fn();
+			cron.onLead = led;
+			opened.push({ own, leader });
+			return { own, leader, cron, led };
+		};
+		const leading = async (options) => {
+			const it = await server(options);
+			await waitFor(it.leader.isLeader);
+			return it;
+		};
+
+		afterEach(async () => {
+			for (const { own } of opened.splice(0)) await own.quit().catch(() => {});
+		});
+
+		it('refuses a job that the old leader started, and only that', async () => {
+			const old = await leading();
+			expect(await old.cron.claim('jobs/mail', MINUTE, false)).toBe(true);
+			const ttl = await client.redis.pttl(client.key('leader:cron:jobs/mail'));
+			expect(ttl).toBeGreaterThan(110_000);
+			expect(ttl).toBeLessThanOrEqual(120_000);
+			await old.own.quit();
+
+			const next = await leading();
+			expect(next.led).toHaveBeenCalledTimes(1);
+			for (const late of [false, true]) {
+				expect(await next.cron.claim('jobs/mail', MINUTE, late)).toBe(false);
+				// The clock of the old server may have been ahead.
+				expect(await next.cron.claim('jobs/mail', MINUTE - 60_000, late)).toBe(false);
+			}
+			expect(await next.cron.claim('jobs/other', MINUTE, false)).toBe(true);
+			expect(await next.cron.claim('jobs/mail', MINUTE + 60_000, false)).toBe(true);
+			// The same claim sent again, as ioredis does after a lost connection.
+			expect(await next.cron.claim('jobs/mail', MINUTE + 60_000, false)).toBe(true);
+		});
+
+		it('hands the minute across a clean stop of a bundled server', async () => {
+			// The adapter bundles the server with Rollup. The scheduler that sets
+			// onLead lives outside this module, so its assignment is invisible here.
+			const dir = await mkdtemp(join(process.cwd(), 'leader-bundle-'));
+			try {
+				const file = join(dir, 'leader.mjs');
+				const bundle = await rollup({
+					input: 'src/redis/leader.js',
+					external: [/^node:/, 'ioredis']
+				});
+				try {
+					await bundle.write({ file, format: 'esm' });
+				} finally {
+					await bundle.close();
+				}
+				const { createLeader: bundled } = await import(pathToFileURL(file).href);
+				const old = await server({}, bundled);
+				await waitFor(old.leader.isLeader);
+				const next = await server({}, bundled);
+				await waitFor(async () => await next.leader.currentLeader() === old.leader.instanceId);
+				expect(await old.cron.claim('jobs/mail', MINUTE, false)).toBe(true);
+				expect(await old.cron.claim('jobs/seconds', MINUTE + 59_000, false)).toBe(true);
+				await old.own.quit();
+				await waitFor(next.leader.isLeader);
+				expect(next.led).toHaveBeenCalledTimes(1);
+				expect(await next.cron.claim('jobs/mail', MINUTE, true)).toBe(false);
+				expect(await next.cron.claim('jobs/mail', MINUTE + 60_000, true)).toBe(true);
+				await next.own.quit();
+				const third = await leading();
+				expect(await third.cron.claim('jobs/mail', MINUTE + 60_000, true)).toBe(false);
+			} finally {
+				await rm(dir, { recursive: true, force: true });
+			}
+		});
+
+		it('makes up for a missed job after a clean stop, not after a crash', async () => {
+			const old = await leading();
+			const second = await server();
+			await old.leader.stop();
+			await waitFor(second.leader.isLeader);
+			expect(second.led).toHaveBeenCalledTimes(1);
+			expect(await second.cron.claim('jobs/mail', MINUTE, true)).toBe(true);
+
+			const third = await server();
+			second.own.redis.disconnect();
+			await waitFor(third.leader.isLeader, { timeoutMs: 5000 });
+			expect(await third.cron.claim('jobs/mail', MINUTE, false)).toBe(false);
+			expect(await third.cron.claim('jobs/mail', MINUTE + 60_000, true)).toBe(false);
+			expect(await third.cron.claim('jobs/mail', MINUTE + 60_000, false)).toBe(true);
+		}, 15_000);
+
+		it('uses only the most recent release and leaves a separate lease alone', async () => {
+			const other = await leading({ key: 'leader:handover' });
+			const first = await leading();
+			await first.own.quit();
+			expect(await other.leader.currentLeader()).toBe(other.leader.instanceId);
+			const second = await leading();
+			expect(await second.cron.claim('one', MINUTE, true)).toBe(true);
+			second.cron.onLead = null;
+			await second.own.quit();
+			expect(await other.leader.currentLeader()).toBe(other.leader.instanceId);
+			const third = await leading();
+			expect(await third.cron.claim('two', MINUTE, true)).toBe(false);
+		});
+
+		it('says nothing to the next leader when nobody claimed jobs here', async () => {
+			const old = await leading();
+			old.cron.onLead = null;
+			await old.own.quit();
+			const next = await leading();
+			expect(await next.cron.claim('jobs/mail', MINUTE, true)).toBe(false);
+		});
+
+		it.skipIf(isClusterBackend())('runs the job without an answer of Redis, and then leaves missed ones out', async () => {
+			const old = await leading({ leaseMs: 9000, renewMs: 3000 });
+			const { stream } = old.own.redis;
+			stream.pause();
+			const started = Date.now();
+			const answers = await Promise.all([old.cron.claim('jobs/mail', MINUTE, false), old.cron.claim('jobs/late', MINUTE, true)]);
+			expect(answers).toEqual([true, false]);
+			expect(Date.now() - started).toBeLessThan(900);
+			stream.resume();
+			await old.own.quit();
+			const next = await leading();
+			expect(await next.cron.claim('jobs/other', MINUTE, true)).toBe(false);
+		});
+
+		it('reads an answer that waited behind busy JavaScript', async () => {
+			const old = await leading({ leaseMs: 9000, renewMs: 3000 });
+			await old.cron.claim('jobs/mail', MINUTE, false);
+			await old.own.quit();
+			const next = await leading({ leaseMs: 9000, renewMs: 3000 });
+			const answer = next.cron.claim('jobs/mail', MINUTE, false);
+			await new Promise((resolve) => setImmediate(resolve));
+			const until = Date.now() + 700;
+			while (Date.now() < until) { /* the application computes */ }
+			expect(await answer).toBe(false);
 		});
 	});
 

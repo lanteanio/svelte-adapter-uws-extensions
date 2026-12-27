@@ -132,6 +132,37 @@ describe('redis leader', () => {
 		});
 	});
 
+	it('runs a cron job whose claim Redis refuses, reports it once per streak and leaves no note', async () => {
+		const onError = vi.fn();
+		const l = track(createLeader(client, { leaseMs: 600, renewMs: 200, onError }));
+		await waitFor(() => l.isLeader());
+		const cron = l.isLeader[Symbol.for('svelte-realtime.cron-slots.v1')];
+		cron.onLead = () => {};
+		const send = client.redis.eval;
+		const refuse = async (...args) => {
+			if (args[0].includes('LEADER_CLAIM')) throw new Error('NOPERM');
+			return send.apply(client.redis, args);
+		};
+		const sink = captureRegistered();
+		try {
+			client.redis.eval = refuse;
+			expect(await cron.claim('jobs/a', 60_000, false)).toBe(true);
+			expect(await cron.claim('jobs/a', 120_000, false)).toBe(true);
+			expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.LEADER_CLAIM]);
+			expect(onError).toHaveBeenCalledTimes(2);
+			client.redis.eval = send;
+			expect(await cron.claim('jobs/a', 180_000, false)).toBe(true);
+			client.redis.eval = refuse;
+			await cron.claim('jobs/a', 240_000, false);
+			expect(sink.ids()).toHaveLength(2);
+		} finally {
+			sink.stop();
+			client.redis.eval = send;
+		}
+		await l.stop();
+		expect(await client.redis.get('app:leader')).toBe('');
+	});
+
 	describe('multi-worker mutual exclusion', () => {
 		it('only one of two workers holds leadership at any moment', async () => {
 			const a = track(createLeader(client, { instanceId: 'a', leaseMs: 600, renewMs: 60 }));

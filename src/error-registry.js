@@ -76,6 +76,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	LEADER_TICK: 'EXTENSIONS-ERR-LEADER-TICK',
 	LEADER_READ_CURRENT: 'EXTENSIONS-ERR-LEADER-READ-CURRENT',
 	LEADER_RELEASE: 'EXTENSIONS-ERR-LEADER-RELEASE',
+	LEADER_CLAIM: 'EXTENSIONS-ERR-LEADER-CLAIM',
 	PRESENCE_KEYSPACE_SUBSCRIBER: 'EXTENSIONS-ERR-PRESENCE-KEYSPACE-SUBSCRIBER',
 	PRESENCE_KEYSPACE_SUBSCRIBE: 'EXTENSIONS-ERR-PRESENCE-KEYSPACE-SUBSCRIBE',
 	PRESENCE_KEYSPACE_RECONCILE: 'EXTENSIONS-ERR-PRESENCE-KEYSPACE-RECONCILE',
@@ -674,6 +675,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'The lease expires on its own; no other instance can accidentally release someone else\'s lease.',
 		nextAction: 'Nothing unless the failover delay is unacceptable; then check Redis connectivity during shutdown.',
 		sources: ['src/redis/leader.js'], anchor: 'extensions-err-leader-release'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.LEADER_CLAIM,
+		event: 'redis.leader.claim.failed', component: 'runtime.redis.leader', severity: 'warn',
+		problemPrefix: 'The leader could not note in Redis that it starts a cron job.',
+		cause: 'Redis refused the claim of a svelte-realtime cron job or did not answer it within 500 ms. A Redis user with restricted keys may lack access to leader:cron:* under the lease key.',
+		consequence: 'The job ran all the same. If another server takes over within the same minute, it can run the job once more. With late=true the job came due while no server led, and it was left out. Reported once per failure streak; a claim that succeeds re-arms it.',
+		automaticRecovery: 'The next job claims again.',
+		nextAction: 'Check Redis connectivity and the key patterns of the Redis user.',
+		sources: ['src/redis/leader.js'], anchor: 'extensions-err-leader-claim'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.PRESENCE_HEARTBEAT_PUBLISH,
