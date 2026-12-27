@@ -564,9 +564,10 @@ export async function connectPostgresRecovery(client) {
 // ioredis can give up on a Cluster without settling connect().
 async function connectCluster(cluster) {
 	let onEnd;
-	const ended = new Promise((_, reject) => { onEnd = () => reject(Object.assign(new Error('cluster ended'), { recoveryCode: 'backend_read_failed' })); });
+	const ended = new Promise((_, reject) => { onEnd = reject; });
 	cluster.once('end', onEnd);
 	try { await Promise.race([cluster.connect(), ended]); }
+	catch { fail('backend_read_failed'); }
 	finally { cluster.removeListener('end', onEnd); }
 }
 async function main() {
