@@ -81,32 +81,37 @@ function listen(client) {
 }
 
 /**
+ * Whether `pool.connect` is the method of pg-pool and not one of a wrapper.
+ *
+ * pg-pool returns no promise when it gets a callback, so a wrapper that waits
+ * for the connection itself would fail and never give it back.
+ *
+ * @param {any} pool
+ */
+function connectsLikePgPool(pool) {
+	let owner = pool;
+	while (owner && !Object.hasOwn(owner, 'newClient')) owner = Object.getPrototypeOf(owner);
+	return !!owner && pool.connect === owner.connect;
+}
+
+/**
  * Take a connection out of `pool` and listen for its end while it is out.
  *
  * pg-pool stops listening when it hands a connection out, and an `error`
  * event without a listener ends the process. The callback runs before any
- * other event can; a promise would resolve too late. A pool stand-in whose
- * connect() declares no parameter is asked for a promise: it may wait for the
- * connection itself, and with a callback pg-pool returns none. Connections
- * that the application takes by itself are left alone.
+ * other event can; a promise resolves a moment later. Connections that the
+ * application takes by itself are left alone.
  *
  * @param {any} pool
  * @returns {Promise<any>}
  */
 async function checkOut(pool) {
-	if (pool.connect.length === 0) return listen(await pool.connect());
+	if (!connectsLikePgPool(pool)) return listen(await pool.connect());
 	return new Promise((resolve, reject) => {
-		let taken = false;
-		const take = (error, client) => {
-			if (taken) return;
-			if (client) {
-				taken = true;
-				resolve(listen(client));
-			} else if (error) reject(error);
-		};
-		Promise.resolve(pool.connect(take)).then(client => {
-			if (typeof client?.query === 'function') take(undefined, client);
-		}, reject);
+		pool.connect((error, client) => {
+			if (error) reject(error);
+			else resolve(listen(client));
+		});
 	});
 }
 

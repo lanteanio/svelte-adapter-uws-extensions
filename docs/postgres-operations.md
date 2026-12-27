@@ -99,8 +99,10 @@ it nobody knows whether a write is stored, because PostgreSQL may have done it
 and only the answer got lost. `enqueue()` of the job queue or the task runner,
 or an `INSERT` of your own, can store its row twice when you repeat it. Look
 first whether the row is there, or give it a unique key and ignore the conflict.
-Safe to repeat are reads, `clear()`, `clearTopic()`, `migrate()`, and `run()`
-of the task runner with an `idempotencyKey` and an idempotency store.
+Safe to repeat are reads, `clear()`, `clearTopic()`, `migrate()`, and calls
+that carry a key: [`enqueueOnce()`](durable-enqueue-receipts.md) of the task
+runner, its `run()` with an `idempotencyKey` and an idempotency store, and
+`add()` of the dead-letter store with a `key`.
 
 Automatic migration retries connection failures, including temporary name
 resolution while the endpoint moves. Notification bridges reconnect, confirm the new session and LISTEN again; advisory locks die
