@@ -5,7 +5,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { assertPlatformContract, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
-import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
+import { observeSubscriptionRemovals, trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { once } from 'node:events';
 import { mockWs } from '../../src/testing/mock-ws.js';
 import { registerPluginOwnedPrefix } from '../../src/shared/ws-subscriptions.js';
@@ -763,6 +763,25 @@ describe('mockPlatform and the adapter test platform contract', () => {
 });
 
 describe('mockWs', () => {
+	it.each(['direct', 'tracked'])('calls unsubscribe once on a %s leave of a tracked topic', how => {
+		const ws = mockWs();
+		const left = [], calls = [];
+		const stop = observeSubscriptionRemovals(ws, topic => left.push(topic));
+		const unsubscribe = ws.unsubscribe;
+		ws.unsubscribe = function (topic) {
+			calls.push(topic);
+			return unsubscribe.call(this, topic);
+		};
+		try {
+			expect(trackedSubscribe(ws, 'room')).toBe(true);
+			if (how === 'direct') expect(ws.unsubscribe('room')).toBe(true);
+			else expect(trackedUnsubscribe(ws, 'room')).toBe(true);
+			expect(calls).toEqual(['room']);
+			expect(left).toEqual(['room']);
+			expect(ws.isSubscribed('room')).toBe(false);
+		} finally { stop(); }
+	});
+
 	it('joins by name and accepts bytes when checking or leaving a topic', () => {
 		const ws = mockWs();
 		const room = Buffer.from('room');

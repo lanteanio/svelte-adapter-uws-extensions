@@ -82,8 +82,11 @@ export function mockWs(userData = {}) {
 			if (subs?.has(name) && subs.recording !== name) {
 				// Older adapters also call this method during rollback,
 				// which must not cancel an independent pending join.
-				if (knowsPageJoins) removeWsSubscription(this, name);
-				else subscriptions.releaseSubscription(this, name);
+				// Both helpers can unsubscribe natively again. Give them the
+				// underlying membership, without re-entering the public method.
+				const native = { getUserData: () => userData, unsubscribe: key => topics.delete(key) };
+				if (knowsPageJoins) removeWsSubscription(native, name);
+				else subscriptions.releaseSubscription(native, name);
 			}
 			return true;
 		},
