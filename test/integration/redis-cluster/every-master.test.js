@@ -11,6 +11,7 @@ import { keySlot } from '../../../src/shared/cluster.js';
 import { createForgetStore } from '../../../src/shared/forget-store.js';
 import { scanKeys } from '../../../src/shared/redis-scan.js';
 import { clusterClient } from '../helpers/cluster-client.js';
+import { shardedPubsub as redisFunctions } from '../helpers/capabilities.js';
 import { address, promote, replicatedRange } from '../helpers/cluster-failover.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -103,6 +104,7 @@ it('refuses or completes an erasure while a master is lost, and leaves nothing w
 	expect(client.redis.slots[slot][0]).toBe(heir);
 	const markers = await scanKeys(whole.redis, prefix + '*identity:v1:legacy*');
 	for (const key of markers) expect(await whole.redis.get(key)).not.toContain('clean');
+	if (!redisFunctions) return expect(library.load()).rejects.toThrow(/requires Redis 7 or newer/);
 	await library.load();
 	for (const node of whole.redis.nodes('master')) expect(JSON.stringify(await node.function('LIST', 'LIBRARYNAME', 'everymaster'))).toContain('everymaster_v');
 	await library.delete();

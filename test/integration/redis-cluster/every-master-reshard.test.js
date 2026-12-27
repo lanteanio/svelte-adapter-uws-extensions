@@ -8,6 +8,7 @@ import { createReplay } from '../../../src/redis/replay.js';
 import { keySlot } from '../../../src/shared/cluster.js';
 import { scanEach, scanKeys } from '../../../src/shared/redis-scan.js';
 import { clusterClient, migrateSlotKeys } from '../helpers/cluster-client.js';
+import { shardedPubsub as redisFunctions } from '../helpers/capabilities.js';
 import { address, promote, replicatedRange } from '../helpers/cluster-failover.js';
 import { finishSlotMigration, importSlotKeys } from '../helpers/cluster-reshard.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
@@ -109,6 +110,7 @@ it('reaches a shard that joined after the client read the slot map', async () =>
 	await writer.publish(platform, topic, 'said', { user: 'bob' });
 	await clearing.clear();
 	expect(await left()).toBe(0);
+	if (!redisFunctions) return expect(library.load()).rejects.toThrow(/requires Redis 7 or newer/);
 	await library.load();
 	expect(await loadedOn(joined)).toBe(true);
 	await library.delete();
@@ -161,6 +163,7 @@ it('works on the new master after a planned failover, although the client sent n
 	await promote(replica, slot);
 	await clearing.clear();
 	expect(await writer.since(topic, 0)).toEqual([]);
+	if (!redisFunctions) return expect(library.load()).rejects.toThrow(/requires Redis 7 or newer/);
 	await library.load();
 	expect(await loadedOn(direct(replica))).toBe(true);
 	await library.delete();
