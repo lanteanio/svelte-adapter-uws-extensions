@@ -487,6 +487,7 @@ return 0
  * ARGV: user, changed fields as one JSON object, timestamp, field TTL,
  * preserveLease, optional incarnation for fenced writes, optional event channel
  * and the event up to its changed fields, which a fenced write then announces.
+ * A retry supplies the row it read as ARGV[9]. A changed row returns -2.
  * Returns the shared revision, or -1 if that membership has ended.
  * Single-key callers receive 1 for an applied write and 0 for an absent user.
  */
@@ -550,6 +551,7 @@ if not newTs or not ttlMs then
 end
 local existing = redis.call('HGET', topicKey, userKey)
 if not existing then return KEYS[2] and -1 or 0 end
+if ARGV[9] and ARGV[9] ~= existing then return -2 end
 local metadata = KEYS[2] and privateRow(redis.call('HGET', KEYS[2], userKey))
 if KEYS[2] and (not metadata or metadata.epoch ~= ARGV[6]) then return -1 end
 local row = publicRow(existing, metadata and metadata.identity)
@@ -566,7 +568,7 @@ end
 local topicTTL = preserve and redis.call('HPTTL', topicKey, 'FIELDS', 1, userKey)[1] or 0
 redis.call('HSET', topicKey, userKey, raw)
 redis.call('HPEXPIRE', topicKey, math.max(ttlMs, topicTTL), 'FIELDS', 1, userKey)
-if metadata and ARGV[7] then
+if metadata and ARGV[7] and ARGV[7] ~= '' then
   redis.call('PUBLISH', ARGV[7], ARGV[8] .. ARGV[2] .. ',"revision":' .. string.format('%.0f', metadata.revision) .. '}}')
 end
 return metadata and metadata.revision or 1

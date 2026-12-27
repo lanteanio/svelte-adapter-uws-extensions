@@ -730,6 +730,59 @@ export function createPresence(client, options = {}) {
 		});
 	}
 
+	// Keep only the last unsaved value of each field, on the clock of the
+	// membership that made the edit. A leave or erasure retires that clock.
+	async function retryFields(topic, key, clock) {
+		if (clock.saving || !clock.dirty) return;
+		clock.saving = true;
+		try {
+			const hash = topicHashKey(topic);
+			const raw = await withBreaker(b, () => usesReplicaReads(redis)
+				? evalCached(redis, "return redis.call('HGET', KEYS[1], ARGV[1])", 1, hash, key)
+				: redis.hget(hash, key));
+			const entry = localData.get(topic)?.get(key);
+			if (destroyed || entry?.relayClock !== clock || !raw) return;
+			const stored = parseEntries({ [key]: raw }, fieldNames.fromServer).get(key);
+			if (!stored) return;
+			const patch = newFieldMap(), writing = new Map();
+			let reconcile = false;
+			for (const [name, change] of clock.writes) {
+				if (!change.retry) continue;
+				// A tab elsewhere can have written this field while we were
+				// away. Keep that write even if its announcement was lost.
+				if (!deepEqual(stored.fields?.[name], change.before)) {
+					clock.writes.delete(name);
+					if (!deepEqual(entry.fields?.[name], stored.fields?.[name])) reconcile = true;
+				} else {
+					writing.set(name, change);
+					patch[name] = change.value;
+				}
+			}
+			if (reconcile) subscriberCtx.reconcileFields(topic, key, entry);
+			if (!writing.size) return;
+			const json = JSON.stringify(patch);
+			const [channel = '', head = ''] = updateAnnouncement(topic, key, json, clock, entry.joined);
+			const revision = await withBreaker(b, () => evalCached(redis, UPDATE_SCRIPT, 2, hash, pendingHashKey(topic),
+				key, json, wallEpoch(), presenceTtlMs, preserveLease, clock.incarnation, channel, head, raw));
+			const current = localData.get(topic)?.get(key);
+			if (destroyed || current?.relayClock !== clock || revision <= 0) return;
+			for (const [name, change] of writing) {
+				const latest = clock.writes.get(name);
+				if (latest === change) clock.writes.delete(name);
+				else if (latest && revision > latest.seen) {
+					latest.before = patch[name];
+					latest.seen = revision;
+				}
+			}
+			const behind = settleDurable(current, patch, revision);
+			if (behind) bufferUpdate(topic, key, behind, subscriberCtx.activePlatform);
+		} catch { /* The next heartbeat tries again. */ }
+		finally {
+			clock.saving = false;
+			if (!clock.writes.size) clock.dirty = false;
+		}
+	}
+
 	// Entries whose missing rows are being confirmed.
 	/** @type {WeakMap<any, Promise<void>>} */
 	const confirming = new WeakMap();
@@ -1086,6 +1139,7 @@ export function createPresence(client, options = {}) {
 			if (live) {
 				for (const [userKey, entry] of data) {
 					if (!counts.has(userKey)) continue;
+					if (entry.relayClock?.writes?.size) void retryFields(topic, userKey, entry.relayClock);
 					dataMap[userKey] = publicData(entry);
 					joined[userKey] = entry.joined;
 					any = true;
@@ -3225,6 +3279,20 @@ export function createPresence(client, options = {}) {
 			let changed = changedDurable && changedTransient ? { ...changedDurable, ...changedTransient } : (changedDurable || changedTransient);
 
 			if (totalBytes > (join ? maxEarlyFieldsBytes : maxTotalFieldsBytes)) return;
+			const clock = entry.relayClock;
+			// Several local edits can arrive before the first write settles.
+			// Keep their common starting value and only the latest candidate.
+			const names = clock && changedDurable && Object.keys(changedDurable);
+			if (names) {
+				const writes = clock.writes ??= new Map();
+				for (const name of names) {
+					const prior = writes.get(name);
+					// A stored edit may have reached us between two local ones.
+					const seen = clock.fields.get(name) ?? clock.floor;
+					const before = prior?.seen === seen ? prior.before : entry.fields[name];
+					writes.set(name, { before, seen, patch: changedDurable });
+				}
+			}
 			for (const k of Object.keys(changed)) {
 				entry.fields[k] = changed[k];
 				if (entry.fieldRevisions) entry.fieldRevisions[k] = (entry.fieldRevisions[k] || 0) + 1;
@@ -3242,12 +3310,11 @@ export function createPresence(client, options = {}) {
 			// Persist durable fields to the per-topic hash value so a cross-instance
 			// state read (HGETALL) reconstructs them. Best-effort under the breaker:
 			// the field still relays + buffers locally if the write is skipped, and
-			// a later durable update reconciles the cross-instance read.
-			const clock = entry.relayClock;
+			// the next heartbeat retries fields whose write went unanswered.
 			let revision, durableConfirmed = false, announced = false;
 			if (changedDurable) {
-				let release = null;
-				try { release = guardBreaker(b); } catch { /* breaker open */ }
+				let retry = false, ended = false, release = null;
+				try { release = guardBreaker(b); } catch { retry = true; }
 				if (release !== null) {
 					let patch;
 					try { patch = JSON.stringify(changedDurable); } catch { patch = null; }
@@ -3265,7 +3332,7 @@ export function createPresence(client, options = {}) {
 							admittedBreaker(b, release)?.success();
 							if (result === -1) {
 								if (await confirmMember(topic, key, { incarnation: clock.incarnation, joined: entry.joined })) result = await write();
-								if (result === -1) return;
+								ended = result === -1;
 							}
 							durableConfirmed = result > 0;
 							announced = durableConfirmed && event.length > 0;
@@ -3283,9 +3350,26 @@ export function createPresence(client, options = {}) {
 							}
 						} catch (err) {
 							admittedBreaker(b, release)?.failure(err);
+							retry = !isRefusal(err);
 						}
 					}
 				}
+				if (names) {
+					for (const name of names) {
+						const write = clock.writes.get(name);
+						if (write?.patch === changedDurable) {
+							if (retry) {
+								write.retry = clock.dirty = true;
+								write.value = changedDurable[name];
+								write.patch = null;
+							} else clock.writes.delete(name);
+						} else if (write && durableConfirmed && revision > write.seen) {
+							write.before = changedDurable[name];
+							write.seen = revision;
+						}
+					}
+				}
+				if (ended) return;
 			}
 
 			// Relay to other instances (durable + transient) so their local
