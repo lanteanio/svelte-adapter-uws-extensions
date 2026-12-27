@@ -22,7 +22,7 @@ Check `buffer.features?.callerSeq === true` on the installed buffer before suppl
 | `retention-failed` | Storage committed. Retention maintenance failed. The result carries the known live-delivery status. | Retry maintenance and retain the sequence for recovery. |
 | `indeterminate` | A storage acknowledgement, replication confirmation, or fallback delivery result could not be established. | Reconcile the application event id or persisted history before retrying. |
 
-The result includes `phase`, `persisted` and `broadcasted`. A null value means that fact is unknown. A failed replication confirmation following an acknowledged Redis write reports `persisted: true`, the primary sequence, and `broadcasted: false`. When Redis topic registration or PostgreSQL retention fails together with live transport, the result reports `retention-failed`, `broadcasted: null`, and includes both errors in an `AggregateError`.
+The result includes `phase`, `persisted` and `broadcasted`. A null value means that fact is unknown. A failed replication confirmation following an acknowledged Redis write reports `persisted: true`, the primary sequence, and `broadcasted: false`. If Redis stores the event but fails to trim or expire it, the buffer still sends it with its sequence and epoch. Do not publish that event again. If live delivery also fails during a Redis maintenance or registration failure, or a PostgreSQL retention failure, the result reports `retention-failed`, `broadcasted: null`, and includes both errors in an `AggregateError`.
 
 Pages and returning clients [learn that an event is missing](#when-an-event-is-lost), whatever the caller does with the result.
 
@@ -44,7 +44,7 @@ An event that was not stored takes no number, so the numbers of a topic show no 
 | `storage-rejected`, `degraded`, or `indeterminate` with `persisted` other than `true` | yes | yes |
 | `publish()` rejects, for example with `REPLAY_SERIALIZATION_FAILED` for an event larger than `maxDataBytes` | yes | yes |
 | `publishBatch()` or `publishIdempotent()` rejects | yes, for each topic of the call | yes |
-| `fanout-failed`, a replication that was not confirmed, `retention-failed` that was not sent | no, the event is stored | yes |
+| `fanout-failed`, a replication that was not confirmed, or `retention-failed` when the live transport threw | no, the event is stored | yes |
 | A refused number (`REPLAY_SEQ_MODE`, `REPLAY_SEQ_NOT_INCREASING`) or a call with wrong arguments | no | no |
 
 Both happen a second after the loss, or as soon as the store accepts writes again. The store tries after 1, 3 and 7 seconds and then every 8. While it refuses, a server asks for 16 topics a second at most, so with many topics a try can come later. The tries wait while the breaker is open and do not count as failures of it. No page is told before that: its loader usually reads the same database and would fail. The server that lost the event treats older cursors of the topic as outdated at once.

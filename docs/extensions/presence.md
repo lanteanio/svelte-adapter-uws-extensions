@@ -107,6 +107,11 @@ durable fields atomically, so concurrent writes to different fields survive.
 The patch travels as one JSON object regardless of field count. The byte
 limits still apply. Transient fields stay out of Redis storage.
 
+If the command connection drops, the next heartbeat after reconnect retries
+unconfirmed durable changes for members still here. It keeps the last local
+change to each field and leaves a different value written by another worker
+alone. The retry belongs to that membership and ends when the worker loses it.
+
 Presence takes a JSON snapshot at join and update time. If you mutate a
 nested array, call `update()` again to publish the change. Arrays and
 objects compare differently even when empty. Reordering object keys alone

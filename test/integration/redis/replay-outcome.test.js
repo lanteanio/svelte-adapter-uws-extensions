@@ -1,7 +1,11 @@
 import { exerciseReplayWrapper } from '../helpers/replay-wrapper.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { createBackendClient } from '../helpers/backend.js';
+import { once } from 'node:events';
+import { WebSocket } from 'ws';
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import { nativeTestServer } from '../helpers/capabilities.js';
+import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { createReplay, features } from '../../../src/redis/replay.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 
@@ -104,6 +108,48 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 		expect((await store.read('a', 0)).events).toHaveLength(1);
 	});
 
+	it.runIf(nativeTestServer)('sends a stored event once with its epoch when Redis refuses maintenance', async () => {
+		const admin = createBackendClient();
+		clients.push(admin);
+		await admin.redis.ping();
+		const nodes = isClusterBackend() ? admin.redis.nodes('all') : [admin.redis];
+		const username = 'replay-' + randomUUID(), password = randomUUID();
+		const command = storage === 'stream' ? 'pexpireat' : 'zremrangebyrank';
+		const opened = Promise.withResolvers();
+		const server = await createTestServer({ handler: { open(ws) { opened.resolve(ws); } } });
+		const socket = server.track(new WebSocket(server.wsUrl)), frames = [];
+		socket.on('message', raw => {
+			const frame = JSON.parse(raw.toString());
+			if (frame.topic === 'room') frames.push(frame);
+		});
+		try {
+			await once(socket, 'open');
+			await server.platform.subscribe(await opened.promise, 'room');
+			await Promise.all(nodes.map(node => node.acl('SETUSER', username, 'on', '>' + password, '~*', '&*', '+@all', '-' + command)));
+			const auth = { username, password };
+			const client = createBackendClient({ keyPrefix: username + ':', options: isClusterBackend() ? { redisOptions: auth } : auth });
+			clients.push(client);
+			const store = createReplay(client, { storage, size: 5, ttlSeconds: 30 });
+			stores.push(store);
+			const events = Array.from({ length: 8 }, (_, i) => ({ data: i + 1, seq: i + 1 }));
+			for (const { data, seq } of events) {
+				const result = await store.publish(server.platform, 'room', 'put', data);
+				const outcome = storage === 'sortedset' && seq <= 5 ? 'committed' : 'retention-failed';
+				expect(result).toMatchObject({ outcome, persisted: true, broadcasted: true, seq });
+			}
+			const epoch = Number(await admin.redis.get(client.key('replay:epoch:{room}')));
+			expect(epoch).toBeGreaterThan(0);
+			expect(await store.currentEpoch('room')).toBe(epoch);
+			await expect.poll(() => frames).toMatchObject(events);
+			// Older adapters only carry the sequence on a JSON frame.
+			for (const frame of frames) if ('epoch' in frame) expect(frame.epoch).toBe(epoch);
+		} finally {
+			socket.terminate();
+			await server.close();
+			await Promise.all(nodes.map(node => node.acl('DELUSER', username)));
+		}
+	});
+
 	it('reports a failed post-append Redis command without sending an unsequenced duplicate', async () => {
 		const store = setup({ localFanoutOnStorageFailure: true }, redis => {
 			const define = redis.defineCommand.bind(redis);
@@ -118,8 +164,15 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 		const outcome = await store.publish(platform, 'a', 'e', 1);
 		expect(outcome).toMatchObject({ outcome: 'retention-failed', phase: 'retention', seq: 1, persisted: true, broadcasted: false });
 		expect(outcome.error.message).toMatch(/WRONGTYPE/i);
-		expect(platform.publish).not.toHaveBeenCalled();
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('a', 'e', 1, expect.objectContaining({ seq: 1, epoch: await store.currentEpoch('a') }));
 		expect((await store.read('a', 0)).events).toHaveLength(1);
+		const failure = new Error('fanout');
+		platform.publish.mockImplementation(() => { throw failure; });
+		const both = await store.publish(platform, 'a', 'e', 2);
+		expect(both).toMatchObject({ outcome: 'retention-failed', seq: 2, persisted: true, broadcasted: null });
+		expect(both.error).toBeInstanceOf(AggregateError);
+		expect(both.error.errors).toContain(failure);
+		expect(both.error.errors.some(error => /WRONGTYPE/i.test(error.message))).toBe(true);
 		// The stored topic still counts toward maxTopics.
 		const [client] = clients;
 		expect(await client.redis.zscore(client.key('replay:topics:{replay-topics}'), 'a')).not.toBeNull();

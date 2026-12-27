@@ -8,6 +8,7 @@ import { assertPlatformContract, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-u
 import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { once } from 'node:events';
 import { mockWs } from '../../src/testing/mock-ws.js';
+import { registerPluginOwnedPrefix } from '../../src/shared/ws-subscriptions.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
@@ -287,6 +288,26 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 			ws.subscribe(topic);
 			const native = [platform.subscribers(topic), walked()];
 			ws.unsubscribe(topic);
+			// A direct join that the adapter can see also takes part in
+			// leaves made on the other API. Older releases lack both.
+			if (native[1]) {
+				await platform.subscribe(ws, topic);
+				expect(ws.unsubscribe(topic)).toBe(true);
+				expect([platform.subscribers(topic), walked()]).toEqual([0, 0]);
+				expect(platform.publishGame(null, topic, 'update', 2).delivered).toBe(0);
+				expect(await platform.requestTopic(topic, 'ready', null)).toEqual([]);
+				ws.subscribe(topic);
+				expect(platform.unsubscribe(ws, topic)).toBe(true);
+				expect([platform.subscribers(topic), walked()]).toEqual([0, 0]);
+				const full = 'x'.repeat(256), prefix = '__membership:';
+				registerPluginOwnedPrefix(prefix);
+				for (const invalid of [new TextEncoder().encode(topic), '', 'bad"topic', LONE, full + 'x', prefix + prefix + full]) {
+					expect(() => ws.subscribe(invalid)).toThrow('Invalid WebSocket subscription topic');
+				}
+				expect(platform.subscribers(topic)).toBe(0);
+				expect(ws.subscribe(prefix + full)).toBe(true);
+				expect(ws.unsubscribe(prefix + full)).toBe(true);
+			}
 			trackedSubscribe(ws, topic);
 			try {
 				const tracked = [platform.subscribers(topic), walked(), platform.publish(topic, 'put', 1)];
@@ -722,11 +743,12 @@ describe('mockPlatform and the adapter test platform contract', () => {
 });
 
 describe('mockWs', () => {
-	it('supports binary topic arguments and native socket methods without a network', () => {
+	it('joins by name and accepts bytes when checking or leaving a topic', () => {
 		const ws = mockWs();
 		const room = Buffer.from('room');
-		expect(ws.subscribe(room)).toBe(true);
-		expect(ws.isSubscribed('room')).toBe(true);
+		expect(() => ws.subscribe(room)).toThrow(TypeError);
+		expect(ws.subscribe('room')).toBe(true);
+		expect(ws.isSubscribed(room)).toBe(true);
 		expect(ws.getTopics()).toEqual(['room']);
 		expect(ws.unsubscribe(Uint8Array.from(room).buffer)).toBe(true);
 		expect(ws.ping()).toBe(1);
@@ -765,6 +787,7 @@ describe('mockWs', () => {
 		ws.close();
 		const CLOSED = 'Invalid access of closed uWS.WebSocket/SSLWebSocket.';
 		expect(() => ws.subscribe('other')).toThrow(CLOSED);
+		expect(() => ws.subscribe(Uint8Array.of(97))).toThrow('Invalid WebSocket subscription topic');
 		expect(() => ws.unsubscribe('room')).toThrow(CLOSED);
 		expect(() => ws.isSubscribed('room')).toThrow('ws.isSubscribed() was called after the connection closed.');
 		expect(() => ws.getTopics()).toThrow('ws.getTopics() was called after the connection closed.');

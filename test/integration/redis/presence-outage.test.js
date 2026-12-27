@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createRedisClient } from '../../../src/redis/index.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -30,6 +30,39 @@ describe.runIf(hashFieldTtl)('redis presence while Redis is away', () => {
 		}
 		return { keyPrefix, server };
 	}
+
+	it('stores the latest durable fields on the first heartbeat back without replacing a newer edit', async () => {
+		const { keyPrefix, server } = setup();
+		const client = createBackendClient({ keyPrefix, options: isClusterBackend() ? { enableOfflineQueue: false } : undefined });
+		onTestFinished(() => client.quit().catch(() => {}));
+		await poll(() => client.redis.status).toBe('ready');
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		onTestFinished(() => vi.useRealTimers());
+		const a = server(client, { transient: ['typing'] }), b = server();
+		const alice = await a.join('alice'), other = await b.join('alice');
+		const change = fields => a.tracker.update(alice, 'room', fields, a.platform);
+		await change({ color: 'green' });
+		client.redis.disconnect();
+		await poll(() => client.redis.status).toMatch(/end|close/);
+		await Promise.all([
+			change({ color: 'red', shade: 'gold', mood: 'away', typing: true }),
+			change({ color: 'orange', tab: 1 })
+		]);
+		await b.tracker.update(other, 'room', { mood: 'here', shade: 'blue' }, b.platform);
+		await poll(() => a.platform.published.some(frame => frame.data.updates?.alice?.shade === 'blue')).toBe(true);
+		await change({ shade: 'purple' });
+		expect(await b.tracker.list('room')).toEqual([{ id: 'alice', color: 'green', mood: 'here', shade: 'blue' }]);
+
+		await client.redis.connect();
+		await poll(() => client.redis.status).toBe('ready');
+		await change({ tab: 2 });
+		vi.advanceTimersByTime(heartbeat);
+		const expected = { id: 'alice', color: 'orange', mood: 'here', shade: 'purple', tab: 2 };
+		await poll(() => b.tracker.list('room')).toEqual([expected]);
+		const viewer = server();
+		await viewer.tracker.sync(mockWs({}), 'room', viewer.platform);
+		expect(viewer.platform.sent.at(-1).data).toEqual({ alice: expected });
+	});
 
 	it.each([0, 200])('repeats a leave after the connection is back, with a grace of %s ms', async grace => {
 		const { keyPrefix, server } = setup();
