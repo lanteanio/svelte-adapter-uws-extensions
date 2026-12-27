@@ -11,7 +11,7 @@ import { keySlot } from '../../../src/shared/cluster.js';
 import { createForgetStore } from '../../../src/shared/forget-store.js';
 import { scanKeys } from '../../../src/shared/redis-scan.js';
 import { clusterClient } from '../helpers/cluster-client.js';
-import { shardedPubsub as redisFunctions } from '../helpers/capabilities.js';
+import { hashFieldTtl, shardedPubsub as redisFunctions } from '../helpers/capabilities.js';
 import { address, promote, replicatedRange } from '../helpers/cluster-failover.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -46,13 +46,25 @@ async function filled(client, whole) {
 	const ws = mockWs({ id: 'ann' });
 	for (const topic of topics) {
 		await replay.publish(platform, topic, 'said', { user: 'ann' });
-		await writers.presence.join(ws, topic, platform);
+		if (hashFieldTtl) await writers.presence.join(ws, topic, platform);
+		else {
+			// Even a server that refuses new joins can hold rosters from 0.5.
+			await expect(writers.presence.join(ws, topic, platform)).rejects.toThrow(/requires Redis 7.4\+ or Valkey 9.0\+/);
+			await whole.redis.hset(whole.key('presence:user:' + topic + ':ann'), 'instance', 1);
+			await whole.redis.hset(whole.key('presence:topic:' + topic), 'ann', JSON.stringify({ data: { id: 'ann' }, ts: 1 }));
+		}
 		await writers.cursors.attach(ws, topic, platform);
 		writers.cursors.update(ws, topic, { x: 1 }, platform);
 	}
+	async function roster(topic) {
+		if (hashFieldTtl) return writers.presence.list(topic);
+		const members = await whole.redis.hkeys(whole.key('presence:topic:' + topic));
+		expect(await whole.redis.exists(whole.key('presence:user:' + topic + ':ann'))).toBe(members.length);
+		return members;
+	}
 	const left = {
 		replay: async () => (await Promise.all(topics.map(topic => replay.since(topic, 0)))).flat().length,
-		presence: async () => (await Promise.all(topics.map(topic => writers.presence.list(topic)))).flat().length,
+		presence: async () => (await Promise.all(topics.map(roster))).flat().length,
 		cursors: async () => (await Promise.all(topics.map(topic => writers.cursors.list(topic)))).flat().length
 	};
 	for (const count of Object.values(left)) await expect.poll(count).toBe(topics.length);
