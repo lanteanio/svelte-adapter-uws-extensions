@@ -24,28 +24,39 @@
  */
 
 /**
+ * Whether `pool.connect` is the method of pg-pool and not one of a wrapper.
+ *
+ * pg-pool returns no promise when it gets a callback, so a wrapper that waits
+ * for the connection itself would fail and never give it back.
+ */
+function connectsLikePgPool(pool) {
+	let owner = pool;
+	while (owner && !Object.hasOwn(owner, 'newClient')) owner = Object.getPrototypeOf(owner);
+	return !!owner && pool.connect === owner.connect;
+}
+
+/**
  * Take a connection out of `pool` with `onError` listening from the start.
  *
  * pg-pool stops listening when it hands a connection out, and an `error`
  * event without a listener ends the process. The callback runs before any
- * other event can; a promise would resolve too late.
+ * other event can; a promise resolves a moment later.
  *
  * @param {import('pg').Pool} pool
  * @param {(err: Error) => void} onError
  * @returns {Promise<import('pg').PoolClient>}
  */
-function checkOut(pool, onError) {
+async function checkOut(pool, onError) {
+	const listen = (pgClient) => {
+		if (typeof pgClient.removeListener === 'function') pgClient.on('error', onError);
+		return pgClient;
+	};
+	if (!connectsLikePgPool(pool)) return listen(await pool.connect());
 	return new Promise((resolve, reject) => {
-		const take = (pgClient) => {
-			if (typeof pgClient.on === 'function') pgClient.on('error', onError);
-			resolve(pgClient);
-		};
-		const pending = /** @type {any} */ (pool.connect((err, pgClient) => {
+		pool.connect((err, pgClient) => {
 			if (err) reject(err);
-			else take(pgClient);
-		}));
-		// A pool stand-in may know only the promise form.
-		pending?.then((pgClient) => { if (pgClient) take(pgClient); }, reject);
+			else resolve(listen(pgClient));
+		});
 	});
 }
 

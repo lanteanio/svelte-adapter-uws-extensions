@@ -186,6 +186,44 @@ describe('shared/pg-tx', () => {
 		expect(connection.listenerCount('error')).toBe(1);
 	});
 
+	it.each([
+		['passes its arguments on and uses the connection', (pool) => ({
+			async connect(...args) { const c = await pool.connect(...args); c.tag = 1; return c; }
+		})],
+		['is a Proxy that uses the connection', (pool) => new Proxy(pool, {
+			get(target, key) {
+				if (key !== 'connect') return Reflect.get(target, key);
+				return async (...args) => { const c = await target.connect(...args); c.tag = 1; return c; };
+			}
+		})],
+		['declares a callback and uses the connection', (pool) => Object.assign(Object.create(pool), {
+			async connect(callback) { const c = await pool.connect(callback); c.tag = 1; return c; }
+		})],
+		['answers a callback and a promise', (pool) => ({
+			async connect(callback) { const c = await pool.connect(); callback?.(undefined, c); return c; }
+		})]
+	])('gives every connection back to a pool whose wrapper %s', async (_, wrap) => {
+		const { pool, loss, unheard } = makeRealPool();
+		let connection;
+		for (let i = 0; i < 3; i++) {
+			await withTransaction({ pool: wrap(pool) }, async (tx) => { connection = tx; });
+		}
+		expect(pool.idleCount).toBe(1);
+		expect(connection.listenerCount('error')).toBe(1);
+
+		await expect(withTransaction({ pool: wrap(pool) }, async (tx) => {
+			tx.lose();
+			await tx.query('DELETE FROM a');
+		})).rejects.toBe(loss);
+		expect(unheard).toEqual([]);
+		expect(pool.totalCount).toBe(0);
+	});
+
+	it('takes a connection that is given without a promise', async () => {
+		const pool = { connect: () => ({ query: async () => ({ rows: [], rowCount: 0 }), release() {} }) };
+		await expect(withTransaction({ pool }, async () => 1)).resolves.toBe(1);
+	});
+
 	it('rejects when the pool has no connection to give', async () => {
 		const { pool } = makeRealPool();
 		await pool.end();
