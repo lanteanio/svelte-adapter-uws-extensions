@@ -318,6 +318,12 @@ function createGcraFloor(maxPoints, interval, blockDuration, getScale) {
 	};
 }
 
+// The old name for a bucket can also hold the fleet-wide factor.
+const ERASE_LEGACY_BUCKET = `
+if redis.call('TYPE', KEYS[1]).ok == 'hash' then return redis.call('DEL', KEYS[1]) end
+return 0
+`;
+
 // Per refill mode: the consume + peek Lua and the in-process floor factory. The
 // key infix keeps each mode in its own key space so switching modes never reads
 // a foreign-layout hash. Each budget layout also has its own version prefix.
@@ -497,9 +503,9 @@ export function createRateLimit(client, options) {
 	// window end, so limiters with different limits would refill each other.
 	// The same limiter on another server or on HTTP has equal limits and still
 	// shares its buckets.
-	const bucketPrefix = SCRIPT_VERSION + ':' + (budget === 'tenant'
-		? mode.infix.slice(0, -1) + '-tenant:' : mode.infix) +
-		points + '/' + interval + '/' + blockDuration + ':';
+	const previousPrefix = SCRIPT_VERSION + ':' + (budget === 'tenant'
+		? mode.infix.slice(0, -1) + '-tenant:' : mode.infix);
+	const bucketPrefix = previousPrefix + points + '/' + interval + '/' + blockDuration + ':';
 
 	// The adapter freezes attribution before the open hook. Cache both the
 	// attributed and unattributed answers to avoid a second native read per call.
@@ -612,9 +618,9 @@ export function createRateLimit(client, options) {
 	// A string or null occupies the second tuple slot. The former no-key
 	// sentinel is the sole exception: wrap that literal so its bucket never
 	// reads state written for keyless callers by older workers.
-	function principalBucketKey(scope, principal) {
+	function principalBucketKey(scope, principal, prefix = bucketPrefix) {
 		const stored = principal === '\0no-key' ? [principal] : principal;
-		return client.key(bucketPrefix + JSON.stringify([scope, stored]));
+		return client.key(prefix + JSON.stringify([scope, stored]));
 	}
 
 	function tenantBucketKey(scope) {
@@ -755,13 +761,11 @@ export function createRateLimit(client, options) {
 		/**
 		 * Right-to-erasure (`live.forget`): clear a user's rate-limit bucket. Only
 		 * meaningful when the configured `keyBy` resolves to the userId (then the
-		 * bucket key IS the userId); a harmless no-op (DEL of an absent key) when
-		 * buckets are keyed by ip/connection. Buckets are counters-only and
-		 * short-lived, so this never exposes PII - it is completeness, not erasure
-		 * of stored data.
+		 * bucket key IS the userId). Erasure matches the key literally, so
+		 * register only limiters keyed by user ID.
 		 * @param {string | null} tenantId
 		 * @param {string} userId
-		 * @returns {Promise<number>} buckets removed (0 or 1)
+		 * @returns {Promise<number>} buckets removed across versions
 		 */
 		async purgeUser(tenantId, userId) {
 			const scope = normalizePrincipalTenant(tenantId, 'passed to purgeUser');
@@ -769,9 +773,13 @@ export function createRateLimit(client, options) {
 			// must not restore the allowance for every other principal.
 			if (budget === 'tenant') return 0;
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
-			const bk = principalBucketKey(scope, userId);
-			// 0.5 named the bucket by the key alone. It can hold a ban for a while.
-			const removed = await withBreaker(b, async () => await redis.del(bk) + await redis.del(client.key('v1:ratelimit:' + userId)));
+			// Before limits became part of the key the same tenant and user
+			// shared one bucket per refill mode. Delete separately on Cluster.
+			const legacy = client.key('v1:ratelimit:' + userId);
+			const removed = await withBreaker(b, async () =>
+				await redis.del(principalBucketKey(scope, userId)) +
+				await redis.del(principalBucketKey(scope, userId, previousPrefix)) +
+				(userId === 'emergency' ? await evalCached(redis, ERASE_LEGACY_BUCKET, 1, legacy) : await redis.del(legacy)));
 			return typeof removed === 'number' && removed > 0 ? removed : 0;
 		},
 

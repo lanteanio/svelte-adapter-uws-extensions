@@ -188,6 +188,35 @@ describe('redis ratelimit (integration)', () => {
 		expect((await fast.consume(ws)).remaining).toBe(28);
 	});
 
+	it.each([
+		['window', 'ratelimit'], ['sliding', 'ratelimits'], ['gcra', 'ratelimitg']
+	])('also erases the previous %s bucket for exactly this tenant and user', async (refill, mode) => {
+		const limiter = createRateLimit(client, { points: 2, interval: 60000, refill, keyBy: ws => ws.getUserData().id });
+		const old = (org, id) => client.key('v2:' + mode + ':' + JSON.stringify([org, id]));
+		const keep = [old('south', 'ann'), old('north', 'bob'), old(null, 'ann')];
+		for (const key of [old('north', 'ann'), ...keep]) await client.redis.hset(key, 'points', 0);
+		await limiter.ban('ann', 60000, 'north');
+		expect(await limiter.purgeUser('north', 'ann')).toBe(2);
+		expect(await client.redis.exists(old('north', 'ann'))).toBe(0);
+		for (const key of keep) expect(await client.redis.exists(key)).toBe(1);
+		expect(await limiter.purgeUser('north', 'ann')).toBe(0);
+	});
+
+	it('ignores a dimension name in the principal when clearing all tenants', async () => {
+		const build = points => createCompositeRateLimit(client, { dimensions: {
+			user: { points, interval: 60000, keyBy: ws => ws.getUserData().id },
+			ip: { points: 5, interval: 60000, keyBy: 'ip' }
+		}});
+		const a = build(30), b = build(31);
+		const id = 'name}:user:30/60000/0:other';
+		const ws = fakeWs({ ip: '192.0.2.1', id });
+		await a.ban('user', id, 60000);
+		await b.ban('user', id, 60000);
+		await a.clear();
+		expect((await a.peek(ws)).allowed).toBe(true);
+		expect((await b.peek(ws)).allowed).toBe(false);
+	});
+
 	it('clears only the dimensions of its own composite limiter, in every tenant or in one', async () => {
 		const build = blockDuration => createCompositeRateLimit(client, {
 			tenant: ws => ws.getUserData().org,
@@ -860,6 +889,22 @@ return {1, 0, 0}
 			await lim.emergency.clear();
 			expect(await client.redis.exists(client.key('v1:ratelimit:emergency'))).toBe(0);
 			expect(await lim.emergency.get()).toBe(1);
+		});
+
+		it('erases an emergency bucket without removing the earlier emergency factor', async () => {
+			const lim = createRateLimit(client, { points: 5, interval: 60000, keyBy: ws => ws.getUserData().id });
+			const legacy = client.key('v1:ratelimit:emergency');
+			const previous = client.key('v2:ratelimit:[null,"emergency"]');
+			await lim.ban('emergency', 60000);
+			await client.redis.hset(previous, 'points', 0);
+			await client.redis.set(legacy, '0.2', 'PX', 3600000);
+			expect(await lim.purgeUser(null, 'emergency')).toBe(2);
+			expect(await client.redis.get(legacy)).toBe('0.2');
+			expect(await client.redis.exists(previous)).toBe(0);
+			await client.redis.del(legacy);
+			await client.redis.hset(legacy, 'points', 0);
+			expect(await lim.purgeUser(null, 'emergency')).toBe(1);
+			expect(await client.redis.exists(legacy)).toBe(0);
 		});
 
 		it('keeps a factor stored at the earlier key through clear()', async () => {

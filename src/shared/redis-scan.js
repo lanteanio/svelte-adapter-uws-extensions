@@ -100,8 +100,9 @@ async function unlinkBatch(node, keys, cluster) {
  *
  * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
  * @param {string} pattern
+ * @param {(key: string) => boolean} [matches] Check each key without the driver prefix.
  */
-export async function scanAndUnlink(redis, pattern) {
+export async function scanAndUnlink(redis, pattern, matches) {
 	const cluster = isCluster(redis);
 	const outer = redis.options?.keyPrefix || '';
 	await visitMasters(redis, (node) => {
@@ -109,6 +110,10 @@ export async function scanAndUnlink(redis, pattern) {
 		// keyPrefix itself, which can differ from the Cluster router's prefix.
 		const nodePrefix = node.options?.keyPrefix || '';
 		return scanNodeBatches(node, escapeScanLiteral(outer) + pattern, async (keys) => {
+			if (matches) {
+				keys = keys.filter(key => matches(withoutScanPrefix(key, outer)));
+				if (!keys.length) return;
+			}
 			if (nodePrefix) {
 				keys = keys.map(key => withoutScanPrefix(key, nodePrefix));
 			}

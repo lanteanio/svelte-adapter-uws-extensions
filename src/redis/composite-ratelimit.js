@@ -772,13 +772,21 @@ export function createCompositeRateLimit(client, options) {
 			if (tenantId != null && /[*?[\]\\]/.test(tenantId)) {
 				throw new Error('redis composite ratelimit: clear tenant id must not contain glob metacharacters (* ? [ ] \\)');
 			}
-			const head = escapeScanLiteral(client.key(SCRIPT_VERSION + ':ratelimitc:')) +
+			const prefix = client.key(SCRIPT_VERSION + ':ratelimitc:');
+			const head = escapeScanLiteral(prefix) +
 				(tenantId != null ? escapeScanLiteral(tag) : '{*}');
 			for (const d of dimList) {
 				// NUL or a colon ends the slot (see dimBucketKey), so a slot that
 				// only starts with this one is not matched.
-				const pattern = head + escapeScanLiteral(':' + d.slot) + '[\0:]*';
-				await withBreaker(b, () => scanAndUnlink(redis, pattern));
+				const slot = ':' + d.slot;
+				const pattern = head + escapeScanLiteral(slot) + '[\0:]*';
+				// The wildcard in {*} can reach into a principal. Only the
+				// first closing brace after the prefix ends the tenant tag.
+				await withBreaker(b, () => scanAndUnlink(redis, pattern, key => {
+					const start = key.indexOf('}', prefix.length) + 1;
+					const end = key[start + slot.length];
+					return key.startsWith(slot, start) && (end === '\0' || end === ':');
+				}));
 			}
 		},
 

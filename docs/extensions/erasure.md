@@ -143,6 +143,11 @@ Without an extractor the purge reads only topics that end in `:owner`.
 Stop every 0.5 server before you rely on an erasure. It keeps users in memory,
 hears nothing of the erasure and writes them again.
 
+For a Redis rate limit keyed by user ID, `purgeUser` also removes the
+0.6.0-next.66 bucket for that user, tenant and refill mode. It leaves a
+shared tenant allowance alone. Register each limiter whose buckets you
+want to erase.
+
 An erasure with 0.6 also covers what 0.5 left in the same stores:
 
 | Store | What 0.5 left | Erased |

@@ -888,7 +888,7 @@ is shown and a custom value replaces it:
 | Connection registry | `conns:*`, `regsess:*` (factory `keyPrefix` defaults to empty) |
 | Locks, leader, task fences | `lock:*`, `lock-fences:*`, `leader`, `leader:*`, `fence:*` |
 | Cluster clock, topic broadcast | `clock:leader-offset`, `{topic-broadcast}:instances` |
-| Rate limits | `v2:ratelimit:*`, `v2:ratelimits:*`, `v2:ratelimitg:*` (per principal), `v1:ratelimit-tenant:*`, `v1:ratelimits-tenant:*`, `v1:ratelimitg-tenant:*` (`budget: 'tenant'`), `v1:ratelimitc:*` (composite), `v1:ratelimit-control:*`, exact `v1:ratelimit:emergency` (legacy factor access), `v1:upgrade-bucket:*` |
+| Rate limits | `v2:ratelimit:*`, `v2:ratelimits:*`, `v2:ratelimitg:*` (per principal), `v1:ratelimit-tenant:*`, `v1:ratelimits-tenant:*`, `v1:ratelimitg-tenant:*` (`budget: 'tenant'`), `v1:ratelimitc:*` (composite), `v1:ratelimit-control:*`, `v1:ratelimit:*` for erasure of old buckets (otherwise just `v1:ratelimit:emergency` for the legacy factor), `v1:upgrade-bucket:*` |
 | Webhook controls | `whbudget:*`, `whbreaker:*`, `whadmission:*` |
 | Aggregate reset generations | `aggregate-generation:*` |
 
@@ -1012,8 +1012,9 @@ instances before starting new ones and reapply any bans you need before
 admitting traffic. Old principal hashes under `v1:ratelimit:*`,
 `v1:ratelimits:*` and `v1:ratelimitg:*` are never read and expire by their TTL;
 delete the ones without a TTL by hand (an `unban()` of an expired bucket leaves
-one), leaving the string at `v1:ratelimit:emergency`. `clear`, `reset` and
-`purgeUser` only touch `v2:` buckets. When restoring from a backup, restore the
+one), leaving the string at `v1:ratelimit:emergency`. For principal buckets,
+`clear` and `reset` use the new layout. `purgeUser` also removes the old
+`v1:ratelimit:<userId>` bucket. When restoring from a backup, restore the
 `v2:` buckets with their original expiry and leave the `v1:` principal hashes
 out.
 
@@ -1024,9 +1025,11 @@ out.
 no longer apply, also with `budget: 'tenant'`, for composite dimensions, and
 when you come from 0.6.0-next.66. A script or admin page that calls `ban`,
 `unban`, `reset`, `clear` or `purgeUser` on a limiter built with other limits
-than the app's no longer reaches the app's buckets. While old and new instances
+than the app's no longer reaches the app's current buckets. While old and new instances
 run together each group meters its own budget, so a caller can be admitted up to
 twice the allowance, and a ban placed on one side does not hold on the other.
+Do not run `clear()` on an old server during a rolling upgrade. Its broader
+key pattern can also remove the new servers' buckets and bans.
 
 **Why.** The key now holds `points/interval/blockDuration`, for example
 `v2:ratelimit:5/900000/0:[null,"203.0.113.7"]`, and a composite dimension is
@@ -1056,7 +1059,9 @@ Once every instance runs the new version, place the ones you still need again
 with `ban(key, duration, tenant?)` on a limiter that has the app's limits. Call
 `clear()` and `purgeUser` on each limiter they should reach, and register each
 one with your [erasure store](./docs/extensions/erasure.md). The ACL patterns above
-still match. Old buckets are never read and expire by their TTL.
+still match. Old buckets are never read. For a principal, `purgeUser` also
+removes the bucket from 0.6.0-next.66 in the same tenant and refill mode.
+Other old buckets expire by their TTL.
 
 ### Limits per address count IPv6 by network
 

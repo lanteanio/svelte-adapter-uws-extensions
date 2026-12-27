@@ -1,7 +1,7 @@
 // A custom breaker forwards to a shared one, but its guard() returns nothing.
 // After an outage it takes the only probe and the operation ends without an
 // answer from Redis. The other users of the shared breaker must recover.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { isClusterBackend } from '../helpers/backend.js';
 import { outageProxy } from '../helpers/outage-proxy.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -13,7 +13,7 @@ import { createPresence } from '../../../src/redis/presence.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 
 const cleanup = [];
-afterEach(async () => { for (const stop of cleanup.splice(0).reverse()) await stop(); });
+afterAll(async () => { for (const stop of cleanup.splice(0).reverse()) await stop(); });
 
 // Each prepares its module and returns the operation that takes the probe.
 const operations = {
@@ -45,13 +45,18 @@ const operations = {
 };
 
 describe.skipIf(isClusterBackend())('a custom guard that returns nothing', () => {
-	it.each(Object.keys(operations))('leaves the shared breaker its recovery after an outage: %s', async name => {
+	// Exercise the real one-minute default in parallel on separate clients.
+	it.concurrent.each(Object.keys(operations))('leaves the shared breaker its recovery after an outage: %s', { timeout: 80000 }, async name => {
 		const target = new URL(process.env.INTEGRATION_REDIS_URL);
 		const proxy = await outageProxy({ host: target.hostname, port: Number(target.port) });
 		cleanup.push(() => proxy.down());
 		const client = createRedisClient({ url: `redis://127.0.0.1:${proxy.port}`, keyPrefix: `inttest-void-guard:${name.length}:`, autoShutdown: false, options: { retryStrategy: () => 20, maxRetriesPerRequest: 0 } });
 		cleanup.push(() => client.quit());
-		const shared = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 300, probeTimeout: 700 });
+		const transitions = [];
+		const shared = createCircuitBreaker({
+			failureThreshold: 1, resetTimeout: 300,
+			onStateChange: (_, to) => transitions.push(to)
+		});
 		cleanup.push(() => shared.destroy());
 		const custom = {
 			get state() { return shared.state; },
@@ -77,7 +82,8 @@ describe.skipIf(isClusterBackend())('a custom guard that returns nothing', () =>
 		// The operation took the probe and gave no verdict.
 		expect(shared.state).toBe('probing');
 		expect(() => shared.guard()).toThrow();
-		await expect.poll(() => ping().catch(() => {}), { interval: 20, timeout: 3000 }).toBe('PONG');
+		await expect.poll(() => ping().catch(() => {}), { interval: 250, timeout: 70000 }).toBe('PONG');
 		expect(shared.state).toBe('healthy');
+		expect(transitions).toEqual(['broken', 'probing', 'healthy']);
 	});
 });
