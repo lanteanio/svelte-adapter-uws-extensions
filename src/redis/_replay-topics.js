@@ -830,12 +830,14 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 		return marker === 'created' || marker === 'returned';
 	}
 
-	async function registerDelivery(topic, delivery) {
-		const [admission, result] = await Promise.all([register(topic), delivery]);
-		if (!admission) return result;
-		const error = 'error' in result
-			? new AggregateError([result.error, admission.error], 'Replay fan-out and registration failed')
-			: admission.error;
+	async function registerDelivery(topic, delivery, created, retentionError) {
+		const [admission, result] = await Promise.all([created ? register(topic) : null, delivery]);
+		if (!admission && !retentionError) return result;
+		const errors = [];
+		if ('error' in result) errors.push(result.error);
+		if (retentionError) errors.push(retentionError);
+		if (admission) errors.push(admission.error);
+		const error = errors.length === 1 ? errors[0] : new AggregateError(errors, 'Multiple failures after replay append');
 		return { outcome: 'retention-failed', persisted: true, broadcasted: result.broadcasted, phase: 'retention', seq: result.seq, error };
 	}
 

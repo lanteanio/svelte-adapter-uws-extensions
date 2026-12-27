@@ -136,7 +136,9 @@ if maxSize == nil or ttl == nil or drawn == nil then
 end
 ${CALLER_FLOOR}
 ${CHECK_SEQUENCE}
-${openSequence(CREATED_EPOCH)}${ALLOCATE_SEQUENCE}
+${openSequence(CREATED_EPOCH)}
+local epoch = redis.call('get', epochKey) or '0'
+${ALLOCATE_SEQUENCE}
 -- Lua cjson rounds large numbers when re-encoding them. Keep the validated
 -- decimal seq text verbatim for the entire supported wire range.
 local payload = '{"v":1,"seq":' .. seqText .. ',"event":' .. cjson.encode(event) .. ',"data":' .. data .. '}'
@@ -157,7 +159,7 @@ elseif count == 1 and floor and current and current ~= '0' then
 end
 
 ${SERVER_NOW}${STAMP_REPLAY}
-return {seqNum, redis.call('get', epochKey) or '0', ${OPENED}}
+return {seqNum, epoch, ${OPENED}}
 `;
 const PUBLISH_SCRIPT = `${WRITE_EVENT}
 local function maintain()
@@ -167,7 +169,7 @@ local ok, result = pcall(maintain)
 if ok then return result end
 -- The append already completed inside this atomic script. No live frame has
 -- been sent. Preserve this distinction even when a retention command fails.
-return {seqNum, '0', 'retention', tostring(result), ${OPENED}}
+return {seqNum, epoch, 'retention', tostring(result), ${OPENED}}
 `;
 
 
@@ -479,12 +481,9 @@ export function createReplay(client, options = {}) {
 					return losses.report(platform, topic, given, { outcome: 'indeterminate', persisted: true, broadcasted: false, phase: 'storage', seq, error });
 				}
 			}
-			if (retentionError) {
-				if (created) await topics.register(topic);
-				return losses.report(platform, topic, given, { outcome: 'retention-failed', persisted: true, broadcasted: false, phase: 'retention', seq, error: retentionError });
-			}
+			// A maintenance failure leaves the event and its number intact.
 			const result = reportedFanout(losses, platform, publish, topic, event, data, numberedReplayOptions(seq, epoch), seq);
-			return created ? topics.registerDelivery(topic, result) : result;
+			return created || retentionError ? topics.registerDelivery(topic, result, created, retentionError) : result;
 		},
 
 		async seq(topic) {
