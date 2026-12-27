@@ -577,6 +577,20 @@ describe('redis leader (integration)', () => {
 			expect(await third.cron.claim('jobs/mail', MINUTE + 60_000, false)).toBe(true);
 		}, 15_000);
 
+		it('uses only the most recent release and leaves a separate lease alone', async () => {
+			const other = await leading({ key: 'leader:handover' });
+			const first = await leading();
+			await first.own.quit();
+			expect(await other.leader.currentLeader()).toBe(other.leader.instanceId);
+			const second = await leading();
+			expect(await second.cron.claim('one', MINUTE, true)).toBe(true);
+			second.cron.onLead = null;
+			await second.own.quit();
+			expect(await other.leader.currentLeader()).toBe(other.leader.instanceId);
+			const third = await leading();
+			expect(await third.cron.claim('two', MINUTE, true)).toBe(false);
+		});
+
 		it('says nothing to the next leader when nobody claimed jobs here', async () => {
 			const old = await leading();
 			old.cron.onLead = null;

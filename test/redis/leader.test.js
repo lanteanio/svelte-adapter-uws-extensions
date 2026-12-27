@@ -160,7 +160,7 @@ describe('redis leader', () => {
 			client.redis.eval = send;
 		}
 		await l.stop();
-		expect(await client.redis.get('app:leader:handover')).toBeNull();
+		expect(await client.redis.get('app:leader')).toBe('');
 	});
 
 	describe('multi-worker mutual exclusion', () => {

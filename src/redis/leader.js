@@ -18,7 +18,7 @@
  * key vanished keeps leading until its next renewal. A follower remembers the
  * TTL it last saw on the holder's key. If it then takes a missing key that
  * should still be there, it keeps the lease but waits `leaseMs` before it
- * leads. `stop()` leaves an empty value behind, which a follower takes over
+ * leads. `stop()` leaves a release marker behind, which a follower takes over
  * without that wait.
  *
  * Failure model: fail-closed. A renewal that throws (Redis disconnect
@@ -65,22 +65,23 @@ let ownerSequence = 0;
 // 0 = held by another worker, with its remaining TTL
 // 1 = the key was missing, or already ours from an unanswered attempt
 // 2 = taken over from a worker that stopped
+// 3 = that worker also recorded the jobs it started
 const ACQUIRE_SCRIPT = `
 -- LEADER_ACQUIRE
 local v = redis.call('GET', KEYS[1])
-if v and v ~= '' and v ~= ARGV[1] then
+if v and v ~= '' and v ~= 'cron' and v ~= ARGV[1] then
   return {0, redis.call('PTTL', KEYS[1])}
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
-return {v == '' and 2 or 1, 0}
+return {v == 'cron' and 3 or v == '' and 2 or 1, 0}
 `;
 
-// Replaces our own value with an empty one, which no instanceId can be, so
-// that followers can tell a clean stop from a lost key.
+// Neither release marker can be an owner token. A single write ties the
+// status of the jobs to this release, even across several rapid restarts.
 const RELEASE_SCRIPT = `
 -- LEADER_RELEASE
 if redis.call('GET', KEYS[1]) == ARGV[1] then
-  redis.call('SET', KEYS[1], '', 'PX', ARGV[2])
+  redis.call('SET', KEYS[1], ARGV[3], 'PX', ARGV[2])
   return 1
 end
 return 0
@@ -260,7 +261,7 @@ export function createLeader(client, options = {}) {
 	};
 	const cron = { claim, onLead: null };
 	Object.defineProperty(isLeader, CRON_SLOTS, { value: cron });
-	const handoverKey = client.key(key + ':handover');
+	let canCatchUp = false;
 	// Until then a successor cannot tell every job that ran from one that did not.
 	let unclaimedUntil = 0;
 	let claimFailing = false;
@@ -292,7 +293,7 @@ export function createLeader(client, options = {}) {
 		try {
 			// Only a leader that stopped cleanly has claimed all it ran. One that
 			// crashed, or an older version, may have run the job without a trace.
-			if (late && await answered(redis.get(handoverKey)) === null) return false;
+			if (late && !canCatchUp) return false;
 			const reply = await answered(sendRegardless(breaker, () =>
 				evalCached(redis, CLAIM_SCRIPT, 1, client.key(key + ':cron:' + job), slotAt, owner, CLAIM_MS)));
 			claimFailing = false;
@@ -323,6 +324,7 @@ export function createLeader(client, options = {}) {
 		};
 		const reply = reclaiming ? await acquire() : await sendRegardless(breaker, acquire);
 		const outcome = Number(reply[0]);
+		canCatchUp = outcome === 3;
 		if (outcome === 0) {
 			const ttl = Number(reply[1]);
 			seenTtl = ttl < 0 ? leaseMs : ttl;
@@ -438,7 +440,7 @@ export function createLeader(client, options = {}) {
 	async function currentLeader() {
 		try {
 			const v = await sendRegardless(breaker, () => redis.get(fullKey));
-			return v ? v.replace(OWNER_TOKEN, '') : null;
+			return v && v !== 'cron' ? v.replace(OWNER_TOKEN, '') : null;
 		} catch (err) {
 			reportCommandError(options, err);
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_READ_CURRENT, { error: err, attributes: { keyClass } });
@@ -467,22 +469,17 @@ export function createLeader(client, options = {}) {
 			const now = monotonicNow();
 			const waiting = now < leadFrom || seenUntil > 0 || (ledUntil > 0 && now >= ledUntil);
 			if ((_isLeader || mayHoldLease) && !waiting) {
-				// The next leader then runs what came due since this one stopped.
-				// Without the note it leaves those jobs out.
-				const noted = cron.onLead && now >= unclaimedUntil
-					? redis.set(handoverKey, '1', 'PX', leaseMs).catch(() => {})
-					: undefined;
+				const marker = cron.onLead && now >= unclaimedUntil ? 'cron' : '';
 				try {
 					// A final release must still free an owned lease during an
 					// outage. It reports no shared breaker verdict.
-					await evalCached(redis, RELEASE_SCRIPT, 1, fullKey, owner, leaseMs);
+					await evalCached(redis, RELEASE_SCRIPT, 1, fullKey, owner, leaseMs, marker);
 				} catch (err) {
 					// Best-effort: a release failure leaves the key in place
 					// until its TTL elapses. The compare guard means we never
 					// accidentally release someone else's lease.
 					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_RELEASE, { error: err, attributes: { keyClass } });
 				}
-				await noted;
 				_isLeader = false;
 				mayHoldLease = false;
 				leaseDeadline = 0;

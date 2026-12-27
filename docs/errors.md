@@ -754,7 +754,7 @@ The adapter ships its own reference for its runtime at
 
 - **Code/event:** `redis.leader.claim.failed`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.leader event=redis.leader.claim.failed severity=warn] The leader could not note in Redis that it starts a cron job.`
-- **Cause:** Redis refused the claim of a svelte-realtime cron job or did not answer it within 500 ms. A Redis user with restricted keys may lack leader:cron:* and leader:handover, which begin with the key of the lease.
+- **Cause:** Redis refused the claim of a svelte-realtime cron job or did not answer it within 500 ms. A Redis user with restricted keys may lack access to leader:cron:* under the lease key.
 - **Consequence:** The job ran all the same. If another server takes over within the same minute, it can run the job once more. With late=true the job came due while no server led, and it was left out. Reported once per failure streak; a claim that succeeds re-arms it.
 - **Automatic recovery:** The next job claims again.
 - **Next action:** Check Redis connectivity and the key patterns of the Redis user.

@@ -680,7 +680,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		id: EXTENSIONS_ERROR_IDS.LEADER_CLAIM,
 		event: 'redis.leader.claim.failed', component: 'runtime.redis.leader', severity: 'warn',
 		problemPrefix: 'The leader could not note in Redis that it starts a cron job.',
-		cause: 'Redis refused the claim of a svelte-realtime cron job or did not answer it within 500 ms. A Redis user with restricted keys may lack leader:cron:* and leader:handover, which begin with the key of the lease.',
+		cause: 'Redis refused the claim of a svelte-realtime cron job or did not answer it within 500 ms. A Redis user with restricted keys may lack access to leader:cron:* under the lease key.',
 		consequence: 'The job ran all the same. If another server takes over within the same minute, it can run the job once more. With late=true the job came due while no server led, and it was left out. Reported once per failure streak; a claim that succeeds re-arms it.',
 		automaticRecovery: 'The next job claims again.',
 		nextAction: 'Check Redis connectivity and the key patterns of the Redis user.',

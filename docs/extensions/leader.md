@@ -37,7 +37,7 @@ Each worker writes its own owner value into the lease. A generated `instanceId` 
 1. **Acquire.** On construction and on every tick without the lease, a Lua script claims a free key or extends this worker's own value, which also covers a lost reply. If another worker holds the key, it returns the remaining TTL.
 2. **Renew.** Every `renewMs` (default `leaseMs / 3`), a Lua script extends the TTL only if the stored owner matches. A mismatch ends leadership at once, and the same tick claims the key again if it is free.
 3. **Re-acquire.** For up to `leaseMs` after a failed or late renewal the worker first tries to extend its own key. If the key vanished it claims it on the same tick, and leads at once while its last confirmed lease still runs. Once another worker holds the key or the window ends, normal acquisition resumes.
-4. **Release.** `stop()` replaces this worker's value with an empty one that lasts `leaseMs`. The next worker to tick takes it over and leads at once. `currentLeader()` returns `null` meanwhile.
+4. **Release.** `stop()` replaces this worker's value with a marker that lasts `leaseMs`. It is `cron` if the worker recorded its jobs and empty otherwise. The next worker to tick takes it over and leads at once. `currentLeader()` returns `null` meanwhile.
 
 The compare-on-mutate guard on both renew and release means a stale tick from a worker that already lost leadership cannot extend or release somebody else's lease.
 
@@ -62,7 +62,7 @@ Call `leader.stop()` yourself in two cases:
 When you pass `leader.isLeader` itself to svelte-realtime, a cron job runs once per minute across a change of leader. The leader notes each job in Redis as it starts it, in the key `<key>:cron:<job>` for two minutes, and a server that begins to lead asks for that note.
 
 - A job that the old leader has started does not run again on the new one, neither after a clean stop nor after a crash.
-- A job that came due after the old leader stopped runs on the new one, if that leads before the minute ends. After a crash such a job is left out, because a note can be missing then.
+- A job that came due after the old leader stopped runs on the new one, if that leads before the minute ends. After a crash a waiting follower skips that job because a note can be missing. A newly started leader still checks the current minute.
 - A job with seconds in its schedule is never made up for.
 - A server that dies between the note and the end of the job leaves the job unfinished. No other server repeats it.
 - If Redis does not answer within half a second, the job runs without a note, and [`EXTENSIONS-ERR-LEADER-CLAIM`](../errors.md#extensions-err-leader-claim) reports it. A change of leader in the same minute can then repeat it.
@@ -88,7 +88,7 @@ Run Redis with persistence, and with `maxmemory-policy noeviction` or another se
 
 A crashed leader is not affected: its key ends on time and a follower takes it on its next look. The follower leads once 6% of `leaseMs` (at most `renewMs`) have passed since the old lease ended, because a Redis clock that runs faster than the worker's ends the lease a little early. When `renewMs` is more than a third of `leaseMs`, followers look at the key more often than every `renewMs`. Use the same `leaseMs` and `renewMs` on every worker.
 
-A Redis user with restricted commands needs `EVALSHA`, `EVAL`, `GET`, `SET`, `PEXPIRE` and `PTTL` on the lease key, and all but the last two on `<key>:cron:*` and `<key>:handover` for [cron jobs](#cron-jobs-and-a-change-of-leader).
+A Redis user with restricted commands needs `EVALSHA`, `EVAL`, `GET`, `SET`, `PEXPIRE` and `PTTL` on the lease key, and all but the last two on `<key>:cron:*` for [cron jobs](#cron-jobs-and-a-change-of-leader).
 
 ### Options
 
