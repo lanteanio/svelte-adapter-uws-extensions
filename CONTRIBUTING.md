@@ -43,6 +43,7 @@ Always run `npm run verify:fast`. Then choose the row covering the changed
 behavior. A focused unit command is useful while editing; it does not replace
 its corresponding real-backend lane before review.
 Run one unit file with `npx vitest run test/<name>.test.js`.
+In `test/adapter-loading.test.js`, each provider runs in a fresh Node process with the default flags and another with `--no-experimental-require-module`. Each process checks both Vite `noExternal` settings.
 
 | Change | Required evidence beyond the fast lane |
 |---|---|

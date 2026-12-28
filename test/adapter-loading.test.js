@@ -50,8 +50,9 @@ afterAll(() => {
 	if (temp) rmSync(temp, { recursive: true, force: true });
 });
 
-it.each([peer, alternate])('loads development SSR with both noExternal settings and %s', provider => {
-	for (const flags of [[], ['--no-experimental-require-module']]) {
+// Each Node process loads Vite from scratch and checks both SSR settings.
+for (const flags of [[], ['--no-experimental-require-module']]) {
+	it.each([peer, alternate])(`loads development SSR with both noExternal settings and %s (${flags[0] ?? 'default'})`, provider => {
 		const run = spawnSync(process.execPath, [...flags, '--input-type=module', '-e', `
 			import assert from 'node:assert/strict';
 			import { createServer } from 'vite';
@@ -78,8 +79,8 @@ it.each([peer, alternate])('loads development SSR with both noExternal settings 
 			cwd: repo, env: { ...process.env, NODE_ENV: 'development', SVELTE_REALTIME_ADAPTER: provider }, encoding: 'utf8'
 		});
 		expect(run.status, run.stderr).toBe(0);
-	}
-}, 30_000);
+	}, 30_000);
+}
 
 it.runIf(process.features.require_module).each([
 	['with the alternate at build time', true],
