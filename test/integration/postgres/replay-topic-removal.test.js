@@ -58,11 +58,11 @@ beforeEach(async () => {
 			// the test needs to inspect the state left by a particular pass.
 			if (ms !== INTERVAL && !(holdNextPass && cb === tick)) return native.set(cb, ms, ...args);
 			tick = cb;
-			scheduled?.resolve();
+			scheduled?.resolve(ms !== INTERVAL);
 			cleanup = async () => {
 				scheduled = Promise.withResolvers();
 				await cb();
-				await scheduled.promise;
+				return scheduled.promise;
 			};
 			return { held: true };
 		},
@@ -180,13 +180,21 @@ describe.each(Object.keys(removals))('beside %s', name => {
 });
 
 it('removes a topic with expired events in the pass after theirs', async () => {
-	make(remover, { ttlSeconds: 1, cleanupInterval: INTERVAL });
 	await make(publisher).publish(platform, 'old', 'e', 1);
 	await new Promise(resolve => setTimeout(resolve, 1100));
 	const counters = async () => (await admin.query(`SELECT 1 FROM ${TABLE}_seq WHERE vacant_until IS NULL`)).rowCount;
 	holdNextPass = true;
-	await cleanup();
+	// Even a pass that spent its whole budget on the lock rotates the
+	// cleanup policies. Start with expiry again if no work was possible.
+	await expect.poll(async () => {
+		const store = make(remover, { ttlSeconds: 1, cleanupInterval: INTERVAL });
+		const more = await cleanup();
+		if (!more || !(await events('old')).length) return true;
+		store.destroy();
+		return false;
+	}, { interval: 100, timeout: 5000 }).toBe(true);
 	expect([await counters(), await events('old')]).toEqual([1, []]);
+	holdNextPass = false;
 	await cleanup();
 	expect(await counters()).toBe(0);
 });
