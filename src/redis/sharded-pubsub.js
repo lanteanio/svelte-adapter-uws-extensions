@@ -566,6 +566,12 @@ export function createShardedBus(client, options = {}) {
 	}
 
 	function acceptInboundEnvelope({ topic, event, data, processId: origin }, receivedShard) {
+		return acceptInbound(topic, event, data, origin, receivedShard);
+	}
+
+	// Read single events and batch entries at separate sites. Mixing their
+	// plain, stored and legacy shapes slows down field access on V8.
+	function acceptInbound(topic, event, data, origin, receivedShard) {
 		const signal = !validator.acceptEnvelope(topic, event);
 		if ((signal ? !isSignal(topic, event) : topic === HEALTH_TOPIC && !isHealthEvent(event, data))
 			|| String(shardKey(topic)) !== receivedShard) {
@@ -674,21 +680,22 @@ export function createShardedBus(client, options = {}) {
 				}
 			}
 		} else {
-			if (!acceptInboundEnvelope(parsed, receivedShard)) return;
-			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
-			mReceived?.inc({ topic: mt(parsed.topic) });
+			const { topic, event, data, epoch } = parsed;
+			if (!acceptInbound(topic, event, data, parsed.processId, receivedShard)) return;
+			if (!admitInboundRefetch(topic, event, data)) return;
+			mReceived?.inc({ topic: mt(topic) });
 			// A gap notice of a peer's bus or replay store: the topic is owed a notice here, which
 			// goes out in this instance's next round, merged with every other
 			// report for it. Any other event of that name is delivered as is.
-			if (parsed.event === GAP_EVENT && gapNotices.isPeerNotice(parsed)) {
-				gapNotices.peerLost(parsed.topic, parsed.data);
+			if (event === GAP_EVENT && gapNotices.isPeerNotice(parsed)) {
+				gapNotices.peerLost(topic, data);
 				return;
 			}
 			// Re-apply the de-herd window (`j`) and the origin's seq choice (`s`);
 			// `relay: false` stops the re-relay.
-			const opts = receivedOptions(parsed.s, parsed.j, parsed.compress, parsed.epoch);
-			if (parsed.r !== 0 && parsed.epoch !== undefined && parsed.topic !== notedTopic && notePeerReplay(platform, parsed.topic, opts)) notedTopic = parsed.topic;
-			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, opts);
+			const opts = receivedOptions(parsed.s, parsed.j, parsed.compress, epoch);
+			if (epoch !== undefined && topic !== notedTopic && parsed.r !== 0 && notePeerReplay(platform, topic, opts)) notedTopic = topic;
+			platform[receiving.receive](topic, event, data, opts);
 		}
 	}
 

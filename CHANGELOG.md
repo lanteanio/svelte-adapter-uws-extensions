@@ -428,7 +428,7 @@ links to individual options and examples.
 
 ### Changed
 
-- Both [Redis buses](docs/extensions/pubsub.md) relay a stored event without an extra marker. Only an application-supplied epoch needs a marker.
+- Both [Redis buses](docs/extensions/pubsub.md) relay a stored event without an extra marker. Only an application-supplied epoch needs a marker. Receiving a plain event among stored and older events also costs less.
 - Outside production, [Redis presence](docs/extensions/presence.md) warns once when your `select` leaves out the field named by `key`. Such a person counts once per tab since 0.6.0-next.63, once in 0.5. Return the field too, see [the migration guide](MIGRATION.md#presence-selection-must-return-an-object).
 - With metrics enabled, repeated values of a single label such as `topic` cost less in the built-in registry. A Redis cursor update between two sends takes over 40 % less time. This applies to metrics with up to 32 different values, and the default `mapTopic` returns one. The exported series are the same.
 - `deactivate()` on both Redis buses sends the relays still queued, then [gap notices](docs/relay-metrics.md) for those it could not send, before it closes the old subscriber. It used to discard the queue and close at once. A second call waits for the first. Allow it up to 2.5 seconds when Redis does not answer.

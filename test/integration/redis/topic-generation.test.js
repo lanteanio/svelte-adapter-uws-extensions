@@ -37,6 +37,51 @@ function connect(server) {
 }
 
 describe.runIf(nativeTestServer).each(buses)('%s topic generations', (name, create) => {
+	it('checks single events between batches before adopting a replay epoch', async () => {
+		const client = createBackendClient();
+		const channel = 'mixed-events:' + randomUUID() + ':';
+		const sharded = name === 'sharded';
+		const options = sharded ? { channelPrefix: channel } : { channel };
+		const bus = create(client, { ...options, platformContract: TEST_PLATFORM_CONTRACT });
+		const server = await createTestServer({ handler: bus.hooks });
+		let socket;
+		try {
+			await client.redis.ping();
+			await bus.activate(server.platform);
+			socket = connect(server);
+			await socket.ready;
+			const native = (await socket.subscribe('room', 1)).epoch;
+			expect(native).toBeTypeOf('number');
+			if (sharded) await socket.subscribe('other', 2);
+			// Keep classic publishes on one primary so the last message is an ordered barrier.
+			const publisher = !sharded && client.redis.nodes ? client.redis.nodes('master')[0] : client.redis;
+			const send = entry => {
+				const text = JSON.stringify({ instanceId: 'peer', ...entry });
+				return sharded ? publisher.spublish(channel + 'room', text) : publisher.publish(channel, text);
+			};
+			const plain = { topic: 'room', event: 'change', data: 1 };
+			const stored = { ...plain, data: 4, s: 14, epoch: 0 };
+			const seen = () => socket.frames.filter(m => m.event === 'change').map(m => [m.data, m.seq, m.epoch]);
+			await send(plain);
+			await send({ ...stored, event: '' });
+			await send({ ...stored, processId: server.platform.processId });
+			if (sharded) await send({ ...stored, topic: 'other' });
+			await send({ batch: [{ ...plain, data: 2 }] });
+			await send({ ...stored, data: 3, s: 13, r: 0 });
+			const expected = [[1, undefined, undefined], [2, undefined, undefined], [3, 13, 0]];
+			await expect.poll(seen, { timeout: 5000 }).toEqual(expected);
+			expect(server.platform.topicEpoch('room')).toBe(native);
+			await send(stored);
+			await expect.poll(seen, { timeout: 5000 }).toEqual([...expected, [4, 14, 0]]);
+			expect(server.platform.topicEpoch('room')).toBeUndefined();
+		} finally {
+			socket?.ws.terminate();
+			await server.close();
+			await bus.deactivate();
+			await client.quit();
+		}
+	});
+
 	it.each([false, true])('keeps native generations on the sender and peer when frames carry epochs (traced=%s)', async traced => {
 		const client = createBackendClient({ keyPrefix: 'inttest-epochs:' + randomUUID() + ':' });
 		const channel = client.key('bus:');
