@@ -354,6 +354,8 @@ export function createPubSubBus(client, options = {}) {
 	// event-loop iteration into bounded pipelined round trips. Each envelope
 	// tracks its underlying message count so the relayed-messages counter
 	// stays accurate when batch envelopes carry many messages each.
+	// The queue keeps its setImmediate referenced so an otherwise idle
+	// process runs the flush before it can sleep or exit.
 	const relayQueue = createRelayQueue({
 		submit: flushRelay, metrics: m, prefix: 'pubsub', maxEnvelopeBytes: validator.maxBytes,
 		maxPendingMs: MAX_PENDING_RELAY_MS,

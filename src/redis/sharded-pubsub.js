@@ -447,6 +447,8 @@ export function createShardedBus(client, options = {}) {
 	// within one event-loop iteration into bounded pipelined calls. Each
 	// entry tracks the underlying topic list so the relayed-messages
 	// counter stays accurate when batch envelopes carry many messages.
+	// The queue keeps its setImmediate referenced so an otherwise idle
+	// process runs the flush before it can sleep or exit.
 	const relayQueue = createRelayQueue({
 		submit: flushRelay, metrics: m, prefix: 'sharded_pubsub', maxEnvelopeBytes: validator.maxBytes,
 		maxPendingMs: MAX_PENDING_RELAY_MS,
