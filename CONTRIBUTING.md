@@ -160,7 +160,7 @@ Project name auto-derives from the port when overridden, so unique ports also me
 3. In `beforeEach`, wipe state under your prefix. For Redis, call `await resetBackendKeys(client)` (a cluster-aware SCAN+UNLINK that also works on standalone); for Postgres, `TRUNCATE` your test tables or use distinct LISTEN/NOTIFY channels.
 4. In `afterAll`, `await client.quit()` / `await client.end()`.
 
-In the PostgreSQL replay removal tests, `await cleanup()` includes the follow-up passes that run when a pass reaches its time or row limit. The fixture holds the next regular timer so it cannot change the topic list during an assertion.
+In the PostgreSQL replay removal tests, `await cleanup()` includes the follow-up passes that run when a pass reaches its time or row limit. Set `holdNextPass` before releasing a lock or starting a single pass to inspect an intermediate state. The fixture then holds even a faster follow-up until the next `cleanup()` call.
 
 The integration layer is additive: the mock-based test for a module stays in place when you add the integration counterpart. They cover different failure modes.
 

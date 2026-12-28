@@ -14,7 +14,7 @@ import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 const TABLE = 'svti_replay_removal';
 const REMOVAL = 719301, COMMIT = 719302, DONE = 719303, INTERVAL = 1021;
 const connect = options => createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, ...options });
-let admin, publisher, remover, holding, holder, platform, cleanup;
+let admin, publisher, remover, holding, holder, platform, cleanup, holdNextPass;
 const stores = [];
 
 function make(client, options) {
@@ -50,17 +50,19 @@ beforeEach(async () => {
 	platform = mockPlatform();
 	holder = await admin.connect();
 	const native = getRuntimeEnv().timers;
-	let idle;
+	holdNextPass = false;
+	let tick, scheduled;
 	setRuntimeEnv({ rng: { float: () => 1 }, timers: {
 		set(cb, ms, ...args) {
-			if (ms !== INTERVAL) return native.set(cb, ms, ...args);
-			// A pass that spent its budget schedules a faster follow-up. Let those
-			// run until the store schedules its normal interval again.
-			idle?.resolve();
+			// Let faster follow-ups run until the normal interval returns, unless
+			// the test needs to inspect the state left by a particular pass.
+			if (ms !== INTERVAL && !(holdNextPass && cb === tick)) return native.set(cb, ms, ...args);
+			tick = cb;
+			scheduled?.resolve();
 			cleanup = async () => {
-				idle = Promise.withResolvers();
+				scheduled = Promise.withResolvers();
 				await cb();
-				await idle.promise;
+				await scheduled.promise;
 			};
 			return { held: true };
 		},
@@ -140,6 +142,7 @@ describe.each(Object.keys(removals))('beside %s', name => {
 		await used();
 		const removed = remove();
 		await waitsAt(REMOVAL);
+		holdNextPass = true;
 		await release(COMMIT);
 		expect(await late).toMatchObject({ persisted: true, seq: 2 });
 		// used() could only refresh committed events. A follow-up pass can
@@ -166,6 +169,7 @@ describe.each(Object.keys(removals))('beside %s', name => {
 		await hold(DONE);
 		const removed = remove();
 		await waitsAt(DONE);
+		holdNextPass = true;
 		const late = method === 'publish' ? store.publish(platform, 'old', 'e', 2) : store.publishBatch(platform, [{ topic: 'old', event: 'e', data: 2 }]);
 		await expect.poll(async () => (await admin.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'transactionid' AND query LIKE '%' || $1 || '%'", [TABLE])).rowCount, { interval: 5 }).toBe(1);
 		await release(DONE);
@@ -180,6 +184,7 @@ it('removes a topic with expired events in the pass after theirs', async () => {
 	await make(publisher).publish(platform, 'old', 'e', 1);
 	await new Promise(resolve => setTimeout(resolve, 1100));
 	const counters = async () => (await admin.query(`SELECT 1 FROM ${TABLE}_seq WHERE vacant_until IS NULL`)).rowCount;
+	holdNextPass = true;
 	await cleanup();
 	expect([await counters(), await events('old')]).toEqual([1, []]);
 	await cleanup();
@@ -371,7 +376,8 @@ describe('dropped topics', () => {
 		else {
 			// Expiring 1,000 events uses the first pass's row budget before it can drop topics.
 			await store.publishBatch(platform, Array.from({ length: 999 }, () => ({ topic: 'one more', event: 'e', data: 1 })));
-			await admin.query(`UPDATE ${TABLE} SET created_at = now() - interval '2 minutes' WHERE topic = 'one more'`);
+			const expired = await admin.query(`UPDATE ${TABLE} SET created_at = now() - interval '2 minutes' WHERE topic = 'one more'`);
+			expect(expired.rowCount).toBe(1000);
 		}
 		make(publisher, { maxTopics: by === 'the ttl' ? 50 : 30, ttlSeconds: 60, cleanupInterval: INTERVAL });
 		await cleanup();
