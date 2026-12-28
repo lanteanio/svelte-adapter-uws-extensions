@@ -94,6 +94,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Redis integration tests retry cleanup when the standalone client is reconnecting. A persistent outage still fails the reset.
 - PostgreSQL replay tests wait for cleanup to finish across multiple passes and pause between passes when checking a concurrent write.
 - Development SSR checks report each adapter and Node mode separately so two cold Vite starts no longer share one timeout.
 - Redis rate limiters erase a user's bucket from 0.6.0-next.66 as well as the current one. During an upgrade, [avoid clearing limits from an older server](MIGRATION.md#rate-limiters-keep-their-buckets-under-their-own-limits).

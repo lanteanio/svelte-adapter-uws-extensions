@@ -36,11 +36,9 @@ export function isClusterBackend() {
  */
 export async function resetBackendKeys(client, pattern) {
 	const target = pattern || client.key('*');
-	// The cluster reset can hit transient node-connection churn ("Connection is
-	// closed" while ioredis re-establishes a master link under the mirror's
-	// many-client fan-out); retry a few times so a beforeEach wipe never flakes.
-	// scanAndUnlink re-reads nodes('master') each attempt, so a reconnected node
-	// is picked up. On solo there is one connection and the first attempt succeeds.
+	// Restart the scan after a dropped connection. Cluster retries pick up the
+	// current masters. On standalone the offline queue is disabled, so even
+	// the first SCAN can fail while the client reconnects.
 	let lastErr;
 	for (let attempt = 0; attempt < 5; attempt++) {
 		try {
@@ -51,7 +49,8 @@ export async function resetBackendKeys(client, pattern) {
 		} catch (err) {
 			lastErr = err;
 			const msg = (err && err.message) || '';
-			if (!/Connection is closed|ECONNRESET|CLUSTERDOWN|Failed to refresh slots|ETIMEDOUT/i.test(msg)) {
+			const closed = err?.code === 'CONNECTION_FAILED' && msg === 'redis: connection closed' && client.redis.status !== 'end';
+			if (!closed && !/Connection is closed|ECONNRESET|CLUSTERDOWN|Failed to refresh slots|ETIMEDOUT/i.test(msg)) {
 				throw err;
 			}
 			await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));

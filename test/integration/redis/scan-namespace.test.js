@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createBackendClient, isClusterBackend, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
@@ -22,6 +23,42 @@ afterAll(async () => {
 	try { await resetBackendKeys(raw); }
 	finally { await Promise.all([client.quit(), raw.quit()]); }
 });
+
+// A standalone connection can be closed while its next reconnect is pending.
+if (!isClusterBackend()) {
+	async function reconnect(redis) {
+		const closed = once(redis, 'close');
+		redis.disconnect(true);
+		await closed;
+		expect(redis.status).toBe('reconnecting');
+	}
+
+	it('clears only the requested keys on the first reset during a reconnect', async () => {
+		const owner = createBackendClient({ keyPrefix: raw.key('reset:'), options: { retryStrategy: () => 400 } });
+		const stale = owner.key('stale'), keep = owner.key('keep');
+		try {
+			await owner.redis.mset(stale, 'old', keep, 'other');
+			await reconnect(owner.redis);
+			await resetBackendKeys(owner, stale);
+			expect(await raw.redis.mget(stale, keep)).toEqual([null, 'other']);
+			await resetBackendKeys(owner);
+			expect(await raw.redis.get(keep)).toBeNull();
+		} finally { await owner.quit(); }
+	});
+
+	it('surfaces the connection error when Redis stays unavailable throughout reset', async () => {
+		const owner = createBackendClient({ keyPrefix: raw.key('away:'), options: { retryStrategy: () => 60000 } });
+		const key = owner.key('pending');
+		try {
+			await owner.redis.set(key, 'old');
+			await reconnect(owner.redis);
+			await expect(resetBackendKeys(owner)).rejects.toMatchObject({
+				code: 'CONNECTION_FAILED', message: 'redis: connection closed'
+			});
+			expect(await raw.redis.get(key)).toBe('old');
+		} finally { await owner.quit(); }
+	});
+}
 
 it.each([
 	['v2:ratelimit:2/1000/0:entry', () => createRateLimit(client, { points: 2, interval: 1000 })],
