@@ -132,6 +132,50 @@ describe.runIf(nativeTestServer).each(buses)('%s topic generations', (name, crea
 		}
 	});
 
+	it('filters invalid items without dropping plain messages in a mixed replay batch', async () => {
+		const client = createBackendClient();
+		const channel = 'mixed-batch:' + randomUUID() + ':';
+		const sharded = name === 'sharded';
+		const options = sharded ? { channelPrefix: channel } : { channel };
+		const bus = create(client, { ...options, platformContract: TEST_PLATFORM_CONTRACT });
+		const server = await createTestServer({ handler: bus.hooks });
+		let socket;
+		try {
+			await client.redis.ping();
+			await bus.activate(server.platform);
+			socket = connect(server);
+			await socket.ready;
+			const native = (await socket.subscribe('room', 1)).epoch;
+			expect(native).toBeTypeOf('number');
+			if (sharded) await socket.subscribe('other', 2);
+			const send = batch => {
+				const text = JSON.stringify({ instanceId: 'peer', batch });
+				return sharded ? client.redis.spublish(channel + 'room', text) : client.redis.publish(channel, text);
+			};
+			const plain = data => ({ topic: 'room', event: 'change', data });
+			const stored = { ...plain(51), s: 51, epoch: 9 };
+			const batch = Array.from({ length: 50 }, (_, i) => plain(i));
+			batch.splice(23, 0, null, { ...stored, event: '' }, { ...stored, data: 50, s: 50, r: 0 });
+			if (sharded) batch.push({ ...stored, topic: 'other' });
+			await send(batch);
+			// The older publishBatched fallback assigns local numbers to ordinary events.
+			const expected = Array.from({ length: 50 }, (_, i) => TEST_PLATFORM_CONTRACT.members.deliverReceivedBatch
+				? [i, undefined, undefined] : [i, i + 1, native]);
+			expected.splice(23, 0, [50, 50, 9]);
+			const seen = () => socket.frames.filter(m => m.event === 'change').map(m => [m.data, m.seq, m.epoch]);
+			await expect.poll(seen, { timeout: 5000 }).toEqual(expected);
+			expect(server.platform.topicEpoch('room')).toBe(native);
+			await send([stored, { ...plain(52), s: false }]);
+			await expect.poll(seen, { timeout: 5000 }).toEqual([...expected, [51, 51, 9], [52, undefined, undefined]]);
+			expect(server.platform.topicEpoch('room')).toBeUndefined();
+		} finally {
+			socket?.ws.terminate();
+			await server.close();
+			await bus.deactivate();
+			await client.quit();
+		}
+	});
+
 	it.each(['sortedset', 'stream'])('preserves parallel %s resume acknowledgements across wrapped reads', async storage => {
 		const client = createBackendClient({ keyPrefix: 'inttest-resume:' + randomUUID() + ':' });
 		const bus = create(client, { platformContract: TEST_PLATFORM_CONTRACT });

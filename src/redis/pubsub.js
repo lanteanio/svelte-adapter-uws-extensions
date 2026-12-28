@@ -584,12 +584,13 @@ export function createPubSubBus(client, options = {}) {
 		if (Array.isArray(parsed.batch)) {
 			const local = [];
 			for (let i = 0; i < parsed.batch.length; i++) {
-				const m = parsed.batch[i];
-				if (!acceptInboundEnvelope(m ?? {})) continue;
-				if (!admitInboundRefetch(m.topic, m.event, m.data)) continue;
+				const m = parsed.batch[i] ?? {};
+				const { topic, event, data } = m;
+				if (!acceptInbound(topic, event, data, m.processId)) continue;
+				if (!admitInboundRefetch(topic, event, data)) continue;
 				const options = receivedOptions(m.s, m.j, parsed.compress === true ? true : undefined, m.epoch);
-				if (m.r !== 0 && m.epoch !== undefined && m.topic !== notedTopic && notePeerReplay(platform, m.topic, options)) notedTopic = m.topic;
-				local.push({ topic: m.topic, event: m.event, data: m.data, options });
+				if (m.epoch !== undefined && m.r !== 0 && topic !== notedTopic && notePeerReplay(platform, topic, options)) notedTopic = topic;
+				local.push({ topic, event, data, options });
 			}
 			if (local.length === 0) return;
 			mReceived?.inc(local.length);
