@@ -76,8 +76,10 @@ for (const flags of [[], ['--no-experimental-require-module']]) {
 				}
 			}
 		`, provider === peer ? root : ws], {
-			cwd: repo, env: { ...process.env, NODE_ENV: 'development', SVELTE_REALTIME_ADAPTER: provider }, encoding: 'utf8'
+			cwd: repo, env: { ...process.env, NODE_ENV: 'development', SVELTE_REALTIME_ADAPTER: provider },
+			encoding: 'utf8', timeout: 30_000
 		});
+		if (run.error) throw run.error;
 		expect(run.status, run.stderr).toBe(0);
 	}, 30_000);
 }
