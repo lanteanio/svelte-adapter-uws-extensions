@@ -644,6 +644,26 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		} finally { wsClient.close(); await local.close(); }
 	});
 
+	it.runIf(Object.hasOwn(TEST_PLATFORM_CONTRACT.members, 'prepareSend'))('reads only the prepared send options once and checks them in order', async () => {
+		const mock = mockPlatform();
+		for (const wire of [null, codec]) {
+			for (const epoch of [undefined, null, 0, 0xffffffff, -1, 0x100000000, 1.5, '1', false, 1n, NaN]) {
+				async function sample(platform) {
+					const reads = [];
+					const options = {
+						get seq() { reads.push('seq'); return 7; },
+						get epoch() { reads.push('epoch'); return epoch; },
+						get compress() { reads.push('compress'); return true; },
+						get unused() { throw new Error('unexpected option'); }
+					};
+					const outcome = await outcomeOf(() => typeof platform.prepareSend(ROOM, 'x', 1, wire, options));
+					return { reads, outcome };
+				}
+				expect(await sample(mock)).toEqual(await sample(server.platform));
+			}
+		}
+	});
+
 	it.runIf(Object.hasOwn(TEST_PLATFORM_CONTRACT.members, 'prepareSend'))('refuses the codec versions the adapter refuses, wherever a codec is given', async () => {
 		const calls = {
 			registerWireCodec: (p, ws, wire) => p.registerWireCodec(wire),
@@ -925,6 +945,20 @@ describe('mockPlatform.prepareSend', () => {
 			expect(runs).toBe(1);
 			expect(p.sent).toEqual(expected);
 		}
+	});
+
+	it('keeps inherited and non-enumerable options as they were at preparation', () => {
+		const p = mockPlatform();
+		const options = Object.create({ seq: 5n, compress: true });
+		Object.defineProperty(options, 'epoch', { value: 0, writable: true });
+		const send = p.prepareSend(ROOM, 'x', 1, codec, options);
+		options.epoch = 9;
+		options.seq = 10n;
+		options.compress = false;
+		send(mockWs());
+		send(mockWs());
+		expect(p.sent.map((entry) => entry.options)).toEqual(Array(2).fill({ seq: 5n, epoch: 0, compress: true }));
+		expect(() => p.prepareSend(ROOM, 'x', 1, null, { epoch: -1 })).toThrow(/send epoch/);
 	});
 
 	it('refuses its options when it is called and the value with the first send', () => {

@@ -653,8 +653,18 @@ export function mockPlatform({ sockets } = {}) {
 		// connection gets the message.
 		prepareSend(topic, event, data, wire, options) {
 			if (wire != null) assertCodecVersion(wire.schemaVersion);
-			assertSendSequence(options?.seq);
-			const recorded = wire != null ? { ...options, compress: options?.compress === true } : options && { ...options };
+			const seq = options?.seq;
+			assertSendSequence(seq);
+			const epoch = options?.epoch;
+			if (epoch != null && (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff)) {
+				throw new TypeError(`send epoch must be an unsigned 32-bit integer (0..4294967295), or null/absent; received ${typeof epoch === 'string' ? JSON.stringify(epoch) : String(epoch)}`);
+			}
+			const compress = options?.compress;
+			const recorded = options == null && wire == null ? options : {};
+			if (seq !== undefined) recorded.seq = seq;
+			if (epoch !== undefined) recorded.epoch = epoch;
+			if (wire != null) recorded.compress = compress === true;
+			else if (compress !== undefined) recorded.compress = compress;
 			const prepared = { serialized: false };
 			return (ws) => recordSend(ws, topic, event, data, recorded, prepared);
 		},
