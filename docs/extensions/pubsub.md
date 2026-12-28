@@ -6,6 +6,8 @@
 
 For Redis Cluster or Valkey Cluster, [wrap an ioredis Cluster](redis.md#redis-cluster-and-valkey-cluster) and pass it to `createPubSubBus`.
 
+Both Redis buses distinguish events from a replay store from ordinary publishes. When you supply a positive sequence number and a valid epoch, both travel with the event. They do not, on their own, mark its topic as replay-backed. Use the replay store to save the event and publish it.
+
 When a replay store is attached to `platform.replay`, `activate()` coordinates subscribe-ack generations automatically without reading the replay store on subscribe; see [Session resumption](redis-replay.md#session-resumption-resumehook).
 
 Distributes `platform.publish()` calls across multiple server instances via Redis pub/sub. Each instance publishes locally AND to Redis. Incoming Redis messages are forwarded to the local platform with echo suppression (messages originating from the same instance are dropped on receive, keyed by an instance ID each bus picks when it is created, so every worker of a multi-worker adapter is an instance of its own).
