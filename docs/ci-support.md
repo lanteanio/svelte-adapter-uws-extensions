@@ -25,6 +25,12 @@ runs every Node 22.x/24.x/26.x and service combination with three client profile
 locked, declared range floor, and latest. The scheduled workflow must be present
 on the repository's default branch for GitHub to start scheduled runs.
 
+The field-name tests compare the complete files and run the same names
+through both copies. The published uWS adapter `0.6.0-next.98` and
+`0.6.0-next.99` have two older comments and check the cache before the name
+length. The test verifies both files by their SHA-256 digests for that exact
+pair. Other adapter builds must match line for line.
+
 The floor profile takes the minimum versions of ioredis, pg and the adapter
 from their dependency ranges in [package.json](../package.json).
 

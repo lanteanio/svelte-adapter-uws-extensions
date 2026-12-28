@@ -98,6 +98,7 @@ links to individual options and examples.
 - Redis presence updates apply that limit before the per-tracker cache lookup too. An explicit `clientUpdateFields` list still decides which names are allowed.
 - After stopping every worker, operators can retire an unfinished PostgreSQL cluster erasure with `store.abandon(id)`. This removes pending data without reporting a successful erasure.
 - With a Realtime worker that calls `beginOrJoin`, PostgreSQL cluster erasures for the same user, tenant and cascade share one open job across workers.
+- The field-name comparison supports the published uWS adapters `0.6.0-next.98` and `0.6.0-next.99` with their earlier cache lookup order. It checks both complete files.
 - Redis integration tests retry cleanup when the standalone client is reconnecting. A persistent outage still fails the reset.
 - PostgreSQL replay tests wait for cleanup to finish across multiple passes and pause between passes when checking a concurrent write.
 - Development SSR checks report each adapter and Node mode separately so two cold Vite starts no longer share one timeout.
