@@ -94,6 +94,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- PostgreSQL replay tests wait for cleanup to finish across multiple passes before checking which topics remain.
 - Development SSR checks report each adapter and Node mode separately so two cold Vite starts no longer share one timeout.
 - Redis rate limiters erase a user's bucket from 0.6.0-next.66 as well as the current one. During an upgrade, [avoid clearing limits from an older server](MIGRATION.md#rate-limiters-keep-their-buckets-under-their-own-limits).
 - Clearing a composite rate limit for all tenants leaves other dimensions alone even when a principal contains the name and limits of a dimension being cleared.

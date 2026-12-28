@@ -50,10 +50,18 @@ beforeEach(async () => {
 	platform = mockPlatform();
 	holder = await admin.connect();
 	const native = getRuntimeEnv().timers;
+	let idle;
 	setRuntimeEnv({ rng: { float: () => 1 }, timers: {
 		set(cb, ms, ...args) {
 			if (ms !== INTERVAL) return native.set(cb, ms, ...args);
-			cleanup = cb;
+			// A pass that spent its budget schedules a faster follow-up. Let those
+			// run until the store schedules its normal interval again.
+			idle?.resolve();
+			cleanup = async () => {
+				idle = Promise.withResolvers();
+				await cb();
+				await idle.promise;
+			};
 			return { held: true };
 		},
 		clear(handle) { if (!handle?.held) native.clear(handle); }
@@ -73,7 +81,7 @@ afterAll(async () => {
 
 const hold = key => holder.query('SELECT pg_advisory_lock($1)', [key]);
 const release = key => holder.query('SELECT pg_advisory_unlock($1)', [key]);
-const waitsAt = key => expect.poll(async () => (await admin.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = $1", [key])).rowCount, { interval: 5 }).toBeGreaterThan(0);
+const waitsAt = key => expect.poll(async () => (await admin.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = $1", [key])).rowCount, { interval: 5, timeout: 5000 }).toBeGreaterThan(0);
 const events = async topic => (await admin.query(`SELECT seq::int, data FROM ${TABLE} WHERE topic = $1 ORDER BY seq`, [topic])).rows;
 const leftovers = async () => (await admin.query(`SELECT r.topic, r.seq FROM ${TABLE} r LEFT JOIN ${TABLE}_seq s USING (topic) WHERE r.seq > COALESCE(s.seq, 0)`)).rows;
 
@@ -357,6 +365,11 @@ describe('dropped topics', () => {
 		for (const topic of topics) await store.publish(platform, topic, 'e', 1);
 		await store.publish(platform, 'one more', 'e', 1);
 		if (by === 'the ttl') await age("last_used_at = last_used_at - interval '1 minute'", topics.slice(20, 40));
+		else {
+			// Expiring 1,000 events uses the first pass's row budget before it can drop topics.
+			await store.publishBatch(platform, Array.from({ length: 999 }, () => ({ topic: 'one more', event: 'e', data: 1 })));
+			await admin.query(`UPDATE ${TABLE} SET created_at = now() - interval '2 minutes' WHERE topic = 'one more'`);
+		}
 		make(publisher, { maxTopics: by === 'the ttl' ? 50 : 30, ttlSeconds: 60, cleanupInterval: INTERVAL });
 		await cleanup();
 		const left = await inUse();
