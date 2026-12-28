@@ -142,6 +142,9 @@ describe.each(Object.keys(removals))('beside %s', name => {
 		await waitsAt(REMOVAL);
 		await release(COMMIT);
 		expect(await late).toMatchObject({ persisted: true, seq: 2 });
+		// used() could only refresh committed events. A follow-up pass can
+		// check expiry after this commit, so keep the late event too.
+		if (name.endsWith('ttl')) await admin.query(`UPDATE ${TABLE} SET created_at = now() + interval '1 hour' WHERE event = 'held'`);
 		await release(REMOVAL);
 		await removed;
 		await works([{ seq: 1, data: 1 }, { seq: 2, data: 2 }]);
