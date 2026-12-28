@@ -2,6 +2,8 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
+A batch on either Redis bus keeps the sequence and epoch of each stored event. The receiver can reuse the last replay topic it recognized without skipping any of its events. An application-supplied epoch on another entry does not mark its topic as replay-backed.
+
 `createPubSubBus` uses one channel for every message. Redis Cluster forwards each publish to the other nodes over the cluster bus. With many fine-grained topics such as chat rooms or per-user feeds, most nodes spend bandwidth on messages their subscribers do not need. An interrupted cluster link can also cause [delivery gaps](../redis-outages.md#gap-notices-after-lost-pubsub-delivery). A link that is too slow [fills the memory of the nodes](../redis-outages.md#memory-of-the-cluster-links) unless you set a limit.
 
 `createShardedBus` (`svelte-adapter-uws-extensions/redis/sharded-pubsub`) is the SPUBLISH/SSUBSCRIBE variant: per-topic channels, dynamic subscription via `follow(topic)` / `unfollow(topic)`, no wildcards. In Redis Cluster, messages stay on the shard that owns each channel rather than fanning out to every node. Pass the adapter's subscription context to the sharded bus hooks so they follow the original wire topic after a prefix gate rewrite.
