@@ -13,7 +13,7 @@
 // perfectly on the first block and is useless, which is exactly how the design
 // that preceded this one was measured and rejected.
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
 	isUnsafeProjectionFieldName,
 	exceedsDepth,
@@ -171,6 +171,30 @@ describe('personal data never rides a broadcast projection', () => {
 		const used = cpu && process.threadCpuUsage(cpu);
 		const perCall = (used ? (used.user + used.system) * 1000 : elapsed) / 20000;
 		expect(perCall, `${perCall.toFixed(0)} ns/call`).toBeLessThan(20000);
+	});
+
+	it('rejects long names before the verdict cache lookup', () => {
+		const short = 'a'.repeat(64);
+		const long = 'a'.repeat(4096);
+		// Observe the real lookups, including a positive control at the limit.
+		const get = vi.spyOn(Map.prototype, 'get');
+		let seen;
+		try {
+			dropped(short);
+			dropped(long);
+			seen = get.mock.calls.map(([key]) => key);
+		} finally {
+			get.mockRestore();
+		}
+		expect(seen.includes(short)).toBe(true);
+		expect(seen.includes(long)).toBe(false);
+	});
+
+	it('counts the 64-unit projection name limit in UTF-16', () => {
+		for (const atLimit of ['a'.repeat(64), 'a'.repeat(62) + '\u{1f642}']) {
+			expect(dropped(atLimit)).toBe(false);
+			expect(dropped(atLimit + 'a')).toBe(true);
+		}
 	});
 
 	it('drops personal postal names without taking the roster ones', () => {

@@ -94,6 +94,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The shared projection helper rejects field names longer than 64 UTF-16 code units before looking them up in its cache. The set of allowed names stays the same.
 - After stopping every worker, operators can retire an unfinished PostgreSQL cluster erasure with `store.abandon(id)`. This removes pending data without reporting a successful erasure.
 - With a Realtime worker that calls `beginOrJoin`, PostgreSQL cluster erasures for the same user, tenant and cascade share one open job across workers.
 - Redis integration tests retry cleanup when the standalone client is reconnecting. A persistent outage still fails the reset.
