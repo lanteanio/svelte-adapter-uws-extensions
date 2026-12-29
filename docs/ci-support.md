@@ -35,6 +35,12 @@ the manifest or lockfile. Each job logs the installed versions and image digests
 These profiles exercise the real service suites; they do not widen published
 client dependency ranges.
 
+The packed consumer loads runtime imports from the migration guide with the
+installed adapter, which supplies the testing helpers. For
+TypeScript examples, only imports that remain in JavaScript run in that
+consumer. The packed declaration test compiles the `RedisGroup` example
+and checks that a subscription can ask the client to retry.
+
 ## Nightly Bun checks
 
 The scheduled Integration workflow runs the standalone Redis and PostgreSQL

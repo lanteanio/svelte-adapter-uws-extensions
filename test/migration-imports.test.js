@@ -11,11 +11,15 @@ import {
 	mkdtempSync,
 	readFileSync,
 	renameSync,
-	rmSync
+	rmSync,
+	symlinkSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { inventoryMarkdown } from '../scripts/check-doc-code.js';
+import { adapter } from '../src/shared/adapter.js';
 import { npmCli } from './helpers/npm-cli.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -26,9 +30,23 @@ const importPattern = new RegExp(
 	String.raw`(?:from\s+|import\s+|import\s*\(\s*|require\s*\(\s*)['"](${escapedPackageName}(?:\/[^'"]+)?)['"]`,
 	'g'
 );
-const migrationSpecifiers = [...new Set(
-	[...migration.matchAll(importPattern)].map((match) => match[1])
-)].sort();
+
+// The packed declaration tests compile the guide's type example. Only imports
+// that survive TypeScript belong in the runtime consumer.
+function runtimeSpecifiers(markdown) {
+	const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
+	// Replace just the TypeScript bodies, bottom up to preserve fence positions.
+	for (const { language, content, line } of inventoryMarkdown(markdown, 'MIGRATION.md').reverse()) {
+		if (language !== 'ts') continue;
+		const code = ts.transpileModule(content, {
+			compilerOptions: { module: ts.ModuleKind.ESNext, verbatimModuleSyntax: true }
+		}).outputText;
+		lines.splice(line, content.split('\n').length - 1, code);
+	}
+	return [...new Set([...lines.join('\n').matchAll(importPattern)].map(match => match[1]))].sort();
+}
+
+const migrationSpecifiers = runtimeSpecifiers(migration);
 
 let workDir;
 let consumerDir;
@@ -60,6 +78,8 @@ beforeAll(() => {
 	consumerDir = join(workDir, 'consumer');
 	mkdirSync(extractDir, { recursive: true });
 	mkdirSync(join(consumerDir, 'node_modules'), { recursive: true });
+	// The testing entry loads the installed adapter's subscriptions helper.
+	symlinkSync(join(root, 'node_modules', adapter), join(consumerDir, 'node_modules', adapter), 'junction');
 	// Relative names: GNU tar reads a Windows drive letter in an absolute
 	// path as a remote host, so the archive and target are addressed from workDir.
 	run('tar', ['-xf', metadata[0].filename, '-C', 'extract'], workDir);
@@ -76,7 +96,21 @@ afterAll(() => {
 });
 
 describe('migration-guide package imports', () => {
-	it('imports every documented package subpath from the packed artifact', () => {
+	it('keeps value imports from TypeScript examples and erases type-only imports', () => {
+		const example = [
+			`Read with require('${pkg.name}/redis/lock').`,
+			'```ts',
+			`import type { RedisGroup } from '${pkg.name}/redis/groups';`,
+			`import { mockWs } from '${pkg.name}/testing';`,
+			'```',
+			'```js',
+			`await import('${pkg.name}/redis/lease-scripts');`,
+			'```'
+		].join('\n');
+		expect(runtimeSpecifiers(example)).toEqual([`${pkg.name}/redis/lease-scripts`, `${pkg.name}/redis/lock`, `${pkg.name}/testing`]);
+	});
+
+	it('imports every documented runtime subpath from the packed artifact', () => {
 		expect(migrationSpecifiers.length).toBeGreaterThan(0);
 		const probe = run(process.execPath, [
 			'--input-type=module',
