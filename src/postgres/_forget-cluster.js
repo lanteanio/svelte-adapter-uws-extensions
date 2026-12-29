@@ -230,6 +230,15 @@ export function createForgetClusterStore(client, options) {
 		async beginOrJoin(worker, incarnation, request) {
 			return admit(worker, incarnation, request, true);
 		},
+		async abandon(id) {
+			check(uuid(id), 'invalid erasure id');
+			return call(false, async (tx, owners) => {
+				check(owners.size === 0, 'worker slot still held');
+				const result = await tx.query(`UPDATE ${requests} SET intent=NULL, origin=NULL, receipts=NULL, owed=NULL
+					WHERE namespace=$1 AND id=$2 AND intent IS NOT NULL`, [namespace, id]);
+				return result.rowCount === 1;
+			});
+		},
 		async pending(worker, incarnation, limit) {
 			check(count(limit) && limit > 0, 'invalid pending limit');
 			return owned(worker, incarnation, true, async tx => {

@@ -296,6 +296,10 @@ With PostgreSQL and the Redis or Valkey store, a call for the same user, tenant 
 
 A failed step stays queued. Its worker tries again after one second and doubles the wait after each failure up to one hour. Other requests still run on the next poll. The worker reports `forget-cluster.needs-attention` once after 24 failures and keeps trying hourly. A restart resets the in-memory count. Starting the worker or calling `await cluster.drain()` tries every open request at once.
 
+If you must give up an open job, keep writes fenced, stop serving traffic and close every consumer with `await cluster.close()`. The store refuses abandonment while any slot is held. Only after confirming that a crashed process is gone, release its stale slot with `await inbox.leave(slot, previous)`, using the UUID from `await inbox.owner(slot)`. From trusted maintenance code, call `await inbox.abandon(job)` on the same store. Save the reason and any receipts in your audit log first.
+
+A result of `true` removes the intent, queues and receipts for this job and keeps the UUID retired. A result of `false` means no open job matched. Abandonment neither completes nor reverses an erasure. Status then returns `null`. Resolve the remaining erasure obligations before restoring traffic.
+
 ### Worker threads
 
 Name one slot per thread and let each thread claim one from shared memory. The adapter's [`websocket.primaryInit`](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/clustering.md) runs once before the threads start. For four threads:

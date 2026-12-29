@@ -65,6 +65,7 @@ export interface PgForgetClusterStoreOptions extends ForgetClusterStoreOptions {
 	autoMigrate?: boolean;
 }
 export interface PgForgetClusterStore extends ForgetClusterStore, PostgresStoreReadiness {
+	abandon(id: string): Promise<boolean>;
 	beginOrJoin(worker: string, incarnation: string, intent: ForgetClusterIntent): Promise<string>;
 	recheck(): Promise<PostgresStoreStatus>;
 }
