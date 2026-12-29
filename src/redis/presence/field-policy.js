@@ -155,9 +155,9 @@ export function createFieldNameRule(keyField, clientUpdateFields) {
 	};
 	/** @param {string} k */
 	const serverAccepts = (k) => {
+		if (k.length > MAX_REMEMBERED_NAME_LENGTH) return false;
 		const cached = verdicts.get(k);
 		if (cached !== undefined) return cached;
-		if (k.length > MAX_REMEMBERED_NAME_LENGTH) return false;
 		const verdict = !isReserved(k);
 		if (verdicts.size >= MAX_REMEMBERED_VERDICTS) evictOne();
 		verdicts.set(k, verdict);

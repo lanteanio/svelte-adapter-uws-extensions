@@ -438,8 +438,8 @@ separators. A configured key without ASCII letters or digits after lowercasing
 reserves only its exact spelling. Outside production, the first refusal of each
 identity name logs a warning. While the list is unset, the store also rejects
 credential, personal-data and transport names such as `apiKey`, `email` or `ip`,
-and names longer than 64 UTF-16 code units. The shared field-name rule
-rejects longer names before its cache lookup.
+and names longer than 64 UTF-16 code units. The presence update rule and
+the shared field-name rule both reject longer names before their cache lookups.
 At exactly 64 units the usual field checks still apply.
 
 A configured `clientUpdateFields` list replaces those checks. If it contains

@@ -14,6 +14,7 @@
 // that preceded this one was measured and rejected.
 
 import { describe, it, expect, vi } from 'vitest';
+import { createFieldNameRule } from '../../src/redis/presence/field-policy.js';
 import {
 	isUnsafeProjectionFieldName,
 	exceedsDepth,
@@ -173,15 +174,18 @@ describe('personal data never rides a broadcast projection', () => {
 		expect(perCall, `${perCall.toFixed(0)} ns/call`).toBeLessThan(20000);
 	});
 
-	it('rejects long names before the verdict cache lookup', () => {
+	it.each([
+		['the shared name rule', dropped],
+		['the default presence update rule', createFieldNameRule('id').fromServer]
+	])('%s checks the length before the verdict cache lookup', (_, check) => {
 		const short = 'a'.repeat(64);
 		const long = 'a'.repeat(4096);
 		// Observe the real lookups, including a positive control at the limit.
 		const get = vi.spyOn(Map.prototype, 'get');
 		let seen;
 		try {
-			dropped(short);
-			dropped(long);
+			check(short);
+			check(long);
 			seen = get.mock.calls.map(([key]) => key);
 		} finally {
 			get.mockRestore();
@@ -191,9 +195,15 @@ describe('personal data never rides a broadcast projection', () => {
 	});
 
 	it('counts the 64-unit projection name limit in UTF-16', () => {
+		const rule = createFieldNameRule('id');
 		for (const atLimit of ['a'.repeat(64), 'a'.repeat(62) + '\u{1f642}']) {
 			expect(dropped(atLimit)).toBe(false);
 			expect(dropped(atLimit + 'a')).toBe(true);
+			expect(rule.fromServer(atLimit)).toBe(true);
+			expect(rule.fromServer(atLimit + 'a')).toBe(false);
+			const listed = createFieldNameRule('id', [atLimit + 'a']);
+			expect(listed.fromServer(atLimit + 'a')).toBe(true);
+			expect(listed.fromClient(atLimit + 'a')).toBe(true);
 		}
 	});
 
