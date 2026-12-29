@@ -30,8 +30,13 @@ steps before you start any new workers, even if construction succeeds.
 
 If you are already running `0.6.0-next.66`, start here instead of reading the
 full 0.5-to-0.6 sections below. A full stop-and-upgrade from `0.6.0-next.66`
-data was tested on PostgreSQL, Redis, and a 6-node Redis Cluster; nothing
-stored is lost.
+was tested on PostgreSQL, Redis, and a 6-node Redis Cluster.
+
+**Before stopping workers**, drain traffic and
+[list active Redis rate-limit bans](#rate-limiters-keep-their-buckets-under-their-own-limits).
+Allowances start full and old bans no longer apply, including tenant budgets
+and composite limits. Reapply bans before admitting traffic. Check the
+[IPv6 network size](#limits-per-address-count-ipv6-by-network) before banning an address.
 
 1. **Stop every worker and upgrade peers together.** Stop all workers before
    restarting on this release so old and new workers do not mix CRDT
@@ -1042,25 +1047,35 @@ state is not carried over.
 **Action.** List the bans that are running before you stop the old instances:
 
 ```js
-// list-bans.mjs - prints the key of every banned bucket and the seconds left.
+// list-bans.mjs - print each banned bucket and its expiry in Unix milliseconds.
 // On Redis Cluster, run it once for each master.
 import Redis from 'ioredis';
 
 const redis = new Redis(process.env.REDIS_URL);
+const [seconds, micros] = await redis.time();
+const now = Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
 for await (const keys of redis.scanStream({ match: '*v[12]:ratelimit*', type: 'hash' })) {
 	for (const key of keys) {
-		const left = Number(await redis.hget(key, 'bannedUntil')) - Date.now();
-		if (left > 0) console.log(JSON.stringify(key), Math.ceil(left / 1000));
+		const bannedUntil = Number(await redis.hget(key, 'bannedUntil'));
+		if (bannedUntil > now) console.log(JSON.stringify({ key, bannedUntil }));
 	}
 }
 await redis.quit();
 ```
 
-Once every instance runs the new version, place the ones you still need again
-with `ban(key, duration, tenant?)` on a limiter that has the app's limits. Call
-`clear()` and `purgeUser` on each limiter they should reach, and register each
-one with your [erasure store](./docs/extensions/erasure.md). The ACL patterns above
-still match. Old buckets are never read. For a principal, `purgeUser` also
+Keep the output private. A scan can return a key more than once. Keep one
+entry per key, then identify the original principal, tenant or composite
+dimension from the bucket name. On the new version, subtract the current Redis
+time in milliseconds from `bannedUntil`. Skip expired bans. Pass the remaining
+milliseconds to `ban(principal, duration, tenant?)` on each matching limiter,
+or `ban(dimension, principal, duration, tenant?)` for a composite limit.
+For a tenant budget, call `ban(null, duration, tenant)`. Do not call `clear()`
+or `purgeUser()` during the migration. They can remove the bans you just restored.
+
+**Routine administration.** Register each limiter with your
+[erasure store](./docs/extensions/erasure.md). When clearing limits or erasing a
+user, call `clear()` or `purgeUser()` on each affected limiter. The ACL patterns
+above still match. For a principal, `purgeUser` also
 removes the bucket from 0.6.0-next.66 in the same tenant and refill mode.
 Other old buckets expire by their TTL.
 

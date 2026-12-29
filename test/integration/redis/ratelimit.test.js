@@ -8,13 +8,14 @@
  * test/redis/ratelimit.test.js stays as-is; this file is additive.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createBackendClient, resetBackendKeys, countBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { redisNowMs, waitRedisMs } from '../helpers/backend-clock.js';
 import { createRateLimit, createCompositeRateLimit } from '../../../src/redis/ratelimit.js';
 import { createUpgradeBucket } from '../../../src/redis/upgrade-bucket.js';
 import { ratelimitIdentityContract } from '../../helpers/ratelimit-identity-contract.js';
+import { docExample } from '../../helpers/doc-example.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
 
 function fakeWs(userData = {}) {
@@ -200,6 +201,41 @@ describe('redis ratelimit (integration)', () => {
 		expect(await client.redis.exists(old('north', 'ann'))).toBe(0);
 		for (const key of keep) expect(await client.redis.exists(key)).toBe(1);
 		expect(await limiter.purgeUser('north', 'ann')).toBe(0);
+	});
+
+	it('lists active next.66 bans with their deadlines and reapplies them to the new limiter', async () => {
+		const script = docExample('MIGRATION.md', 'list-bans.mjs');
+		const prior = id => client.key('v2:ratelimit:' + JSON.stringify(['north', id]));
+		const now = Math.floor(await redisNowMs(client));
+		const active = [prior('ann'), ...[
+			'v2:ratelimits:[null,"ann"]', 'v2:ratelimitg:[null,"ann"]',
+			'v1:ratelimit-tenant:north', 'v1:ratelimits-tenant:north',
+			'v1:ratelimitg-tenant:north', 'v1:ratelimitc:{t:north}:user\0ann'
+		].map(key => client.key(key))];
+		for (const key of active) await client.redis.hset(key, 'bannedUntil', now + 60000);
+		await client.redis.hset(prior('bob'), 'bannedUntil', now - 60000);
+		const urls = isClusterBackend()
+			? client.redis.nodes('master').map(({ options }) => 'redis://' + options.host + ':' + options.port)
+			: [process.env.INTEGRATION_REDIS_URL];
+		const bans = new Map();
+		for (const url of urls) {
+			const output = execFileSync(process.execPath, ['--input-type=module'], {
+				input: script, encoding: 'utf8', timeout: 10000, windowsHide: true,
+				env: { ...process.env, REDIS_URL: url }
+			});
+			for (const line of output.trim().split('\n').filter(Boolean)) {
+				const { key, bannedUntil } = JSON.parse(line);
+				bans.set(key, bannedUntil);
+			}
+		}
+		for (const key of active) expect(bans.get(key)).toBe(now + 60000);
+		expect(bans.has(prior('bob'))).toBe(false);
+		const limiter = createRateLimit(client, { points: 2, interval: 60000 });
+		expect((await limiter.peekKey('ann', 1, 'north')).allowed).toBe(true);
+		const left = bans.get(prior('ann')) - Math.floor(await redisNowMs(client));
+		await limiter.ban('ann', left, 'north');
+		expect((await limiter.peekKey('ann', 1, 'north')).allowed).toBe(false);
+		expect((await limiter.peekKey('ann', 1, 'south')).allowed).toBe(true);
 	});
 
 	it('ignores a dimension name in the principal when clearing all tenants', async () => {
