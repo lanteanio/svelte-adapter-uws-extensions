@@ -84,6 +84,37 @@ it('fences concurrent claimants and stale operations and isolates namespace rost
 	expect(await right.owner('alpha')).toBeNull();
 });
 
+it('joins the same open erasure across workers before checking capacity', async () => {
+	const left = make(first, { maxPending: 1 }), right = make(second, { maxPending: 1 });
+	await left.join('alpha', a);
+	await right.join('bravo', b);
+	const firstRequest = intent(), other = intent('bravo');
+	firstRequest.run.cascade.sharedCrdt = ['shared'];
+	other.run.cascade = { sharedCrdt: ['shared'], crdt: firstRequest.run.cascade.crdt };
+	other.run.at = 42;
+	other.run.aggregateErasure.sequence = '9007199254740994';
+	const [id, joined] = await Promise.all([
+		left.beginOrJoin('alpha', a, firstRequest), right.beginOrJoin('bravo', b, other)
+	]);
+	expect(joined).toBe(id);
+	const original = id === firstRequest.id ? firstRequest : other;
+	expect(await left.pending('alpha', a, 2)).toStrictEqual([original]);
+	await left.record('alpha', a, id, complete);
+	await right.record('bravo', b, id, failed);
+	expect(await left.pending('alpha', a, 2)).toEqual([]);
+	const repeat = () => ({ ...firstRequest, id: randomUUID() });
+	expect(await left.beginOrJoin('alpha', a, repeat())).toBe(id);
+	expect(await right.pending('bravo', b, 2)).toStrictEqual([original]);
+	await expect(left.beginOrJoin('alpha', b, repeat())).rejects.toThrow(/ownership/);
+	for (const change of [{ userId: 'other' }, { tenantId: null }, { cascade: true },
+		{ cascade: { ...firstRequest.run.cascade, sharedCrdt: ['other'] } }]) {
+		await expect(left.beginOrJoin('alpha', a, { ...repeat(), run: { ...firstRequest.run, ...change } })).rejects.toThrow(/capacity/);
+	}
+	await right.record('bravo', b, id, complete);
+	const next = repeat();
+	expect(await left.beginOrJoin('alpha', a, next)).toBe(next.id);
+});
+
 it('bounds concurrent admissions and returns per-worker outstanding work in admission order', async () => {
 	const left = make(first, { maxPending: 2 }), right = make(second, { maxPending: 2 });
 	await left.join('alpha', a);

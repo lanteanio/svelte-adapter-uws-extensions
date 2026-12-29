@@ -164,6 +164,39 @@ export function createForgetClusterStore(client, options) {
 		readNext();
 	}
 
+	async function admit(worker, incarnation, request, join) {
+		const id = request?.id;
+		let body = JSON.stringify(intent(request, id, worker));
+		const copy = intent(decode(body), id, worker);
+		let prefix = null;
+		if (join) {
+			// Compare complete JSON fields in a fixed order. Keep the payload as
+			// text: document names can contain zeros and lone UTF-16 surrogates.
+			const { shared, run: { userId, tenantId, cascade, ...times }, ...rest } = copy;
+			const ordered = JSON.stringify(cascade, (_, value) => object(value)
+				? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+			const scope = { userId, tenantId, cascade: decode(ordered) };
+			// Omit the two closing braces so request-specific times follow the matching fields.
+			prefix = JSON.stringify({ shared, run: scope }).slice(0, -2);
+			body = JSON.stringify({ shared, run: { ...scope, ...times }, ...rest });
+		}
+		return owned(worker, incarnation, false, async tx => {
+			const [state] = (await tx.query(`SELECT
+				EXISTS (SELECT 1 FROM ${requests} WHERE namespace=$1 AND id=$2) AS duplicate,
+				(SELECT id FROM ${requests} WHERE namespace=$1 AND intent IS NOT NULL AND starts_with(intent, $4)
+					ORDER BY sequence LIMIT 1) AS matching,
+				(SELECT count(*) FROM ${requests} WHERE namespace=$1 AND intent IS NOT NULL) < $3 AS available`,
+			[namespace, id, maxPending, prefix])).rows;
+			check(state.duplicate === false, 'duplicate erasure id');
+			if (state.matching) return state.matching;
+			check(state.available === true, 'pending capacity reached');
+			const result = await tx.query(`INSERT INTO ${requests} (namespace, id, origin, intent, receipts, owed)
+				VALUES ($1, $2, $3, $4, '{}', $5)`, [namespace, id, worker, body, slots]);
+			check(result.rowCount === 1, 'missing erasure intent');
+			return id;
+		});
+	}
+
 	return Object.freeze({
 		workers: slots,
 		ready: schema.ready, status: schema.status, recheck: schema.recheck,
@@ -191,21 +224,11 @@ export function createForgetClusterStore(client, options) {
 			});
 		},
 		async begin(worker, incarnation, request) {
-			const id = request?.id;
-			const body = JSON.stringify(intent(request, id, worker));
-			intent(decode(body), id, worker);
-			return owned(worker, incarnation, false, async tx => {
-				const [state] = (await tx.query(`SELECT
-					EXISTS (SELECT 1 FROM ${requests} WHERE namespace=$1 AND id=$2) AS duplicate,
-					(SELECT count(*) FROM ${requests} WHERE namespace=$1 AND intent IS NOT NULL) < $3 AS available`,
-				[namespace, id, maxPending])).rows;
-				check(state.duplicate === false, 'duplicate erasure id');
-				check(state.available === true, 'pending capacity reached');
-				const result = await tx.query(`INSERT INTO ${requests} (namespace, id, origin, intent, receipts, owed)
-					VALUES ($1, $2, $3, $4, '{}', $5)`, [namespace, id, worker, body, slots]);
-				check(result.rowCount === 1, 'missing erasure intent');
-				return true;
-			});
+			await admit(worker, incarnation, request, false);
+			return true;
+		},
+		async beginOrJoin(worker, incarnation, request) {
+			return admit(worker, incarnation, request, true);
 		},
 		async pending(worker, incarnation, limit) {
 			check(count(limit) && limit > 0, 'invalid pending limit');

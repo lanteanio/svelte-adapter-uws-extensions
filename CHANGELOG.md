@@ -94,6 +94,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- With a Realtime worker that calls `beginOrJoin`, PostgreSQL cluster erasures for the same user, tenant and cascade share one open job across workers.
 - Redis integration tests retry cleanup when the standalone client is reconnecting. A persistent outage still fails the reset.
 - PostgreSQL replay tests wait for cleanup to finish across multiple passes and pause between passes when checking a concurrent write.
 - Development SSR checks report each adapter and Node mode separately so two cold Vite starts no longer share one timeout.

@@ -1,4 +1,4 @@
-import type { ForgetClusterStore, ForgetClusterStoreOptions } from '../shared/forget-cluster.js';
+import type { ForgetClusterIntent, ForgetClusterStore, ForgetClusterStoreOptions } from '../shared/forget-cluster.js';
 import type { PgClient, PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
 
 export type ForgetJobStatus = 'pending' | 'failed' | 'exhausted' | 'completed' | 'abandoned';
@@ -65,6 +65,7 @@ export interface PgForgetClusterStoreOptions extends ForgetClusterStoreOptions {
 	autoMigrate?: boolean;
 }
 export interface PgForgetClusterStore extends ForgetClusterStore, PostgresStoreReadiness {
+	beginOrJoin(worker: string, incarnation: string, intent: ForgetClusterIntent): Promise<string>;
 	recheck(): Promise<PostgresStoreStatus>;
 }
 /** Persistent worker slots have no lease. Replace a known owner only after confirming its process has stopped. */

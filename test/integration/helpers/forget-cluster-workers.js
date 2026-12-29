@@ -96,6 +96,10 @@ export async function exerciseWorkers(store, config, checkPending) {
 			origin: completed(a.incarnation, 1), paused: completed(resumed.incarnation),
 			crashed: pending, late: completed(d.incarnation)
 		} });
+		// Even a worker whose own queue is empty must find a job owed elsewhere.
+		await Promise.all([origin, late].map(caller =>
+			expect(caller.request('forget')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE', job })));
+		expect((await store.pending('crashed', previous, 2)).map(intent => intent.id)).toEqual([job]);
 		await checkPending(job);
 
 		const replacement = await launch(children, config, 'crashed');

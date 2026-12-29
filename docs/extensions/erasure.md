@@ -292,6 +292,10 @@ onShutdown(() => cluster.close());
 
 The start after a crash is the same as above.
 
+With PostgreSQL and the Redis or Valkey store, a call for the same user, tenant and cascade joins the open job, even from a slot that has finished or when `maxPending` is full. The shared steps must agree. Object key order does not matter, array order does. Complete jobs opened with the older `begin` method before upgrading all workers together. The lookup covers jobs admitted by `beginOrJoin`. Keep writes fenced until all workers confirm. The original job keeps its time and generation token.
+
+A failed step stays queued. Its worker tries again after one second and doubles the wait after each failure up to one hour. Other requests still run on the next poll. The worker reports `forget-cluster.needs-attention` once after 24 failures and keeps trying hourly. A restart resets the in-memory count. Starting the worker or calling `await cluster.drain()` tries every open request at once.
+
 ### Worker threads
 
 Name one slot per thread and let each thread claim one from shared memory. The adapter's [`websocket.primaryInit`](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/clustering.md) runs once before the threads start. For four threads:
