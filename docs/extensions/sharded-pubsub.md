@@ -277,6 +277,7 @@ Rejections increment `sharded_pubsub_batch_rejected_total{reason="oversized"|"se
 | Supported servers | Redis 6.2+ or Valkey 7.2+ | Redis 7+ or Valkey 7.2+ |
 | Topology | standalone or cluster | meaningful only in cluster |
 | Channel model | one shared channel | per-topic (or per shard) |
+| `systemChannel` option | Controls automatic `degraded` and `recovered` notifications | Unsupported, omit this option |
 | Subscription | every instance auto-subscribes | dynamic via `follow` / `hooks` |
 | Best fit | most apps; broad-interest topics | many fine-grained topics with narrow audiences |
 

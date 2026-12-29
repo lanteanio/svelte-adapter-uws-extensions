@@ -421,9 +421,13 @@ describe('platform capability activation contracts', () => {
 			['standard', createPubSubBus], ['sharded', createShardedBus]
 		])('an observer installed through the %s bus is asked about what is published here and what the bus brings', async (_name, factory) => {
 			const redis = mockRedisClient('pc-observed:');
-			const options = { platformContract: TEST_PLATFORM_CONTRACT, systemChannel: null };
+			const warn = vi.spyOn(console, 'warn');
+			cleanups.push(() => warn.mockRestore());
+			const options = { platformContract: TEST_PLATFORM_CONTRACT };
+			if (factory === createPubSubBus) options.systemChannel = null;
 			const bus = factory(redis, options);
 			const peer = factory(redis, options);
+			expect(warn).not.toHaveBeenCalledWith(expect.stringMatching(/unknown create(?:PubSub|Sharded)Bus option/));
 			let socket;
 			const server = await createTestServer({ handler: { open(ws) { socket = ws; } } });
 			cleanups.push(() => server.close());
