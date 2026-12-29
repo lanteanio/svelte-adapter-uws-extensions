@@ -154,9 +154,10 @@ stored is lost.
     - Redis presence, the connection registry, topic broadcasts, publish rates
       and the cluster clock refuse
       [a heartbeat that is not shorter than the lifetime](#a-heartbeat-must-be-shorter-than-the-lifetime-it-renews).
-    - Test helpers: `_resetCountersForTesting` was removed from `/assert`, and
-      calling `mockWs.close()` twice now throws like a real socket. See
-      [Test-only](#5-test-only).
+    - Test helpers: replace `_resetCountersForTesting` from `/assert` with
+      [a fresh module instance](#isolate-assertion-counters-in-tests).
+      You can still call `close()` twice on a [mock socket](#mockplatform-and-mockws-match-the-adapter-test-platform-and-uws-sockets).
+      Use `end(1000, 'done')` to test a close code and reason.
 13. **Sharded follows during Redis outages.** On an active `createShardedBus`,
     `follow()`, `followBatch()` and both subscribe hooks now resolve during an
     outage or open circuit. Resolution means the local count was retained.
@@ -2872,15 +2873,27 @@ If only the fatal sink needs restoring, call `resetFatalSink()`.
 
 ### `mockPlatform` and `mockWs` match the adapter test platform and uWS sockets
 
-Tests importing `mockPlatform` or `mockWs` from `svelte-adapter-uws-extensions/testing`
-may observe stricter refusals and updated return values that match `svelte-adapter-uws`
-`0.6.0-next.97` and native uWS sockets:
+Test cleanup can close a socket that the handler has already closed.
+`getUserData()` still works. A valid `end()` does nothing on a closed socket.
+An invalid close code or reason still throws `TypeError`.
 
-- **Closed `mockWs` throws on socket access.** Calling `subscribe`, `unsubscribe`,
-  `isSubscribed`, `getTopics`, `send`, `cork`, or `getBufferedAmount` after `ws.close()`
-  now throws `Invalid access of closed uWS.WebSocket/SSLWebSocket.` (only `getUserData()`
-  remains callable). Guard calls on potentially closed sockets or inspect `ws._topics` /
-  `ws._closed` in test assertions instead of calling `ws.isSubscribed()` after `close()`.
+```js
+import assert from 'node:assert/strict';
+import { mockWs } from 'svelte-adapter-uws-extensions/testing';
+
+const ws = mockWs({ id: 1 });
+ws.close();
+ws.close();
+ws.end(1000, 'done');
+assert.equal(ws._closed, true);
+assert.equal(ws.getUserData().id, 1);
+assert.throws(() => ws.end(1006), TypeError);
+assert.throws(() => ws.isSubscribed('room'));
+```
+
+- **Closed socket access.** Other socket operations, including `getTopics()`
+  and `isSubscribed()`, throw after `close()` or `end()`. Inspect `ws._topics`
+  and `ws._closed` in tests. In a close hook, read `ctx.subscriptions`.
 - **Closed-socket platform calls return abort results and record nothing.** `send`,
   `sendWire`, and `sendWireBatch` to a closed `mockWs` return `2`, increment
   `closedWsAborts`, and do not append to `sent`. `sendCoalesced` returns `undefined`

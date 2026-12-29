@@ -80,6 +80,17 @@ describe('packed README examples', () => {
 		}
 	});
 
+	it('runs the socket cleanup example shipped in the migration guide', () => {
+		const guide = readFileSync(join(consumer, 'node_modules', packageName, 'MIGRATION.md'), 'utf8');
+		const examples = inventoryMarkdown(guide, 'MIGRATION.md').filter(block =>
+			block.language === 'js' && block.section.includes('`mockWs`') && block.content.includes('ws.close()')
+		);
+		expect(examples).toHaveLength(1);
+		execFileSync(process.execPath, ['--input-type=module'], {
+			cwd: consumer, input: examples[0].content, timeout: 15_000, windowsHide: true
+		});
+	});
+
 	it('runs the documented Vitest examples against the packed package', () => {
 		const examples = Object.entries(pages).flatMap(([name, text]) => inventoryMarkdown(text, name)).filter(block =>
 			['js', 'ts'].includes(block.language) && analyzeModule(block).imports?.includes('vitest')
