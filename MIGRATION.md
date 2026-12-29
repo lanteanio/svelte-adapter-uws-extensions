@@ -136,6 +136,18 @@ and composite limits. Reapply bans before admitting traffic. Check the
       error. Extend `PgClientOptions` or `NotifyBridgeOptions` with `&`
       intersections. `ws` parameters use `WebSocket<any>` (type custom fields
       on `ws` or store them in `ws.getUserData()`).
+    - If you wrap `group.hooks.subscribe` for a Redis group, return its
+      result unchanged. When the client [cancels a pending rejoin](docs/extensions/groups.md#how-often-a-page-can-join),
+      the hook can return `'RATE_LIMITED'` so the bundled client can retry
+      if it still wants the topic.
+      It treats `false` as a refusal. Let TypeScript infer the return type,
+      or replace an explicit `Promise<false | void>` with this type:
+
+      ```ts
+      import type { RedisGroup } from 'svelte-adapter-uws-extensions/redis/groups';
+      type GroupSubscription = ReturnType<RedisGroup['hooks']['subscribe']>;
+      ```
+
     - Named webhook control keys must be strings (numeric keys throw).
       `attachClockFence` refuses a sampler created without `fence`.
     - Direct `purgeUser(tenantId, userId)` calls on Redis presence, Redis

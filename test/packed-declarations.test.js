@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import ts from 'typescript';
+import { inventoryMarkdown } from '../scripts/check-doc-code.js';
 import { npmCli } from './helpers/npm-cli.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -84,6 +85,11 @@ try {
 } finally { tasks.destroy(); }
 `);
 		run(process.execPath, ['task-consumer.mjs'], work);
+		const guide = readFileSync(join(installed, 'MIGRATION.md'), 'utf8');
+		const examples = inventoryMarkdown(guide, 'MIGRATION.md').filter(block =>
+			block.language === 'ts' && block.content.includes('type GroupSubscription =')
+		);
+		expect(examples).toHaveLength(1);
 		writeFileSync(join(work, 'consumer.ts'), `
 import { createDistributedSession, type DistributedSessionOptions } from 'svelte-adapter-uws-extensions/redis/session';
 import { createDistributedLock } from 'svelte-adapter-uws-extensions/redis/lock';
@@ -283,6 +289,11 @@ cursor.hooks.message(liveSocket, { platform: nativePlatform });
 const mockSocket: WebSocket<{ id: string }> = socket;
 const presence = createPresence(redis);
 const group = createGroup(redis, 'room');
+${examples[0].content}
+const subscription: GroupSubscription = group.hooks.subscribe(socket, '__group:room', { platform });
+const result: Promise<false | 'RATE_LIMITED' | void> = subscription;
+// @ts-expect-error A cancelled join can ask the client to retry.
+const narrowResult: Promise<false | void> = subscription;
 for (const ws of [socket, liveSocket]) {
   presence.join(ws, 'room', nativePlatform);
   cursor.update(ws, 'room', { x: 1, y: 1 }, nativePlatform);
