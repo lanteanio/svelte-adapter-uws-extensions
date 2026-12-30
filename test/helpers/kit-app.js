@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 
@@ -12,9 +12,17 @@ const root = fileURLToPath(new URL('../..', import.meta.url));
 export const vite = join(root, 'node_modules/vite/bin/vite.js');
 export const EXTENSIONS = 'svelte-adapter-uws-extensions';
 
+// Kit builds entry names relative to the app. A linked layout on a
+// different Windows drive would leave an absolute path in the entry name.
+/** @param {string} name */
+export function kitAppDirectory(name) {
+	const temp = tmpdir();
+	return mkdtempSync(join(isAbsolute(relative(root, temp)) ? root : temp, name + '-'));
+}
+
 /** @param {string} name @param {Record<string, string>} [dependencies] @param {boolean} [websocket] */
 export function createKitApp(name, dependencies = {}, websocket = false) {
-	const app = mkdtempSync(join(tmpdir(), name + '-'));
+	const app = kitAppDirectory(name);
 
 	/** @param {string} path @param {string} content */
 	function write(path, content) {
@@ -22,28 +30,35 @@ export function createKitApp(name, dependencies = {}, websocket = false) {
 		writeFileSync(join(app, path), content);
 	}
 
-	// Link installed packages. The extensions are copied, because Vite treats a linked package as source.
-	const from = join(root, 'node_modules'), to = join(app, 'node_modules');
-	const link = name => symlinkSync(join(from, name), join(to, name), 'junction');
-	mkdirSync(to);
-	for (const name of readdirSync(from)) {
-		if (name.startsWith('.') || name === EXTENSIONS) continue;
-		if (!name.startsWith('@')) { link(name); continue; }
-		mkdirSync(join(to, name));
-		for (const scoped of readdirSync(join(from, name))) link(name + '/' + scoped);
-	}
-	cpSync(join(root, 'src'), join(to, EXTENSIONS, 'src'), { recursive: true });
-	cpSync(join(root, 'package.json'), join(to, EXTENSIONS, 'package.json'));
+	const remove = () => rmSync(app, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+	try {
+		// Link installed packages. The extensions are copied, because Vite treats a linked package as source.
+		const from = join(root, 'node_modules'), to = join(app, 'node_modules');
+		const link = name => symlinkSync(join(from, name), join(to, name), 'junction');
+		mkdirSync(to);
+		for (const name of readdirSync(from)) {
+			if (name.startsWith('.') || name === EXTENSIONS) continue;
+			if (!name.startsWith('@')) { link(name); continue; }
+			mkdirSync(join(to, name));
+			for (const scoped of readdirSync(join(from, name))) link(name + '/' + scoped);
+		}
+		cpSync(join(root, 'src'), join(to, EXTENSIONS, 'src'), { recursive: true });
+		cpSync(join(root, 'package.json'), join(to, EXTENSIONS, 'package.json'));
 
-	write('package.json', JSON.stringify({
-		name, private: true, type: 'module', imports: { '#lib/*': './src/lib/*' },
-		dependencies: { [EXTENSIONS]: '*', 'svelte-adapter-uws': '*', ...dependencies }
-	}));
-	write('vite.config.js', `import adapter from 'svelte-adapter-uws';
-		import uws from 'svelte-adapter-uws/vite';
-		import { sveltekit } from '@sveltejs/kit/vite';
-		export default { plugins: [sveltekit({ adapter: adapter(${websocket ? '{ websocket: true }' : ''}) })${websocket ? ', uws()' : ''}] };`);
-	write('src/app.html', '<!doctype html><html><head>%sveltekit.head%</head><body>%sveltekit.body%</body></html>');
+		write('package.json', JSON.stringify({
+			name, private: true, type: 'module', imports: { '#lib/*': './src/lib/*' },
+			dependencies: { [EXTENSIONS]: '*', 'svelte-adapter-uws': '*', ...dependencies }
+		}));
+		write('vite.config.js', `import adapter from 'svelte-adapter-uws';
+			import uws from 'svelte-adapter-uws/vite';
+			import { sveltekit } from '@sveltejs/kit/vite';
+			export default { plugins: [sveltekit({ adapter: adapter(${websocket ? '{ websocket: true }' : ''}) })${websocket ? ', uws()' : ''}] };`);
+		write('src/app.html', '<!doctype html><html><head>%sveltekit.head%</head><body>%sveltekit.body%</body></html>');
+	} catch (error) {
+		// The caller cannot remove an app it never received.
+		remove();
+		throw error;
+	}
 
 	/** Run `vite build` and return its status and output. */
 	function build() {
@@ -87,5 +102,5 @@ export function createKitApp(name, dependencies = {}, websocket = false) {
 		return { result, output };
 	}
 
-	return { path: app, write, build, serve, remove: () => rmSync(app, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) };
+	return { path: app, write, build, serve, remove };
 }

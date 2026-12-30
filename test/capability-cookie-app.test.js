@@ -2,14 +2,14 @@
 // with the adapter, started with Node and visited with the adapter's client.
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { docExample } from './helpers/doc-example.js';
+import { kitAppDirectory } from './helpers/kit-app.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const vite = join(root, 'node_modules/vite/bin/vite.js');
@@ -41,7 +41,7 @@ function installPackages() {
 }
 
 beforeAll(() => {
-	app = mkdtempSync(join(tmpdir(), 'capability-cookie-app-'));
+	app = kitAppDirectory('capability-cookie-app');
 	installPackages();
 	write('package.json', JSON.stringify({
 		name: 'capability-cookie-app', private: true, type: 'module', imports: { '#lib/*': './src/lib/*' },
@@ -70,7 +70,9 @@ beforeAll(() => {
 	}
 }, 150_000);
 
-afterAll(() => rmSync(app, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+afterAll(() => {
+	if (app) rmSync(app, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+});
 
 const cleanups = [];
 afterEach(async () => {

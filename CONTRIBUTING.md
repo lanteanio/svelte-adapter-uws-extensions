@@ -43,6 +43,12 @@ Always run `npm run verify:fast`. Then choose the row covering the changed
 behavior. A focused unit command is useful while editing; it does not replace
 its corresponding real-backend lane before review.
 Run one unit file with `npx vitest run test/<name>.test.js`.
+
+Build temporary SvelteKit apps with `kitAppDirectory` from `test/helpers/kit-app.js`.
+It uses the system temporary directory unless the checkout is on another
+Windows drive. In that case it creates the app under the checkout so Kit
+can name the linked layout relative to the app. Remove the app after the test.
+
 In `test/adapter-loading.test.js`, each provider runs in a fresh Node process with the default flags and another with `--no-experimental-require-module`. Each process checks both Vite `noExternal` settings.
 
 | Change | Required evidence beyond the fast lane |
