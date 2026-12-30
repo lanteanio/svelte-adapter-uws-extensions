@@ -56,6 +56,26 @@ describe('postgres idempotency (integration)', () => {
 		await client.end();
 	});
 
+	it('starts result retention when the row can be written, even for a receipt', async () => {
+		const first = await store.acquire('value', 1);
+		const second = await store.acquire('receipt', 1);
+		await expect(second.commit(10n)).rejects.toThrow(TypeError);
+		const session = await client.pool.connect();
+		let writes;
+		try {
+			await session.query('BEGIN');
+			await session.query(`SELECT * FROM ${TABLE} FOR UPDATE`);
+			writes = Promise.all([first.commit('small'), second.commit('done')]);
+			await waitPgMs(client, 1100);
+		} finally {
+			await session.query('ROLLBACK');
+			session.release();
+		}
+		await writes;
+		expect((await store.acquire('receipt')).result).toBe('done');
+		expect((await store.acquire('value')).result).toBe('small');
+	});
+
 	it('keeps invalid text out of the database and the shared breaker', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1 });
 		const guarded = createIdempotencyStore(client, { table: TABLE, cleanupInterval: 0, breaker });

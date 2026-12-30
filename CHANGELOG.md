@@ -94,6 +94,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- PostgreSQL starts idempotency result retention when the pending row can be written. Waiting for a row lock no longer consumes the result lifetime.
 - The shared projection helper rejects field names longer than 64 UTF-16 code units before looking them up in its cache. The set of allowed names stays the same.
 - Redis presence updates apply that limit before the per-tracker cache lookup too. An explicit `clientUpdateFields` list still decides which names are allowed.
 - After stopping every worker, operators can retire an unfinished PostgreSQL cluster erasure with `store.abandon(id)`. This removes pending data without reporting a successful erasure.

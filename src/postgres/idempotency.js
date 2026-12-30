@@ -252,13 +252,16 @@ export function createIdempotencyStore(client, options = {}) {
 			// expired and whose row a successor took over, or a repeat commit
 			// after the row already committed, matches zero rows here - refuse
 			// rather than clobber.
+			// Lock the row before evaluating the new expiry. A plain UPDATE
+			// can compute its result while another session still holds the lock.
 			const statement = {
 				name: 'idem_commit_' + table,
 				text: `UPDATE ${table}
 				          SET status = 'committed',
 				              result = $2::jsonb,
-				              expires_at = now() + ($3 || ' seconds')::interval
-				        WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending'`,
+				              expires_at = clock_timestamp() + ($3 || ' seconds')::interval
+				        WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending'
+		                  AND (SELECT true FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending' FOR UPDATE)`,
 				values: [idempotencyKey, encodeJsonb(payload), resultTtl, ownerToken]
 			};
 			const res = await withBreaker(b, () => owner.lease?.commitResult ? owner.lease.commitResult(statement) : client.query(statement));
