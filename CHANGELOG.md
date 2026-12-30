@@ -62,6 +62,7 @@ links to individual options and examples.
 
 ### Added
 
+- Redis and PostgreSQL idempotency slots expose `renewAfterMs` and `renew()` so a long job can keep its key while running. After the owner stops, the key expires within one `acquireTtl` of the last renewal. Redis renewals also extend the user erasure index.
 - [`createRedisClusterClient()`](docs/extensions/redis.md#redis-cluster-and-valkey-cluster) wraps an ioredis `Cluster` for Redis Cluster and Valkey Cluster. The types of all Redis extensions accept it. `createRedisClient()` and its types are unchanged, but the message of [`EXTENSIONS-ERR-REDIS-CLIENT`](docs/errors.md#extensions-err-redis-client) now reads `The Redis client reported an error.` for both clients. Check your log filters.
 - `withPersistLease` and `persistWithLease` on the Redis document coordinator renew the write lease while a slow `persist.store` runs and pass it a growing `fence`, so the store can [refuse a late write](docs/extensions/crdt.md#refusing-a-late-write). A write that takes longer than [120 seconds](docs/extensions/crdt.md#how-long-a-write-can-take) loses the lease, so storage that never answers cannot keep other workers from saving.
 - Nightly integration checks run the Redis and PostgreSQL drivers on Bun, including recovery after dropped connections. See [runtime coverage](docs/ci-support.md#nightly-bun-checks).

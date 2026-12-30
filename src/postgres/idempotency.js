@@ -213,9 +213,23 @@ export function createIdempotencyStore(client, options = {}) {
 		}
 	});
 
+	// UPDATE may evaluate a plain time predicate before it waits for a row
+	// lock. Take the lock first, then compare the deadline on the server.
+	function pendingOwner(token, requireLive) {
+		return `(SELECT ${requireLive ? 'expires_at > clock_timestamp()' : 'true'} FROM (
+			SELECT expires_at FROM ${table}
+			 WHERE svti_idempotency_key = $1 AND owner_token = ${token} AND status = 'pending'
+			   FOR UPDATE
+		) AS held)`;
+	}
+
 	function commitFor(idempotencyKey, owner, resultTtl, inFlightEntry) {
 		const { ownerToken } = owner;
 		return async function commit(result) {
+			// A first result can still win after expiry if nobody took the row.
+			// A second attempt (a smaller receipt after a refused answer) needs
+			// the original lease to still be live when the receipt is written.
+			const retry = owner.committing;
 			owner.committing = true;
 			if (resultTtl === 0) {
 				let res;
@@ -252,16 +266,13 @@ export function createIdempotencyStore(client, options = {}) {
 			// expired and whose row a successor took over, or a repeat commit
 			// after the row already committed, matches zero rows here - refuse
 			// rather than clobber.
-			// Lock the row before evaluating the new expiry. A plain UPDATE
-			// can compute its result while another session still holds the lock.
 			const statement = {
-				name: 'idem_commit_' + table,
+				name: (retry ? 'idem_retry_commit_' : 'idem_commit_') + table,
 				text: `UPDATE ${table}
 				          SET status = 'committed',
 				              result = $2::jsonb,
 				              expires_at = clock_timestamp() + ($3 || ' seconds')::interval
-				        WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending'
-		                  AND (SELECT true FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending' FOR UPDATE)`,
+				        WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending' AND ${pendingOwner('$4', retry)}`,
 				values: [idempotencyKey, encodeJsonb(payload), resultTtl, ownerToken]
 			};
 			const res = await withBreaker(b, () => owner.lease?.commitResult ? owner.lease.commitResult(statement) : client.query(statement));
@@ -472,6 +483,18 @@ export function createIdempotencyStore(client, options = {}) {
 				}
 				return {
 					acquired: true,
+					renewAfterMs: Math.min(0x7fffffff, Math.floor(acquireTtl * 1000 / 3)),
+					async renew() {
+						const res = await withBreaker(cacheBreaker, () => client.query({
+							name: 'idem_renew_' + table,
+							text: `UPDATE ${table}
+							          SET expires_at = GREATEST(expires_at, statement_timestamp() + ($3 || ' seconds')::interval)
+							        WHERE svti_idempotency_key = $1 AND owner_token = $2
+							          AND status = 'pending' AND ${pendingOwner('$2', true)}`,
+							values: [idempotencyKey, outcome.ownerToken, acquireTtl]
+						}));
+						return res.rowCount === 1;
+					},
 					commit: commitFor(idempotencyKey, outcome, resultTtl, inFlightEntry),
 					abort: abortFor(idempotencyKey, outcome, inFlightEntry, cacheBreaker)
 				};

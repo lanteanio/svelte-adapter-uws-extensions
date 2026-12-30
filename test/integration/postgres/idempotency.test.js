@@ -10,6 +10,7 @@ import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
  * that committed results, pending takeovers, and expired-row sweeping
  * all line up with the SQL the module ships.
  */
+import { checkPendingRenewal } from '../helpers/idempotency-renewal.js';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
@@ -56,6 +57,33 @@ describe('postgres idempotency (integration)', () => {
 		await client.end();
 	});
 
+	checkPendingRenewal(() => {
+		store.destroy();
+		return store = createIdempotencyStore(client, { table: TABLE, acquireTtl: 1, cleanupInterval: 0 });
+	}, ms => waitPgMs(client, ms));
+
+	it('checks expiry after a row lock clears, including a second commit', async () => {
+		store.destroy();
+		store = createIdempotencyStore(client, { table: TABLE, acquireTtl: 1, cleanupInterval: 0 });
+		const first = await store.acquire('slow');
+		const second = await store.acquire('receipt');
+		await expect(second.commit({ count: 10n })).rejects.toThrow(TypeError);
+		const session = await client.pool.connect();
+		let renewal, receipt;
+		try {
+			await session.query('BEGIN');
+			await session.query(`SELECT * FROM ${TABLE} FOR UPDATE`);
+			renewal = first.renew();
+			receipt = second.commit('done').catch(error => error);
+			await waitPgMs(client, 1100);
+		} finally {
+			await session.query('ROLLBACK');
+			session.release();
+		}
+		expect(await renewal).toBe(false);
+		expect(await receipt).toMatchObject({ name: 'IdempotencyLeaseLostError' });
+	});
+
 	it('starts result retention when the row can be written, even for a receipt', async () => {
 		const first = await store.acquire('value', 1);
 		const second = await store.acquire('receipt', 1);
@@ -74,6 +102,26 @@ describe('postgres idempotency (integration)', () => {
 		await writes;
 		expect((await store.acquire('receipt')).result).toBe('done');
 		expect((await store.acquire('value')).result).toBe('small');
+	});
+
+	it('prepares different statements for a retry and a table with a retry prefix', async () => {
+		const db = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, options: { max: 1 }, autoShutdown: false });
+		const table = 'retry_' + TABLE;
+		const normal = createIdempotencyStore(db, { table, cleanupInterval: 0 });
+		const other = createIdempotencyStore(db, { table: TABLE, cleanupInterval: 0 });
+		try {
+			await (await normal.acquire('normal')).commit(1);
+			const receipt = await other.acquire('two');
+			await expect(receipt.commit(1n)).rejects.toThrow(TypeError);
+			await receipt.commit('done');
+			expect((await other.acquire('two')).result).toBe('done');
+		} finally {
+			normal.destroy();
+			other.destroy();
+			await db.query(`DROP TABLE IF EXISTS ${table}`);
+			await forgetFixtureMigrations(db, [table]);
+			await db.end();
+		}
 	});
 
 	it('keeps invalid text out of the database and the shared breaker', async () => {

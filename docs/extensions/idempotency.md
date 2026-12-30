@@ -14,7 +14,7 @@ The store exposes three states via `acquire(key)`:
 
 Committed values are stored as JSON. A retry receives that JSON form, so a `Date` is a string and a top-level `undefined` is `null`; class instances and object identity are not preserved.
 
-A short `acquireTtl` (default 60 seconds) bounds how long a pending slot can hold the key, so a crashed owner cannot deadlock retries forever. Each `acquire` stamps the pending slot with a distinct owner token, and `commit`/`abort` act only on the slot they still own (see [Lease loss](#lease-loss-commit-after-expiry)). On `commit` the longer `ttlSeconds` (default 48 hours) governs the cache lifetime. In PostgreSQL that lifetime starts after the committing statement obtains the pending row lock. The maximum for either TTL, including a per-acquire override, is 2,251,799,813,685 seconds on both Redis and PostgreSQL.
+`acquireTtl` (default 60 seconds) bounds how long a pending slot holds the key after acquisition or the last successful renewal. Each `acquire` stamps the pending slot with a distinct owner token, and `commit`/`abort` act only on the slot they still own (see [Lease loss](#lease-loss-commit-after-expiry)). On `commit` the longer `ttlSeconds` (default 48 hours) governs the cache lifetime. In PostgreSQL that lifetime starts after the committing statement obtains the pending row lock. The maximum for either TTL, including a per-acquire override, is 2,251,799,813,685 seconds on both Redis and PostgreSQL.
 
 The Redis and Postgres idempotency stores share the same contract, but the Redis store remembers a result only for as long as Redis keeps the key. After a restart without persistence, an eviction or a flush, a retry runs the operation again, and an owner that is still running gets `IDEMPOTENCY_LEASE_LOST` from `commit()`. Run Redis with persistence and `maxmemory-policy noeviction`, or use the Postgres store when a repeated operation is not acceptable. The adapter's in-memory `Dedup` plugin is a separate process-local message-ID deduplicator with a different contract; see [Pairing with the Dedup plugin](#pairing-with-the-dedup-plugin).
 
@@ -128,7 +128,7 @@ in the database as well, since a pending lease eventually expires.
 
 | Method | Description |
 |---|---|
-| `acquire(key, ttlSec?, { user, tenant }?)` | Returns `{acquired, commit, abort}` or `{acquired: false, pending: true}` or `{acquired: false, result}` |
+| `acquire(key, ttlSec?, { user, tenant }?)` | Returns `{acquired: true, commit, abort, renewAfterMs, renew}` or `{acquired: false, pending: true}` or `{acquired: false, result}` |
 | `purge(key)` | Drop a single cached result |
 | `purgeUser(tenantId, userId)` | Erase the results acquired with this user and tenant; `null` is the untenanted scope ([tenant rules](erasure.md#tenant-scope-and-store-configuration)) |
 | `clear()` | Drop every key under the configured prefix / table |
@@ -136,16 +136,31 @@ in the database as well, since a pending lease eventually expires.
 
 ### Choosing acquireTtl
 
-`acquireTtl` is the upper bound on how long a single execution of the wrapped operation can run before retries see the slot as available again. Set it longer than your worst expected latency for the wrapped handler, but short enough that a crashed instance does not block retries for too long. The default (60 seconds) suits most HTTP and RPC handlers; bump it for long-running tasks (large file uploads, multi-step workflows) and trim it for tight read-heavy paths.
+An acquired slot exposes `renewAfterMs` and `await slot.renew()`. A raw store
+never starts a timer. If you do not renew, choose an `acquireTtl` longer than
+the whole operation. For longer jobs, schedule the first renewal from the
+start of acquisition and the next from the start of the previous renewal.
+Use `renewAfterMs` (about one third of the lease, capped at 2,147,483,647 ms).
+Allow for event-loop pauses and database latency when choosing the lease.
+
+Renew only while the work or its commit is in progress. Stop on completion,
+abort or a `false` reply. A false reply means the pending claim is gone.
+A rejected renewal leaves ownership uncertain. Retrying `renew()` on that
+same slot cannot revive an expired claim or extend another owner's lease.
+A renewal does not change result retention or the local wait limit for
+zero-retention calls.
 
 ### Lease loss (commit after expiry)
 
-If a handler runs past its `acquireTtl`, the pending slot expires and a **successor** retry can re-acquire the same key. The original owner must not then overwrite the successor's slot on `commit` or delete it on `abort` - that would re-run an at-most-once effect or resurface a stale result. Each `acquire` mints a distinct owner token (stored in the pending slot on Redis, an `owner_token` column on Postgres), and:
+If the owner goes a full `acquireTtl` without a successful renewal, the pending slot expires and a **successor** retry can re-acquire the same key. The original owner must not then overwrite the successor's slot on `commit` or delete it on `abort` - that would re-run an at-most-once effect or resurface a stale result. Each `acquire` mints a distinct owner token (stored in the pending slot on Redis, an `owner_token` column on Postgres), and:
 
 - **`commit()` compare-and-sets against it.** If the lease was lost, it rejects with `IdempotencyLeaseLostError` (`err.code === 'IDEMPOTENCY_LEASE_LOST'`) and writes nothing, leaving the successor's slot intact.
 - **`abort()` compare-and-deletes against it.** If the lease was lost, it is a silent no-op - there is nothing of this owner's left to release.
 
-A handler that finishes within `acquireTtl` (the common case) never sees the error. Catch it on the `code` - it is identical across the Redis and Postgres backends:
+Redis removes expired slots. In PostgreSQL, a first commit can still finish
+after expiry if the row remains untouched. A second commit attempt after a
+refused answer requires a live claim in both stores. Catch lease loss by
+`code` on either backend.
 
 <!-- doc-code: fragment reason="Handler body: slot and result come from the surrounding idempotent operation; return exits that handler." -->
 ```js
@@ -160,8 +175,6 @@ try {
 }
 return result;
 ```
-
-Keeping `acquireTtl` comfortably above the handler's worst-case latency makes lease loss rare; the token guarantee is the safety net for the tail that exceeds it.
 
 ### Interrupted operations
 

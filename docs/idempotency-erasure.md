@@ -24,8 +24,11 @@ operations, not a permanent user tombstone.
 An initial registration has no expiry until the primary acquisition is
 acknowledged. After acknowledgement, its retention bound is `acquireTtl + ttlSeconds`
 using the result TTL captured by that handle, measured from the later index
-operation. A successful commit must occur before the pending primary expires;
-it can extend the primary only by that captured result TTL. The bound therefore
+operation. Each renewal extends the registration before extending the pending
+key. In a cluster with separate slots the primary sets its deadline from its
+own clock before the index update, so network delay cannot let the pending
+key outlive its registration. A successful commit must occur before the pending primary expires.
+It can extend the primary only by that captured result TTL. The bound therefore
 covers every result that the owner can still commit, regardless of handler
 runtime. A handler outliving its pending lease cannot commit successfully.
 

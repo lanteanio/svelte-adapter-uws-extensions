@@ -5,7 +5,8 @@ export const RESULT_PREFIX = '__idem_result_v2__:';
 // Register can read a colocated primary. Unacknowledged primary
 // acquisitions remain unarmed and keep the hash persistent. After SET returns,
 // acquireTtl + resultTtl bounds the latest possible primary expiry: commit must
-// still match the original pending token and cannot extend its pending lease.
+// still match the original pending token. Every renewal extends the index
+// before extending the pending lease, including its per-field deadline.
 export const OWNERSHIP_SCRIPT = `
 -- IDEM_OWNERSHIP
 pcall(redis.replicate_commands)
@@ -50,11 +51,17 @@ if op == 'register' then
   redis.call('PERSIST', key)
   redis.call('HSET', key, owner, 'u' .. primary, '@unarmed', unarmed + 1, '@expires', expires)
   return 1
-elseif op == 'arm' then
+elseif op == 'arm' or op == 'renew' then
   local current = redis.call('HGET', key, owner)
-  if current == 'a' .. primary then return 1 end
-  if current ~= 'u' .. primary then return 0 end
-  if unarmed < 1 then return redis.error_reply('invalid idempotency ownership count') end
+  if op == 'renew' then
+    if current ~= 'a' .. primary then return 0 end
+    if KEYS[2] and redis.call('GET', KEYS[2]) ~= owner then return 0 end
+  else
+    if current == 'a' .. primary then return 1 end
+    if current ~= 'u' .. primary then return 0 end
+    if unarmed < 1 then return redis.error_reply('invalid idempotency ownership count') end
+    unarmed = unarmed - 1
+  end
   local ttl = tonumber(ARGV[4])
   local time = redis.call('TIME')
   local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
@@ -62,7 +69,6 @@ elseif op == 'arm' then
     return redis.error_reply('invalid idempotency ownership lifetime')
   end
   expires = math.max(expires, now + ttl)
-  unarmed = unarmed - 1
   redis.call('HSET', key, owner, 'a' .. primary, '@unarmed', unarmed, '@expires', string.format('%.0f', expires))
   -- Establish the safe hash deadline before optional field expiry. Lua errors
   -- do not roll back HSET; an ACL-denied HPEXPIRE must not leave it persistent.
@@ -71,6 +77,7 @@ elseif op == 'arm' then
   if ARGV[5] == '1' and now + ttl < 2^46 then
     redis.call('HPEXPIRE', key, ttl, 'FIELDS', 1, owner)
   end
+  if op == 'renew' and KEYS[2] then return redis.call('PEXPIRE', KEYS[2], ARGV[6]) end
   return 1
 elseif op == 'drop' then
   local current = redis.call('HGET', key, owner)
@@ -175,6 +182,22 @@ if string.sub(v, 1, string.len(ARGV[3])) == ARGV[3] then
   return {0, '', 1}
 end
 return {0, v, 0}
+`;
+
+// For a separate index slot, fix the new primary deadline on its own
+// server clock before updating the index. A delayed request must neither
+// outlive the erasure record nor shorten a more recent renewal.
+export const RENEW_SCRIPT = `
+-- IDEM_RENEW
+pcall(redis.replicate_commands)
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if ARGV[2] == 'time' then return redis.call('TIME') end
+if ARGV[2] == 'extend' then return redis.call('PEXPIRE', KEYS[1], ARGV[3]) end
+local time = redis.call('TIME')
+local remaining = tonumber(ARGV[3]) - tonumber(time[1]) * 1000 - math.floor(tonumber(time[2]) / 1000)
+if remaining <= 0 then return 0 end
+if redis.call('PTTL', KEYS[1]) >= remaining then return 1 end
+return redis.call('PEXPIREAT', KEYS[1], ARGV[3])
 `;
 
 /**

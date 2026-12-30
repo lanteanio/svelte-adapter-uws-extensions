@@ -623,6 +623,17 @@ export function mockPgClient(options = {}) {
 			return { rows: owns ? [{}] : [], rowCount: Number(owns) };
 		}
 
+		if (sql.startsWith('UPDATE') && sql.includes('SET expires_at = GREATEST') &&
+			sql.includes('WHERE svti_idempotency_key = $1 AND owner_token = $2')) {
+			const row = idemRows.get(values[0]);
+			const time = idemNow();
+			if (row?.status !== 'pending' || row.owner_token !== values[1] || row.expires_at <= time) {
+				return { rows: [], rowCount: 0 };
+			}
+			row.expires_at = Math.max(row.expires_at, time + Number(values[2]) * 1000);
+			return { rows: [], rowCount: 1 };
+		}
+
 		// Combined fenced task commit and paired-cache publication. The CTE
 		// changes the cache and receipt only when this fence committed the task.
 		if (sql.startsWith('WITH committed AS') && sql.includes('cache_commits')) {
@@ -668,7 +679,9 @@ export function mockPgClient(options = {}) {
 			const ttlSec = Number(values[2]);
 			const ownerToken = values[3];
 			const row = idemRows.get(key);
-			if (row && row.owner_token === ownerToken && (!sql.includes("AND status = 'pending'") || row.status === 'pending')) {
+			const needsLiveClaim = sql.includes('expires_at > clock_timestamp()');
+			if (row && row.owner_token === ownerToken && (!needsLiveClaim || row.expires_at > idemNow()) &&
+				(!sql.includes("AND status = 'pending'") || row.status === 'pending')) {
 				row.status = 'committed';
 				row.result = result;
 				row.expires_at = idemNow() + ttlSec * 1000;

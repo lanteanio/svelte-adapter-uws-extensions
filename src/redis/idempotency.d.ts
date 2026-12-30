@@ -20,10 +20,15 @@ export interface RedisIdempotencyOptions {
 
 export interface IdempotencySlotAcquired {
 	acquired: true;
+	/** Suggested delay before the first and each subsequent renewal, in milliseconds. */
+	readonly renewAfterMs: number;
+	/** Extend this pending claim. False means it expired, was erased or is no longer pending. */
+	renew(): Promise<boolean>;
 	/**
-	 * Store the result and start the long TTL. Call exactly once. Rejects with
-	 * `IdempotencyLeaseLostError` if this owner's pending lease expired,
-	 * was erased, or was replaced by a successor before the commit.
+	 * Store the result and start the long TTL. After a size or encoding
+	 * refusal, a smaller result requires a live claim. Erased or replaced
+	 * claims reject with `IdempotencyLeaseLostError`. PostgreSQL can accept
+	 * a first commit after expiry if the same pending row still exists.
 	 */
 	commit(result: unknown): Promise<void>;
 	/**

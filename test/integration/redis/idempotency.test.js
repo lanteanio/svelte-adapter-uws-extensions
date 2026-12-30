@@ -8,6 +8,7 @@ import { hashFieldTtl } from '../helpers/capabilities.js';
  * and the JSON round-trip through Redis strings. The mock-based suite at
  * test/redis/idempotency.test.js stays as-is; this file is additive.
  */
+import { checkPendingRenewal } from '../helpers/idempotency-renewal.js';
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { waitRedisMs } from '../helpers/backend-clock.js';
@@ -29,6 +30,19 @@ describe('redis idempotency (integration)', () => {
 
 	afterAll(async () => {
 		await client.quit();
+	});
+
+	checkPendingRenewal(() => createIdempotencyStore(client, { acquireTtl: 1 }), ms => waitRedisMs(client, ms));
+
+	it('renews an owner and its erasure field sharing one cluster slot', async () => {
+		const store = createIdempotencyStore(client, { keyPrefix: '{owner}:', acquireTtl: 1 });
+		const owner = await store.acquire('one', 1, { user: 'bob' });
+		await waitRedisMs(client, 600);
+		expect(await owner.renew()).toBe(true);
+		await waitRedisMs(client, 600);
+		expect((await store.acquire('one')).pending).toBe(true);
+		await store.purgeUser(null, 'bob');
+		expect(await owner.renew()).toBe(false);
 	});
 
 	it('old-server index retains long-lived results after a shorter commit', async () => {

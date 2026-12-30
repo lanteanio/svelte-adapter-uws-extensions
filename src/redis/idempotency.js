@@ -33,7 +33,7 @@ import { taskAcquisition } from '../shared/task-slot.js';
 import { sendRegardless } from '../shared/breaker-admission.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
-import { RESULT_PREFIX, ACQUIRE_SCRIPT, COMMIT_SCRIPT, ABORT_SCRIPT, OWNERSHIP_SCRIPT, ERASE_SCRIPT, LEGACY_ERASE_SCRIPT } from './_idempotency-ownership.js';
+import { RESULT_PREFIX, ACQUIRE_SCRIPT, RENEW_SCRIPT, COMMIT_SCRIPT, ABORT_SCRIPT, OWNERSHIP_SCRIPT, ERASE_SCRIPT, LEGACY_ERASE_SCRIPT } from './_idempotency-ownership.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { isOnline, retryRelease } from '../shared/retry-release.js';
@@ -70,6 +70,8 @@ const PENDING_PREFIX = '__idem_pending__';
 /**
  * @typedef {Object} IdempotencySlot
  * @property {boolean} acquired
+ * @property {number} [renewAfterMs] - Suggested delay between renewals of an acquired slot.
+ * @property {() => Promise<boolean>} [renew] - Extend only this pending owner. False if ownership has ended.
  * @property {boolean} [pending] - True when another caller currently owns the slot.
  * @property {unknown} [result] - The cached result, if a prior run committed.
  * @property {(value: unknown) => Promise<void>} [commit] - Store the result and start the long TTL. Only present when acquired.
@@ -287,6 +289,7 @@ export function createIdempotencyStore(client, options = {}) {
 			// the successor's slot.
 			const ownerToken = PENDING_PREFIX + ':' + randomUuid();
 			const idxKey = forgetUser !== null ? byUserKey(forgetTenant, forgetUser) : null;
+			const together = idxKey !== null && (!clustered || keySlot(driverPrefix + k) === keySlot(driverPrefix + idxKey));
 			const task = taskAcquisition(userKey, b);
 			const cacheBreaker = task?.release ? undefined : b;
 			const ownership = (op, ...args) => withBreaker(cacheBreaker, () =>
@@ -295,7 +298,7 @@ export function createIdempotencyStore(client, options = {}) {
 			try {
 				if (idxKey !== null) {
 					let existing = null;
-					if (!clustered || keySlot(driverPrefix + k) === keySlot(driverPrefix + idxKey)) {
+					if (together) {
 						// When the primary and index share a server, check the hit and
 						// conditionally register a miss in the same round trip.
 						const checked = await withBreaker(cacheBreaker, () => evalCached(redis, OWNERSHIP_SCRIPT, 2, idxKey, k, 'register', ownerToken, k));
@@ -365,6 +368,23 @@ export function createIdempotencyStore(client, options = {}) {
 				let committing = false;
 				return {
 					acquired: true,
+					renewAfterMs: Math.min(0x7fffffff, Math.floor(acquireTtl * 1000 / 3)),
+					async renew() {
+						return withBreaker(cacheBreaker, async () => {
+							const ms = acquireTtl * 1000;
+							if (idxKey === null) return await evalCached(redis, RENEW_SCRIPT, 1, k, ownerToken, 'extend', ms) === 1;
+							const ttl = (acquireTtl + resultTtl) * 1000;
+							const fields = await hexpireProbe.ready() ? '1' : '0';
+							if (together) {
+								return await evalCached(redis, OWNERSHIP_SCRIPT, 2, idxKey, k, 'renew', ownerToken, k, ttl, fields, ms) === 1;
+							}
+							const time = await evalCached(redis, RENEW_SCRIPT, 1, k, ownerToken, 'time');
+							if (!time) return false;
+							const deadline = Number(time[0]) * 1000 + Math.floor(Number(time[1]) / 1000) + ms;
+							if (await evalCached(redis, OWNERSHIP_SCRIPT, 1, idxKey, 'renew', ownerToken, k, ttl, fields) !== 1) return false;
+							return await evalCached(redis, RENEW_SCRIPT, 1, k, ownerToken, 'until', deadline) === 1;
+						});
+					},
 					async commit(result) {
 						committing = true;
 						if (resultTtl === 0) {

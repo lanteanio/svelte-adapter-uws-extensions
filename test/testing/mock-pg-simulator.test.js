@@ -28,6 +28,25 @@ afterEach(() => {
 
 describe('mock-pg simulator-grade behaviour', () => {
 	describe('virtual-clock-controlled idempotency TTL', () => {
+		it('renews only the live owner and rejects an expired receipt', async () => {
+			const clock = installClock(1_000_000);
+			const store = createIdempotencyStore(mockPgClient(), { acquireTtl: 1, cleanupInterval: 0 });
+			const owner = await store.acquire('k');
+			clock.advance(600);
+			expect(await owner.renew()).toBe(true);
+			clock.advance(600);
+			expect((await store.acquire('k')).pending).toBe(true);
+			await expect(owner.commit(10n)).rejects.toThrow(TypeError);
+			clock.advance(401);
+			expect(await owner.renew()).toBe(false);
+			await expect(owner.commit('done')).rejects.toMatchObject({ code: 'IDEMPOTENCY_LEASE_LOST' });
+			const next = await store.acquire('k');
+			expect(await owner.renew()).toBe(false);
+			await next.commit('new');
+			expect(await next.renew()).toBe(false);
+			store.destroy();
+		});
+
 		it('a pending slot blocks re-acquire until the acquireTtl elapses on the injected clock', async () => {
 			const clock = installClock(1_000_000);
 			const client = mockPgClient();
