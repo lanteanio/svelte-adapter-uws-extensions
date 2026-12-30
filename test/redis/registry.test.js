@@ -1841,7 +1841,7 @@ describe('redis connection registry', () => {
 				await local.sendTo({ tenantId: 't42' }, 'topic', 'event');
 				await new Promise((r) => setImmediate(r));
 
-				// Two distinct push channels → two envelopes (not three, since
+				// Two distinct push channels -> two envelopes (not three, since
 				// aaaaaaaaaaaaaaaa coalesces r-1 + r-2 into one).
 				expect(captured).toHaveLength(2);
 				const channels = new Set(captured.map((c) => c.ch));

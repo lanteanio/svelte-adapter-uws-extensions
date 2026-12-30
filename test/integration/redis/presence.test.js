@@ -13,7 +13,7 @@ import { nativeTestServer, hashFieldTtl } from '../helpers/capabilities.js';
  * Validated against a real Valkey 9.0.4 server (point INTEGRATION_REDIS_URL
  * at it): this suite passes identically to Redis 7.4, and Valkey's hash-field
  * expiry fires the same keyspace-event sequence as Redis 7.4 - `hexpired` then
- * `del` when a hash's last field lapses, notably NOT `expired`, and identical
+ * `del` when a hash's last field lapses, but NOT `expired`, and identical
  * on both servers.
  *
  * The mock-based suite at test/redis/presence.test.js covers the public-

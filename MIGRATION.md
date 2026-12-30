@@ -2969,13 +2969,13 @@ swallowing a missing command and reporting success.
 
 On `runRedisSimSwarm` and `runPgSimSwarm`, three options and one summary
 counter change name. The old names are given here so a migrating caller can
-find them: <!-- vocabulary-allow: a rename note must name the superseded option so migrating callers can find it -->
+find them:
 
 | Was | Now |
 |---|---|
-| `buggify` | `faultMode` | <!-- vocabulary-allow: rename table, superseded option name -->
-| `buggifyProbability` | `faultProbability` | <!-- vocabulary-allow: rename table, superseded option name -->
-| `buggified` (per-run flag and summary counter) | `faulted` | <!-- vocabulary-allow: rename table, superseded option name -->
+| `buggify` | `faultMode` |
+| `buggifyProbability` | `faultProbability` |
+| `buggified` (per-run flag and summary counter) | `faulted` |
 
 ## 6. New, no action required
 

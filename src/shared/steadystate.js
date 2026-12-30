@@ -53,7 +53,7 @@ import { checkTopicsHaveSubscribers } from './invariants.js';
  * Reduce a run's raw + relay fault spec to the boolean fault classes the guards
  * read. A fault class is "active" when its probability is above zero in EITHER
  * channel (the per-instance wire faults or the cross-instance relay faults),
- * because a legitimate interleaving under either one is exactly what the guard
+ * because a legitimate interleaving under either one is what the guard
  * exists to excuse. Pure: reads only the passed-in spec objects.
  *
  * @param {{ drop?: number, duplicate?: number, corrupt?: number, reorder?: number } | undefined} faults

@@ -4,7 +4,7 @@
 // client update, a sync request per cold join, and a persist hook gated by
 // acquirePersistDetailed. The instances share the same persistence store.
 
-import * as Y from 'yjs'; // vocabulary-allow: a declared devDependency, imported by its package name
+import * as Y from 'yjs';
 import { createCrdtAuthority } from 'svelte-adapter-uws/plugins/crdt/replica';
 import { createCrdtCluster } from '../../src/redis/crdt.js';
 

@@ -21,7 +21,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 //
 // No released adapter reads the flag yet, so these assert the QUESTION ASKED,
 // not the answer. That is the part that has to be right before the adapter
-// makes it load-bearing: once it does, a lane marked wrong is either a hole
+// makes it needed: once it does, a lane marked wrong is either a hole
 // (missing the flag) or an outage (denying every legitimate join).
 describe('observer lane: which lanes ask to SEE rather than to be granted', () => {
 	const laneOf = (platform, topic) =>

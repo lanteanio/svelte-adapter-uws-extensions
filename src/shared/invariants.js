@@ -3,9 +3,8 @@
 // runtime.js is, so a tightened invariant tightens both the per-worker auditor
 // in the adapter AND the cluster-conscious paths in extensions at once, with
 // the same `category` strings (the metric label / assert category) on both
-// sides. Cluster-specific predicates (per-instance presence cardinality,
-// replay cursor-vs-ring ordering) are layered on top in a later change once
-// the redis state surfaces expose a snapshot.
+// sides. Cluster-specific state (per-instance presence cardinality, replay
+// cursor-vs-ring ordering) is not part of the snapshot and has no predicate here.
 //
 // A snapshot is a plain, structure-only object. It carries NO payload bytes and
 // NO user data; only the bookkeeping shapes an invariant needs. The canonical

@@ -221,7 +221,7 @@ reads the record and `set` and `create` parse the serialized value.
 
 ### Shared documents
 
-CRDT documents are not purgeable here - merged edits in a shared document are not surgically erasable; use svelte-realtime's `onForget` hook to delete app-owned documents.
+CRDT documents are not purgeable here - merged edits in a shared document are not erasable per person; use svelte-realtime's `onForget` hook to delete app-owned documents.
 
 ### Stores without `purgeUser`
 

@@ -581,7 +581,7 @@ describe('createSmoothCluster ownership lease', () => {
 		expect(again.leaseMs).toBeLessThanOrEqual(first.leaseMs);
 	});
 
-	it('guarantees 98% of leaseMs and the whole of a small one', async () => {
+	it('guarantees 98% of leaseMs and all of a small one', async () => {
 		const c = createSmoothCluster(client, { leaseMs: 1000 });
 		const d = createSmoothCluster(client, { leaseMs: 40 });
 		// Read both stored TTLs at the instant of the grants.

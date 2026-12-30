@@ -150,7 +150,7 @@ const OWNER_FORGET_EVICT_SCRIPT =
 // `topicInTenant` / `TENANT_TOPIC_NS` come from shared/tenant-topic.js. The
 // rule is shared rather than restated because this purge fans out across
 // several stores at once, and a store applying a different rule silently
-// widens or narrows the erasure the caller asked for - which is exactly what
+// widens or narrows the erasure the caller asked for - which is what
 // happened while each store held its own answer.
 
 // Tenant ids reach this store from the realtime layer already validated, but

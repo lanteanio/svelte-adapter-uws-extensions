@@ -8,5 +8,4 @@ coverage
 .DS_Store
 *.log
 source
-audits
 .real-cluster-oracle

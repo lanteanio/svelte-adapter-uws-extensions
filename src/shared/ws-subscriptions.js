@@ -142,7 +142,7 @@ export function hasWsSubscription(ws, topic) {
  * armed and no app `subscribe` hook - where the subscribe gate has no hook to
  * consult and therefore allows every topic name, so an ungated observer lane
  * hands any connected socket any room's roster. The peer floor implements the
- * option, so the gate is load-bearing across the supported adapter range.
+ * option, so the gate is needed across the supported adapter range.
  *
  * `tap` is the plugin's own channel of the topic. A connection that attach or
  * join has put there may see the topic as well. The adapter then sets `tapOnly`

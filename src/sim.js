@@ -8,7 +8,7 @@
 // replay ring, presence, LISTEN/NOTIFY) against the mock client - so a seed
 // reproduces a multi-instance store-backed run bit-for-bit.
 //
-// The load-bearing wiring: there are TWO runtime seams - the adapter's
+// The needed wiring: there are TWO runtime seams - the adapter's
 // (`svelte-adapter-uws/files/runtime.js`, read by the dispatch) and this
 // package's (`shared/runtime.js`, read by the mocks + plugins). They are
 // distinct module instances, so the same scheduler env is installed on BOTH,
@@ -982,7 +982,7 @@ async function swarm(config, runOne, replayOne) {
 	// one and running with faults off turns a chaos suite into a suite that
 	// exercises nothing and still reports green - the one failure mode a fault
 	// injector must never have.
-	for (const [old, current] of [['buggify', 'faultMode'], ['buggifyProbability', 'faultProbability']]) { // vocabulary-allow: a rename guard must name the superseded option in order to catch it
+	for (const [old, current] of [['buggify', 'faultMode'], ['buggifyProbability', 'faultProbability']]) {
 		if (config[old] !== undefined) {
 			throw new Error(
 				`sim swarm: \`${old}\` was renamed to \`${current}\`. Accepting it silently ` +

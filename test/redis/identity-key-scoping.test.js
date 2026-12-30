@@ -37,7 +37,7 @@ describe('ratelimit clear scoping', () => {
 		expect((await rlA.peek(ws)).allowed).toBe(false);
 
 		// `0` is falsy, so the untenanted branch would build the global `*`
-		// glob - the same blast radius as the clear('*') the guard rejects,
+		// glob - the same reach as the clear('*') the guard rejects,
 		// reached through a call that reads as tenant-scoped.
 		await expect(rlA.clear(0)).rejects.toThrow(/must be a string/);
 		expect((await rlA.peek(ws)).allowed).toBe(false);

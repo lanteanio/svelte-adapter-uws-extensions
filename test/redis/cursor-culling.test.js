@@ -612,7 +612,7 @@ describe('redis cursor viewport culling and backpressure', () => {
 
 			// Reporting a viewport publishes nothing to the cross-instance events
 			// channel: the rect stays on the local replica. This fails if viewport()
-			// ever grows a relay path (the property cull correctness rests on).
+			// ever grows a relay path (the property cull correctness depends on).
 			expect(relayMessages).toHaveLength(0);
 			expect(relayMessages.find((m) => m && m.event === 'viewport')).toBeUndefined();
 			for (const m of relayMessages) {

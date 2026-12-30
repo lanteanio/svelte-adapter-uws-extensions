@@ -1,7 +1,7 @@
 /**
  * Atomic Redis Lua programs + the cross-instance pub/sub envelope event names
  * for the Redis-backed presence tracker. The KEYS
- * arity and the per-user/per-topic hash shapes documented here are load-bearing
+ * arity and the per-user/per-topic hash shapes documented here are needed
  * for cluster correctness (the {topic} hash tag colocates a topic's keys on
  * one slot) - keep them in lockstep with the key builders in keys.js.
  *

@@ -421,7 +421,7 @@ export function formatAwayDuration(ms) {
 }
 
 /**
- * Emit a registry-indexed failure. The registry entry is the one place the
+ * Emit a registry-indexed failure. The registry entry is the only place the
  * component, event, severity, and message are stated, so the emitted line and
  * the documented search key cannot drift apart. A caught error is projected to
  * name, code, and message under `attributes.error`.

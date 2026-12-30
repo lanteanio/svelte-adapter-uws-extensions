@@ -198,7 +198,7 @@ describeUWS('resume covered watermark through the real adapter barrier', () => {
 		await settle();
 
 		// Seq 3 arrives twice: once via the gap-fill, once as the flushed live
-		// frame. This pins WHY the watermark is load-bearing - remove the report
+		// frame. This pins WHY the watermark is needed - remove the report
 		// and the exactly-once test above would fail exactly here.
 		const msgs = c.messages.filter((m) => m.topic === '__replay:room' && m.event === 'msg');
 		expect(msgs.map((m) => m.data.seq)).toEqual([1, 2, 3]);

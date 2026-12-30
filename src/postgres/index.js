@@ -379,7 +379,7 @@ const wrappedReleases = new WeakMap();
  * Wrap `client.query` so its rejections are redacted and, when configured,
  * prepared-statement names are stripped, exactly once per client object.
  *
- * The once-only guard is load-bearing, not tidiness: `pg-pool` hands back
+ * The once-only guard is needed, not tidiness: `pg-pool` hands back
  * the SAME client object on every acquire and `release()` does not restore
  * the method, so wrapping unconditionally would stack one closure per
  * checkout. That degrades every query on the connection and eventually
@@ -549,7 +549,7 @@ function redactError(err, seen) {
 	// source-map or APM hook can install one that throws; an unguarded read
 	// makes the REDACTOR throw, and the caller then receives that error
 	// instead of the DatabaseError - losing `code`, `constraint` and `detail`,
-	// which is exactly what a store retrying on `err.code === '40001'` reads.
+	// which is what a store retrying on `err.code === '40001'` reads.
 	let ownMessage;
 	try { ownMessage = err.message; } catch { ownMessage = undefined; }
 	let ownStack;
@@ -657,7 +657,7 @@ const REDACT_MAX_DEPTH = 6;
 
 /**
  * Redact one property value. Nested errors matter: `util.inspect` prints
- * `cause` and `errors`, which is exactly what `console.error(err)` and every
+ * `cause` and `errors`, which is what `console.error(err)` and every
  * structured logger's error serializer do, so a redacted outer message with
  * a raw inner one leaks anyway.
  *

@@ -123,7 +123,7 @@ const CONSUMER_PEERS = {
 // it the types rung reports TS7016 against pg rather than against our own
 // declarations, which is not what this gate is asking about.
 //
-// @types/node is load-bearing for the heads themselves, not a convenience: the
+// @types/node is needed for the heads themselves, not a convenience: the
 // shipped declarations use node globals in exported positions (Buffer in
 // extensions' redis/ntp-source, NodeJS.ProcessEnv in the adapter's testing
 // surface). The tsconfig below names it explicitly, because nothing else would

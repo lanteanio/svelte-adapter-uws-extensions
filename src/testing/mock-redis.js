@@ -24,7 +24,7 @@ import { createRedisFaultController, isRedisDisconnectError } from './_store-fau
  * `skipLonger` flag below is what stops a failed tail re-running for every
  * earlier `*` position.
  *
- * Fidelity here is load-bearing. A double that matches loosely lets a
+ * Fidelity here is needed. A double that matches loosely lets a
  * tenant-isolation or purge-completeness test pass against semantics
  * production does not have, and reports the bug as fixed.
  *

@@ -399,8 +399,6 @@ breaking changes first. Keep setup instructions and examples in the guides.
   `Preserve the latest cursor position`. Explain a non-obvious reason in
   a short body. No required signoff, DCO trailer, CLA or commit-signing policy
   exists; submitting a contribution licenses it under the repository's MIT license.
-- Keep code and documentation typography to straight quotes and ASCII hyphens.
-  Preserve legitimate accented letters in names and human-language content.
 - Change source and declarations together. Public API changes update README.
   Put user-visible changes under Unreleased in the Keep-a-Changelog format.
   Explain compatibility impact; the maintainer chooses and stamps the release

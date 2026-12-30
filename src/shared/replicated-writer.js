@@ -139,7 +139,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		: DEFAULT_MAX_REDIRECTIONS;
 
 	// The own connection waits for a WAIT reply longer than the WAIT itself
-	// can take, also when the socket is idle for the whole of it, and never
+	// can take, also when the socket is idle for all of it, and never
 	// resends a command on its own after a reconnect: a WAIT resent without
 	// the writes in front of it would count nothing, or answer for the wrong
 	// command.
