@@ -925,9 +925,7 @@ describe('postgres replay', () => {
 			expect(all).toHaveLength(2);
 			replay1.destroy();
 
-			// Simulate the first instance crashing and publishing more rows
-			// by directly inserting into the mock DB
-			// Actually, let's just publish one more from a fresh instance
+			// The first instance is gone and a fresh one publishes the next row
 			const replay2 = createReplay(client, { size: 2, cleanupInterval: 0 });
 			await replay2.publish(platform, 'chat', 'msg', { id: 4 });
 

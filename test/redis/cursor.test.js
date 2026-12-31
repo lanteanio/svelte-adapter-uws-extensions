@@ -1389,17 +1389,13 @@ describe('redis cursor', () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const ws = mockWs({ id: '1', name: 'Alice' });
 
-			// Trigger subscriber setup and get instanceId from a broadcast
+			// Trigger subscriber setup
 			c.update(ws, 'canvas', { x: 0 }, platform);
 			platform.reset();
 
-			// The update will have been published to Redis; find the instanceId
-			// by checking what the local publish sent
-			// We can't easily get instanceId, but we know local publishes are
-			// already forwarded locally, so the echo suppression prevents double-delivery
-			// We test this indirectly: after the initial update there should be
-			// exactly 1 publish (local), not 2 (local + echo)
-			expect(platform.published).toHaveLength(0); // we reset after the initial
+			// The update went to Redis and was forwarded locally. Its echo must not
+			// be delivered a second time after the reset above.
+			expect(platform.published).toHaveLength(0);
 			c.destroy();
 		});
 	});

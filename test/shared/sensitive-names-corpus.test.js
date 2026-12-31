@@ -2,8 +2,8 @@
 // hand-picked names, in both directions.
 //
 // The sibling suite pins individual judgements and reads as prose. This one
-// exists because hand-picked cases hid two whole classes of defect for several
-// rounds: an entry that only matched a WHOLE name (so one qualifier defeated
+// exists because hand-picked cases hid two whole classes of defect:
+// an entry that only matched a WHOLE name (so one qualifier defeated
 // every compound in the set), and a rule that scanned every word (so one
 // ordinary adjective condemned 616 canonical key-shaped identifiers). Both were
 // invisible to a list of names chosen by the person who wrote the rule, and both
@@ -380,9 +380,9 @@ describe('a key-shaped identifier survives an environment qualifier', () => {
 });
 
 describe('every spelling of one datum gets one verdict', () => {
-	// The defect this catches is DISAGREEMENT, not a particular answer. Three
-	// separate rounds shipped a rule where the same value dropped in camelCase and
-	// rode the roster flat - `apiKey` against `apikey`, `userPwd` against
+	// The defect this catches is DISAGREEMENT, not a particular answer. A rule
+	// can drop a value in camelCase and let the same value ride the roster
+	// flat - `apiKey` against `apikey`, `userPwd` against
 	// `userpwd`, `authorId` against `authorid`. A flat lowercase name is a single
 	// word, so any rule that reads words is blind to it unless it is told.
 	const BASES = [

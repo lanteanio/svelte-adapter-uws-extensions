@@ -355,18 +355,10 @@ describe('redis replay', () => {
 
 			const fakeWs = subscribedWs('chat');
 			platform.reset();
-			// Client last saw seq 1. Corrupt seq 1 + valid seq 2:
-			// the first parseable entry (seq 2) is > sinceSeq (1) + 1,
-			// so truncation is NOT triggered (2 is not > 1+1).
-			// But if we ask since seq 0 (which > 0 check blocks), or
-			// ask since a seq whose next is the corrupt one:
-			// sinceSeq=1, oldest parseable=2, 2 > 1+1 is false, no truncation.
-			// Let's make it sinceSeq=0 won't work, use different scenario.
-
-			// Remove seq 1 entirely and corrupt seq 2 instead
-			set.splice(0, 2); // remove corrupt seq 1 and valid seq 2
-			// Now buffer only has seq 3
-			// Client last saw seq 1, oldest is seq 3 > 1+1 = true
+			// The client last saw seq 1. As long as seq 2 is there, nothing is
+			// missing for it (2 is not > 1+1), so take out seq 1 and seq 2.
+			set.splice(0, 2);
+			// Now the buffer only has seq 3, and 3 > 1+1
 
 			await replay.replay(fakeWs, 'chat', 1, platform);
 

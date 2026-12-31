@@ -223,7 +223,7 @@ describeIntegration('replay migration (sorted-set -> stream, integration)', () =
 			if (oldMem == null || newMem == null) return; // MEMORY USAGE unavailable
 			expect(newMem).toBeLessThanOrEqual(oldMem);
 			const pct = (100 * (oldMem - newMem) / oldMem).toFixed(1);
-			// Surface the measured delta so a CI run can fill the CHANGELOG number.
+			// Print the measured saving.
 			console.log(`topic-field trim,small-event (N=${N}): old=${oldMem}B new=${newMem}B saved=${pct}%`);
 		});
 

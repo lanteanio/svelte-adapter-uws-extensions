@@ -1,4 +1,4 @@
-// Bench: presence reverse-index proposal.
+// Bench: presence reverse index.
 //
 // Current code (presence.js:558, 657) does a linear scan across every
 // ws on the instance to find another connection for the same (topic, key).

@@ -7,9 +7,6 @@
  * A plain `redis.scan(cursor, ...)` samples a single node, and a batched
  * `redis.unlink(...keys)` hits CROSSSLOT. `scanAndUnlink` iterates
  * `redis.nodes('master')` and runs per-key UNLINK on Cluster.
- *
- * This test is the seed of the cluster integration tier; future Cluster-
- * correctness work lands additional test files next to this one.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { clusterClient } from '../helpers/cluster-client.js';

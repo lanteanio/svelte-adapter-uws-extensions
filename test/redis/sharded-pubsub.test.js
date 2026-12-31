@@ -519,11 +519,8 @@ describe('redis sharded bus', () => {
 			let ssubs = 0;
 			let sunsubs = 0;
 			const origSsub = client.redis.duplicate;
-			// Walk the existing duplicate's spy hook indirectly via mock. We
-			// instrument the wrapped client's redis instead, but the bus
-			// holds its OWN duplicate. Simplest path: override duplicate
-			// before activate so we get a hookable instance.
-			// Already activated above, so reach into pubsubHandlers.
+			// The bus holds a duplicate of its own and is already active, so
+			// take that duplicate from pubsubHandlers.
 			const handlers = client._pubsubHandlers;
 			const dup = handlers[handlers.length - 1];
 			const dupListeners = dup.listeners;
@@ -897,8 +894,7 @@ describe('redis sharded bus', () => {
 			await bus.hooks.subscribe(w, 'chat', { platform });
 
 			// Second subscribe should be a no-op for this ws (already followed).
-			// follow() still got incremented twice, but we don't expose that --
-			// behavior we DO care about: deactivate cleans up cleanly.
+			// What has to hold: deactivate cleans up cleanly.
 			await bus.hooks.close(w, { platform });
 
 			const handlers = client._pubsubHandlers;
