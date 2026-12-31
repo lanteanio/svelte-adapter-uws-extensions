@@ -107,7 +107,7 @@ export function mockPlatform(): MockPlatform;
 
 /**
  * The complete set of public Platform members that `bus.wrap()` and the
- * mock are expected to expose. Single source of truth for parity tests.
+ * mock are expected to expose. Only source for parity tests.
  *
  * When the adapter adds a new member: append it here, mirror it in
  * `mockPlatform()`, and add the pass-through to both `bus.wrap()`

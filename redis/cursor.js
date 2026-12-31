@@ -684,7 +684,7 @@ export function createCursor(client, options = {}) {
 	 * 0.5.5/0.5.6 shipped a `queueMicrotask` + `pendingMicroflush` variant
 	 * built on the wrong dispatch-model assumption (that co-arriving
 	 * broadcasts share a JS task). Demo measured ~99% single-cursor UPDATE /
-	 * ~1% BULK at 1000-mover load on the deployed 0.5.6 - essentially the
+	 * ~1% BULK at 1000-mover load on the deployed 0.5.6 - the
 	 * pre-fix shape. The bench validated the assumed input shape (all
 	 * broadcasts in one synchronous task) instead of the input shape uWS
 	 * actually produces (per-message tasks separated by microtask drains).

@@ -1,6 +1,6 @@
 /**
  * The complete set of public Platform members that `bus.wrap()` and the
- * mock are expected to expose. Single source of truth: parity tests
+ * mock are expected to expose. Only source: parity tests
  * iterate this list to assert the wrap surface matches the adapter's
  * Platform interface. When the adapter adds a new member, append it
  * here AND mirror it in `mockPlatform()` below AND in the wrap

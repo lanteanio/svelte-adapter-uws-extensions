@@ -1,7 +1,7 @@
 /**
  * Bounded-by-default capacity caps for svelte-adapter-uws-extensions.
  *
- * Single source of truth for every Map / Set / Array of factory-or-module-
+ * Only source for every Map / Set / Array of factory-or-module-
  * level scope. Mirrors the adapter's `files/utils.js` capacity-cap pattern,
  * scaled one tier up: where the adapter caps per-connection at 1M, we cap
  * per-instance at 10M (an instance can hold ~1M concurrent uWS connections
