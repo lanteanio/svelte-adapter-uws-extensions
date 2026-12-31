@@ -16,14 +16,11 @@ NTP lane uses loopback UDP. From a fresh clone, run the following commands.
 git clone --branch dev --single-branch https://github.com/lanteanio/svelte-adapter-uws-extensions.git
 cd svelte-adapter-uws-extensions
 npm ci
-npm run preflight
 npm run smoke
 npm run verify:fast
 ```
 
-On Linux, use glibc 2.38 or newer for uWS, for example `node:22-trixie`.
-Stop if the preflight fails. It checks the installed adapter's Node, operating
-system, architecture, Linux libc and native addon requirements. The
+On Linux, use glibc 2.38 or newer for uWS, for example `node:22-trixie`. The
 [first-success guide](docs/getting-started.md) includes expected output and
 prerequisite fixes.
 
@@ -89,7 +86,7 @@ the pinned Node version and the latest patch of every supported Node major.
 `Integration` runs every service line with locked clients on the pinned Node
 version. Scheduled and manual runs cover every supported Node major and service
 line with locked, minimum and latest client versions. Each backend job records
-the runtime, installed clients and image digests. Onboarding runs preflight and
+the runtime, installed clients and image digests. Onboarding runs
 smoke on Node 22.0.0. See the [CI support matrix](./docs/ci-support.md) for all tested versions.
 
 Plan for seconds for static checks, roughly 4-7 minutes for the unit suite, and

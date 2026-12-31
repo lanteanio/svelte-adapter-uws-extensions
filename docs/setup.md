@@ -36,8 +36,8 @@ Use the adapter and Vite plugin from the same package.
 - The quick start uses `svelte-adapter-uws`. For Linux, check the
   [native requirements](getting-started.md#prerequisites). For Yarn,
   follow the [native dependency instructions](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers).
-- On Node without the native addon, install `svelte-adapter-ws`, change both
-  adapter imports and skip the uWS preflight.
+- On Node without the native addon, install `svelte-adapter-ws` and change both
+  adapter imports.
 - On Bun, use `svelte-adapter-bunserve`. See the [adapter reference](https://svelte-realtime.dev/docs/ecosystem/adapter).
 
 Check the Node minimum required by your SvelteKit and Vite versions as well.

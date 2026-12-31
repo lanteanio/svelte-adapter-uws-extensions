@@ -29,7 +29,7 @@ npm install svelte-adapter-uws@next svelte-adapter-uws-extensions@next
 docker run --rm -d --name chat-redis -p 127.0.0.1:26379:6379 redis:7-alpine
 ```
 
-In a SvelteKit 3 app, wait for `preflight OK`. This public chat lets anyone
+In a SvelteKit 3 app, this public chat lets anyone
 send a greeting. See [setup](docs/setup.md) for SvelteKit 2 or other adapters.
 
 ```js

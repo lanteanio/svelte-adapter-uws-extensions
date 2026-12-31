@@ -14,11 +14,8 @@ For example, the `node:22-trixie` image has all three. Debian 12 (Bookworm) has 
 2.36, and Alpine uses musl. Neither can load the prebuilt addon.
 
 The installed adapter selects the supported
-Node ABI, operating system, architecture and Linux libc combination. Run its
-preflight below and continue only after `preflight OK`. A native addon that is
-missing, incompatible or from the wrong adapter build is a failure, even for
-the mock route. The minimum CI route uses Node 22.0.0 on Ubuntu 24.04 with glibc.
-The preflight is authoritative for other machines.
+Node ABI, operating system, architecture and Linux libc combination.
+The minimum CI route uses Node 22.0.0 on Ubuntu 24.04 with glibc.
 
 The mock route needs no Redis, Postgres or Docker server. The real route also
 needs a running Docker daemon that can start Linux containers and pull
@@ -36,14 +33,11 @@ For installation into an existing application, use the version tuple in the
 git clone --branch dev --single-branch https://github.com/lanteanio/svelte-adapter-uws-extensions.git
 cd svelte-adapter-uws-extensions
 npm ci
-npm run preflight
 npm run smoke -- --mock-only
 ```
 
 Stop at the first failed command. `npm ci` installs the locked dependencies;
-there is no build step. The preflight prints the Node version and ABI,
-OS/architecture, libc on Linux, and the loaded native addon version. Success
-includes `preflight OK`. The smoke prints resolved versions followed by:
+there is no build step. The smoke prints resolved versions followed by:
 
 ```text
 PASS mock Redis: two cursor instances shared join, move, snapshot and remove
@@ -92,15 +86,14 @@ runner leaves the service running.
 |---|---|
 | `npm` is unavailable or Node is below the declared floor | Install a supported Node release, reopen the terminal, then restart at `npm ci`. |
 | `npm ci` cannot fetch dependencies | Fix the reported network, registry or GitHub access error and repeat `npm ci` without rewriting the lock. |
-| `GLIBC_2.38` is missing during installation, preflight, build or startup | Switch to a compatible glibc image and repeat `npm ci` there. An interrupted install can leave the preflight command unavailable. |
-| Preflight reports unsupported OS, architecture or libc | Use a supported native environment. For an application on a platform without a compatible addon, use [svelte-adapter-ws](../README.md#quick-start). |
-| Preflight reports a missing or mismatched native addon | Follow the exact archive install command printed by the installed adapter, then repeat the preflight. Do not continue after an install that omitted a failed optional addon. |
+| `GLIBC_2.38` is missing during installation, build or startup | Switch to a compatible glibc image and repeat `npm ci` there. |
+| Unsupported OS, architecture or libc | Use a supported native environment. For an application on a platform without a compatible addon, use [svelte-adapter-ws](../README.md#quick-start). |
+| Missing or mismatched native addon | Follow the exact archive install command printed by the installed adapter. Do not continue after an install that omitted a failed optional addon. |
 | `docker info failed` | Start Docker, enable Linux containers and confirm the current user can reach its daemon; rerun the real route. |
 | An assertion fails after prerequisites pass | Keep the complete command output, including versions, and open a [bug report](https://github.com/lanteanio/svelte-adapter-uws-extensions/issues/new?template=bug_report.yml). |
 
 The minimum CI job runs the same post-clone commands in the same order: clean
-installation, preflight, mock smoke, real smoke. The PR verification lane also
-runs the preflight before tests and smoke. A successful mock route proves only
+installation, mock smoke, real smoke. A successful mock route proves only
 the in-memory demonstration; real Redis success is reported separately.
 
 ## Use the primitives in your application
