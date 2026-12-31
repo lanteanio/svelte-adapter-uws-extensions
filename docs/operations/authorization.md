@@ -6,7 +6,7 @@
 
 Authorize the caller before invoking an extension. These primitives do not define your application's user, role, or tenant policy. Replay additionally calls `platform.checkSubscribe(ws, topic, { requireGrant: true })` and fails closed, but that check still depends on the policy your application installs. An identity-shaped key does not prove the caller owns the resource.
 
-Your message handler is the gate. Identity is established at connect time by the adapter's [`upgrade()` hook](https://github.com/lanteanio/svelte-adapter-uws#authentication) and stashed on the socket via `ws.getUserData()`. Your `message()` handler reads that identity, decides whether the action is allowed, and **only then** invokes the extension:
+Your message handler is the gate. Identity is established at connect time by the adapter's [`upgrade()` hook](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/authentication.md) and stashed on the socket via `ws.getUserData()`. Your `message()` handler reads that identity, decides whether the action is allowed, and **only then** invokes the extension:
 
 ```js
 // src/hooks.ws.js
