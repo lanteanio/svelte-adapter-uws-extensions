@@ -26,7 +26,6 @@ need to share messages.
 
 ```sh
 npm install svelte-adapter-uws@next svelte-adapter-uws-extensions@next
-npm exec -- svelte-adapter-uws-preflight
 docker run --rm -d --name chat-redis -p 127.0.0.1:26379:6379 redis:7-alpine
 ```
 

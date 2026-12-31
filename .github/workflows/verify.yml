@@ -55,6 +55,5 @@ jobs:
         with:
           node-version: '22.0.0'
       - run: npm ci
-      - run: npm run preflight
       - run: npm run smoke -- --mock-only
       - run: npm run smoke

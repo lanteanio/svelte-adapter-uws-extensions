@@ -24,10 +24,3 @@ abort criteria, recovery checks, and the evidence required at handoff.
 Use its [coordinated release matrix](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/operations/v1/coordinated-release.md)
 before changing the adapter/realtime/extensions tuple or renaming a durable
 alarm path; rollback restores the complete recorded tuple.
-
-Before launch or a topology/autoscaling change, use the ecosystem's versioned
-[capacity kit v1](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/capacity/v1/README.md).
-Its open-arrival proof includes Redis/Postgres and relay telemetry in the same
-artifact as the exact deployment shape, peak p50/p95/p99 and errors, the first
-resource to saturate, and recovery under continuing traffic. Per-primitive
-microbenchmarks do not prove distributed production capacity.

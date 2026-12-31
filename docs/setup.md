@@ -8,8 +8,7 @@ For [HTTP only](https://svelte-realtime.dev/docs/ecosystem/adapter#http),
 keep your SvelteKit routes and use the adapter on its own. In a SvelteKit 3
 app, run `npm install svelte-adapter-uws@next`. The built server loads
 the adapter at runtime, so keep it in `dependencies` when deploying with
-`npm ci --omit=dev`. Run
-`npm exec -- svelte-adapter-uws-preflight` and wait for `preflight OK`.
+`npm ci --omit=dev`.
 Change the adapter import in `vite.config.js` from `@sveltejs/adapter-node`
 to `svelte-adapter-uws`. Start with `sveltekit({ adapter: adapter() })`.
 Check your deployment settings, run `npm run build` and test the same routes
