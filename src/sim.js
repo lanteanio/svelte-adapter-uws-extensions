@@ -938,8 +938,7 @@ export async function replayPgSim(reproducer) {
 // - Seed swarm ---------------------------------------------------------------
 // Mirrors the adapter's runSimSwarm contract for the store-backed tier. Kept
 // self-contained (not importing a shared engine from the adapter) so the
-// package builds and tests against the published adapter without waiting on a
-// new adapter export - the cross-instance relay is the tier that most needs
+// package builds and tests against any published adapter - the cross-instance relay is the tier that most needs
 // chaos coverage, so it owns its own swarm.
 
 /**

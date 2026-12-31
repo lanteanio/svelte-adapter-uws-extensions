@@ -43,7 +43,7 @@
  * clock never holds a process (or a simulated scheduler) open.
  *
  * Relationship to `redis/clock-skew`: the sampler stays the minimal
- * observability tool (gauge + warn/trip callbacks + the W118 fence
+ * observability tool (gauge + warn/trip callbacks + the fence
  * hysteresis). This module is the time SOURCE built on the same measurement.
  * They can run side by side; the shared `platform_clock_skew_ms` gauge is
  * registry-deduplicated.
