@@ -95,8 +95,9 @@ it('reaches a shard that joined after the client read the slot map', async () =>
 	cleanup.push(async () => {
 		if (!finished) await finishSlotMigration(masters, slot, from, to);
 		await move([to, joined], [from, source], master);
-		// Without its last slot it becomes a replica again as soon as it hears of the new owner.
-		for (const node of masters.values()) if (node !== joined) await node.cluster('SETSLOT', slot, 'NODE', from);
+		// It hears first, while it is a master. Without its last slot it becomes a replica again,
+		// and Valkey 8.1 then keeps the slot marked as moving until the next failover makes it answer ASK.
+		for (const node of [joined, ...[...masters.values()].filter(other => other !== joined)]) await node.cluster('SETSLOT', slot, 'NODE', from);
 	});
 	await move([from, source], [to, joined], replica);
 	// Its keys are on a master that the slot map does not name yet.
