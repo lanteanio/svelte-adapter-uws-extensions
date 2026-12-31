@@ -219,8 +219,8 @@ describe('redis ratelimit (integration)', () => {
 			: [process.env.INTEGRATION_REDIS_URL];
 		const bans = new Map();
 		for (const url of urls) {
-			const output = execFileSync(process.execPath, ['--input-type=module'], {
-				input: script, encoding: 'utf8', timeout: 10000, windowsHide: true,
+			const output = execFileSync(process.execPath, ['--input-type=module', '--eval', script], {
+				encoding: 'utf8', timeout: 10000, windowsHide: true,
 				env: { ...process.env, REDIS_URL: url }
 			});
 			for (const line of output.trim().split('\n').filter(Boolean)) {
