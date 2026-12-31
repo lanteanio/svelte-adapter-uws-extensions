@@ -13,6 +13,7 @@ export default defineConfig({
 		include: ['test/integration/redis/**/*.test.js'],
 		exclude: [...configDefaults.exclude],
 		globalSetup: ['./test/integration/global-setup-valkey-cluster-mirror.js'],
+		setupFiles: ['./test/integration/redis/setup-settled.js'],
 		fileParallelism: false,
 		isolate: true,
 		pool: 'forks',

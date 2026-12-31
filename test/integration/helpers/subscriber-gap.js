@@ -6,7 +6,7 @@ import { isClusterBackend } from './backend.js';
 
 // A PUBLISH reaches the nodes of a Cluster at different times. A subscriber that
 // moves to another node could still receive messages from before its gap there.
-async function publishesDelivered(redis) {
+export async function publishesDelivered(redis) {
 	if (!isClusterBackend()) return;
 	const channel = 'delivered:' + randomUUID(), masters = redis.nodes('master');
 	const readers = redis.nodes('all').map(node => node.duplicate());
@@ -20,7 +20,7 @@ async function publishesDelivered(redis) {
 		do await Promise.all(masters.map((node, id) => node.publish(channel, id)));
 		while (!await Promise.race([seen, delay(250)]));
 	} finally {
-		for (const reader of readers) reader.disconnect();
+		await Promise.all(readers.map(reader => reader.quit().catch(() => reader.disconnect())));
 	}
 }
 
