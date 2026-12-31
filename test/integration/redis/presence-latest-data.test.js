@@ -724,7 +724,8 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 			await a.leave(tab);
 			reply.release();
 			await updating;
-			await c.join('Bob', 'bob');
+			// Behind the changes, on the same way to both.
+			await b.join('Bob', 'bob');
 			for (const server of [a, c]) await poll(() => server.name('bob')).toBe('Bob');
 			expect(clientRoster(c.platform.published).alice).toEqual(stays ? { id: 'alice', name: 'Alice', color: 'red' } : undefined);
 		});
