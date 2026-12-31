@@ -6,7 +6,7 @@
 
 For [HTTP only](https://svelte-realtime.dev/docs/ecosystem/adapter#http),
 keep your SvelteKit routes and use the adapter on its own. In a SvelteKit 3
-app, run `npm install svelte-adapter-uws@next`. The built server loads
+app, run `npm install svelte-adapter-uws`. The built server loads
 the adapter at runtime, so keep it in `dependencies` when deploying with
 `npm ci --omit=dev`.
 Change the adapter import in `vite.config.js` from `@sveltejs/adapter-node`
@@ -24,10 +24,8 @@ Then choose the shared service your application needs.
 - To forward database changes to subscribed clients, use the
   [PostgreSQL notification bridge](extensions/notify.md).
 
-The published `svelte-adapter-uws-extensions@0.6.0-next.66` declares
-`svelte-adapter-uws` as a peer at `>=0.6.0-next.98`. This checkout uses
-`^0.6.0-next.98` and supports [other adapters](#choose-an-adapter).
-Check the peer range of the version you install.
+`svelte-adapter-uws-extensions` declares `svelte-adapter-uws` as an optional
+peer at `^0.6.0` and supports [other adapters](#choose-an-adapter).
 
 ## Choose an adapter
 
@@ -43,7 +41,7 @@ Use the adapter and Vite plugin from the same package.
 Check the Node minimum required by your SvelteKit and Vite versions as well.
 The [safe URL helpers](extensions/safe-url.md) use the selected provider.
 For DNS pinning and redirect validation it must export `createPinnedLookup`
-and `validateRedirectHop`. The ws adapter at `0.0.2-next.0` lacks these helpers.
+and `validateRedirectHop`. The ws adapter has these helpers from `0.6.0`.
 
 ### Multiple adapters
 
@@ -91,13 +89,13 @@ on 2.62 and later in the 2.x series. Through 2.61, put the adapter under
 
 | Series | svelte-adapter-uws | svelte-adapter-uws-extensions | svelte-realtime (optional) |
 | --- | --- | --- | --- |
-| 0.6 prerelease | `@next` | `@next` | `@next` |
+| 0.6 | `@0.6` | `@0.6` | `@0.6` |
 | 0.5 | `@0.5` | `@0.5` | `@0.5` |
 
 Upgrade all three together if your application uses them.
 
 ```sh
-npm install svelte-adapter-uws@next svelte-adapter-uws-extensions@next svelte-realtime@next
+npm install svelte-adapter-uws@0.6 svelte-adapter-uws-extensions@0.6 svelte-realtime@0.6
 ```
 
 Compare `platform.introspect().versions` with the peers in

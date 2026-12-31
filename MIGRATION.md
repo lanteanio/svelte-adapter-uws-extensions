@@ -2,7 +2,7 @@
 
 [Package overview](./README.md) | [Release history](./CHANGELOG.md)
 
-- **[0.5.x to 0.6.x](#05x-to-06x)** - current prerelease migration (includes [From 0.6.0-next.66](#from-060-next66)).
+- **[0.5.x to 0.6.x](#05x-to-06x)** - current migration (includes [From 0.6.0-next.66](#from-060-next66)).
 - **[0.4.x to 0.5.x](#04x-to-05x)** - previous release.
 
 ---
@@ -312,7 +312,7 @@ That order applies to source edits and verification. Install all three peers
 in one transaction so npm can resolve their new ranges together.
 
 ```sh
-npm install svelte-adapter-uws@next svelte-adapter-uws-extensions@next svelte-realtime@next
+npm install svelte-adapter-uws@0.6 svelte-adapter-uws-extensions@0.6 svelte-realtime@0.6
 ```
 
 Save the resulting lockfile. Before testing the build, check these breaking changes.
@@ -490,7 +490,9 @@ the option and re-opens the pure-grant roster exposure. `0.6.0-next.91` ships
 `svelte-adapter-uws/observability`, and admission control reads the adapter's
 pressure-reason table from that entry point. `0.6.0-next.95` supplies the
 sequence authority contract for explicit `null` and `bigint` choices, keeping
-local and relayed publications consistent.
+local and relayed publications consistent. `0.6.0` adds `platform.ready`,
+`prepareSend`, `observeDelivery` and `deliverReceivedBatch`. This is the first
+release that passes all four on.
 
 **Action.** Upgrade the adapter and extensions together. Check the adapter
 peer range in [package.json](package.json).

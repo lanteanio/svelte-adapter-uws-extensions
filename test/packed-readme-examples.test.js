@@ -69,7 +69,7 @@ describe('packed README examples', () => {
 			expect(links(page(intro)), intro).toContain(prefix + 'setup.md#replace-adapter-node');
 		}
 		const migration = page('docs/setup.md').split('## Replace adapter-node')[1]?.split('\n## ')[0];
-		expect(migration).toContain('npm install svelte-adapter-uws@next');
+		expect(migration).toContain('npm install svelte-adapter-uws`');
 		expect(migration).toContain('sveltekit({ adapter: adapter() })');
 		const destinations = links(migration);
 		expect(destinations).toContain('https://svelte-realtime.dev/docs/ecosystem/adapter#http');

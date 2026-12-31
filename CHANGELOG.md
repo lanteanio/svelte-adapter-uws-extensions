@@ -7,7 +7,7 @@ All notable changes to `svelte-adapter-uws-extensions` will be documented in thi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-31
 
 **Affects** Apps sharing messages, documents or user data through Redis or
 PostgreSQL, and tests using the public mocks.
@@ -457,7 +457,7 @@ links to individual options and examples.
 - PostgreSQL replay reads enforce the configured window while deletes run in groups of up to 64 counter advances. Redis replay reuses per-topic expiry deadlines, allowing up to 5% extra idle time (at most 250 ms) after the last publish.
 - Install one of `svelte-adapter-uws`, `svelte-adapter-ws` or `svelte-adapter-bunserve` alongside extensions. Each is an optional peer. If several are installed, set `SVELTE_REALTIME_ADAPTER` to the active package name at build and startup. Redis publish callbacks now preserve committed deliveries with ws and Bunserve.
 - Maintainers can publish from `dev` with `npm publish` after testing. Release tags verify package contents and run the suite without publishing.
-- The adapter peer range now accepts compatible 0.6 releases from `0.6.0-next.98` and excludes 0.7 and later. You can run the tests against a newer compatible adapter without changing the development pin.
+- The adapter peer range is `^0.6.0`. Update both packages together: with `0.6.0-next.66` of the extensions this adapter does not start. You can run the tests against a newer compatible adapter without changing the development pin.
 
 ## [0.6.0-next.66] - 2026-12-11
 
