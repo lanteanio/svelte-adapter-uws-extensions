@@ -733,7 +733,7 @@ Version 2 envelopes carry base64 payloads. Stored documents are unchanged.
 
 **Action.** Pause edits, wait for pending writes to reach durable storage and
 resolve any failed writes. Stop all workers sharing a Redis channel before
-restarting them together on the same prerelease.
+restarting them together on the same version.
 
 The `onUpdate`, `onSyncRequest` and `onSyncReply` handlers receive a
 `Uint8Array`. Pass the view directly to your document library. A handler

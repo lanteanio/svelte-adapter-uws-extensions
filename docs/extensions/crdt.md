@@ -180,7 +180,7 @@ with the key prefix. Those checks do not provide confidentiality.
 - Peers trust the originating worker to authorize each edit. A publisher
   can inject updates or request the full document through a sync request.
 
-Use the same prerelease on all workers. The bus carries updates in version 2 envelopes with base64 payloads. See [the CRDT upgrade steps](../../MIGRATION.md#redis-crdt-bus-envelopes).
+Use the same version on all workers. The bus carries updates in version 2 envelopes with base64 payloads. See [the CRDT upgrade steps](../../MIGRATION.md#redis-crdt-bus-envelopes).
 
 The coordinator drops incompatible frames and reports
 [`redis.crdt.version.mismatch`](../errors.md#extensions-err-crdt-version)
