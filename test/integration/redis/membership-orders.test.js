@@ -9,13 +9,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { createCursor } from '../../../src/redis/cursor.js';
 import { createPresence } from '../../../src/redis/presence.js';
-import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+import { createBackendClient, isClusterBackend, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl, nativeTestServer } from '../helpers/capabilities.js';
 import { brokenLater, runGatedOrder } from '../helpers/gated-room-orders.js';
 
 // An adapter without this slot takes nothing back that a hook attaches too late.
 const HOOK_RUNS = Symbol.for('adapter-uws.subscribe-hook-runs');
-/** Long enough for the Redis commands that a step starts. */
+/** How long a step has at least, see settled(). */
 const SETTLE_MS = 15;
 
 describe.runIf(nativeTestServer && hashFieldTtl && globalThis[HOOK_RUNS])('Redis presence and cursors of a room that comes and goes', () => {
@@ -60,6 +60,18 @@ describe.runIf(nativeTestServer && hashFieldTtl && globalThis[HOOK_RUNS])('Redis
 		return after === 'refuse' ? false : answer;
 	}
 
+	/**
+	 * Wait for what a step has started. Redis answers in order, so each round takes every
+	 * call one command further, also when an answer needs longer than usual.
+	 */
+	async function settled() {
+		const servers = isClusterBackend() ? client.redis.nodes('master') : [client.redis];
+		for (let round = 0; round < 5; round++) {
+			await Promise.all(servers.map((server) => server.ping()));
+			await new Promise((resolve) => setTimeout(resolve, SETTLE_MS / 5));
+		}
+	}
+
 	function message(ws, ctx) {
 		if (presence.hooks.message(ws, ctx) || cursors.hooks.message(ws, ctx)) return;
 		const { platform } = ctx, env = ctx.msg ?? JSON.parse(Buffer.from(ctx.data).toString());
@@ -74,7 +86,7 @@ describe.runIf(nativeTestServer && hashFieldTtl && globalThis[HOOK_RUNS])('Redis
 			cursors.attach(ws, env.topic, platform).then(() => null, (error) => error.reason ?? error.name)
 				.then((refused) => platform.send(ws, 'audit', 'attached', { id: env.id, refused }));
 		} else if (env.type === 'standing') {
-			setTimeout(async () => {
+			settled().then(async () => {
 				const standing = async (topic) => ({
 					topic, member: await presence.count(topic) > 0, room: ws.isSubscribed(topic),
 					tap: ws.isSubscribed('__presence:' + topic), cursors: ws.isSubscribed('__cursor:' + topic)
@@ -83,7 +95,7 @@ describe.runIf(nativeTestServer && hashFieldTtl && globalThis[HOOK_RUNS])('Redis
 				platform.send(ws, 'audit', 'standing', {
 					id: env.id, waiting: running, calls: gate.map((waiting) => waiting.call), ...(env.topics ? { rooms } : rooms[0])
 				});
-			}, SETTLE_MS);
+			});
 		}
 	}
 

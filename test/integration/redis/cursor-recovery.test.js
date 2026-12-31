@@ -5,6 +5,7 @@ import { createCursor } from '../../../src/redis/cursor.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { mockWs } from '../../helpers/mock-ws.js';
+import { publishesDelivered } from '../helpers/subscriber-gap.js';
 
 const clients = [];
 const trackers = [];
@@ -82,6 +83,9 @@ describe('cursor recovery over Redis connections', () => {
 		a.update(mockWs({ id: 'still' }), 'board', { x: 5 }, here);
 		await expect.poll(subscriberIds).toHaveLength(1);
 		const [own] = await subscriberIds();
+		// The second tracker must not hear of this move on its way through a Cluster.
+		await expect.poll(async () => Object.keys(await snapshotRows(admin.redis, admin.key('cursor:{board}'))).length).toBe(1);
+		await publishesDelivered(admin.redis);
 		const b = track(makeClient(), options), there = mockPlatform();
 		const visit = async () => {
 			const ws = mockWs({ id: 'visitor' });
