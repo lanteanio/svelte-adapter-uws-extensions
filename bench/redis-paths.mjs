@@ -26,6 +26,15 @@ async function withClient(work, options) {
 	} finally { await client.quit(); }
 }
 
+/** How many timers `work` sets. */
+async function timersSetBy(work) {
+	const native = globalThis.setTimeout;
+	let count = 0;
+	globalThis.setTimeout = function () { count++; return native.apply(this, arguments); };
+	try { await work(); } finally { globalThis.setTimeout = native; }
+	return count;
+}
+
 async function inBursts(redis, bursts, size) {
 	for (let i = 0; i < bursts; i++) {
 		const all = [];
@@ -33,6 +42,9 @@ async function inBursts(redis, bursts, size) {
 		await Promise.all(all);
 	}
 }
+
+row('client: timers for one command that is alone in flight', 0.1, () => withClient(async ({ redis }) =>
+	await timersSetBy(async () => { for (let i = 0; i < 100; i++) await redis.ping(); }) / 100));
 
 // Answered commands that something still holds are copied by every collection
 // of the young generation, one after the other, and the process stands still.

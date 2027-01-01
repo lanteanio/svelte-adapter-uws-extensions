@@ -159,3 +159,85 @@ it('rejects every unsent command at its own deadline', async () => {
 	expect(late.error).toMatchObject({ code: 'OPERATION_TIMEOUT', ms: 100 });
 	expect(redis.offlineQueue.length).toBe(0);
 });
+
+it('watches for silence with one timer and one listener', async () => {
+	const { url } = await peer();
+	const redis = await connected(url, { commandTimeout: undefined });
+	const timers = vi.spyOn(globalThis, 'setTimeout');
+	const listeners = vi.spyOn(redis.stream, 'on');
+	const once = vi.spyOn(redis.stream, 'once');
+	for (let i = 0; i < 50; i++) await redis.ping();
+	expect(timers.mock.calls.length).toBeLessThanOrEqual(1);
+	expect(listeners.mock.calls.length + once.mock.calls.length).toBeLessThanOrEqual(1);
+});
+
+it('closes a silent socket after socketTimeout, counted from the last data while an answer is missing', async () => {
+	const clock = virtualTime();
+	const { url, state } = await peer();
+	const redis = await connected(url, { commandTimeout: undefined, socketTimeout: 100 });
+	const { stream } = redis;
+	// Nothing is owed: silence is fine.
+	clock.advance(500);
+	await turn();
+	expect(stream.destroyed).toBe(false);
+	state.silent = true;
+	const waiting = outcome(redis.ping());
+	clock.advance(560);
+	// Half an answer is data.
+	const [socket] = state.sockets;
+	socket.write('+PO');
+	await vi.waitFor(() => expect(stream.bytesRead).toBeGreaterThan(0));
+	await turn();
+	clock.advance(600);
+	clock.advance(659);
+	await turn();
+	expect(stream.destroyed).toBe(false);
+	expect(waiting.settled).toBe(false);
+	clock.advance(660);
+	expect(stream.destroyed).toBe(true);
+	await turn();
+	expect(waiting.error).toMatchObject({
+		name: 'TimeoutError', code: 'OPERATION_TIMEOUT', ms: 100,
+		cause: { message: "Socket timeout. Expecting data, but didn't receive any in 100ms." }
+	});
+});
+
+it('follows a socketTimeout that changes or goes away', async () => {
+	const clock = virtualTime();
+	const { url, state } = await peer();
+	const redis = await connected(url, { commandTimeout: undefined, socketTimeout: 100 });
+	redis.options.socketTimeout = undefined;
+	await redis.ping();
+	state.silent = true;
+	outcome(redis.ping());
+	clock.advance(1000);
+	await turn();
+	expect(redis.stream.destroyed).toBe(false);
+	redis.options.socketTimeout = 20;
+	outcome(redis.ping());
+	clock.advance(1019);
+	expect(redis.stream.destroyed).toBe(false);
+	clock.advance(1020);
+	expect(redis.stream.destroyed).toBe(true);
+});
+
+it('gives the next connection its own silence', async () => {
+	const clock = virtualTime();
+	const { url, state } = await peer();
+	const redis = await connected(url, { commandTimeout: undefined, socketTimeout: 100, retryStrategy: () => 1, enableOfflineQueue: true });
+	state.silent = true;
+	outcome(redis.ping());
+	state.silent = false;
+	const { stream } = redis;
+	stream.destroy();
+	await vi.waitFor(() => { expect(redis.status).toBe('ready'); expect(redis.stream).not.toBe(stream); });
+	clock.advance(50);
+	state.silent = true;
+	outcome(redis.ping());
+	clock.advance(100);
+	clock.advance(149);
+	await turn();
+	expect(redis.stream.destroyed).toBe(false);
+	clock.advance(150);
+	expect(redis.stream.destroyed).toBe(true);
+});

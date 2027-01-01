@@ -5,7 +5,8 @@ import { monotonicNow, setTimer, clearTimer } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from './diagnostic.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
-import { clearSocketTimeout, endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
+import { endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
+import { clearSocketTimeout, shareSocketDeadline } from './redis-socket-deadline.js';
 import { noteConnectionError } from './redis-start.js';
 import { isSocketDeadline, resetOnSocketDeadline, resetSocket } from './redis-reset.js';
 
@@ -529,6 +530,7 @@ export function guardRedisConnection(redis, keepOfflineQueue) {
 	if (typeof redis.sendCommand === 'function') {
 		classifyConnectionFailures(redis);
 		resetOnSocketDeadline(redis);
+		shareSocketDeadline(redis);
 		endOnDisconnectBetweenAttempts(redis);
 	}
 	guarded.add(redis);
