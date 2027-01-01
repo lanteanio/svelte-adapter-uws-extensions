@@ -50,14 +50,18 @@ describe('supported CI combinations', () => {
 		expect(integrationMatrix(table, pkg, true).include.some(row => row.node === major + '.x')).toBe(true);
 	});
 
-	it('derives client floors from package ranges and tracks current stable clients', () => {
+	it('takes the oldest and the newest client from the package ranges', () => {
 		const fixture = {
 			dependencies: { ioredis: '^5.2.1' },
 			optionalDependencies: { pg: '~8.1.2' },
 			peerDependencies: { 'svelte-adapter-uws': '>=1.0.0-beta.1' }
 		};
 		expect(clientSpecs('floor', support, fixture)).toEqual(['ioredis@5.2.1', 'pg@8.1.2', 'svelte-adapter-uws@1.0.0-beta.1']);
-		expect(clientSpecs('latest', support, fixture, { 'svelte-adapter-uws': ['0.9.9', '1.0.0-beta.1', '1.0.0-beta.2', '1.0.1-beta.1'] })).toEqual(['ioredis@latest', 'pg@latest', 'svelte-adapter-uws@1.0.0-beta.2']);
-		expect(() => clientSpecs('latest', support, fixture, { 'svelte-adapter-uws': ['0.9.9'] })).toThrow('Cannot resolve');
+		const published = {
+			ioredis: ['5.2.0', '5.3.0', '6.0.0'], pg: ['8.1.1', '8.1.9', '8.2.0', '9.0.0'],
+			'svelte-adapter-uws': ['0.9.9', '1.0.0-beta.1', '1.0.0-beta.2', '1.0.1-beta.1']
+		};
+		expect(clientSpecs('latest', support, fixture, published)).toEqual(['ioredis@5.3.0', 'pg@8.1.9', 'svelte-adapter-uws@1.0.0-beta.2']);
+		for (const name of Object.keys(published)) expect(() => clientSpecs('latest', support, fixture, { ...published, [name]: [] })).toThrow('Cannot resolve client version for ' + name);
 	});
 });

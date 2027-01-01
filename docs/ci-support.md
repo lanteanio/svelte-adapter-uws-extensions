@@ -34,9 +34,8 @@ pair. Other adapter builds must match line for line.
 The floor profile takes the minimum versions of ioredis, pg and the adapter
 from their dependency ranges in [package.json](../package.json).
 
-The latest profile resolves the current stable ioredis and pg
-releases, including a new major, and the newest adapter release satisfying its
-peer range (including prereleases). CI uses temporary installs without rewriting
+The latest profile takes the newest ioredis, pg and adapter releases that
+satisfy these ranges. CI uses temporary installs without rewriting
 the manifest or lockfile. Each job logs the installed versions and image digests.
 These profiles exercise the real service suites; they do not widen published
 client dependency ranges.

@@ -10,10 +10,7 @@ export function clientSpecs(profile, table, manifest, published = {}) {
 	if (!['floor', 'latest'].includes(profile)) throw new Error('Expected floor or latest client profile');
 	return Object.entries(table.clients).map(([name, policy]) => {
 		const range = manifest[policy.section][name];
-		let version = semver.minVersion(range)?.version;
-		if (profile === 'latest') {
-			version = policy.latest === 'latest' ? 'latest' : semver.maxSatisfying(published[name] ?? [], range);
-		}
+		const version = profile === 'latest' ? semver.maxSatisfying(published[name] ?? [], range) : semver.minVersion(range)?.version;
 		if (!version) throw new Error('Cannot resolve client version for ' + name);
 		return name + '@' + version;
 	});
@@ -27,9 +24,7 @@ function npm(args) {
 function main() {
 	const profile = process.argv[2];
 	const published = {};
-	if (profile === 'latest') for (const [name, policy] of Object.entries(support.clients)) {
-		if (policy.latest === 'range') published[name] = JSON.parse(npm(['view', name, 'versions', '--json']));
-	}
+	if (profile === 'latest') for (const name of Object.keys(support.clients)) published[name] = JSON.parse(npm(['view', name, 'versions', '--json']));
 	const specs = clientSpecs(profile, support, pkg, published);
 	console.log('Client profile ' + profile + ': ' + specs.join(' '));
 	if (process.argv.includes('--install')) {

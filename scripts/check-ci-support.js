@@ -60,7 +60,6 @@ export function validateSupport(table, manifest) {
 	}
 	for (const [name, client] of Object.entries(table.clients)) {
 		if (!semver.minVersion(manifest[client.section]?.[name] ?? '')) errors.push(name + ' has no declared range floor');
-		if (!['latest', 'range'].includes(client.latest)) errors.push(name + ' has no latest policy');
 	}
 	if (JSON.stringify(Object.keys(table.clients).sort()) !== JSON.stringify(['ioredis', 'pg', 'svelte-adapter-uws'])) errors.push('client inventory is incomplete');
 	return errors;

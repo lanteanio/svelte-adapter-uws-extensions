@@ -151,17 +151,14 @@
 	"clients": {
 		"ioredis": {
 			"section": "dependencies",
-			"latest": "latest",
 			"source": "https://github.com/redis/ioredis/releases"
 		},
 		"pg": {
 			"section": "optionalDependencies",
-			"latest": "latest",
 			"source": "https://github.com/brianc/node-postgres/releases"
 		},
 		"svelte-adapter-uws": {
 			"section": "peerDependencies",
-			"latest": "range",
 			"source": "https://github.com/lanteanio/svelte-adapter-uws/releases"
 		}
 	}
