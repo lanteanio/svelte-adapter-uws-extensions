@@ -1544,7 +1544,8 @@ export function createShardedBus(client, options = {}) {
 				// A dequeued command proves the owner replied, even if the
 				// promise already timed out. Unrelated traffic proves neither
 				// that this command finished nor that its permit is free.
-				request.heard = () => !stillQueued(queue, command);
+				const heard = () => !stillQueued(queue, command);
+				request.heard = heard;
 			}
 			reply.then(
 				result => {
@@ -3131,12 +3132,16 @@ export function createShardedBus(client, options = {}) {
 				// so the relay JSON is built first and a value without one is
 				// refused before anything is stamped or delivered.
 				const serialized = wire ? stringifyRelayEnvelope(envelope) : undefined;
-				delivery.onCommit = receipt => {
+				// A name of its own, so that V8 does not keep it and the data of the
+				// event until a full collection, as it does with a function that is
+				// written into the assignment.
+				const relayCommitted = receipt => {
 					queued = serialized === undefined
 						? relayTraced(channelFor(topic), envelope, [topic], traceContext)
 						: relaySerialized(channelFor(topic), serialized, [topic], traceContext);
 					reportCommit(report, receipt);
 				};
+				delivery.onCommit = relayCommitted;
 				const result = wire
 					? platform.publishWire(topic, event, capturedData, capturedData === data ? wire : receiptWire(wire), delivery)
 					: platform.publish(topic, event, capturedData, delivery);

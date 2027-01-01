@@ -67,14 +67,15 @@ function listen(client) {
 	if (typeof client?.removeListener !== 'function' || typeof client.release !== 'function') return client;
 	const release = client.release;
 	const onError = (error) => { if (losses.get(client) === undefined) losses.set(client, error); };
-	try {
-		client.release = function (error) {
-			// Before the release: pg-pool can hand the connection on within it.
-			client.release = release;
-			client.removeListener('error', onError);
-			return release.call(this, error);
-		};
-	} catch { return client; /* a frozen stand-in, which connect() refuses */ }
+	// Not written into the assignment: V8 keeps such a function, with all it
+	// refers to, until a full collection.
+	function returned(error) {
+		// Before the release: pg-pool can hand the connection on within it.
+		client.release = release;
+		client.removeListener('error', onError);
+		return release.call(this, error);
+	}
+	try { client.release = returned; } catch { return client; /* a frozen stand-in, which connect() refuses */ }
 	losses.set(client, undefined);
 	client.on('error', onError);
 	return client;

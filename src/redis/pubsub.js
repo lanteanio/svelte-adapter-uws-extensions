@@ -1249,12 +1249,16 @@ export function createPubSubBus(client, options = {}) {
 				// so the relay JSON is built first and a value without one is
 				// refused before anything is stamped or delivered.
 				const serialized = wire ? stringifyRelayEnvelope(envelope) : undefined;
-				delivery.onCommit = receipt => {
+				// A name of its own, so that V8 does not keep it and the data of the
+				// event until a full collection, as it does with a function that is
+				// written into the assignment.
+				const relayCommitted = receipt => {
 					queued = serialized === undefined
 						? relayTraced(envelope, 1, traceContext)
 						: relaySerialized(serialized, 1, topic, traceContext);
 					reportCommit(report, receipt);
 				};
+				delivery.onCommit = relayCommitted;
 				const result = wire
 					? platform.publishWire(topic, event, capturedData, capturedData === data ? wire : receiptWire(wire), delivery)
 					: platform.publish(topic, event, capturedData, delivery);

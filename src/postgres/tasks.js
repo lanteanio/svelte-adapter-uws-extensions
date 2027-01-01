@@ -1456,8 +1456,9 @@ export function createTaskRunner(client, options = {}) {
 					const legacy = versions.map(v => digest([name, idempotencyKey, v, stamp.tenantId, stamp.userId]));
 					const receipt = { scope, legacy, taskId: randomUuid(), lease };
 					try {
-						if (lease?.table) lease.commitResult = statement => sql.publishRun(statement, receipt);
-						if (lease?.inline) receipt.commitTask = async (taskId, fence, encodedResult) => {
+						const publishRun = statement => sql.publishRun(statement, receipt);
+						if (lease?.table) lease.commitResult = publishRun;
+						const commitTask = async (taskId, fence, encodedResult) => {
 							receipt.taskCommit = { fence, encodedResult };
 							try {
 								await slot.commit(JSON.parse(encodedResult));
@@ -1485,6 +1486,7 @@ export function createTaskRunner(client, options = {}) {
 								return committed;
 							}
 						};
+						if (lease?.inline) receipt.commitTask = commitTask;
 						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, receipt);
 					} catch (err) {
 						// A lost commit reply is not a confirmed failure. Only
