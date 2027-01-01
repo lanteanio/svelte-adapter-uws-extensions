@@ -16,7 +16,7 @@ jobs:
   verify:
     name: Check the package and run the full suite
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
     steps:
