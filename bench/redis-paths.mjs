@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createCursor } from '../src/redis/cursor.js';
 import { createRedisClient } from '../src/redis/index.js';
 import { createPresence } from '../src/redis/presence.js';
+import { createConnectionRegistry } from '../src/redis/registry.js';
 import { mockPlatform } from '../test/helpers/mock-platform.js';
 import { mockWs } from '../test/helpers/mock-ws.js';
 
@@ -116,6 +117,20 @@ const joinRoom = (of) => () => withClient(async (client) => {
 });
 row('presence: commands for a join', 3, joinRoom('commands'));
 row('presence: round trips for a join', 2, joinRoom('trips'));
+
+const connection = (of, hook) => () => withClient(async (client) => {
+	const registry = createConnectionRegistry(client, { identify: (ws) => ws.getUserData().id, attributes: () => ({ team: 'a' }) }), platform = mockPlatform();
+	const open = (id) => registry.hooks.open(mockWs({ id, sessionId: 'session-' + id }), { platform });
+	try {
+		await open('first');
+		if (hook === 'open') return (await traffic(client, () => open('second')))[of];
+		const ws = mockWs({ id: 'second', sessionId: 'session-second' });
+		await registry.hooks.open(ws, { platform });
+		return (await traffic(client, () => registry.hooks.close(ws, { platform })))[of];
+	} finally { await registry.destroy(); }
+});
+row('registry: commands for a connection that closes', 1, connection('commands', 'close'));
+row('registry: round trips for a connection that closes', 1, connection('trips', 'close'));
 
 let over = 0;
 for (const { name, limit, measure } of rows) {

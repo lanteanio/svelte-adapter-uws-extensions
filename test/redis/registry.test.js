@@ -2108,8 +2108,9 @@ describe('redis connection registry', () => {
 				events.length = 0;
 				const evalScript = client.redis.eval.bind(client.redis);
 				vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
-					if (script.includes('REGISTRY_ANNOUNCE') && JSON.parse(args[3]).type === 'close') {
-						await client.redis.hset(rowKey, 'instanceId', 'newer-instance', 'sessionId', 'sn');
+					const announce = "redis.call('publish', ARGV[2], ARGV[3])";
+					if (script.includes('REGISTRY_CLOSE')) {
+						script = script.replace(announce, "redis.call('hset', KEYS[1], 'instanceId', 'newer-instance', 'sessionId', 'sn')\n" + announce);
 					}
 					return evalScript(script, ...args);
 				});
@@ -2124,6 +2125,31 @@ describe('redis connection registry', () => {
 				await sub.quit();
 				await a.destroy();
 				await b.destroy();
+			}
+		});
+
+		it.each([
+			['is its own', async () => {}, 0],
+			['belongs to a newer owner', (row) => client.redis.hset(row, 'instanceId', 'newer-instance'), 1],
+			['is gone', (row) => client.redis.del(row), 0],
+			['cannot be read', async (row) => { await client.redis.del(row); await client.redis.set(row, 'foreign'); }, 1]
+		])('closes with one command that deletes and announces when the row %s', async (_state, prepare, left) => {
+			const r = createConnectionRegistry(client, { identify: (ws) => ws.getUserData()?.userId, attributes: () => ({ tenantId: 't' }) });
+			const { sub, events } = await observeRegistryEvents(client);
+			const row = client.key('conns:u'), ws = wsWithSession({ userId: 'u' }, 's');
+			try {
+				await r.hooks.open(ws, { platform: mockPlatform() });
+				await prepare(row);
+				events.length = 0;
+				const sent = vi.spyOn(client.redis, 'eval');
+				await r.hooks.close(ws);
+				expect(sent).toHaveBeenCalledTimes(1);
+				expect(await client.redis.exists(row)).toBe(left);
+				await expect.poll(() => events.map(({ type, userId, instanceId }) => [type, userId, instanceId])).toEqual([['close', 'u', r.instanceId]]);
+			} finally {
+				vi.restoreAllMocks();
+				await sub.quit();
+				await r.destroy();
 			}
 		});
 
