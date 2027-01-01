@@ -17,6 +17,10 @@ import { mockWs } from '../../helpers/mock-ws.js';
 
 afterEach(resetRuntimeEnv);
 
+// deactivate() does not wait for a Cluster that is still connecting: what is
+// queued then gets dropped. The subscriber of a bus can be up before that.
+const connected = client => vi.waitFor(() => expect(client.redis.status).toBe('ready'), { timeout: 10000 });
+
 // A Cluster PUBLISH reply covers the publisher's node. Finish the large-frame
 // case on every destination before the next case sends an independent burst.
 async function observeLargeFrame(nodes, channel, sharded) {
@@ -61,6 +65,7 @@ for (const [name, factory] of [['standard', createPubSubBus], ['sharded', create
 		await bus.activate(source);
 		await peer.activate(remote);
 		if (name === 'sharded') await peer.follow('room');
+		await connected(sender);
 		return { bus, source, remote, server, wrapped: bus.wrap(source) };
 	}
 
@@ -175,6 +180,7 @@ it.each([['standard', createPubSubBus], ['sharded', createShardedBus]].filter(su
 		await bus.activate(mockPlatform());
 		await peer.activate(remote);
 		if (name === 'sharded') await peer.follow('room');
+		await connected(sender);
 		const wrapped = bus.wrap(mockPlatform());
 		for (let i = 0; i < 900; i++) wrapped.publish('room', 'event', i);
 		const first = bus.deactivate();
