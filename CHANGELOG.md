@@ -7,6 +7,12 @@ All notable changes to `svelte-adapter-uws-extensions` will be documented in thi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Claiming, completing or requeuing a PostgreSQL alarm no longer fails when the database runs at `repeatable read` and another server changes the same counter. With `pg` before 8.23.1 the second attempt ended in `Cannot read properties of undefined (reading 'rows')`.
+
 ## [0.6.0] - 2026-12-31
 
 **Affects** Apps sharing messages, documents or user data through Redis or

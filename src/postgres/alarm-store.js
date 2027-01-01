@@ -144,7 +144,9 @@ export function createAlarmStore(client, options = {}) {
 	// once at READ COMMITTED without adding round trips to ordinary claims.
 	async function accountingQuery(statement, transactionScope) {
 		try {
-			return await client.query(statement);
+			// A copy, because pg before 8.23.1 leaves its callback on the object,
+			// and the same statement with a callback returns no promise.
+			return await client.query({ ...statement });
 		} catch (error) {
 			if (error?.code !== '40001') throw error;
 			return withTransaction(client, tx => tx.query(statement), { isolation: 'read committed' }, transactionScope);

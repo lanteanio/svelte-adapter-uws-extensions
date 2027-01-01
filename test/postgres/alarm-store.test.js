@@ -223,4 +223,28 @@ describe('postgres durable alarm store', () => {
 		expect(await store.due(1000, null)).toEqual([]);
 		expect(await store.due(1000, { after: null })).toEqual([]);
 	});
+
+	it('repeats a statement after a serialization failure with a driver that writes to it', async () => {
+		// What pg does with a statement before 8.23.1.
+		const run = (statement, answer) => {
+			if (statement.callback) return undefined;
+			statement.callback = () => {};
+			return answer();
+		};
+		const names = [];
+		const client = {
+			...mockPgClient(),
+			query: statement => run(statement, async () => { throw Object.assign(new Error('could not serialize access'), { code: '40001' }); }),
+			connect: async () => ({
+				query: statement => typeof statement === 'string' ? Promise.resolve({ rows: [], rowCount: 0 })
+					: run(statement, async () => { names.push(statement.name); return { rows: [{ attempt: '1' }], rowCount: 1 }; }),
+				release() {}
+			})
+		};
+		const store = createAlarmStore(client, { table: 'alarms', autoMigrate: false });
+		expect(await store.claim('room', '1')).toEqual({ attempt: 1 });
+		expect(await store.complete('room', '1', 1)).toBe(true);
+		expect(await store.requeue('room', '1', 1, { at: 5 })).toBe(true);
+		expect(names).toEqual(['alarm_claim_alarms', 'alarm_complete_alarms', 'alarm_requeue_alarms']);
+	});
 });
