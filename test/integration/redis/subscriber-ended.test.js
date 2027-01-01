@@ -270,6 +270,8 @@ describe('bus subscribers that end for good (integration)', () => {
 		cleanups.push(() => bus.deactivate());
 		await bus.activate(platform);
 		await bus.follow?.('chat');
+		// quit() does not wait for the work of a connection that is not up yet.
+		await waitFor(() => client.redis.status === 'ready');
 		const before = opened.length;
 
 		const wrapped = bus.wrap(platform);
@@ -314,6 +316,9 @@ describe('bus subscribers that end for good (integration)', () => {
 		const bus = create(client, options(name));
 		cleanups.push(() => bus.deactivate());
 		await bus.activate(platform);
+		// The subscriber can be up first. Holding the replies now would hold the
+		// publisher's ready check too, and quit() closes such a connection at once.
+		await waitFor(() => client.redis.status === 'ready');
 		proxy.pauseRepliesTo(channelOf(name));
 		const wrapped = bus.wrap(platform);
 		wrapped.publish('chat', 'unanswered', 0);

@@ -604,6 +604,7 @@ it('sends an in-flight reply while the subscriber is still reconnecting', async 
 	const first = createBackendClient(options);
 	const second = createBackendClient(options);
 	const subscription = delaySubscription(second);
+	const lookup = delayPresence(first.redis, "'ZRANGEBYSCORE', KEYS[1], now");
 	const origin = createTopicBroadcast(first);
 	const peer = createTopicBroadcast(second);
 	const received = Promise.withResolvers();
@@ -612,8 +613,11 @@ it('sends an in-flight reply while the subscriber is still reconnecting', async 
 		await resetBackendKeys(first);
 		peer.onRequest(() => { received.resolve(); return reply.promise; });
 		await peer.ready();
+		lookup.blockReply();
 		const result = origin.broadcast('room', 'ping');
-		await received.promise;
+		// A peer without a subscriber leaves the list. The origin reads it first.
+		await Promise.all([received.promise, lookup.pending]);
+		lookup.resume();
 		subscription.block();
 		await subscription.disconnect();
 		await subscription.pending;
