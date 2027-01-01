@@ -204,6 +204,43 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
 	});
 
+	it('reaches a server whose own rows are all there when Redis lost only the private one', async () => {
+		const { servers: [a, b, c] } = start(3, { heartbeat: 40 });
+		await c.watch();
+		const old = await a.join('Old');
+		await poll(() => c.name()).toBe('Old');
+		// Redis can evict a single key. The join then starts a new membership.
+		const name = evalCachedName(b.redis, JOIN_SCRIPT), join = b.redis[name];
+		b.redis[name] = function (...args) {
+			b.redis[name] = join;
+			b.redis.unlink(b.client.key('presence:pending:{room}')).catch(() => {});
+			return join.apply(this, args);
+		};
+		const tab = await b.join('New');
+		expect(await b.stored()).toBe('New');
+		await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
+		// Both tabs belong to it now.
+		await a.leave(old);
+		expect(await c.tracker.list('room')).toEqual([{ id: 'alice', name: 'New' }]);
+		await b.leave(tab);
+		await poll(() => c.name()).toBeUndefined();
+	});
+
+	it('stays when the event of an earlier membership arrives at a server with a tab', async () => {
+		const { servers: [b, a], held } = start(2, { heartbeat: 40, holds: frame => frame.payload?.data?.name === 'First' });
+		await a.watch();
+		await b.leave(await b.join('First'));
+		await a.join('Second');
+		await poll(() => held.frames.length).toBe(2); // the join and the leave
+		const row = () => a.redis.hget(a.client.key('presence:pending:{room}'), 'alice'), before = await row();
+		held.releaseAll();
+		await a.beat();
+		await a.beat();
+		expect(await a.stored()).toBe('Second');
+		expect((await a.tracker.list('room')).map(member => member.name)).toEqual(['Second']);
+		expect(await row()).toBe(before);
+	});
+
 	it('wins over the row a server takes back after Redis lost its data', async () => {
 		const { servers: [a, b, c] } = start(3, { heartbeat: 40 });
 		await c.watch();

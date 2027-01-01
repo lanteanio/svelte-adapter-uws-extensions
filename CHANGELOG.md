@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Claiming, completing or requeuing a PostgreSQL alarm no longer fails when the database runs at `repeatable read` and another server changes the same counter. With `pg` before 8.23.1 the second attempt ended in `Cannot read properties of undefined (reading 'rows')`.
 - The package requires `pg` 8.13.0 and `ioredis` 5.11.1 or later. Earlier versions of `pg` ignore the deadline of a single statement, so a call waited 30 seconds for a lost answer where the package allows less. Earlier versions of `ioredis` ignore `clusterNodeRetryStrategy`, and on a Cluster with `enableAutoPipelining` they lost the last changes of a session at shutdown. npm installs the matching versions next to older ones of your app. Raise an `overrides` or `resolutions` pin that holds them lower.
+- [Presence](docs/extensions/presence.md) shows a changed name on every server again when Redis had lost only its private presence key, for example to eviction. The server where the user already had a tab kept the old name until the next change.
 
 ## [0.6.0] - 2026-12-31
 

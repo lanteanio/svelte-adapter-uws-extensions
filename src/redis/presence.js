@@ -1301,6 +1301,7 @@ export function createPresence(client, options = {}) {
 		acceptsField: fieldNames.fromServer,
 		transientFields,
 		onRemoteMember,
+		onOtherMembership: (topic, key) => { (pendingMissing ??= new Set()).add(userHashKey(topic, key)); },
 		onFields,
 		heldEntry: (topic, key) => heldMembers.get(topic)?.get(key)?.entry,
 		heardAll: entry => entry.gaps === gaps
