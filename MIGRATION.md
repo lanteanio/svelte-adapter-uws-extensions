@@ -299,7 +299,7 @@ one dist-tag names for your series in the [version table](docs/setup.md#matching
 The three packages of a series are qualified and published together; a peer
 range alone is the floor npm enforces, not a jointly qualified set. PostgreSQL 16 is the tested database baseline. Use the
 Redis/Valkey backend tier you actually deploy when rehearsing the upgrade. The
-`ioredis` dependency floor rose from `^5.0.0` to `^5.10.1`; raise any
+`ioredis` dependency floor rose from `^5.0.0` to `^5.11.1`; raise any
 `overrides` or `resolutions` pin that holds it lower.
 
 Save the current lockfile, application configuration, database backup and Redis

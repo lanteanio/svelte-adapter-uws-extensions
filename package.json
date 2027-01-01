@@ -355,10 +355,10 @@
 	},
 	"dependencies": {
 		"@types/pg": "^8.20.0",
-		"ioredis": "^5.10.1"
+		"ioredis": "^5.11.1"
 	},
 	"optionalDependencies": {
-		"pg": "^8.3.0"
+		"pg": "^8.13.0"
 	},
 	"devDependencies": {
 		"@arethetypeswrong/cli": "^0.18.5",

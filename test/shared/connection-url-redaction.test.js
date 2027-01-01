@@ -9,11 +9,7 @@ import { createPgClient } from '../../src/postgres/index.js';
 import { createRedisClient } from '../../src/redis/index.js';
 import { ReplayStorageError } from '../../src/shared/replay-helpers.js';
 import { setOperationalEventSink } from '../../src/shared/diagnostic.js';
-import { ioredis510 } from '../helpers/ioredis-version.js';
 
-// ioredis 5.10 reads some of these addresses in another way: it ends a password
-// at '#' or a bracket, for example. What the driver makes of an address is
-// checked from 5.11 on, the masking of the same addresses with every version.
 function redisPassword(dsn) {
 	const driver = new Redis(dsn, { lazyConnect: true });
 	try { return driver.options.password; }
@@ -21,12 +17,7 @@ function redisPassword(dsn) {
 }
 
 function expectRedisPassword(dsn, password) {
-	if (!ioredis510) expect(redisPassword(dsn)).toBe(password);
-}
-
-function parsedPassword(dsn) {
-	const url = new URL(dsn);
-	return url.searchParams.get('password') ?? decodeURIComponent(url.password);
+	expect(redisPassword(dsn)).toBe(password);
 }
 
 // Keep only values the installed driver parses as the whole password.
@@ -40,7 +31,7 @@ function acceptedPasswords(protocol, query) {
 		let parsed;
 		try {
 			if (protocol === 'postgres') parsed = new pg.Client(dsn).connectionParameters.password;
-			else parsed = ioredis510 ? parsedPassword(dsn) : redisPassword(dsn);
+			else parsed = redisPassword(dsn);
 		} catch { continue; }
 		if (parsed === password.replace(/[\t\n\r]/g, '')) accepted.push({ password, dsn });
 	}
