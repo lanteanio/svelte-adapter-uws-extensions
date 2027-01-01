@@ -109,8 +109,9 @@ it.runIf(nativeTestServer).each([
 	await expect.poll(viewer.drawn, WAIT).toEqual({ first: 3, later: 2 });
 	later.socket.close();
 	await expect.poll(viewer.drawn, WAIT).toEqual({ first: 3 });
-	// Nobody sees the viewer, on either instance.
-	expect((await watching.cursors.list(ROOM)).map(({ user }) => user.id)).toEqual(['first']);
+	// Nobody sees the viewer, on either instance. On a Cluster the removal can be
+	// announced before the node that stores the room has taken it.
+	await expect.poll(async () => (await watching.cursors.list(ROOM)).map(({ user }) => user.id), WAIT).toEqual(['first']);
 	expect(watching.server.platform.subscribers(TAP)).toBe(1);
 
 	const [ws] = watching.server.wsConnections;
@@ -174,6 +175,9 @@ it.runIf(nativeTestServer)('sends nothing to a viewer without a grant, also when
 	release.resolve();
 
 	const x = ({ tap }) => tap().flatMap(({ event, data }) => event === 'bulk' ? data : event === 'update' ? [data] : []).at(-1)?.data.x;
+	const events = ({ tap }) => tap().map(({ event }) => event);
+	// Both reads go on in the order of their requests, so the other one has ended too.
+	await expect.poll(() => events(granted), WAIT).toContain('bulk');
 	await expect.poll(() => x(granted), WAIT).toBe(1);
 	mover.move(2);
 	await expect.poll(() => x(granted), WAIT).toBe(2);
@@ -182,8 +186,6 @@ it.runIf(nativeTestServer)('sends nothing to a viewer without a grant, also when
 	// The clock, its own key and a move that was late on a Cluster can come before
 	// the withdrawal. Nothing comes after it, and never what Redis was read for.
 	expect(revoked.tap()).toHaveLength(sent);
-	const events = ({ tap }) => tap().map(({ event }) => event);
-	expect(events(granted)).toContain('bulk');
 	expect(events(revoked)).not.toContain('bulk');
 	expect([stranger, revoked, granted].map(({ ws }) => ws.getTopics().toSorted())).toEqual([[], [], [TAP, ROOM].toSorted()]);
 });
@@ -216,6 +218,8 @@ it.runIf(nativeTestServer).each([
 	mover.send({ type: 'cursor', topic: 'other', data: { x: 1 } });
 	const named = (viewer, tap) => viewer.tap(tap).flatMap(({ event, data }) => event === 'catalog' ? data : event === 'join' ? [data] : []).map(({ user }) => user.id);
 	for (const viewer of viewers) for (const tap of [TAP, other]) await expect.poll(() => named(viewer, tap), WAIT).toContain('mover');
+	// A join is announced before it is stored, and a Cluster does both on two nodes.
+	await expect.poll(async () => (await peer.cursors.list(ROOM)).length, WAIT).toBe(1);
 	const [{ key }] = await peer.cursors.list(ROOM);
 
 	leave(local, mover);
@@ -225,7 +229,7 @@ it.runIf(nativeTestServer).each([
 	mover.move(2);
 	mover.send({ type: 'cursor', topic: 'other', data: { x: 2 } });
 	await expect.poll(async () => (await peer.cursors.list('other')).map(({ data }) => data.x), WAIT).toEqual([2]);
-	expect(await peer.cursors.list(ROOM)).toEqual([]);
+	await expect.poll(() => peer.cursors.list(ROOM), WAIT).toEqual([]);
 	for (const instance of [local, peer]) {
 		const late = await open(instance, 'late');
 		await instance.cursors.attach(late.ws, ROOM, instance.platform);
