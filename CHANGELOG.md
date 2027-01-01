@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The package requires `pg` 8.13.0 and `ioredis` 5.11.1 or later. Earlier versions of `pg` ignore the deadline of a single statement, so a call waited 30 seconds for a lost answer where the package allows less. Earlier versions of `ioredis` ignore `clusterNodeRetryStrategy`, and on a Cluster with `enableAutoPipelining` they lost the last changes of a session at shutdown. npm installs the matching versions next to older ones of your app. Raise an `overrides` or `resolutions` pin that holds them lower.
 - Many Redis commands at once no longer stop the server for garbage collection. The command deadline kept answered commands in memory: with 100 in flight a collection took up to 27 ms, now below 1 ms. The deadline itself is unchanged.
 - A Redis command that is alone in flight needs no timers and no listener of its own anymore. `commandTimeout` and `socketTimeout` each use one timer for the whole connection and pass at the same moment as before.
+- Every command on a client from `createRedisClient` costs the driver less. The client had replaced a counter on the ioredis connection by an accessor, which makes V8 look up every property of that connection in a hash table.
 
 ## [0.6.0] - 2026-12-31
 

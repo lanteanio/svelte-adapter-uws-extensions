@@ -1,7 +1,7 @@
 import Redis from 'ioredis';
 import { ConnectionError, TimeoutError, isNetworkFailure } from './errors.js';
 import { MAX_REDIS_QUEUED_COMMANDS } from './caps.js';
-import { monotonicNow, setTimer, clearTimer } from './runtime.js';
+import { clearTimer, microtask, monotonicNow, setTimer } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from './diagnostic.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
@@ -69,22 +69,13 @@ function trackHandshake(redis, startQueuedDeadline) {
 	let base = null;
 	let auth = null;
 	let passwordlessDefaultReported = false;
-	let attempts = redis.retryAttempts || 0;
-	let suppressRetryReset = false;
-	if (Object.getOwnPropertyDescriptor(redis, 'retryAttempts')?.configurable !== false) {
-		Object.defineProperty(redis, 'retryAttempts', {
-			configurable: true,
-			enumerable: true,
-			get() { return attempts; },
-			set(value) {
-				if (suppressRetryReset && value === 0) {
-					suppressRetryReset = false;
-					return;
-				}
-				suppressRetryReset = false;
-				attempts = value;
-			}
-		});
+
+	// ioredis sets retryAttempts to zero right after it asked for ready, also
+	// when that is refused here. An accessor in its place would make every other
+	// property of the connection slow to read.
+	function keepRetryAttempts(conn) {
+		const attempts = conn.retryAttempts;
+		microtask(() => { conn.retryAttempts = attempts; });
 	}
 
 	function releaseWaiter(attempt, command) {
@@ -135,7 +126,6 @@ function trackHandshake(redis, startQueuedDeadline) {
 		}
 		auth = null;
 		passwordlessDefaultReported = false;
-		suppressRetryReset = false;
 		if (attempt.ready) {
 			redis.retryAttempts = 0;
 			setStatus.call(redis, 'ready');
@@ -199,16 +189,15 @@ function trackHandshake(redis, startQueuedDeadline) {
 		if (status === 'ready') {
 			// A delayed metadata callback can finish after the socket has closed.
 			if (this.status !== 'connect' || !this.stream || this.stream.destroyed) {
-				suppressRetryReset = true;
+				keepRetryAttempts(this);
 				return;
 			}
 			if (auth) {
 				if (!auth.error && this.stream === auth.socket) auth.ready = true;
-				suppressRetryReset = true;
+				keepRetryAttempts(this);
 				return;
 			}
 		}
-		suppressRetryReset = false;
 		if (auth && (status === 'close' || status === 'end')) {
 			const failed = auth;
 			auth = null;

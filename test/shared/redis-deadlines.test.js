@@ -2,6 +2,7 @@
 // connection that answers.
 
 import { createServer } from 'node:net';
+import { setFlagsFromString } from 'node:v8';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRedisClient } from '../../src/redis/index.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
@@ -240,4 +241,16 @@ it('gives the next connection its own silence', async () => {
 	expect(redis.stream.destroyed).toBe(false);
 	clock.advance(150);
 	expect(redis.stream.destroyed).toBe(true);
+});
+
+it('keeps the properties of a connection fast to read', async () => {
+	const { url } = await peer();
+	setFlagsFromString('--allow-natives-syntax');
+	const isFast = new Function('value', 'return %HasFastProperties(value)');
+	setFlagsFromString('--no-allow-natives-syntax');
+	const client = createRedisClient({ url, autoShutdown: false });
+	const copy = client.duplicate();
+	cleanup.push(() => { client.redis.disconnect(); copy.disconnect(); });
+	await Promise.all([client.redis.ping(), copy.ping()]);
+	expect([isFast(client.redis), isFast(copy)]).toEqual([true, true]);
 });
