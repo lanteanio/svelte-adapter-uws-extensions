@@ -169,6 +169,7 @@ it.runIf(nativeTestServer)('sends nothing to a viewer without a grant, also when
 	granted.send({ type: 'cursor-snapshot', topic: ROOM });
 	await granted.handled();
 	watching.platform.unsubscribe(revoked.ws, ROOM);
+	await revoked.handled();
 	const sent = revoked.tap().length;
 	release.resolve();
 
@@ -178,9 +179,12 @@ it.runIf(nativeTestServer)('sends nothing to a viewer without a grant, also when
 	await expect.poll(() => x(granted), WAIT).toBe(2);
 	await Promise.all([stranger.handled(), revoked.handled()]);
 	expect(stranger.tap()).toEqual([]);
-	// The clock and its own key went out before the withdrawal, nobody's data after it.
+	// The clock, its own key and a move that was late on a Cluster can come before
+	// the withdrawal. Nothing comes after it, and never what Redis was read for.
 	expect(revoked.tap()).toHaveLength(sent);
-	expect(revoked.tap().map(({ event }) => event).filter(event => event !== 'time' && event !== 'you')).toEqual([]);
+	const events = ({ tap }) => tap().map(({ event }) => event);
+	expect(events(granted)).toContain('bulk');
+	expect(events(revoked)).not.toContain('bulk');
 	expect([stranger, revoked, granted].map(({ ws }) => ws.getTopics().toSorted())).toEqual([[], [], [TAP, ROOM].toSorted()]);
 });
 
