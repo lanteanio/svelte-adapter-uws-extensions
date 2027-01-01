@@ -10,6 +10,7 @@ import { constants, performance, PerformanceObserver } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createCursor } from '../src/redis/cursor.js';
 import { createRedisClient } from '../src/redis/index.js';
+import { createPresence } from '../src/redis/presence.js';
 import { mockPlatform } from '../test/helpers/mock-platform.js';
 import { mockWs } from '../test/helpers/mock-ws.js';
 
@@ -105,6 +106,16 @@ const cursorRoom = (of) => () => withClient(async (writer) => withClient(async (
 }));
 row('cursor: commands for the positions of a room', 2, cursorRoom('commands'));
 row('cursor: round trips for the positions of a room', 1, cursorRoom('trips'));
+
+const joinRoom = (of) => () => withClient(async (client) => {
+	const presence = createPresence(client, { key: 'id', select: ({ id }) => ({ id }) }), platform = mockPlatform();
+	try {
+		await presence.join(mockWs({ id: 'first' }), 'room', platform);
+		return (await traffic(client, () => presence.join(mockWs({ id: 'second' }), 'room', platform)))[of];
+	} finally { presence.destroy(); }
+});
+row('presence: commands for a join', 3, joinRoom('commands'));
+row('presence: round trips for a join', 2, joinRoom('trips'));
 
 let over = 0;
 for (const { name, limit, measure } of rows) {

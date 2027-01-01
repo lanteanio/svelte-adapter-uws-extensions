@@ -204,35 +204,47 @@ function acceptedFields(fields, acceptsField) {
 }
 
 /**
+ * Parse one row of the per-topic hash. Applies the field rule on the entry's
+ * `data` that the local join applies, and the tracker's `update()` rule on its
+ * `fields`: anything with write access to the hash can store names neither
+ * path writes.
+ * @param {string} raw
+ * @param {(k: string) => boolean} acceptsField - the tracker's `fromServer` field rule
+ * @returns {any} the entry, or undefined when the row is corrupted
+ */
+export function parseEntry(raw, acceptsField) {
+	let entry;
+	try { entry = JSON.parse(raw); } catch { return undefined; }
+	// A stored value that is not an entry with object data (`null`, a
+	// number, an object without `data`) is corrupt too: every consumer
+	// reads entry.data as the user's identity.
+	if (entry === null || typeof entry !== 'object' || Array.isArray(entry) || entry.data === null || typeof entry.data !== 'object' || Array.isArray(entry.data)) return undefined;
+	entry.data = withoutReservedNames(entry.data);
+	entry.fields = acceptedFields(entry.fields, acceptsField);
+	return entry;
+}
+
+/**
  * Parse the per-topic hash HGETALL result into a Map<userKey, {data, ts}>.
  * Staleness filtering and cross-instance deduplication are no longer
  * needed: the new storage layout uses one field per userKey (Redis
  * collapses cross-instance writes via HSET on the same field), and per-
  * field HPEXPIRE removes stale entries before HGETALL sees them. So this
- * is now just a JSON-parse + drop-corrupted loop, plus the field rule on each
- * entry's `data` that the local join applies, and the tracker's `update()`
- * rule on its `fields`: anything with write access to the hash can store
- * names neither path writes.
+ * is now just parsing and dropping corrupted rows.
  * @param {Record<string, string>} all
- * @param {(k: string) => boolean} acceptsField - the tracker's `fromServer` field rule
+ * @param {(k: string) => boolean} acceptsField
  */
 export function parseEntries(all, acceptsField) {
 	const seen = new Map();
 	for (const userKey of Object.keys(all)) {
-		let entry;
-		try {
-			entry = JSON.parse(all[userKey]);
-		} catch { continue; /* corrupted entry */ }
-		// A stored value that is not an entry with object data (`null`, a
-		// number, an object without `data`) is corrupt too: every consumer
-		// reads entry.data as the user's identity.
-		if (entry === null || typeof entry !== 'object' || Array.isArray(entry) || entry.data === null || typeof entry.data !== 'object' || Array.isArray(entry.data)) continue;
-		entry.data = withoutReservedNames(entry.data);
-		entry.fields = acceptedFields(entry.fields, acceptsField);
-		seen.set(userKey, entry);
+		const entry = parseEntry(all[userKey], acceptsField);
+		if (entry) seen.set(userKey, entry);
 	}
 	return seen;
 }
+
+/** The field revisions of a clock that has none yet. Most members never update a field. */
+const NO_REVISIONS = new Map();
 
 // A Redis row's incarnation survives identity changes but ends on the final leave.
 // A full snapshot covers every durable field at its revision. Later partial updates
@@ -246,7 +258,7 @@ export function snapshotClock(entry, incarnation, revision) {
 			entry.fieldsBytes = undefined;
 			entry.fieldRevisions = undefined;
 		}
-		entry.relayClock = { incarnation, identity: revision, floor: revision, fields: new Map() };
+		entry.relayClock = { incarnation, identity: revision, floor: revision, fields: NO_REVISIONS };
 	} else {
 		prior.identity = Math.max(prior.identity, revision);
 		prior.floor = Math.max(prior.floor, revision);
@@ -262,6 +274,7 @@ export function knownRevision({ relayClock: clock }) {
 export function acceptsDurable(clock, name, revision) {
 	if (!clock || !Number.isSafeInteger(revision) || revision < 1) return true;
 	if (revision <= (clock.fields.get(name) ?? clock.floor)) return false;
+	if (clock.fields === NO_REVISIONS) clock.fields = new Map();
 	clock.fields.set(name, revision);
 	return true;
 }

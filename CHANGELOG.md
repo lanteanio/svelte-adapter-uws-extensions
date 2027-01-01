@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Redis command that is alone in flight needs no timers and no listener of its own anymore. `commandTimeout` and `socketTimeout` each use one timer for the whole connection and pass at the same moment as before.
 - Every command on a client from `createRedisClient` costs the driver less. The client had replaced a counter on the ioredis connection by an accessor, which makes V8 look up every property of that connection in a hash table.
 - `attach()`, `snapshot()` and `list()` of the Redis cursor read a room in one round trip and two commands, before in three and four. The first read of a room on a server that has no mover there takes two.
+- A Redis presence join takes two round trips instead of three: the list is read while the reservation is on its way. Members whose ids are small numbers also cost less to read.
 
 ## [0.6.0] - 2026-12-31
 
