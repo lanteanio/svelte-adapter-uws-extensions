@@ -239,6 +239,39 @@ describe('platform capability activation contracts', () => {
 		expect(duplicate).not.toHaveBeenCalled();
 	});
 
+	it('still refuses a platform without metrics or with a value that is none', async () => {
+		const redis = mockRedisClient('pc-no-metrics:');
+		for (const [change, problem] of [
+			[(platform) => { delete platform.metrics; }, 'missing'],
+			[(platform) => { Object.defineProperty(platform, 'metrics', { value: 'text' }); }, 'wrong-kind']
+		]) {
+			const platform = mockPlatform();
+			change(platform);
+			const bus = createPubSubBus(redis);
+			cleanups.push(() => bus.deactivate());
+			await expect(bus.activate(platform)).rejects.toMatchObject({
+				code: PLATFORM_ACTIVATION_FAILED,
+				failures: [{ member: 'metrics', problem, expected: 'object' }]
+			});
+		}
+	});
+
+	it('runs the getters and private fields of a platform class on the platform itself', async () => {
+		const source = mockPlatform();
+		class Platform {
+			#pressure = source.pressure;
+			get pressure() { return this.#pressure; }
+		}
+		const platform = new Platform();
+		for (const key of Reflect.ownKeys(source)) {
+			if (key !== 'pressure') Object.defineProperty(platform, key, Object.getOwnPropertyDescriptor(source, key));
+		}
+		const rate = createPublishRateAggregator(mockRedisClient('pc-private:'));
+		cleanups.push(() => rate.deactivate());
+		await rate.activate(platform);
+		expect(rate.rateOf('room')).toBe(0);
+	});
+
 	it('pubsub.hooks.open reports PLATFORM_ACTIVATION_FAILED once and leaves the connection open', async () => {
 		const client = mockRedisClient('pc-open:');
 		const platform = mockPlatform();
@@ -396,6 +429,27 @@ describe('platform capability activation contracts', () => {
 			server.platform.unheardOf = () => {};
 			server.platform[Symbol.for('adapter-uws.platform.unheard-of')] = () => {};
 			expect(hiddenMembers(server.platform, wrapped)).toEqual(['unheardOf', 'adapter-uws.platform.unheard-of']);
+		});
+
+		it('leaves the metrics of the adapter off when a coordinator starts', async () => {
+			const server = await createTestServer({ handler: {} });
+			cleanups.push(() => server.close());
+			// The adapter makes its registry on the first read and counts from then on.
+			const read = vi.spyOn(server.platform, 'metrics', 'get');
+			const redis = mockRedisClient('pc-metrics:');
+			const options = { platformContract: TEST_PLATFORM_CONTRACT };
+			for (const coordinator of [
+				createPubSubBus(redis, options),
+				createShardedBus(redis, options),
+				createPublishRateAggregator(redis, options),
+				createNotifyBridge(mockPgClient(), { ...options, channel: 'events', autoReconnect: false })
+			]) {
+				cleanups.push(() => coordinator.deactivate());
+				await coordinator.activate(server.platform);
+				if (coordinator.wrap) await coordinator.activate(coordinator.wrap(server.platform));
+			}
+			expect(read).not.toHaveBeenCalled();
+			expect(server.platform.metrics.serialize()).toContain('# TYPE');
 		});
 
 		// The adapter tells a page's own join from one of server code by a mark on
