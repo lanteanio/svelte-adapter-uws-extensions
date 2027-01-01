@@ -1,4 +1,4 @@
-import { REDIS_NOW, STAMP_JSON } from '../../shared/scripts.js';
+import { READ_REDIS_NOW, REDIS_NOW, STAMP_JSON } from '../../shared/scripts.js';
 import { JSON_PARTS } from '../../shared/json-parts.js';
 import { usesReplicaReads } from '../../shared/cluster.js';
 import { evalCached } from '../../shared/eval-cached.js';
@@ -45,20 +45,63 @@ export function erasureReader(redis) {
 	};
 }
 
+const ROOM_STATE = `${REDIS_NOW}
+local token = redis.call('HGET', KEYS[1], '\\0cursor.active')
+return {now, token or '', token and 1 or redis.call('EXISTS', KEYS[1])}`;
+
+// Undefined once the erasure of a member has retired this generation.
+async function readGeneration(redis, hash, token) {
+	try { return await redis.hgetall(generationKey(hash, token)); }
+	catch (error) { if (!error.message.startsWith('WRONGTYPE')) throw error; }
+}
+
+const changed = () => new Error('Cursor generation changed during read');
+
 // An erasure can retire the generation between either read. Retry against
 // the canonical hash in that case, including after a WRONGTYPE tombstone.
+// Redis runs both commands in the order they are sent, the check last. Two
+// replicas would not, so there the check waits for the rows.
 export async function readSnapshot(redis, hash, all) {
+	const replicas = usesReplicaReads(redis);
 	for (let attempt = 0; attempt < 3; attempt++) {
 		const token = all[ACTIVE_FIELD];
 		if (!token) return all;
-		const key = generationKey(hash, token);
-		let rows;
-		try { rows = await redis.hgetall(key); }
-		catch (error) { if (!error.message.startsWith('WRONGTYPE')) throw error; }
-		all = await redis.hgetall(hash);
+		const read = readGeneration(redis, hash, token);
+		if (replicas) await read;
+		const [rows, room] = await Promise.all([read, redis.hgetall(hash)]);
+		all = room;
 		if (rows && all[ACTIVE_FIELD] === token) return rows;
 	}
-	throw new Error('Cursor generation changed during read');
+	throw changed();
+}
+
+/**
+ * The rows of a room and the time of its primary, which judges their age.
+ * With the generation that was active last time the answer takes one round
+ * trip: its rows, and behind them whether it still is the active one.
+ *
+ * @param {any} redis
+ * @param {string} hash
+ * @param {string} [known] - the generation to try first
+ * @returns {Promise<{ all: Record<string, string>, now: number, token?: string }>}
+ */
+export async function readRoom(redis, hash, known) {
+	if (usesReplicaReads(redis)) {
+		const [all, now] = await Promise.all([redis.hgetall(hash).then(rows => readSnapshot(redis, hash, rows)), evalCached(redis, READ_REDIS_NOW, 1, hash)]);
+		return { all, now };
+	}
+	for (let attempt = 0; attempt < 4; attempt++) {
+		if (!known) {
+			const [all, now] = await Promise.all([redis.hgetall(hash), evalCached(redis, READ_REDIS_NOW, 1, hash)]);
+			known = all[ACTIVE_FIELD];
+			if (!known) return { all, now };
+		}
+		const [all, [now, token, exists]] = await Promise.all([readGeneration(redis, hash, known), evalCached(redis, ROOM_STATE, 1, hash)]);
+		if (all && token === known) return { all, now, token };
+		if (!exists) return { all: {}, now };
+		known = token;
+	}
+	throw changed();
 }
 
 // A suffix keeps a non-empty first hash tag in the same slot. Without one,

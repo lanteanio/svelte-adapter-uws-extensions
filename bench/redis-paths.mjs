@@ -8,7 +8,10 @@
 
 import { constants, performance, PerformanceObserver } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { createCursor } from '../src/redis/cursor.js';
 import { createRedisClient } from '../src/redis/index.js';
+import { mockPlatform } from '../test/helpers/mock-platform.js';
+import { mockWs } from '../test/helpers/mock-ws.js';
 
 const url = process.env.BENCH_REDIS_URL ?? process.env.INTEGRATION_REDIS_URL;
 if (!url) throw new Error('Set BENCH_REDIS_URL to an isolated Redis');
@@ -16,10 +19,12 @@ const wanted = new RegExp(process.argv[2] ?? '.');
 
 /** @type {Array<{ name: string, limit: number, measure: () => Promise<number> }>} */
 const rows = [];
+/** The rows so far, so that each has keys of its own. */
+let measured = 0;
 const row = (name, limit, measure) => { rows.push({ name, limit, measure }); };
 
 async function withClient(work, options) {
-	const client = createRedisClient({ url, keyPrefix: 'bench:' + process.pid + ':', autoShutdown: false, options });
+	const client = createRedisClient({ url, keyPrefix: 'bench:' + process.pid + ':' + measured + ':', autoShutdown: false, options });
 	try {
 		await client.redis.ping();
 		return await work(client);
@@ -33,6 +38,28 @@ async function timersSetBy(work) {
 	globalThis.setTimeout = function () { count++; return native.apply(this, arguments); };
 	try { await work(); } finally { globalThis.setTimeout = native; }
 	return count;
+}
+
+/** What `work` sends to Redis, and how often it waits for an answer before it goes on. */
+async function traffic({ redis }, work) {
+	const send = redis.sendCommand;
+	const seen = { commands: 0, trips: 0 };
+	let open = 0;
+	redis.sendCommand = function (command, stream) {
+		// The EXPIRE inside a pipeline is a command too, and no trip of its own.
+		seen.commands++;
+		if (open++ === 0) seen.trips++;
+		const done = () => { open--; };
+		command.promise.then(done, done);
+		return send.call(this, command, stream);
+	};
+	try { await work(); } finally { redis.sendCommand = send; }
+	return seen;
+}
+
+async function until(check) {
+	for (let i = 0; i < 400; i++) { if (await check()) return; await sleep(5); }
+	throw new Error('The state for the measurement did not come about');
 }
 
 async function inBursts(redis, bursts, size) {
@@ -63,9 +90,26 @@ row('client: pauses for garbage collection for 1,000 times 100 commands at once,
 	return paused;
 }));
 
+const cursorRoom = (of) => () => withClient(async (writer) => withClient(async (reader) => {
+	const options = { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 };
+	const origin = createCursor(writer, options), watching = createCursor(reader, options), platform = mockPlatform();
+	try {
+		for (let i = 0; i < 10; i++) {
+			const ws = mockWs({ id: 'user-' + i });
+			await origin.attach(ws, 'room', platform);
+			origin.update(ws, 'room', { x: i }, platform);
+		}
+		await until(async () => (await watching.list('room')).length === 10);
+		return (await traffic(reader, () => watching.list('room')))[of];
+	} finally { origin.destroy(); watching.destroy(); }
+}));
+row('cursor: commands for the positions of a room', 2, cursorRoom('commands'));
+row('cursor: round trips for the positions of a room', 1, cursorRoom('trips'));
+
 let over = 0;
 for (const { name, limit, measure } of rows) {
 	if (!wanted.test(name)) continue;
+	measured++;
 	const begun = performance.now(), value = await measure();
 	if (!(value <= limit)) over++;
 	console.log(`${value <= limit ? 'ok  ' : 'OVER'} ${String(Number(value.toFixed(2))).padStart(8)}  limit ${String(limit).padEnd(6)} ${name} (${Math.round(performance.now() - begun)} ms)`);
