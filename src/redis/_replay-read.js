@@ -1,7 +1,8 @@
 import { CALLER_FLOOR } from './_replay-sequence.js';
 import { evalCachedName } from '../shared/eval-cached.js';
-import { execMultiSlot, firstCommandError } from '../shared/cluster.js';
+import { execMultiSlot } from '../shared/cluster.js';
 import { withBreaker } from '../shared/breaker.js';
+import { createSharedReads } from '../shared/shared-reads.js';
 import { EPOCH_SCRIPT, FRESH_EPOCH, VACANT_EPOCH, VACANT_TTL_SECONDS } from './_replay-topics.js';
 
 // A presented generation, current counter and retained entries share one
@@ -44,7 +45,7 @@ return {seq, current, 0, floor, ${stream
 `;
 }
 
-export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, outdated, stream = false }) {
+export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, outdated, decode, stream = false }) {
 	const { keys } = topics;
 	const vacantTtl = ttl || VACANT_TTL_SECONDS;
 	const READ_SCRIPT = readScript(stream);
@@ -69,14 +70,6 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, o
 		if (kept) return parseInt(kept[1], 10);
 		return state === 'c' || state?.startsWith('c:') || state?.startsWith('f:') ? parseInt(await redis.get(keys.seq(topic)) ?? '0', 10) : 0;
 	}
-	// A topic's current generation (EPOCH_SCRIPT): its seq space's epoch, or
-	// its vacant token while it has none, drawn and kept when `create` is set.
-	// Without `create` a topic with no token answers null and gets no key: the
-	// resume hook asks about topics a client names. An old client that presents
-	// no epoch SKIPS the comparison entirely (an unconditional match).
-	function epochCommand(topic, create) {
-		return [evalCachedName(redis, EPOCH_SCRIPT), 3, keys.seq(topic), keys.epoch(topic), keys.vacant(topic), topics.drawEpoch(), vacantTtl, create ? '1' : '0'];
-	}
 	/** @param {string} raw */
 	function parseEpoch(topic, raw) {
 		if (raw === '' || raw === null || raw === undefined) return null;
@@ -85,30 +78,12 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, o
 		return epoch;
 	}
 
+	// A topic's current generation (EPOCH_SCRIPT): its seq space's epoch, or
+	// its vacant token while it has none, which the script draws and keeps.
 	async function currentEpoch(topic) {
-		const [name, ...args] = epochCommand(topic, true);
+		const name = evalCachedName(redis, EPOCH_SCRIPT);
+		const args = [3, keys.seq(topic), keys.epoch(topic), keys.vacant(topic), topics.drawEpoch(), vacantTtl, '1'];
 		return parseEpoch(topic, await withBreaker(b, () => redis[name](...args))) ?? 0;
-	}
-
-	// Batched read for the resume hook: one pipeline round trip on standalone,
-	// per-node fan-out on Cluster (each command is single-slot; the batch may
-	// cross slots, which execMultiSlot handles). A topic with no generation to
-	// compare reads as -1, which no presented epoch matches.
-	async function currentEpochs(names) {
-		const commands = names.map((t) => epochCommand(t, false));
-		const res = await withBreaker(b, async () => {
-			const results = await execMultiSlot(redis, commands);
-			const error = firstCommandError(results);
-			if (error) throw error;
-			return results;
-		});
-		const out = new Map();
-		for (let i = 0; i < names.length; i++) {
-			const [err, val] = res[i];
-			if (err) throw err;
-			out.set(names[i], parseEpoch(names[i], val) ?? -1);
-		}
-		return out;
 	}
 
 	/**
@@ -127,5 +102,10 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, o
 		return { lost: before || outdated(topic), seq: parseInt(reply[0], 10) || 0, epoch: parseEpoch(topic, reply[1]), stale: Number(reply[2]) === 1, floor: reply[3] === '' ? null : Number(reply[3]), raw: reply[4] };
 	}
 
-	return { currentEpoch, currentEpochs, currentSeq, readGeneration, readStamped };
+	const readShared = createSharedReads((begin, topic, epoch, create, callerCursor) => withBreaker(b, async () => {
+		const read = await readGeneration(topic, begin(), epoch, create, callerCursor);
+		return { ...read, entries: read.raw.map(entry => decode(topic, entry)) };
+	}));
+
+	return { currentEpoch, currentSeq, readGeneration, readShared, readStamped };
 }

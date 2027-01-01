@@ -288,16 +288,15 @@ export function parseReplayOptions(prefix, options) {
 
 /**
  * Shared `hooks.ws.resume` hook body for the replay stores. Loops over the
- * client's per-topic lastSeenSeqs. For each topic it compares the client's
- * presented epoch (ctx.lastSeenEpochs, threaded by the adapter; absent ->
- * the baseline 0) to the topic's stored epoch. On a MATCH it gap-fills via
- * the store's replay() pipeline, which already detects + emits truncation
- * per topic. On a MISMATCH the seq space reset since the client last saw
- * it, so it SKIPS gap-fill for that topic and emits a `rehydrate` marker on
- * the same `__replay:{topic}` channel the client already handles for
- * `truncated`/`denied`, telling the client to drop its stale offset and
- * re-read from scratch instead of being served a reset seq space as if it
- * were contiguous.
+ * client's per-topic lastSeenSeqs and gap-fills each topic via the store's
+ * replay(), which compares the client's presented epoch (ctx.lastSeenEpochs,
+ * threaded by the adapter) to the stored one in the same read as the entries.
+ * On a MATCH it sends them, and detects + emits truncation per topic. On a
+ * MISMATCH the seq space reset since the client last saw it, so it sends no
+ * entry and emits a `rehydrate` marker on the same `__replay:{topic}` channel
+ * the client already handles for `truncated`/`denied`, telling the client to
+ * drop its stale offset and re-read from scratch instead of being served a
+ * reset seq space as if it were contiguous.
  *
  * Additive epoch semantics: a topic the client presented NO epoch for (old
  * client, or one that never received an epoch) is always a match and
@@ -306,10 +305,9 @@ export function parseReplayOptions(prefix, options) {
  * bumps a fresh topic's epoch 0 -> 1. Only a presented integer epoch that
  * differs from the stored one is a reset.
  *
- * Resume is the reconnect-storm hot path, so the store round-trips are
- * batched: every needed epoch read goes through ONE `currentEpochs` call
- * (one pipeline/query round trip instead of one per topic), and the
- * per-topic gap-fills run through a bounded worker pool (at most
+ * Resume is the reconnect-storm hot path: a topic costs one read, which the
+ * store shares between the clients that ask for it at the same moment. The
+ * gap-fills of one client run through a bounded worker pool (at most
  * `RESUME_REPLAY_CONCURRENCY` concurrent `replay()` calls) so large topic
  * sets cannot exhaust client in-flight limits. Each topic's own frame order
  * is preserved by its replay call, and topics settle independently: a
@@ -331,13 +329,12 @@ export function parseReplayOptions(prefix, options) {
  * floor for that topic (at-least-once rather than a gap).
  *
  * @param {{
- *   currentEpochs: (topics: string[]) => Promise<Map<string, number>>,
  *   replay: (ws: any, topic: string, sinceSeq: number, platform: any, reqId?: any, epoch?: number, preAuthorized?: symbol) => Promise<number | undefined>,
  *   onTruncate?: () => void
  * }} store
  * @returns {(ws: any, ctx: any) => Promise<Record<string, number> | undefined>}
  */
-export function createResumeHook({ currentEpochs, replay, authorize = checkResumeAccess, onTruncate }) {
+export function createResumeHook({ replay, authorize = checkResumeAccess, onTruncate }) {
 	// Per-hook, NOT module-global. A module-level latch is shared by every
 	// store in the process and by every test file that touches one, which made
 	// the report both order-dependent and permanently silenced after whoever
@@ -392,8 +389,8 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 			}
 		}
 		// Authorize BEFORE any per-topic work. Without this, an unauthorized
-		// topic name still reached currentEpochs, whose stores memoize every
-		// topic they are asked about - so a spray of forged names evicted the
+		// topic name still reached the store, which memoizes the epoch of every
+		// topic it is asked about - so a spray of forged names evicted the
 		// real topics' memoized epochs, and the next `subscribed` ack carried
 		// epoch 0 for a topic whose real epoch had climbed, sending healthy
 		// clients into a full rehydrate instead of a gap-fill. replay() is
@@ -422,13 +419,6 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 			if (verdicts[i]) authorized.push(entries[i]);
 		}
 
-		const epochTopics = [];
-		if (presented !== null) {
-			for (const [topic] of authorized) {
-				if (Number.isInteger(presented[topic])) epochTopics.push(topic);
-			}
-		}
-		const have = epochTopics.length > 0 ? await currentEpochs(epochTopics) : null;
 		/** @type {Map<string, number | null>} */
 		const resumedEpochs = new Map();
 		const grant = createResumeGrant(resumedEpochs);
@@ -439,20 +429,10 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 			// start). Negative values also fall through; the store's replay()
 			// validates internally as defense-in-depth.
 			const seq = Number.isInteger(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0;
-			const want = presented && Number.isInteger(presented[topic]) ? presented[topic] : null;
-			if (want !== null) {
-				const haveEpoch = /** @type {Map<string, number>} */ (have).get(topic) ?? -1;
-				const wireEpoch = haveEpoch >= 0 ? haveEpoch : null;
-				resumedEpochs.set(topic, wireEpoch);
-				if (haveEpoch < 0 || want !== haveEpoch) {
-					ctx.platform.send(ws, '__replay:' + topic, 'rehydrate', { epoch: wireEpoch });
-					continue;
-				}
-			}
-			// The presented epoch goes along, so the store checks it again in the
-			// same read as the entries: a reset between the compare above and that
-			// read answers truncated rather than the new numbering.
-			pendingFills.push({ topic, seq, want: want === null ? undefined : want });
+			// The store checks the epoch in the same read as the entries, so a
+			// reset in between cannot answer with the new numbering.
+			const want = presented && Number.isInteger(presented[topic]) ? presented[topic] : undefined;
+			pendingFills.push({ topic, seq, want });
 		}
 		// Prototype-free so a hostile topic name (e.g. __proto__) still lands
 		// as an own property instead of being silently swallowed by the

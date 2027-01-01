@@ -9,8 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Clients that come back together share the reads of a [replay store](docs/extensions/redis-replay.md#session-resumption-resumehook). 1,000 clients that resume one topic cost two reads instead of 2,000, on Redis and PostgreSQL. A client that comes back alone causes one round trip for each topic, and no longer one before that for the epochs.
+
 ### Fixed
 
+- PostgreSQL replay no longer refuses clients that come back together. With more than 100 at once on a server the rest got `PG_CAPACITY_EXCEEDED` and had to load everything again. `read()`, `since()`, `seq()`, `gap()`, `currentEpoch()` and the resume hook now [wait for a slot](docs/replay-topics.md#waits), as publishes do.
 - Claiming, completing or requeuing a PostgreSQL alarm no longer fails when the database runs at `repeatable read` and another server changes the same counter. With `pg` before 8.23.1 the second attempt ended in `Cannot read properties of undefined (reading 'rows')`.
 - The package requires `pg` 8.13.0 and `ioredis` 5.11.1 or later. Earlier versions of `pg` ignore the deadline of a single statement, so a call waited 30 seconds for a lost answer where the package allows less. Earlier versions of `ioredis` ignore `clusterNodeRetryStrategy`, and on a Cluster with `enableAutoPipelining` they lost the last changes of a session at shutdown. npm installs the matching versions next to older ones of your app. Raise an `overrides` or `resolutions` pin that holds them lower.
 

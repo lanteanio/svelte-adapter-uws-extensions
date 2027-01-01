@@ -206,6 +206,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 	const maxReserved = Math.ceil(maxInFlight / 2);
 	let reserved = 0, first = null, last = null;
 	const replay = {
+		limit: maxInFlight,
 		// Refused at the limit, for a start that nobody has queued.
 		reserve(operation) {
 			if (inFlight >= maxInFlight) throw capacityError(operation);

@@ -21,6 +21,18 @@ function bytes({ batch, topic, event, payload, userId, values }) {
 
 function direct(fn, ...args) { return fn(...args); }
 
+/**
+ * How long one statement of a store may take, from the line for a slot to the
+ * answer. pg starts the query timeout after the checkout. A busy pool without a
+ * checkout limit can take longer than that to hand out a connection.
+ */
+export function statementBudget(client) {
+	const options = client.pool?.options;
+	return options?.query_timeout > 0
+		? Math.min(2147483647, Number(options.query_timeout) + Number(options.connectionTimeoutMillis || 30000))
+		: 30000;
+}
+
 // Each edge points from an earlier call to a later one. A batch adds all
 // its edges synchronously. Only the last predecessor to finish starts it.
 // `places` is the line for a slot of the pool, undefined on a client without
@@ -31,11 +43,7 @@ export function createReplayQueue(client, { breaker, ensure, starting, opened, p
 	const owned = ownsPgPool(client);
 	const options = client.pool?.options;
 	const queryMs = options?.query_timeout > 0 ? Number(options.query_timeout) : 30000;
-	// pg starts the query timeout after the checkout. A busy pool without a
-	// checkout limit can take longer than that to hand out a connection.
-	const timeout = options?.query_timeout > 0
-		? Math.min(2147483647, queryMs + Number(options.connectionTimeoutMillis || 30000))
-		: queryMs;
+	const timeout = statementBudget(client);
 	const waiting = breaker && new Set();
 	let barrier, releaseClose, off;
 

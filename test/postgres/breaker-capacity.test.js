@@ -290,11 +290,17 @@ function heldClient() {
 	cleanup.push(async () => { release({ rows: [] }); await held; });
 	return { client, pool, async settle() { release({ rows: [] }); await held; } };
 }
+// Replay reads wait for a slot, and are refused once maxPending of them do.
+function fullReplay(client, options) {
+	const store = createReplay(client, { ...options, maxPending: 1 });
+	store.seq('room').catch(() => {});
+	return store;
+}
 const variants = [
 	['jobs', createJobQueue, store => store.enqueue('work', {})],
-	['replay', createReplay, store => store.seq('room')],
-	['replay gap', createReplay, store => store.gap('room', 1)],
-	['replay delivery', createReplay, store => store.replay(subscribedWs('room'), 'room', 0, { checkSubscribe: () => null, send() {} })],
+	['replay', fullReplay, store => store.seq('room')],
+	['replay gap', fullReplay, store => store.gap('room', 1)],
+	['replay delivery', fullReplay, store => store.replay(subscribedWs('room'), 'room', 0, { checkSubscribe: () => null, send() {} })],
 	['idempotency', createIdempotencyStore, store => store.acquire('key')],
 	['alarms', createAlarmStore, store => store.get('room')],
 	['dead-letter', createDeadLetter, store => store.count()],

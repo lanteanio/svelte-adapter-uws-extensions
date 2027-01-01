@@ -66,6 +66,27 @@ export function recordResumeEpoch(preAuthorized, platform, topic, epoch) {
 }
 
 /**
+ * Tell a client whose position belongs to another sequence, or to a topic that
+ * waits for a new epoch, to load again. Records the generation of the read.
+ * @param {{ stale: boolean, lost: boolean, epoch: number | null }} read
+ * @param {(event: string, data?: unknown) => boolean} send
+ * @param {string} topic
+ * @param {any} platform
+ * @param {string | number | undefined} reqId
+ * @param {unknown} preAuthorized
+ * @returns {boolean} whether the client was told
+ */
+export function outdatedCursor(read, send, topic, platform, reqId, preAuthorized) {
+	const resumed = isResumePreauthorized(preAuthorized);
+	// The subscribe ack after a resume must not confirm an epoch that is about to change.
+	const epoch = resumed && read.lost ? null : read.epoch;
+	recordResumeEpoch(preAuthorized, platform, topic, epoch);
+	if (!read.stale && !read.lost) return false;
+	send('rehydrate', resumed || reqId == null ? { epoch } : { reqId, epoch });
+	return true;
+}
+
+/**
  * Hold the adapter's admission slot until storage reads and terminal delivery
  * have finished. The adapter supplies the bounded request id and the `send`
  * every frame of the read goes through: it returns false, and the read stops,

@@ -180,12 +180,6 @@ export function createReplayLosses(renew, epochCache, maxTopics = 0, maxInFlight
 			lost(platform, topic, false, given);
 			return error;
 		},
-		/** Answers of the store about the epochs of topics, without those that wait for a new one. */
-		epochs: (/** @type {(names: string[]) => Promise<Map<string, number>>} */ currentEpochs) => async (/** @type {string[]} */ names) => {
-			const epochs = await currentEpochs(names);
-			if (topics.size > 0) for (const topic of names) if (outdated(topic)) epochs.set(topic, -1);
-			return epochs;
-		},
 		stop() {
 			stopped = true;
 			if (timer !== null) clearTimer(timer);

@@ -45,7 +45,7 @@ export interface PgReplayOptions {
 	/**
 	 * Publishes and batches this store holds at once, waiting for their topic or
 	 * a connection or being written. Further ones are refused with
-	 * `PG_CAPACITY_EXCEEDED` before anything is stored.
+	 * `PG_CAPACITY_EXCEEDED` before anything is stored. As many reads can wait.
 	 * @default 100000
 	 */
 	maxPending?: number;

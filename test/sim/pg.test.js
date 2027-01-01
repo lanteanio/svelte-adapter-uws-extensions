@@ -53,7 +53,7 @@ describe('runPgSim - replay (cross-instance resume over the shared durable ring)
 		expect((await replayPgSim(original)).reproduced).toBe(true);
 	});
 
-	it('records plugin-hook-failed when the replay resume hook rejects', async () => {
+	it('tells the client to load again when the store fails during its resume', async () => {
 		const result = await runPgSim({
 			instances: 1, clients: 0, topics: ['room'], plugins: ['replay'], seed: 'pg-resume-fail',
 			scenario: async (api) => {
@@ -65,7 +65,7 @@ describe('runPgSim - replay (cross-instance resume over the shared durable ring)
 				api.client.query = (sql, params, opts) => {
 					const text = typeof sql === 'string' ? sql : sql?.text || '';
 					if (text.includes('svti_replay_seq')) {
-						return Promise.reject(new Error('pg epoch read failed'));
+						return Promise.reject(new Error('pg read failed'));
 					}
 					return origQuery(sql, params, opts);
 				};
@@ -73,9 +73,8 @@ describe('runPgSim - replay (cross-instance resume over the shared durable ring)
 				await api.advance();
 			}
 		});
-		expect(result.invariantViolations).toEqual([
-			{ category: 'plugin-hook-failed', context: { instance: 0, plugin: 'replay', hook: 'resume' } }
-		]);
+		expect(result.invariantViolations).toEqual([]);
+		expect(result.clusterFrames[0].clients[0]).toContainEqual(expect.objectContaining({ topic: '__replay:room', event: 'end', data: { truncated: true } }));
 		expect((await replayPgSim(result)).reproduced).toBe(true);
 	});
 });
