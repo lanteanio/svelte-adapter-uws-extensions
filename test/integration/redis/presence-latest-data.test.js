@@ -5,7 +5,7 @@ import { CONFIRM_MEMBER_SCRIPT, FINALIZE_JOIN_SCRIPT, JOIN_SCRIPT, RESTORE_IDENT
 import { RESUME_MEMBERSHIP_SCRIPT } from '../../../src/redis/presence/lease.js';
 import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { createPresence } from '../../../src/redis/presence.js';
-import { createBackendClient, isClusterBackend, resetBackendKeys } from '../helpers/backend.js';
+import { createBackendClient, isClusterBackend, loseBackendKeys, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 import { subscriberGap } from '../helpers/subscriber-gap.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -173,7 +173,7 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await c.watch();
 		await a.join('Old');
 		await poll(() => c.name()).toBe('Old');
-		await resetBackendKeys(b.client);
+		await loseBackendKeys(b.client);
 		const step = hold(b, FINALIZE_JOIN_SCRIPT, 'call');
 		const joining = b.join('New');
 		await step.arrived;
@@ -195,7 +195,7 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await step.arrived;
 		await delay(5);
 		if (cause === 'a restored row') {
-			await resetBackendKeys(b.client);
+			await loseBackendKeys(b.client);
 			await poll(() => b.stored()).toBe('Old');
 		} else await a.update(tab, { color: 'red' });
 		step.release();
@@ -211,7 +211,7 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		// Server A reads the first new identity. The second one overtakes the reply.
 		const written = Promise.withResolvers();
 		const reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT, written.promise);
-		await resetBackendKeys(b.client);
+		await loseBackendKeys(b.client);
 		await b.join('New');
 		written.resolve();
 		await reply.arrived;
@@ -234,7 +234,7 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		const restoring = by === 'the server that wrote it last' && holdPipeline(b, CONFIRM_MEMBER_SCRIPT, written.promise);
 		const reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT, wiped.promise);
 		if (!restoring) await b.leave(tab);
-		await resetBackendKeys(b.client);
+		await loseBackendKeys(b.client);
 		wiped.resolve();
 		await reply.arrived;
 		expect(await b.stored()).toBe('Old');
@@ -273,7 +273,7 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await a.join('Alice');
 		const number = async () => JSON.parse(await b.redis.hget(b.client.key('presence:pending:{room}'), 'alice'))?.revision;
 		const before = await number();
-		await resetBackendKeys(b.client);
+		await loseBackendKeys(b.client);
 		await poll(() => b.stored()).toBe('Alice');
 		// Not a new write, or it could pass for a later one.
 		expect(await number()).toBe(before);
@@ -324,7 +324,7 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 			// Every return of this tab raises the number, and only its server knows.
 			for (let i = 0; i < 5; i++) await b.leave(await b.join('Old'));
 			await b.join('Old');
-			await resetBackendKeys(a.client);
+			await loseBackendKeys(a.client);
 			// One of them writes the row back, and the other finds it complete.
 			await poll(() => a.stored()).toBe('Old');
 			await delay(100);
@@ -337,7 +337,7 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 			await c.watch();
 			for (const name of ['One', 'Two', 'Three']) await a.join(name);
 			await poll(() => c.name()).toBe('Three');
-			await resetBackendKeys(a.client);
+			await loseBackendKeys(a.client);
 			await b.join('Three');
 			await a.join('New');
 			await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
@@ -485,7 +485,7 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await poll(() => held.frames.length).toBe(1);
 		const wiped = Promise.withResolvers(), written = Promise.withResolvers();
 		const restoring = holdPipeline(b, CONFIRM_MEMBER_SCRIPT, written.promise), reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT, wiped.promise);
-		await resetBackendKeys(b.client);
+		await loseBackendKeys(b.client);
 		wiped.resolve();
 		await reply.arrived;
 		held.releaseAll();
@@ -624,7 +624,7 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await b.watch();
 		const alice = await a.join('Alice');
 		await poll(() => b.name()).toBe('Alice');
-		await resetBackendKeys(a.client);
+		await loseBackendKeys(a.client);
 		await a.join('Bob', 'bob');
 		const seen = () => clientRoster(b.platform.published).alice;
 		// The second change waits for the same rows and keeps its place.

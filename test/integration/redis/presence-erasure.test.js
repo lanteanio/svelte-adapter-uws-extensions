@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+import { createBackendClient, loseBackendKeys, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
@@ -275,7 +275,7 @@ describe.skipIf(!hashFieldTtl)('presence erasure and row loss across workers', (
 		const bob = await a.join('bob'), alice = await b.join('alice'), eve = await b.join('eve');
 		await b.tracker.update(alice, 'room', { color: 'red' }, b.platform);
 		await expect.poll(() => a.beats('alice') > 0 && b.beats('bob') > 0).toBe(true);
-		if (cause === 'lost data') await resetBackendKeys(admin);
+		if (cause === 'lost data') await loseBackendKeys(admin);
 		else if (cause === 'a clear() elsewhere') await worker().tracker.clear();
 		else {
 			// Only the command connection drops, as in a partition that outlives the rows.
@@ -297,7 +297,7 @@ describe.skipIf(!hashFieldTtl)('presence erasure and row loss across workers', (
 	it('keeps the identity another worker wrote while the rows were lost', async () => {
 		const a = worker({ heartbeat: 400 }), b = worker({ heartbeat: 400 });
 		await a.join('alice', 'Old');
-		await resetBackendKeys(admin);
+		await loseBackendKeys(admin);
 		const recent = await b.join('alice', 'New');
 		await expect.poll(() => admin.redis.hlen(admin.key('presence:user:{room}:alice'))).toBe(2);
 		await b.tracker.update(recent, 'room', { color: 'red' }, b.platform);

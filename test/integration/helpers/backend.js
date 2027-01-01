@@ -60,6 +60,26 @@ export async function resetBackendKeys(client, pattern) {
 }
 
 /**
+ * Lose every key under the client's prefix in one step, as Redis does when it
+ * restarts empty. `resetBackendKeys` deletes one key at a time on a Cluster, and
+ * a heartbeat can write part of them back in between. The keys share a slot.
+ * @param {BackendClient} client
+ */
+export async function loseBackendKeys(client) {
+	const nodes = isCluster(client.redis) ? /** @type {any} */ (client.redis).nodes('master') : [client.redis];
+	for (const node of nodes) {
+		const found = new Set();
+		let cursor = '0';
+		do {
+			const [next, keys] = await node.scan(cursor, 'MATCH', client.key('*'), 'COUNT', 1000);
+			for (const key of keys) found.add(key);
+			cursor = next;
+		} while (cursor !== '0');
+		if (found.size > 0) await node.unlink(...found);
+	}
+}
+
+/**
  * Count keys matching a pattern across the backend, cluster-aware. On a cluster
  * it scans every master node (a keyless KEYS/SCAN otherwise lands on a single
  * sampled node and misses the rest); on standalone it is a single SCAN loop.
