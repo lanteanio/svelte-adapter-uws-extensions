@@ -116,7 +116,7 @@ in the database as well, since a pending lease eventually expires.
 |---|---|---|
 | `keyPrefix` (Redis) | `'idem:'` | Prepended to every Redis key after the client keyPrefix; caller keys starting with `byuser:` are reserved ([key rules and existing data](../idempotency-keys.md) and [ownership migration](../idempotency-erasure.md)) |
 | `table` (Postgres) | `'svti_idempotency'` | Table name |
-| `ttlSeconds` | `172800` (48h) | Result cache lifetime in seconds |
+| `ttlSeconds` | `172800` (48h) | Result cache lifetime in seconds, for an `acquire` without `ttlSec`. `live.idempotent` of svelte-realtime always passes its own, so set it [there](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/idempotency.md#how-long-a-key-is-remembered) |
 | `acquireTtl` | `60` | Pending-slot lifetime in seconds (anti-deadlock) |
 | `maxResultBytes` | `262144` | Maximum JSON-encoded result size in bytes; `commit()` rejects larger values with `IDEMPOTENCY_RESULT_TOO_LARGE` without committing the slot |
 | `autoMigrate` (Postgres) | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
