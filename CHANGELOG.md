@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `attach()`, `snapshot()` and `list()` of the Redis cursor read a room in one round trip and two commands, before in three and four. The first read of a room on a server that has no mover there takes two.
 - A Redis presence join takes two round trips instead of three: the list is read while the reservation is on its way. Members whose ids are small numbers also cost less to read.
 - A connection that closes costs the Redis registry with `attributes` one command instead of two. 1,000 connections that end at once need a third less CPU for it.
+- Redis commands that are sent at the same moment leave in one write. Each of 100 commands at once costs the server 2.3 microseconds of CPU, before 9.5. The first one is written at once as before, so a command alone is not later.
 - The package loads faster. Node parsed its whole `exports` table again for every file, 132 times in an app that uses most of the Redis modules.
 
 ## [0.6.0] - 2026-12-31

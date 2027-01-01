@@ -13,6 +13,7 @@ import { isSocketDeadline, resetOnSocketDeadline, resetSocket } from './redis-re
 const DEADLINE = Symbol('deadline');
 const PREVIOUS = Symbol('previous');
 const NEXT = Symbol('next');
+const TURN = Symbol('turn');
 
 // Verify the private completion seam once per connection. If ioredis changes
 // it, keep its native per-command timers instead of risking lost deadlines.
@@ -288,6 +289,43 @@ function classifyConnectionFailures(redis) {
 	};
 }
 
+/**
+ * Lets the commands of one turn leave in one write.
+ *
+ * ioredis writes each command to the socket by itself, which costs more than
+ * everything else about it. Here the first command of a turn is still written
+ * at once, so that one alone is never later than before. The socket holds back
+ * the others until the turn is over and then writes them together, in order.
+ * A command that finds the connection idle does not even start a turn.
+ */
+function turnWriter() {
+	/** @type {any} */
+	let socket = null;
+	let held = false;
+	function end() {
+		const written = socket;
+		socket = null;
+		if (!held) return;
+		held = false;
+		written.uncork();
+	}
+	return (/** @type {any} */ redis, /** @type {any} */ pipeline) => {
+		if (redis.commandQueue.length === 0) return;
+		// A pipeline writes once, after its last command.
+		if (pipeline?.isPipeline) {
+			if (pipeline[TURN]) return;
+			pipeline[TURN] = true;
+		}
+		if (socket === null) {
+			socket = redis.stream;
+			process.nextTick(end);
+		} else if (!held && socket === redis.stream) {
+			held = true;
+			socket.cork();
+		}
+	};
+}
+
 // ioredis rejects timed-out commands without removing them from its offline
 // queue. Unsent pipelines must be cancelled as a whole: ioredis only writes
 // their buffered bytes after every member has passed through sendCommand.
@@ -458,6 +496,7 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 		command.setTimeout(redis.options.commandTimeout); // determinism-allow: ioredis Command.prototype.setTimeout deadline hook
 	}
 	const classified = new WeakSet();
+	const inTurn = turnWriter();
 	function sendTimed(command, stream) {
 		// Direct send refusals and native fallback deadlines bypass flushQueue.
 		// Leave ordinary ready commands on the allocation-free path.
@@ -466,6 +505,7 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 			const reject = command.reject;
 			command.reject = error => reject.call(command, redisFailure(redis, error));
 		}
+		if (this.status === 'ready') inTurn(this, stream);
 		if (prepareDeadline(command) && !sharedDeadlines) command.promise.catch(error => {
 			if (error?.code === 'OPERATION_TIMEOUT' && wasSent(command)) retireConnection(error);
 		});

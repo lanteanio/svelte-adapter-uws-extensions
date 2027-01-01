@@ -78,6 +78,16 @@ async function inBursts(redis, bursts, size) {
 row('client: timers for one command that is alone in flight', 0.1, () => withClient(async ({ redis }) =>
 	await timersSetBy(async () => { for (let i = 0; i < 100; i++) await redis.ping(); }) / 100));
 
+row('client: writes for 100 commands at once', 3, () => withClient(async ({ redis }) => {
+	let writes = 0;
+	for (const name of ['_write', '_writev']) {
+		const write = redis.stream[name];
+		redis.stream[name] = function (...args) { writes++; return write.apply(this, args); };
+	}
+	await inBursts(redis, 1, 100);
+	return writes;
+}));
+
 // Answered commands that something still holds are copied by every collection
 // of the young generation, one after the other, and the process stands still.
 row('client: pauses for garbage collection for 1,000 times 100 commands at once, ms', 30, () => withClient(async ({ redis }) => {
