@@ -90,7 +90,7 @@ it('never shortens coverage across concurrent short and long stores', async () =
 });
 
 it('rechecks a longer renewal committed between PTTL and EXEC', async () => {
-	await client.redis.set(key(), value, 'PX', 100);
+	await client.redis.set(key(), value, 'PX', 1_000);
 	let reads = 0;
 	const opened = legacyConnections(connection => {
 		const pttl = connection.pttl;
@@ -101,14 +101,14 @@ it('rechecks a longer renewal committed between PTTL and EXEC', async () => {
 		};
 	});
 	try {
-		await createDistributedSession(client, { ttlMs: 200 }).set('short', { v: 1 });
+		await createDistributedSession(client, { ttlMs: 2_000 }).set('short', { v: 1 });
 		expect(reads).toBe(2);
 		expect(await client.redis.pttl(key())).toBeGreaterThan(7_000);
 	} finally { opened.restore(); }
 });
 
 it('recreates coverage if the watched key disappears before EXEC', async () => {
-	await client.redis.set(key(), value, 'PX', 100);
+	await client.redis.set(key(), value, 'PX', 1_000);
 	let reads = 0;
 	const opened = legacyConnections(connection => {
 		const pttl = connection.pttl;

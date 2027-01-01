@@ -5,6 +5,7 @@ import { beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { WebSocket } from 'ws';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { nativeTestServer } from '../helpers/capabilities.js';
+import { holdJoinTurns } from '../helpers/join-turns.js';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const poll = read => expect.poll(read, { timeout: 5000, interval: 10 });
@@ -55,14 +56,14 @@ describe.runIf(nativeTestServer)('Redis group joins of one connection', () => {
 		}
 		expect(rounds).toBeLessThanOrEqual(6);
 		await poll(() => group.count()).toBe(1);
-		await sleep(50);
-		expect(member.count('join', 'leave') - heard).toBe(rounds * 2);
+		await poll(() => member.count('join', 'leave') - heard).toBe(rounds * 2);
 		client.send('subscribe');
 		await poll(() => client.ws.isSubscribed('__group:lobby')).toBe(true);
 		await poll(() => group.count()).toBe(2);
 	});
 
 	it('refuses a client that server code takes out while its join waits', async () => {
+		const turns = holdJoinTurns();
 		const { group, server, connect } = await start();
 		const client = await connect('client');
 		client.send('subscribe');
@@ -70,14 +71,16 @@ describe.runIf(nativeTestServer)('Redis group joins of one connection', () => {
 		client.send('unsubscribe');
 		await poll(() => group.count()).toBe(0);
 		client.send('subscribe');
-		await sleep(50);
+		await poll(turns.waits).toBeGreaterThan(0);
 		await group.leave(client.ws, server.platform);
 		await poll(() => client.frames.find(frame => frame.type === 'subscribe-denied')?.reason).toBe('FORBIDDEN');
+		turns.go();
 		await sleep(300);
 		expect([client.ws.isSubscribed('__group:lobby'), await group.count()]).toEqual([false, 0]);
 	});
 
 	it('keeps a client out that the server removed while its join waited', async () => {
+		const turns = holdJoinTurns();
 		const { group, server, connect } = await start();
 		const client = await connect('client');
 		client.send('subscribe');
@@ -85,8 +88,9 @@ describe.runIf(nativeTestServer)('Redis group joins of one connection', () => {
 		client.send('unsubscribe');
 		await poll(() => group.count()).toBe(0);
 		client.send('subscribe');
-		await sleep(50);
+		await poll(turns.waits).toBeGreaterThan(0);
 		server.platform.unsubscribe(client.ws, '__group:lobby');
+		turns.go();
 		await sleep(400);
 		expect([client.ws.isSubscribed('__group:lobby'), await group.count()]).toEqual([false, 0]);
 	});

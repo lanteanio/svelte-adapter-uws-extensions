@@ -141,11 +141,15 @@ describe('first cursor move before its row is stored', () => {
 		const watcher = instance(), mover = instance({ snapshotIntervalMs: HELD_INTERVAL });
 		const move = await firstMoves(mover), relay = await witness();
 		// Another room keeps the relay open, so the joins arrive and are passed over.
-		await watcher.cursors.attach(mockWs({ id: 'elsewhere' }), 'elsewhere', watcher.platform);
-		const elsewhere = mockWs({ id: 'marker' });
-		await mover.cursors.attach(elsewhere, 'elsewhere', mover.platform);
+		const elsewhere = mockWs({ id: 'elsewhere' }), marker = mockWs({ id: 'marker' });
+		await watcher.cursors.attach(elsewhere, 'elsewhere', watcher.platform);
+		await mover.cursors.attach(marker, 'elsewhere', mover.platform);
 		move();
 		await expect.poll(() => rooms.every(room => relay.published('update', room)), DELIVERY).toBe(true);
+		// Each Cluster node passes a message on in its own time. The last move of
+		// the mover shows that the watcher's node has passed on the ones before it.
+		mover.cursors.update(marker, 'elsewhere', { x: 1 }, mover.platform);
+		await expect.poll(() => drawn(watcher, elsewhere, 'elsewhere').length, DELIVERY).toBe(1);
 
 		const seen = await watchRooms(watcher);
 		for (const room of rooms) expect(await snapshotRows(mover.client.redis, mover.client.key('cursor:{' + room + '}'))).toEqual({});

@@ -93,8 +93,10 @@ it.each(clients)('sends the state of a document after the request it answers aga
 	documents.onMessage({
 		onSyncRequest: (declKey, topic, _sv, from) => { if (from.startsWith('local:')) documents.sendSyncReply(declKey, topic, new Uint8Array(100), from); }
 	});
+	// Documents of its own for each round, so that nothing late from one counts in the next.
 	const topics = [];
-	for (let i = 0; topics.length < 100; i++) if (owns(slotOf('doc-' + i))) topics.push('doc-' + i);
+	for (let i = 0; topics.length < 400; i++) if (owns(slotOf('doc-' + i))) topics.push('doc-' + i);
+	const round = n => topics.slice(n * 100, n * 100 + 100);
 
 	// On every node: only the one the messages are sent through is sure to get them all, and in time.
 	const kinds = new Map();
@@ -117,12 +119,13 @@ it.each(clients)('sends the state of a document after the request it answers aga
 		// The client knows the first master under the address of the proxy.
 		const heard = kinds.get(Number(client.redis.slots[slotOf('doc')][0].split(':').at(-1))) ?? kinds.get(master.port);
 		breaker.reset();
-		await expect.poll(() => names.filter(topic => heard.get(topic).length < 2), { timeout: 10000 }).toEqual([]);
-		// The next request for a document can come while others still wait.
-		return names.map(topic => heard.get(topic).slice(0, 2));
+		await expect.poll(() => names.filter(topic => new Set(heard.get(topic)).size < 2), { timeout: 10000 }).toEqual([]);
+		// The next request for a document can come while others still wait, on a slow
+		// node even before the first answer. What counts is which of them comes first.
+		return names.map(topic => [...new Set(heard.get(topic))]);
 	}
-	const inOrder = topics.map(() => ['sreq', 'u']);
-	expect(await sync(topics)).toEqual(inOrder);
+	const inOrder = round(0).map(() => ['sreq', 'u']);
+	expect(await sync(round(0))).toEqual(inOrder);
 	await failOver(quiet ? undefined : () => sync(['doc']));
-	for (let i = 0; i < 3; i++) expect(await sync(topics)).toEqual(inOrder);
+	for (const n of [1, 2, 3]) expect(await sync(round(n))).toEqual(inOrder);
 }, 90000);

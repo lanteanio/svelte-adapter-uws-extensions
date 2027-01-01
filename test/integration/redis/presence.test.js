@@ -1771,16 +1771,13 @@ ${LEAVE_SCRIPT}`;
 
 			await a.update(wsA, 'room', { color: 'red', typing: true }, platformA);
 			a.flushDiffs();
-			await wait(50);
-			b.flushDiffs();
 
-			// Instance B saw the update fan out to its local subscribers.
-			const bUpdate = platformB.published
-				.filter((p) => p.event === 'diff')
-				.map((p) => p.data.updates)
-				.filter(Boolean)
-				.pop();
-			expect(bUpdate).toEqual({ alice: { color: 'red', typing: true } });
+			// Instance B sees the update fan out to its local subscribers, in one
+			// diff or in two.
+			await expect.poll(() => {
+				b.flushDiffs();
+				return Object.assign({}, ...platformB.published.filter((p) => p.event === 'diff').map((p) => p.data.updates?.alice));
+			}, { timeout: 5000, interval: 10 }).toEqual({ color: 'red', typing: true });
 
 			// Durable color persisted to Redis (by A); a fresh observer on B reads
 			// it from the snapshot, while transient typing is excluded.
