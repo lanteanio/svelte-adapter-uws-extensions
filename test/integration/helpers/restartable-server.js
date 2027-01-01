@@ -13,11 +13,18 @@ async function tierService() {
 	finally { await client.quit(); }
 }
 
-async function freePort() {
+const isFree = (port) => new Promise((resolve) => {
 	const server = createServer();
-	await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-	const { port } = server.address();
-	await new Promise((resolve) => server.close(resolve));
+	server.once('error', () => resolve(false));
+	server.listen(port, '127.0.0.1', () => server.close(() => resolve(true)));
+});
+
+// Docker takes the port a moment later, and once more after each stop. A port
+// that the system picks can become the local end of a connection until then.
+// These are below the ones it gives to connections.
+async function freePort() {
+	let port;
+	do port = 20000 + Math.floor(Math.random() * 5000); while (!await isFree(port));
 	return port;
 }
 
