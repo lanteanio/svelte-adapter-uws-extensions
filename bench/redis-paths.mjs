@@ -6,7 +6,10 @@
 // counts are the same on every machine. The times have limits that only another
 // order of magnitude reaches.
 
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { constants, performance, PerformanceObserver } from 'node:perf_hooks';
+import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createCursor } from '../src/redis/cursor.js';
 import { createRedisClient } from '../src/redis/index.js';
@@ -131,6 +134,33 @@ const connection = (of, hook) => () => withClient(async (client) => {
 });
 row('registry: commands for a connection that closes', 1, connection('commands', 'close'));
 row('registry: round trips for a connection that closes', 1, connection('trips', 'close'));
+
+/**
+ * Kilobytes that Node parses to load an entry: the source of each module of
+ * this package, and for each of them the exports and imports of the
+ * package.json above it, which Node reads again for every file.
+ */
+async function parsedFor(entry) {
+	const script = `import { registerHooks } from 'node:module';
+		const seen = [];
+		registerHooks({ load(url, context, next) { seen.push(url); return next(url, context); } });
+		await import(${JSON.stringify(new URL('../src/' + entry, import.meta.url).href)});
+		console.log(JSON.stringify(seen)); process.exit(0);`;
+	const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script], { maxBuffer: 1e8 });
+	const source = new URL('../src/', import.meta.url).href;
+	let bytes = 0;
+	for (const url of JSON.parse(stdout.trim().split('\n').at(-1))) {
+		if (!url.startsWith(source)) continue;
+		bytes += statSync(new URL(url)).size;
+		let scope = new URL('package.json', url);
+		while (!existsSync(scope)) scope = new URL('../package.json', scope);
+		const { exports, imports } = JSON.parse(readFileSync(scope, 'utf8'));
+		bytes += JSON.stringify([exports, imports]).length;
+	}
+	return bytes / 1024;
+}
+row('loading: KB to parse for breaker', 380, () => parsedFor('shared/breaker.js'));
+row('loading: KB to parse for redis/pubsub', 780, () => parsedFor('redis/pubsub.js'));
 
 let over = 0;
 for (const { name, limit, measure } of rows) {

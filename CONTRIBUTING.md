@@ -372,6 +372,7 @@ required change to its owner with the expected contract and verification evidenc
 | `src/postgres/` | Postgres modules; `test/postgres/` and Postgres integration. |
 | `src/shared/` | Shared primitives; `test/shared/` and every affected backend. |
 | `src/prometheus/` | Metric registry; `test/prometheus/`. |
+| `src/package.json` | The `imports` of `package.json` with paths from `src/`, kept equal by `test/package-scope.test.js`. Node parses the nearest `package.json` again for every module, so the modules have one without `exports`. |
 | `src/testing/`, `src/sim.*` | Public test helpers and deterministic simulation; `test/testing/` and `test/sim/`. |
 | Adjacent `.d.ts` files | Public contract; export checks and the packed consumer test. |
 | `docs/errors.md` | Keep operator guidance with the diagnostic it describes in `src/error-registry.js`. |

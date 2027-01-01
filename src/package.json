@@ -1,0 +1,46 @@
+{
+	"type": "module",
+	"imports": {
+		"#adapter-module/*": {
+			"bun": "./shared/adapter-modules/*.js",
+			"node-addons": {
+				"module-sync": "./shared/adapter-native.js?*"
+			},
+			"module-sync": "./shared/adapter-sync/*.js",
+			"production": "./shared/adapter-modules/*.js",
+			"development": "./shared/adapter-modules/*.js",
+			"module": "./shared/adapter-sync/*.js",
+			"default": "./shared/adapter-modules/*.js"
+		},
+		"#adapter": {
+			"svelte-adapter-bunserve": "svelte-adapter-bunserve",
+			"svelte-adapter-uws": "svelte-adapter-uws",
+			"svelte-adapter-ws": "svelte-adapter-ws",
+			"types": {
+				"svelte-adapter-bunserve": "./adapter-types/unavailable.d.ts",
+				"svelte-adapter-uws": "./adapter-types/unavailable.d.ts",
+				"svelte-adapter-ws": "./adapter-types/unavailable.d.ts",
+				"types": "svelte-adapter-uws",
+				"default": {
+					"types": "svelte-adapter-ws",
+					"default": "./adapter-types/index.d.ts"
+				}
+			}
+		},
+		"#adapter/*": {
+			"svelte-adapter-bunserve": "svelte-adapter-bunserve/*",
+			"svelte-adapter-uws": "svelte-adapter-uws/*",
+			"svelte-adapter-ws": "svelte-adapter-ws/*",
+			"types": {
+				"svelte-adapter-bunserve": "./adapter-types/unavailable.d.ts",
+				"svelte-adapter-uws": "./adapter-types/unavailable.d.ts",
+				"svelte-adapter-ws": "./adapter-types/unavailable.d.ts",
+				"types": "svelte-adapter-uws/*",
+				"default": {
+					"types": "svelte-adapter-ws/*",
+					"default": "./adapter-types/*.d.ts"
+				}
+			}
+		}
+	}
+}
