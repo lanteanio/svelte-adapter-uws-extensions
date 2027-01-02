@@ -17,6 +17,7 @@ import { createRedisClient } from '../src/redis/index.js';
 import { createPresence } from '../src/redis/presence.js';
 import { createConnectionRegistry } from '../src/redis/registry.js';
 import { createDistributedSession } from '../src/redis/session.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../src/shared/runtime.js';
 import { mockPlatform } from '../test/helpers/mock-platform.js';
 import { mockWs } from '../test/helpers/mock-ws.js';
 
@@ -166,6 +167,8 @@ const connection = (of, hook) => () => withClient(async (client) => {
 	const open = (id) => registry.hooks.open(mockWs({ id, sessionId: 'session-' + id }), { platform });
 	try {
 		await open('first');
+		// Waits until the registry has read what was there before.
+		await registry.sendTo({ team: 'none' }, 'room', 'event');
 		if (hook === 'open') return (await traffic(client, () => open('second')))[of];
 		const ws = mockWs({ id: 'second', sessionId: 'session-second' });
 		await registry.hooks.open(ws, { platform });
@@ -176,6 +179,17 @@ row('registry: commands for a connection that opens', 1, connection('commands', 
 row('registry: round trips for a connection that opens', 1, connection('trips', 'open'));
 row('registry: commands for a connection that closes', 1, connection('commands', 'close'));
 row('registry: round trips for a connection that closes', 1, connection('trips', 'close'));
+
+const beat = () => withClient(async (client) => {
+	const ticks = [];
+	setRuntimeEnv({ timers: { setInterval(run) { ticks.push(run); return { unref() {} }; }, clearInterval() {} } });
+	const registry = createConnectionRegistry(client, { identify: (ws) => ws.getUserData().id }), platform = mockPlatform();
+	try {
+		await Promise.all(Array.from({ length: 128 }, (_, i) => registry.hooks.open(mockWs({ id: 'u' + i, sessionId: 's' + i }), { platform })));
+		return (await traffic(client, async () => { for (const run of ticks) run(); await client.redis.ping(); await client.redis.ping(); })).commands - 2;
+	} finally { await registry.destroy(); resetRuntimeEnv(); }
+});
+row('registry: commands for a heartbeat with 128 connections', 2, beat);
 
 /**
  * Kilobytes that Node parses to load an entry: the source of each module of

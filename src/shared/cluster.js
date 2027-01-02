@@ -472,6 +472,11 @@ function ownerName(owners) {
  * after admission to the shared execution budget, immediately before dispatch.
  * Skipped commands have null results and do not count toward cycle.total.
  *
+ * `together(commands, batch, results)` may answer for many commands at once
+ * where keys of several slots fit into one command, so not on a Cluster. It
+ * stores what it could settle in `results` and resolves to the indexes that
+ * still need their own command.
+ *
  * `onError(error, context)` hears the first failure of each cycle when it happens, and
  * `onSettled(commands, results, context)` each refresh once it answers (`results` is
  * null when the call failed as a whole). `onComplete` receives `{ context,
@@ -487,6 +492,7 @@ function ownerName(owners) {
  *   commands?: ((item: any, out: Array<[string, ...any]>) => void) | null,
  *   current?: ((item: any) => boolean) | null,
  *   currentCommand?: ((command: any[]) => boolean) | null,
+ *   together?: ((commands: any[][], batch: number[], results: any[]) => Promise<number[]>) | null,
  *   admit?: (() => boolean) | null,
  *   contextForPending?: ((previous: any) => any) | null,
  *   onError?: ((error: any, context: any) => void) | null,
@@ -495,7 +501,7 @@ function ownerName(owners) {
  * }} options
  */
 export function coalescedByOwner(redis, {
-	key, commands = null, current = null, currentCommand = null, admit = null, contextForPending = null, onError = null, onSettled = null, onComplete = null
+	key, commands = null, current = null, currentCommand = null, together = null, admit = null, contextForPending = null, onError = null, onSettled = null, onComplete = null
 }) {
 	/** @type {Map<string | null, { since: number | null, pending: { items: any[], context: any } | null }>} */
 	const owners = new Map();
@@ -537,7 +543,7 @@ export function coalescedByOwner(redis, {
 	function run(owner, state, list, cycle) {
 		cycle.open++;
 		state.since = monotonicNow();
-		execOwner(redis, owner, list, currentCommand)
+		execOwner(redis, owner, list, currentCommand, together)
 			.then(results => settled(cycle, list, results), error => rejected(cycle, list, error))
 			.finally(() => {
 				state.since = null;
@@ -689,10 +695,10 @@ export async function execMultiSlot(redis, commands, currentCommand = null) {
  * `execMultiSlot` for commands already grouped under one owner allocation
  * (null when the topology names none), without grouping them again.
  */
-function execOwner(redis, owner, commands, currentCommand) {
+function execOwner(redis, owner, commands, currentCommand, together) {
 	const clustered = isCluster(redis);
-	if (!clustered && currentCommand === null) return execMultiSlot(redis, commands);
-	return execGroups(redis, commands, [{ group: clustered && owner === null ? ROUTED_COMMANDS : owner, indexes: null, offset: 0 }], clustered, currentCommand);
+	if (!clustered && currentCommand === null && together === null) return execMultiSlot(redis, commands);
+	return execGroups(redis, commands, [{ group: clustered && owner === null ? ROUTED_COMMANDS : owner, indexes: null, offset: 0 }], clustered, currentCommand, clustered ? null : together);
 }
 
 function indexRange(start, end) {
@@ -773,12 +779,17 @@ export async function execMultiSlotNow(redis, commands) {
 }
 
 // Entries without `indexes` cover every command in order.
-async function execGroups(redis, commands, entries, clustered, currentCommand = null) {
+async function execGroups(redis, commands, entries, clustered, currentCommand = null, together = null) {
 	let cursor = 0;
 	const scheduled = new Map();
 	const results = new Array(commands.length);
+	function wanted(index) {
+		if (currentCommand === null || currentCommand(commands[index], index)) return true;
+		results[index] = null;
+		return false;
+	}
 	async function individual(index) {
-		if (currentCommand !== null && !currentCommand(commands[index], index)) { results[index] = null; return; }
+		if (!wanted(index)) return;
 		const [method, ...args] = commands[index];
 		try { results[index] = [null, await redis[method](...args)]; }
 		catch (error) { results[index] = [error, undefined]; }
@@ -805,14 +816,9 @@ async function execGroups(redis, commands, entries, clustered, currentCommand = 
 			await withExecutionSlot(redis, async () => {
 				// Ownership may change while another plugin occupies the client budget.
 				// Validate immediately before issuing writes, including individually routed retries.
-				if (currentCommand !== null) {
-					batch = batch.filter(index => {
-						if (currentCommand(commands[index], index)) return true;
-						results[index] = null;
-						return false;
-					});
-					if (batch.length === 0) return;
-				}
+				if (currentCommand !== null) batch = batch.filter(wanted);
+				if (together !== null && batch.length > 0) batch = (await together(commands, batch, results)).filter(wanted);
+				if (batch.length === 0) return;
 				if (group === ROUTED_COMMANDS) { await individual(batch[0]); return; }
 				await pipelineBatch(redis, commands, batch, clustered, results, individual);
 			}, clustered && group !== ROUTED_COMMANDS ? group : null).finally(() => {

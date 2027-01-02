@@ -60,7 +60,7 @@ import {
 	MAX_REGISTRY_USER_INDEX,
 	MAX_REGISTRY_INDEX_VALUES_PER_KEY
 } from '../shared/caps.js';
-import { openSubscriber, closeConnection, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
+import { openSubscriber, closeConnection, isReplyError, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { escapeScanLiteral } from '../shared/redis-scan.js';
 import { registrationHistory } from './registry-history.js';
 import { raceDeadline } from './_relay-queue.js';
@@ -212,6 +212,23 @@ else redis.call('hdel', KEYS[1], 'attrs') end
 redis.call('expire', KEYS[1], ARGV[5])
 announce()
 return 2
+`;
+
+// What nearly every heartbeat finds: the rows are in place and only their
+// expiry moves. Replies 1 for each row it renewed. The others, also one that
+// cannot be read, get the full script of their own. ARGV holds the instance,
+// the lifetime and for each key the session id, empty for an app session.
+const RENEWED_TOGETHER = 64;
+const RENEW_REGISTRATIONS = `
+-- REGISTRY_RENEW
+local renewed = {}
+for i, key in ipairs(KEYS) do
+  local row, session = redis.pcall('hmget', key, 'instanceId', 'sessionId'), ARGV[i + 2]
+  if row[1] == ARGV[1] and (session == '' or row[2] == session) then
+    renewed[i] = redis.call('expire', key, ARGV[2])
+  else renewed[i] = 0 end
+end
+return renewed
 `;
 
 // App-session registrations have no transport id or attribute announcement.
@@ -1749,7 +1766,39 @@ export function createConnectionRegistry(client, options) {
 		if (key.startsWith(sessionKeyPrefix)) return appSessionToWs.get(key.slice(sessionKeyPrefix.length))?.refresh === command;
 		return localRefresh.get(key.slice(userKeyPrefix.length)) === command;
 	}
+	const RENEWED = [null, 1];
+	// A server behind a proxy that shards takes only keys of one slot together.
+	let eachAlone = false;
+	async function renewTogether(commands, batch, results) {
+		if (eachAlone) return batch;
+		const left = [], packs = [];
+		let pack;
+		for (const index of batch) {
+			const command = commands[index], key = refreshKey(command);
+			if (command[OPEN_ANNOUNCE] === '1') { left.push(index); continue; }
+			if (pack === undefined || pack.indexes.length === RENEWED_TOGETHER) packs.push(pack = { indexes: [], keys: [], sessions: [] });
+			pack.indexes.push(index);
+			pack.keys.push(key);
+			pack.sessions.push(key.startsWith(sessionKeyPrefix) ? '' : command[OPEN_SESSION]);
+		}
+		await inOneWrite(redis, () => Promise.all(packs.map(async ({ indexes, keys, sessions }) => {
+			try {
+				const renewed = await evalCached(redis, RENEW_REGISTRATIONS, keys.length, ...keys, instanceId, ttl, ...sessions);
+				for (let i = 0; i < indexes.length; i++) {
+					if (renewed[i] === 1) results[indexes[i]] = RENEWED;
+					else left.push(indexes[i]);
+				}
+			} catch (error) {
+				if (isReplyError(error)) {
+					if (error.message.startsWith('CROSSSLOT')) eachAlone = true;
+					left.push(...indexes);
+				} else for (const index of indexes) results[index] = [error, undefined];
+			}
+		})));
+		return left;
+	}
 	const refreshKeys = coalescedByOwner(redis, {
+		together: renewTogether,
 		key: refreshKey,
 		current: currentRefresh,
 		currentCommand: currentRefresh,

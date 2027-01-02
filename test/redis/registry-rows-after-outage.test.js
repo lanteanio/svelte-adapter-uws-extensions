@@ -80,9 +80,13 @@ function server(options = {}) {
 	return s;
 }
 const tab = (sessionId, userId = 'user') => mockWs(userId ? { userId, [WS_SESSION_ID]: sessionId } : {});
-/** Watch the refresh commands of a server: the number of arguments behind the key. */
+/** Watch the refresh commands of a server: the number of arguments behind the key, or of rows that one renews. */
 function refreshes(s) {
-	const seen = [], pipeline = client.redis.pipeline.bind(client.redis);
+	const seen = [], pipeline = client.redis.pipeline.bind(client.redis), run = client.redis.eval;
+	client.redis.eval = (script, keys, ...args) => {
+		if (script.includes('REGISTRY_RENEW')) seen.push('renews ' + keys);
+		return run.call(client.redis, script, keys, ...args);
+	};
 	s.replace('pipeline', () => {
 		const pipe = pipeline();
 		return new Proxy(pipe, { get(target, name) {
@@ -155,7 +159,7 @@ it.each(Object.entries(outages))('reaches the open page with the next heartbeat 
 	// From here on the heartbeat sends what it always sends.
 	const seen = refreshes(home);
 	await home.tick();
-	expect(seen).toEqual([11]);
+	expect(seen).toEqual(['renews 1']);
 });
 
 it('leaves the row of a newer connection on another server alone', async () => {
@@ -264,7 +268,7 @@ it('keeps a person in the index whose row survived a restore that failed', async
 	await reaches(peer, home, first);
 	await reaches(home, home, first);
 	await home.tick();
-	expect(seen).toEqual([12, 11]);
+	expect(seen).toEqual([12, 'renews 1']);
 });
 
 it.each([
