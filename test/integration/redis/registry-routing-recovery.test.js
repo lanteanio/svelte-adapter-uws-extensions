@@ -7,6 +7,7 @@ import { createBackendClient, resetBackendKeys, isClusterBackend } from '../help
 import { waitRedisMs } from '../helpers/backend-clock.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { mockWs } from '../../helpers/mock-ws.js';
+import { aroundOpens } from '../../helpers/registry-open.js';
 
 let client, registries, intervals;
 beforeAll(() => { client = createBackendClient({ keyPrefix: 'inttest-registry-routing:' }); });
@@ -226,7 +227,7 @@ it.skipIf(!isClusterBackend())('announces every event for a user through the nod
 	await expect.poll(() => peer.sendTo({ role: 'reader' }, 'room', 'ping', 1)).toBe(0);
 });
 
-it('announces the open in the row transaction, ahead of a close sent while its reply is in flight', async () => {
+it('announces the open in the command that writes the row, ahead of a close sent while its reply is in flight', async () => {
 	const attributes = (ws) => ({ uid: ws.getUserData().userId });
 	const peer = registry({ attributes }), b = registry({ attributes });
 	await peer.hooks.open(mockWs({}), { platform: mockPlatform() });
@@ -239,7 +240,7 @@ it('announces the open in the row transaction, ahead of a close sent while its r
 	const messages = [];
 	/** @type {any[]} */
 	let others = [];
-	const multi = client.redis.multi.bind(client.redis);
+	let back = () => {};
 	try {
 		await sub.subscribe(client.key('__registry-events'));
 		sub.on('message', (_channel, message) => {
@@ -258,16 +259,10 @@ it('announces the open in the row transaction, ahead of a close sent while its r
 		}
 		/** @type {Array<() => void>} */
 		const held = [];
-		client.redis.multi = (...args) => {
-			const tx = multi(...args);
-			return new Proxy(tx, { get(target, key) {
-				if (key !== 'exec') return target[key];
-				return () => {
-					const reply = target.exec();
-					return new Promise(resolve => { held.push(() => resolve(reply)); });
-				};
-			} });
-		};
+		back = aroundOpens(client.redis, send => {
+			const reply = send();
+			return new Promise(resolve => { held.push(() => resolve(reply)); });
+		});
 		const opening = b.hooks.open(ws, { platform: mockPlatform() });
 		await expect.poll(() => held.length).toBe(1);
 		await expect.poll(() => client.redis.exists(rowKey)).toBe(1);
@@ -277,7 +272,7 @@ it('announces the open in the row transaction, ahead of a close sent while its r
 		await expect.poll(() => messages.length).toBe(2);
 		expect(messages).toEqual(['open', 'close']);
 	} finally {
-		client.redis.multi = multi;
+		back();
 		if (others.length > 0) await Promise.all(others.map(node => node.call('client', 'unpause')));
 		await sub.quit();
 	}

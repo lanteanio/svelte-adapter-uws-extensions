@@ -7,6 +7,7 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
+import { aroundOpens } from '../helpers/registry-open.js';
 
 const flush = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
 const KEY = 'conns:user';
@@ -174,11 +175,8 @@ it('leaves the row of a newer connection on another server alone', async () => {
 it('takes nothing over for an open that waits for its reply', async () => {
 	const home = server(), first = tab('first'), next = tab('next');
 	await home.open(first);
-	const { multi } = client.redis, reply = Promise.withResolvers();
-	home.replace('multi', () => {
-		const tx = multi.call(client.redis);
-		return new Proxy(tx, { get: (_, name) => name === 'exec' ? async () => { await reply.promise; return tx.exec(); } : tx[name].bind(tx) });
-	});
+	const reply = Promise.withResolvers();
+	const back = aroundOpens(client.redis, async (send) => { await reply.promise; return send(); });
 	const opening = home.open(next);
 	// The heartbeat finds the new tab registered.
 	await flush();
@@ -186,6 +184,7 @@ it('takes nothing over for an open that waits for its reply', async () => {
 	expect(await home.registry.lookup('user')).toMatchObject({ sessionId: 'first' });
 	reply.resolve();
 	await opening;
+	back();
 	expect(await home.registry.lookup('user')).toMatchObject({ sessionId: 'next' });
 });
 

@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Redis presence join takes two round trips instead of three: the list is read while the reservation is on its way. Members whose ids are small numbers also cost less to read.
 - Reading a Redis session takes one command instead of two. `GETEX` reads and extends it. Where a role or a read-only server refuses that, the store falls back to `GET` and `PEXPIRE`.
 - A join to a Redis group takes two round trips instead of four, and four commands instead of six.
+- A connection that opens costs the Redis registry one short command instead of four, one of which carried the text of a whole script. The same goes for an app session.
 - A connection that closes costs the Redis registry with `attributes` one command instead of two. 1,000 connections that end at once need a third less CPU for it.
 - Redis commands that are sent at the same moment leave in one write. Each of 100 commands at once costs the server 2.3 microseconds of CPU, before 9.5. The first one is written at once as before, so a command alone is not later. The commands of a presence join, a group join and a read of cursors that belong together share a write too.
 - Checking a connection out of the PostgreSQL pool, a Redis replay publish and a bus publish with `onCommit` leave less behind for the garbage collection. 10,000 checkouts stopped the server for 13 ms in total, now 3 ms.

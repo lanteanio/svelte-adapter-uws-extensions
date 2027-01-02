@@ -7,6 +7,7 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
+import { aroundOpens } from '../helpers/registry-open.js';
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 let client, intervals, registries;
@@ -77,10 +78,10 @@ it('announces a heartbeat-restored row so peers route sendTo to the surviving ow
 
 it('repairs a failed initial registration without requiring another open', async () => {
 	const a = registry(), wa = socket('a'), pa = mockPlatform();
-	const multi = client.redis.multi.bind(client.redis);
-	client.redis.multi = () => { throw new Error('offline'); };
+	const back = aroundOpens(client.redis, async () => { throw new Error('offline'); });
 	await a.hooks.open(wa, { platform: pa });
-	client.redis.multi = multi;
+	expect(await a.lookup('user')).toBeNull();
+	back();
 	await tick();
 	await reach(a, pa, wa);
 });
@@ -91,10 +92,9 @@ it.each([true, false])('restores a lost app-session registration after breaker r
 	const ws = anonymous ? mockWs({}) : socket('first'), platform = mockPlatform();
 	try {
 		breaker.failure();
-		const multi = client.redis.multi;
-		client.redis.multi = () => { throw new Error('offline'); };
+		const back = aroundOpens(client.redis, async () => { throw new Error('offline'); });
 		await owner.hooks.open(ws, { platform });
-		client.redis.multi = multi;
+		back();
 		await tick();
 		expect(await peer.lookupSession('app')).toBeNull();
 		breaker.reset();

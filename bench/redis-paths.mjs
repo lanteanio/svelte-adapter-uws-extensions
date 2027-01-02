@@ -172,6 +172,8 @@ const connection = (of, hook) => () => withClient(async (client) => {
 		return (await traffic(client, () => registry.hooks.close(ws, { platform })))[of];
 	} finally { await registry.destroy(); }
 });
+row('registry: commands for a connection that opens', 1, connection('commands', 'open'));
+row('registry: round trips for a connection that opens', 1, connection('trips', 'open'));
 row('registry: commands for a connection that closes', 1, connection('commands', 'close'));
 row('registry: round trips for a connection that closes', 1, connection('trips', 'close'));
 
