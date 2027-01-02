@@ -1263,6 +1263,7 @@ export function createPresence(client, options = {}) {
 	 * pub/sub was interrupted.
 	 * @param {string} topic
 	 * @param {any} platform
+	 * @returns {Promise<false | void>} false when changes kept the read from ending
 	 */
 	async function reconcileTopic(topic, platform) {
 		if (destroyed || !platform || !hasRecipients(topic)) return;
@@ -1291,7 +1292,8 @@ export function createPresence(client, options = {}) {
 					for (const [key, entry] of parseEntries(raw, fieldNames.fromServer)) entries.set(key, entry);
 				}
 				// Overflow or continuing churn: retry once, then leave live diffs
-				// alone instead of replacing them with a known-stale snapshot.
+				// alone instead of replacing them with a known-stale snapshot. A
+				// heartbeat tries again.
 				if (!reader.changes || reader.changes.size) continue;
 				restoring.delete(topic);
 				replaceRows(topic, entries);
@@ -1299,6 +1301,7 @@ export function createPresence(client, options = {}) {
 				adoptRows(topic, entries);
 				return;
 			}
+			return false;
 		} finally {
 			if (restoring.get(topic) === reader) restoring.delete(topic);
 		}

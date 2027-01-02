@@ -580,6 +580,29 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await poll(() => clientRoster(c.platform.published).alice.color).toBe('red');
 	});
 
+	it('follows Redis after a gap when other changes kept the first reads from ending', async () => {
+		const { servers: [a, b], gaps } = start(2, { gap: true, heartbeat: 40 });
+		await a.join('Alice');
+		const tab = await b.join('Alice'), { redis } = a;
+		let changes = 0, reads = 0;
+		const heard = n => poll(() => clientRoster(a.platform.published).alice?.n).toBe(n);
+		for (const name of ['hgetall', 'hmget']) {
+			const read = redis[name];
+			redis[name] = async function (...args) {
+				const rows = await read.apply(this, args);
+				// Two attempts, each with one read of the roster and three of the changed rows.
+				if (++reads > 8) return rows;
+				await b.update(tab, { n: ++changes });
+				await a.tracker.flushDiffs();
+				await heard(changes);
+				return rows;
+			};
+		}
+		await gaps[0].reconnect(async () => { await b.update(tab, { color: 'red' }); });
+		await poll(async () => (await a.beat()).color).toBe('red');
+		expect(changes).toBe(8);
+	});
+
 	it.each(['another server keeps the member', 'its hold outlives them'])('goes back to the name of an earlier tab when both tabs close at once and %s', async keeper => {
 		const held = keeper === 'its hold outlives them';
 		const { servers: [a, b, c] } = start(3, held ? { grace: 60000, heartbeat: 40 } : {});

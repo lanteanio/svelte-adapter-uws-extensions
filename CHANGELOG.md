@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [Presence](docs/extensions/presence.md) shows a changed name on every server again when Redis had lost only its private presence key, for example to eviction. The server where the user already had a tab kept the old name until the next change.
 - [Presence](docs/extensions/presence.md) no longer loses a second change of a user that arrives while a server still asks Redis about the first, and repeats the question if the answer is lost. That server could show an old name or field until the user changed it again.
 - A presence `update()` is no longer dropped when another server began a new membership of the user that this server had not taken over yet.
+- After a lost connection to Redis, presence reads the list of a very busy room again with the next heartbeat instead of giving up after two attempts. With `keyspaceNotifications`, a room that became empty is also cleared when the first check of that fails.
 
 ## [0.6.0] - 2026-12-31
 
