@@ -6,6 +6,7 @@ import { serveRegistry } from '../helpers/registry-native.js';
 import { nativeTestServer } from '../helpers/capabilities.js';
 import { subscriberGap } from '../helpers/subscriber-gap.js';
 import { parkFrame } from '../../helpers/park-frame.js';
+import { holdNextOpen } from '../../helpers/registry-open.js';
 
 const it = test.runIf(nativeTestServer);
 const servers = [];
@@ -394,26 +395,6 @@ it('repairs unannounced attributes after a late open from an expired owner', asy
 	await expect.poll(() => first.frames.map(f => f.event)).toEqual(['back']);
 });
 
-function holdNextExec(redis) {
-	// Hold only the next EXEC reply. All writes still run on Redis.
-	const multi = redis.multi.bind(redis);
-	const held = Promise.withResolvers();
-	const resume = Promise.withResolvers();
-	redis.multi = (...args) => {
-		redis.multi = multi;
-		const tx = multi(...args);
-		const exec = tx.exec.bind(tx);
-		tx.exec = async () => {
-			const result = await exec();
-			held.resolve();
-			await resume.promise;
-			return result;
-		};
-		return tx;
-	};
-	return { held: held.promise, resume: resume.resolve };
-}
-
 for (const sid of ['', 'other']) {
 	it('uses socket order when a later tab opens ' + (sid ? 'with another session' : 'without a session'), async () => {
 		const opened = [];
@@ -424,7 +405,7 @@ for (const sid of ['', 'other']) {
 				return sessionIdentify(ws);
 			}
 		});
-		const { held, resume } = holdNextExec(clients[0].redis);
+		const { held, resume } = holdNextOpen(clients[0].redis);
 		const opening = local.connect('a', 'user', 'app');
 		await held;
 		try {
@@ -445,7 +426,7 @@ for (const sid of ['', 'other']) {
 
 it('does not restore a socket closed during its session write', async () => {
 	const { local, owner, peer } = await pair({ sessionIdentify });
-	const { held, resume } = holdNextExec(clients[0].redis);
+	const { held, resume } = holdNextOpen(clients[0].redis);
 	const first = await local.connect('a', 'user', 'app', { waitForOpen: false });
 	await held;
 	try {
@@ -582,13 +563,13 @@ it('retires all local tabs on reconnect while keeping the new remote login', asy
 	expect(first.frames).toEqual([]);
 });
 
-it('keeps only tabs opened after a delayed forget, even with a pending user transaction', async () => {
+it('keeps only tabs opened after a delayed forget, even with an open that waits for its reply', async () => {
 	const forgotten = parkFrame(clients[0], event => event.type === 'forget');
 	const { local, owner, peer } = await pair({ attributes });
 	const old = await local.connect('old');
 	await peer.purgeUser(null, 'user');
 	const deliver = await forgotten;
-	const { held, resume } = holdNextExec(clients[0].redis);
+	const { held, resume } = holdNextOpen(clients[0].redis);
 	const fresh = await local.connect('fresh', 'user', '', { waitForOpen: false });
 	await held;
 	try {
@@ -616,7 +597,7 @@ it('keeps only tabs opened after a delayed forget, even with a pending user tran
 it('restores a pending tab after consecutive local and remote closes', async () => {
 	const deliver = holdEvents(clients[0]);
 	const { local, remote, owner, peer } = await pair({ attributes });
-	const { held, resume } = holdNextExec(clients[0].redis);
+	const { held, resume } = holdNextOpen(clients[0].redis);
 	const first = await local.connect('a', 'user', '', { waitForOpen: false });
 	await held;
 	try {
@@ -644,7 +625,7 @@ it('routes to the fresh peer while a displaced local tab still awaits erasure pr
 	await local.connect('old');
 	await peer.purgeUser(null, 'user');
 	const deliver = await forgotten;
-	const { held, resume } = holdNextExec(clients[0].redis);
+	const { held, resume } = holdNextOpen(clients[0].redis);
 	const first = await local.connect('first', 'user', '', { waitForOpen: false });
 	await held;
 	try {
@@ -667,13 +648,13 @@ it('routes to the fresh peer while a displaced local tab still awaits erasure pr
 	expect(first.frames).toEqual([]);
 });
 
-it.each([false, true])('rechecks a displaced open still waiting for EXEC after a missed forget (fresh: %s)', async fresh => {
+it.each([false, true])('rechecks a displaced open still waiting for its reply after a missed forget (fresh: %s)', async fresh => {
 	const gap = subscriberGap(clients[0]);
 	const { local, owner, peer } = await pair({ attributes });
 	await local.connect('old');
 	await gap.reconnect(async () => {
 		if (fresh) await peer.purgeUser(null, 'user');
-		const { held, resume } = holdNextExec(clients[0].redis);
+		const { held, resume } = holdNextOpen(clients[0].redis);
 		const first = await local.connect('a', 'user', '', { waitForOpen: false });
 		await held;
 		try {

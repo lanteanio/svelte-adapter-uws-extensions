@@ -4,6 +4,7 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
+import { aroundOpens } from '../helpers/registry-open.js';
 
 const owner = '0123456789abcdef';
 const email = 'private@example.test';
@@ -227,7 +228,7 @@ it('expires a cached row naming this instance when no local socket owns it', asy
 	expect(reads).toEqual([]);
 });
 
-it.each(['cmd-err', 'null'])('repairs registrations after a failed EXEC (%s) without a breaker verdict', async mode => {
+it('repairs registrations after refused writes without a breaker verdict', async () => {
 	const { createCircuitBreaker } = await import('../../src/shared/breaker.js');
 	const breaker = createCircuitBreaker({ failureThreshold: 5 });
 	const reg = createConnectionRegistry(client, {
@@ -235,26 +236,17 @@ it.each(['cmd-err', 'null'])('repairs registrations after a failed EXEC (%s) wit
 		sessionIdentify: ws => ws.getUserData().appSid,
 		breaker
 	});
-	const origMulti = client.redis.multi.bind(client.redis);
-	client.redis.multi = () => {
-		const tx = origMulti();
-		return new Proxy(tx, { get(target, key) {
-			if (key === 'exec') {
-				return async () => mode === 'null' ? null : [[new Error('WRONGTYPE Operation against a key'), null]];
-			}
-			return target[key];
-		} });
-	};
+	const back = aroundOpens(client.redis, async () => { throw new Error('WRONGTYPE Operation against a key'); });
 	try {
 		await reg.hooks.open(mockWs({ userId: 'u-err', sessionId: 's1', appSid: 'app-1' }), { platform });
 		expect(breaker.failures).toBe(0);
 		expect(await reg.lookup('u-err')).toBeNull();
 		expect(await reg.lookupSession('app-1')).toBeNull();
+		back();
 		await tick();
 		expect(await reg.lookup('u-err')).toMatchObject({ instanceId: reg.instanceId });
 		expect(await reg.lookupSession('app-1')).toMatchObject({ instanceId: reg.instanceId });
 	} finally {
-		client.redis.multi = origMulti;
 		await reg.destroy();
 		breaker.destroy();
 	}

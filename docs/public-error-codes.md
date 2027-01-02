@@ -48,7 +48,6 @@ Values in angle brackets vary at runtime. A remote handler can supply any messag
 | `REGISTRY_REQUEST_TIMEOUT` | `registry.request: timed out after` or `registry.requestSession: timed out after` | Registry request and requestSession | No reply arrived before the deadline; the remote outcome is unknown. |
 | `REGISTRY_REMOTE_ERROR` | `<remote message>` | Registry remote replies | The remote handler or owner rejected the request. The existing wire format carries its message, not its error class or code. |
 | `REGISTRY_DESTROYED` | `registry: destroyed` | Registry `request`, `requestSession`, `send`, `sendCoalesced` and `sendTo` | Shutdown started before routing or while a remote request was pending. Use an active registry. |
-| `REGISTRY_TRANSACTION_ABORTED` | `registry: transaction aborted` or `registry: session transaction aborted` | Registry entry and session writes | Redis aborted or returned an empty `MULTI`/`EXEC` transaction reply while storing a connection or session entry. |
 | `TASK_WORKER_CAPACITY_EXCEEDED` | `RangeError: postgres tasks: worker admission capacity exceeded` | PostgreSQL task worker admission | No job, byte or thread allowance is available. The error remains a RangeError. |
 | `TASK_RUNNER_DESTROYED` | `task runner destroyed` | PostgreSQL task workers | The worker pool has stopped; active, queued and new work is rejected. |
 | `TASK_WORKER_EXITED` | `postgres tasks: worker exited before completing its task` | PostgreSQL task workers | The worker exited before its task completed; the operation outcome may be unknown. |

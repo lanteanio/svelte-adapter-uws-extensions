@@ -299,7 +299,8 @@ describeIntegration('redis groups (integration)', () => {
 			const unsubscribe = vi.spyOn(ws, 'unsubscribe');
 			const joining = g.join(ws, platform);
 			await paused.promise;
-			expect(g.has(ws)).toBe(true);
+			// The read goes out with the join, the socket is a member once that is answered.
+			await expect.poll(() => g.has(ws)).toBe(true);
 			const leaving = g.leave(ws, platform);
 			await g.publish(platform, 'news', 1, 'member');
 			expect(platform.sent).toEqual([]);

@@ -45,6 +45,7 @@ import {
 } from '../shared/runtime.js';
 import { assert } from '../shared/assert.js';
 import { createBusValidator } from '../shared/bus-validate.js';
+import { inOneWrite } from '../shared/redis-writes.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, keySlot, followSlotOwners, visitMasters } from '../shared/cluster.js';
 import { publishOnSlot } from '../shared/topic-publish.js';
 import { coalescedWork } from '../shared/coalesced-work.js';
@@ -59,7 +60,7 @@ import {
 	MAX_REGISTRY_USER_INDEX,
 	MAX_REGISTRY_INDEX_VALUES_PER_KEY
 } from '../shared/caps.js';
-import { openSubscriber, closeConnection, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
+import { openSubscriber, closeConnection, isReplyError, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { escapeScanLiteral } from '../shared/redis-scan.js';
 import { registrationHistory } from './registry-history.js';
 import { raceDeadline } from './_relay-queue.js';
@@ -120,9 +121,11 @@ redis.call('expire', key, ttl)
 return {existed, stamp}
 `;
 
-// A fresh open inherits the last erasure stamp in the same transaction
-// as its registration. Only send the announcement code when indexing.
+// A fresh open inherits the last erasure stamp in the same command as its
+// registration, and the row never exists without an expiry. Only send the
+// announcement code when indexing.
 const WRITE_REGISTRATION = `
+-- REGISTRY_OPEN
 local key = KEYS[1]
 local erased = redis.call('hget', key, '__erased__')
 if erased then
@@ -131,6 +134,7 @@ if erased then
 end
 local after = erased or redis.call('hget', key, '__after__') or ''
 redis.call('hset', key, 'instanceId', ARGV[1], 'sessionId', ARGV[2], 'ts', ARGV[3])
+redis.call('expire', key, ARGV[4])
 `;
 const OPEN_REGISTRATION = WRITE_REGISTRATION + `
 redis.call('hdel', key, 'attrs')
@@ -139,12 +143,12 @@ return after
 // Return the stamp in a one-element array when the announcement is too
 // large. The owner must then repair its index without a pub/sub echo.
 const OPEN_INDEXED = WRITE_REGISTRATION + `
-if ARGV[4] == '' then redis.call('hdel', key, 'attrs')
-else redis.call('hset', key, 'attrs', ARGV[4]) end
-local event = ARGV[7]
+if ARGV[5] == '' then redis.call('hdel', key, 'attrs')
+else redis.call('hset', key, 'attrs', ARGV[5]) end
+local event = ARGV[8]
 if after ~= '' then event = '{"after":' .. string.format('%.0f', after) .. ',' .. string.sub(event, 2) end
-if #event > tonumber(ARGV[5]) then return {after} end
-redis.pcall('publish', ARGV[6], event)
+if #event > tonumber(ARGV[6]) then return {after} end
+redis.pcall('publish', ARGV[7], event)
 return after
 `;
 
@@ -210,7 +214,30 @@ announce()
 return 2
 `;
 
+// What nearly every heartbeat finds: the rows are in place and only their
+// expiry moves. Replies 1 for each row it renewed. The others, also one that
+// cannot be read, get the full script of their own. ARGV holds the instance,
+// the lifetime and for each key the session id, empty for an app session.
+const RENEWED_TOGETHER = 64;
+const RENEW_REGISTRATIONS = `
+-- REGISTRY_RENEW
+local renewed = {}
+for i, key in ipairs(KEYS) do
+  local row, session = redis.pcall('hmget', key, 'instanceId', 'sessionId'), ARGV[i + 2]
+  if row[1] == ARGV[1] and (session == '' or row[2] == session) then
+    renewed[i] = redis.call('expire', key, ARGV[2])
+  else renewed[i] = 0 end
+end
+return renewed
+`;
+
 // App-session registrations have no transport id or attribute announcement.
+// The newest open owns the row.
+const OPEN_APP_SESSION = `
+-- REGISTRY_OPEN_SESSION
+redis.call('hset', KEYS[1], 'instanceId', ARGV[1], 'ts', ARGV[2])
+return redis.call('expire', KEYS[1], ARGV[3])
+`;
 // Restore a missing row, but never extend the lease of a different owner.
 const REFRESH_APP_SESSION = `
 local current = redis.call('hget', KEYS[1], 'instanceId')
@@ -580,9 +607,9 @@ export function createConnectionRegistry(client, options) {
 	 */
 	const localUsers = new Map();
 	// The same command identifies a registration from open until close.
-	// EXEC returns its erasure stamp and flags oversized announcements.
+	// The reply holds its erasure stamp and flags oversized announcements.
 	const localRefresh = new Map();
-	// Suspend delivery until EXEC proves the login followed an erasure.
+	// Suspend delivery until the reply proves the login followed an erasure.
 	// A close can also require a restore once the stamp is known.
 	const pendingChecks = new WeakMap();
 
@@ -782,7 +809,7 @@ export function createConnectionRegistry(client, options) {
 		if (destroyed || command === undefined) return;
 		const pending = command[OPEN_STAMP] === OPEN_PENDING;
 		if (pending) {
-			// A pending login with a stamp needs EXEC to prove it may
+			// A pending login with a stamp needs its reply to prove it may
 			// restore. Send the unstamped case now during disconnect.
 			const check = pendingOpen(command);
 			check.localClose = localClose;
@@ -883,7 +910,7 @@ export function createConnectionRegistry(client, options) {
 		if (!stamp || !indexed) removeIndex(userId);
 		if (current) return false;
 		if (pending) {
-			// Stop routing immediately. EXEC may still prove this was a new
+			// Stop routing immediately. The reply may still prove this was a new
 			// login, in which case only this exact open can resume it.
 			pendingOpen(command, sessionToWs.get(localUsers.get(userId)), stamp);
 		} else localRefresh.delete(userId);
@@ -971,30 +998,25 @@ export function createConnectionRegistry(client, options) {
 		const announcedUser = !announceChannel ? ''
 			: qualified ? '"v":1,"identity":' + JSON.stringify(identityFromKey(userId))
 			: '"userId":' + JSON.stringify(userId);
-		// A restore can run after Redis commits the open but before EXEC
-		// replies. Include the open in erasure checks from the start.
+		// A restore can run after Redis wrote the open but before its reply
+		// arrives. Include the open in erasure checks from the start.
 		const command = [
 			evalCachedName(redis, REFRESH_REGISTRATION), 1, key,
 			instanceId, sessionId, now, rawAttrs, ttl, announceChannel, announcedUser, OPEN_PENDING, maxEnvelopeBytes
 		];
 		localRefresh.set(userId, command);
-		let results;
+		let reply;
 		try {
-			const tx = redis.multi();
-			// A script cache miss cannot be replayed inside MULTI.
-			if (announceChannel) {
-				const event = '{"type":"open",' + announcedUser + ',"instanceId":"' + instanceId + '","attrs":' + (rawAttrs || '{}') + '}';
-				tx.eval(OPEN_INDEXED, 1, key, instanceId, sessionId, now, rawAttrs, maxEnvelopeBytes, announceChannel, event);
-			} else tx.eval(OPEN_REGISTRATION, 1, key, instanceId, sessionId, now);
-			tx.expire(key, ttl);
-			results = await tx.exec();
+			reply = await (announceChannel
+				? evalCached(redis, OPEN_INDEXED, 1, key, instanceId, sessionId, now, ttl, rawAttrs, maxEnvelopeBytes, announceChannel,
+					'{"type":"open",' + announcedUser + ',"instanceId":"' + instanceId + '","attrs":' + (rawAttrs || '{}') + '}')
+				: evalCached(redis, OPEN_REGISTRATION, 1, key, instanceId, sessionId, now, ttl));
 		} finally {
-			const reply = results?.[0]?.[1];
 			const oversized = Array.isArray(reply);
 			if (oversized) command[OPEN_CHANNEL] = '';
 			command[OPEN_STAMP] = (oversized ? reply[0] : reply) || '';
 			// A fresh login can be the first evidence of a missed forget.
-			// Remove only earlier logins, even when EXEC replies arrive out of order.
+			// Remove only earlier logins, even when replies arrive out of order.
 			const after = Number(command[OPEN_STAMP]);
 			if (after) userTabs.prune(userId, after, erasedTab);
 			const check = pendingChecks.get(command);
@@ -1012,10 +1034,6 @@ export function createConnectionRegistry(client, options) {
 				}
 			}
 		}
-		const txErr = !Array.isArray(results) || results.length === 0
-			? operationError('REGISTRY_TRANSACTION_ABORTED', 'registry: transaction aborted')
-			: firstCommandError(results);
-		if (txErr) throw txErr;
 	}
 
 	function parseAttrsField(raw) {
@@ -1086,16 +1104,8 @@ export function createConnectionRegistry(client, options) {
 	 * the cluster) overwrites the owner field, exactly like the userId entry,
 	 * and is sent the same way: whatever the breaker says, without a verdict.
 	 */
-	async function setSessionEntry(sessionId, now) {
-		const key = sessionKey(sessionId);
-		const tx = redis.multi();
-		tx.hset(key, 'instanceId', instanceId, 'ts', now);
-		tx.expire(key, ttl);
-		const results = await tx.exec();
-		const txErr = !Array.isArray(results) || results.length === 0
-			? operationError('REGISTRY_TRANSACTION_ABORTED', 'registry: session transaction aborted')
-			: firstCommandError(results);
-		if (txErr) throw txErr;
+	function setSessionEntry(sessionId, now) {
+		return evalCached(redis, OPEN_APP_SESSION, 1, sessionKey(sessionId), instanceId, now, ttl);
 	}
 
 	/** The row of an app session, or null without one. Rejects when it cannot be read. */
@@ -1239,7 +1249,7 @@ export function createConnectionRegistry(client, options) {
 			return writes;
 		}
 		if (!sessionId) {
-			// A suspended open still owns the row until EXEC resolves. A
+			// A suspended open still owns the row until its reply arrives. A
 			// close from the socket it replaced cannot delete that row.
 			const suspended = pendingChecks.get(localRefresh.get(userId))?.ws;
 			if (suspended && suspended !== ws) {
@@ -1756,7 +1766,39 @@ export function createConnectionRegistry(client, options) {
 		if (key.startsWith(sessionKeyPrefix)) return appSessionToWs.get(key.slice(sessionKeyPrefix.length))?.refresh === command;
 		return localRefresh.get(key.slice(userKeyPrefix.length)) === command;
 	}
+	const RENEWED = [null, 1];
+	// A server behind a proxy that shards takes only keys of one slot together.
+	let eachAlone = false;
+	async function renewTogether(commands, batch, results) {
+		if (eachAlone) return batch;
+		const left = [], packs = [];
+		let pack;
+		for (const index of batch) {
+			const command = commands[index], key = refreshKey(command);
+			if (command[OPEN_ANNOUNCE] === '1') { left.push(index); continue; }
+			if (pack === undefined || pack.indexes.length === RENEWED_TOGETHER) packs.push(pack = { indexes: [], keys: [], sessions: [] });
+			pack.indexes.push(index);
+			pack.keys.push(key);
+			pack.sessions.push(key.startsWith(sessionKeyPrefix) ? '' : command[OPEN_SESSION]);
+		}
+		await inOneWrite(redis, () => Promise.all(packs.map(async ({ indexes, keys, sessions }) => {
+			try {
+				const renewed = await evalCached(redis, RENEW_REGISTRATIONS, keys.length, ...keys, instanceId, ttl, ...sessions);
+				for (let i = 0; i < indexes.length; i++) {
+					if (renewed[i] === 1) results[indexes[i]] = RENEWED;
+					else left.push(indexes[i]);
+				}
+			} catch (error) {
+				if (isReplyError(error)) {
+					if (error.message.startsWith('CROSSSLOT')) eachAlone = true;
+					left.push(...indexes);
+				} else for (const index of indexes) results[index] = [error, undefined];
+			}
+		})));
+		return left;
+	}
 	const refreshKeys = coalescedByOwner(redis, {
+		together: renewTogether,
 		key: refreshKey,
 		current: currentRefresh,
 		currentCommand: currentRefresh,
@@ -2600,13 +2642,13 @@ export function createConnectionRegistry(client, options) {
 				if (destroyed || closedSockets.has(ws)) return;
 
 				// Bind both routes in opening order before waiting for either
-				// transaction. A slow session reply must not promote an older tab.
+				// write. A slow session reply must not promote an older tab.
 				let sessionWrite;
-				if (sessionIdentify) {
+				const userWrite = !sessionIdentify ? registerUser(ws) : inOneWrite(redis, () => {
 					const sessionId = socketSession(ws);
 					if (sessionId !== null) sessionWrite = registerAppSession(sessionId, ws);
-				}
-				const userWrite = registerUser(ws);
+					return registerUser(ws);
+				});
 				try {
 					await userWrite;
 				} catch {

@@ -62,6 +62,7 @@ import {
 	clearIntervalTimer
 } from '../shared/runtime.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
+import { inOneWrite } from '../shared/redis-writes.js';
 import { escapeScanLiteral, scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
 import { isTenantId } from '../shared/forget-identity.js';
@@ -2892,12 +2893,12 @@ export function createPresence(client, options = {}) {
 				// The roster holds committed members only, so it does not wait for
 				// the reservation: the read goes out right behind it. What happens
 				// from here on is noted, as with every open roster.
-				const reserveAndRead = () => {
+				const reserveAndRead = () => inOneWrite(redis, () => {
 					const reserved = reserveMembership();
 					roster = beginRoster(topic, reservation);
 					roster.catch(() => { /* awaited below */ });
 					return reserved;
-				};
+				});
 				if (prevCount === 0) {
 					await reserveAndRead();
 					if (wsTopics.get(ws)?.get(topic) !== reservation) {

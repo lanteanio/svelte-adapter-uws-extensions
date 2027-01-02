@@ -24,11 +24,12 @@ import { randomBytes, monotonicNow, setTimer, clearTimer, setIntervalTimer, clea
 import { REDIS_NOW, READ_REDIS_NOW, STAMP_JSON } from '../shared/scripts.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
+import { inOneWrite } from '../shared/redis-writes.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_GROUPS_LOCAL_MEMBERS } from '../shared/caps.js';
 import { addWsSubscription, removeWsSubscription, takeTurn, joinsForPage, knowsPageJoins, pagePlatform, markSideEffectHooks, registerPluginOwnedPrefix } from '../shared/ws-subscriptions.js';
 import { createBusValidator } from '../shared/bus-validate.js';
-import { needsClusterTag, clusterTag, firstCommandError, followSlotOwners, keySlot } from '../shared/cluster.js';
+import { needsClusterTag, clusterTag, firstCommandError, followSlotOwners, isCluster, keySlot, usesReplicaReads } from '../shared/cluster.js';
 import { TopicPublish } from '../shared/topic-publish.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -170,16 +171,20 @@ end
 /**
  * Lua script for atomic join: check closed flag, evict stale entries via
  * the sorted-set expiry index, check capacity, and insert the new member
- * in one roundtrip.
+ * in one roundtrip. The keys get their own expiry here, so that a member that
+ * joins and then crashes before the first heartbeat still expires. That is
+ * best effort: the heartbeat applies it again while the group stays open.
  *
  * KEYS[1] = members hash key
  * KEYS[2] = closed flag key
  * KEYS[3] = expiry sorted-set key
+ * KEYS[4] = meta hash key, if the group was created with metadata
  * ARGV[1] = maxMembers
  * ARGV[2] = memberId
  * ARGV[3] = member data JSON
  * ARGV[4] = memberTtl (ms)
- * ARGV[5] = member ID this one replaces, if any
+ * ARGV[5] = expiry of the keys (ms)
+ * ARGV[6] = member ID this one replaces, if any
  *
  * Returns {-1} if closed, {0} if full, {1, count, now, evicted} on success.
  */
@@ -203,9 +208,9 @@ if redis.call('get', closedFlag) == '1' then
 end
 ` + EVICT_EXPIRED_LUA + `
 local evicted = evictExpired(key, expKey, now, memberTtl)
-if ARGV[5] then
-  redis.call('hdel', key, ARGV[5])
-  redis.call('zrem', expKey, ARGV[5])
+if ARGV[6] then
+  redis.call('hdel', key, ARGV[6])
+  redis.call('zrem', expKey, ARGV[6])
 end
 
 local liveCount = redis.call('zcard', expKey)
@@ -214,6 +219,9 @@ if liveCount >= maxMembers then
 end
 redis.call('hset', key, memberId, stamp(memberData))
 redis.call('zadd', expKey, string.format('%.0f', now), memberId)
+for i = 1, #KEYS do
+  if i ~= 2 then redis.pcall('pexpire', KEYS[i], ARGV[5]) end
+end
 return {1, redis.call('zcard', expKey), now, evicted}
 `;
 
@@ -507,6 +515,8 @@ export function createGroup(client, name, options = {}) {
 	let listsInDoubt = false;
 	// When the last heartbeat that succeeded was sent.
 	let lastBeatAt = monotonicNow();
+	// How many members the roster had at the last join from here.
+	let stored = 0;
 	// Heartbeat pipelines sent and not yet answered. A leave sends its HDEL
 	// only after these settle, so a beat built while the member was still
 	// local cannot reach Redis after the removal, whatever the topology
@@ -661,11 +671,17 @@ export function createGroup(client, name, options = {}) {
 		publishEvent(EVENTS.ROLE_FILTERED, { event: EVENTS.LEAVE, role: '' }, { gone }).catch(() => { listsInDoubt = true; });
 	}
 
+	/** The time of the server that holds the roster. Only a Cluster has to be asked for it by key. */
+	async function redisNow() {
+		if (isCluster(redis)) return Number(await evalCached(redis, READ_REDIS_NOW, 1, membersKey));
+		const [seconds, microseconds] = await redis.time();
+		return Number(seconds) * 1000 + Math.floor(Number(microseconds) / 1000);
+	}
+
 	/** Read the roster. `roles` has every change up to `since`. */
 	async function readRoster() {
 		const since = lastChange;
-		const [entries, time] = await Promise.all([redis.hgetall(membersKey), evalCached(redis, READ_REDIS_NOW, 1, membersKey)]);
-		const readAt = Number(time);
+		const [entries, readAt] = await inOneWrite(redis, () => Promise.all([redis.hgetall(membersKey), redisNow()]));
 		/** @type {Map<string, string>} */
 		const roles = new Map();
 		for (const [id, raw] of Object.entries(entries)) {
@@ -808,6 +824,7 @@ export function createGroup(client, name, options = {}) {
 	// nothing: HMSET without a field is a Redis error.
 	const initialMeta = options.meta ? { ...options.meta } : null;
 	const hasInitialMeta = initialMeta !== null && Object.keys(initialMeta).length > 0;
+	const joinKeys = [membersKey, closedKey, expKey, ...(hasInitialMeta ? [metaKey] : [])];
 	if (hasInitialMeta) {
 		pendingMeta = redis.hmset(metaKey, initialMeta)
 			.then(() => { pendingMeta = null; })
@@ -1358,11 +1375,12 @@ export function createGroup(client, name, options = {}) {
 			const result = await withBreaker(b, () => {
 				sent = true;
 				return evalCached(redis,
-					JOIN_SCRIPT, 3, membersKey, closedKey, expKey,
-					max, seat.id, JSON.stringify({ role, instanceId }), memberTtlMs, ...replaced
+					JOIN_SCRIPT, joinKeys.length, ...joinKeys,
+					max, seat.id, JSON.stringify({ role, instanceId }), memberTtlMs, keyExpiryMs, ...replaced
 				);
 			});
 			if (result[3] > 0) listsInDoubt = true;
+			if (result[0] !== -1) stored = result[0] === 1 ? result[1] : max;
 			return result;
 		} catch (err) {
 			// Redis may have run the script and only its reply been lost, or it
@@ -1485,7 +1503,13 @@ export function createGroup(client, name, options = {}) {
 		if (cancelled()) return false;
 
 		const seat = newSeat(), memberId = seat.id;
-		const result = await takeSeat(seat, role, Number.isFinite(maxMembers) ? maxMembers : 999999999);
+		const max = Number.isFinite(maxMembers) ? maxMembers : 999999999;
+		// The roster is read right behind the join, unless that is likely to be
+		// refused or a replica could answer without it.
+		const ahead = stored < max && (!b || b.isHealthy) && !usesReplicaReads(redis);
+		const [taken, reading] = inOneWrite(redis, () => [takeSeat(seat, role, max), ahead ? readRoster() : null]);
+		reading?.catch(() => { /* awaited below */ });
+		const result = await taken;
 		if (result[0] === -1) {
 			isClosed = true;
 			return false;
@@ -1501,21 +1525,6 @@ export function createGroup(client, name, options = {}) {
 			return false;
 		}
 		seat.from = Number(result[2]);
-		if (cancelled()) {
-			await rollbackMemberBestEffort(seat);
-			return false;
-		}
-
-		// Stamp the key-level TTL at join time so a member that joins and
-		// then crashes before the first heartbeat still expires. Best-effort:
-		// the heartbeat re-applies it while the group stays open.
-		try {
-			const ttlPipe = redis.pipeline();
-			ttlPipe.pexpire(membersKey, keyExpiryMs);
-			ttlPipe.pexpire(expKey, keyExpiryMs);
-			if (hasInitialMeta) ttlPipe.pexpire(metaKey, keyExpiryMs);
-			await ttlPipe.exec();
-		} catch { /* best-effort; the heartbeat re-applies the TTL */ }
 		if (cancelled()) {
 			await rollbackMemberBestEffort(seat);
 			return false;
@@ -1550,7 +1559,7 @@ export function createGroup(client, name, options = {}) {
 
 		let read;
 		try {
-			read = await readRoster();
+			read = await (reading ?? readRoster());
 		} catch (err) {
 			localMembers.delete(ws);
 			removeWsSubscription(ws, internalTopic);

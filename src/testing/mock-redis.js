@@ -504,6 +504,15 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		const commands = {
 			// String ops
 			get(key) { pruneExpiredString(key); return store.has(key) ? store.get(key) : null; },
+			getex(key, mode, value) {
+				if (hashes.has(key)) throw new Error('WRONGTYPE Operation against a key holding the wrong kind of value');
+				const found = commands.get(key), option = String(mode ?? '').toUpperCase();
+				if (found === null) return null;
+				if (option === 'PX') commands.pexpire(key, value);
+				else if (option === 'EX') commands.expire(key, value);
+				else if (option === 'PERSIST') stringExpiry.delete(key);
+				return found;
+			},
 			// Inclusive byte range of a string value; '' for a missing key, as Redis.
 			getrange(key, start, end) {
 				pruneExpiredString(key);
@@ -1235,6 +1244,15 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// and any caller that wants a clock-skew-safe timestamp read this; under
 			// a seeded simulation harness it returns the virtual clock, so skew is
 			// reproducible or deliberately injectable with no real Redis.
+			// Through `get`, so that a test that replaces it, to play an outage or
+			// to watch the reads, meets the sessions that are read and extended too.
+			async getex(key, mode, value) {
+				checkCommandFault('getex', [key, mode, value]);
+				const found = await r.get(key);
+				commands.getex(key, mode, value);
+				return found;
+			},
+
 			async time() {
 				checkCommandFault('time', []);
 				return timeReply();

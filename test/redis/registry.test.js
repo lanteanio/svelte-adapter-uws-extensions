@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
+import { aroundOpens } from '../helpers/registry-open.js';
 import { createConnectionRegistry } from '../../src/redis/registry.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
@@ -1589,10 +1590,7 @@ describe('redis connection registry', () => {
 
 			let pipelineExecs = 0;
 			// Track the MAX hgetalls queued across all pipelines this test
-			// triggers (not just the last). setEntry also uses a pipeline
-			// MULTI/EXEC for the HSET + HDEL + EXPIRE round-trip; without the
-			// max, a setEntry pipeline running AFTER the bootstrap pipeline
-			// would zero this counter out.
+			// triggers, not just the last.
 			let maxHgetallsInOnePipeline = 0;
 
 			const origPipeline = client.redis.pipeline.bind(client.redis);
@@ -1637,37 +1635,33 @@ describe('redis connection registry', () => {
 			}
 		});
 
-		it('sets the registration and its expiry in the same MULTI/EXEC', async () => {
+		it.each([
+			['', undefined],
+			[' and announces it', () => ({ tenantId: 't1' })],
+			[' when its announcement is too large', () => ({ tenantId: 'x'.repeat(2000) })]
+		])('sets the registration and its expiry in one command%s', async (_label, attributes) => {
 			// A crash between separate writes would leave a row without a TTL.
-			const transactions = [];
-			const origMulti = client.redis.multi.bind(client.redis);
-			client.redis.multi = () => {
-				const tx = origMulti();
-				const commands = [];
-				transactions.push(commands);
-				return new Proxy(tx, {
-					get(target, prop) {
-						if (prop === 'eval') return (...args) => { commands.push(['write', args[2]]); return target.eval(...args); };
-						if (prop === 'expire') return (...args) => { commands.push(['expire', args[0], args[1]]); return target.expire(...args); };
-						return target[prop];
-					}
-				});
-			};
-
+			const multi = vi.spyOn(client.redis, 'multi');
+			let opens = 0;
+			const back = aroundOpens(client.redis, (send) => { opens++; return send(); });
 			const local = createConnectionRegistry(client, {
 				ttlSeconds: 120,
-				identify: (ws) => ws.getUserData()?.userId,
-				attributes: (ws) => ({ tenantId: ws.getUserData()?.tenantId })
+				maxEnvelopeBytes: 1024,
+				identify: (ws) => ws.getUserData().userId,
+				sessionIdentify: (ws) => ws.getUserData().app,
+				attributes
 			});
 			try {
-				const ws = wsWithSession({ userId: 'multi-user', tenantId: 't1' }, 's-1');
-				await local.hooks.open(ws, { platform });
-
-				const key = client.key('conns:multi-user');
-				expect(transactions).toEqual([[['write', key], ['expire', key, 120]]]);
-				expect(await client.redis.hgetall(key)).toMatchObject({ instanceId: local.instanceId, sessionId: 's-1' });
+				await local.hooks.open(wsWithSession({ userId: 'one-write', app: 'app-1' }, 's-1'), { platform });
+				expect(opens).toBe(2);
+				expect(multi).not.toHaveBeenCalled();
+				const user = client.key('conns:one-write'), session = client.key('regsess:app-1');
+				expect(await client.redis.hgetall(user)).toMatchObject({ instanceId: local.instanceId, sessionId: 's-1' });
+				expect(await client.redis.hgetall(session)).toMatchObject({ instanceId: local.instanceId });
+				for (const key of [user, session]) expect(await client.redis.pttl(key)).toBeGreaterThan(110_000);
 			} finally {
-				client.redis.multi = origMulti;
+				back();
+				multi.mockRestore();
 				await local.destroy();
 			}
 		});
@@ -2374,29 +2368,21 @@ describe('redis connection registry', () => {
 			});
 			const peer = createConnectionRegistry(client, opts);
 			const other = wsWithSession({ userId: 'q', tenantId: 'other' }, 'sq');
+			let back = () => {};
 			try {
 				await peer.hooks.open(wsWithSession({ userId: 'p', tenantId: 'other' }, 'sp'), { platform: mockPlatform() });
 				await a.hooks.open(other, { platform: mockPlatform() });
 				// The row write ran; its reply is in flight when the socket closes.
 				/** @type {Array<() => void>} */
 				const held = [];
-				const multi = client.redis.multi.bind(client.redis);
-				vi.spyOn(client.redis, 'multi').mockImplementation(() => {
-					const tx = multi();
-					return new Proxy(tx, {
-						get(target, prop) {
-							if (prop !== 'exec') return target[prop];
-							return () => {
-								const reply = target.exec();
-								return new Promise((resolve) => { held.push(() => resolve(reply)); });
-							};
-						}
-					});
+				back = aroundOpens(client.redis, (send) => {
+					const reply = send();
+					return new Promise((resolve) => { held.push(() => resolve(reply)); });
 				});
 				const ws = wsWithSession({ userId: 'u', tenantId: 't' }, 's1');
 				const opening = a.hooks.open(ws, { platform: mockPlatform() });
 				await expect.poll(() => held.length).toBe(1);
-				vi.restoreAllMocks();
+				back();
 				closing = true;
 				await a.hooks.close(ws);
 				closing = false;
@@ -2405,7 +2391,7 @@ describe('redis connection registry', () => {
 				await a.hooks.close(other);
 				await expectNothingRegistered(a, peer);
 			} finally {
-				vi.restoreAllMocks();
+				back();
 				await a.destroy();
 				await peer.destroy();
 			}
@@ -2420,24 +2406,16 @@ describe('redis connection registry', () => {
 			const b = createConnectionRegistry(client, opts);
 			const peer = createConnectionRegistry(client, opts);
 			const { sub, events } = await observeRegistryEvents(client);
+			let back = () => {};
 			try {
 				await peer.hooks.open(wsWithSession({ userId: 'p', tenantId: 'other' }, 'sp'), { platform: mockPlatform() });
-				// The open's transaction ran in Redis; its reply is still in flight
+				// The open ran in Redis; its reply is still in flight
 				// when the socket closes.
 				/** @type {Array<() => void>} */
 				const held = [];
-				const multi = client.redis.multi.bind(client.redis);
-				vi.spyOn(client.redis, 'multi').mockImplementation(() => {
-					const tx = multi();
-					return new Proxy(tx, {
-						get(target, prop) {
-							if (prop !== 'exec') return target[prop];
-							return () => {
-								const reply = target.exec();
-								return new Promise((resolve) => { held.push(() => resolve(reply)); });
-							};
-						}
-					});
+				back = aroundOpens(client.redis, (send) => {
+					const reply = send();
+					return new Promise((resolve) => { held.push(() => resolve(reply)); });
 				});
 				const onB = wsWithSession({ userId: 'u', tenantId: 't' }, 'sb');
 				const opening = b.hooks.open(onB, { platform: mockPlatform() });
@@ -2451,7 +2429,7 @@ describe('redis connection registry', () => {
 				expect(await client.redis.exists(client.key('conns:u'))).toBe(0);
 				expect(await peer.sendTo({ tenantId: 't' }, 'room', 'ping', 1)).toBe(0);
 			} finally {
-				vi.restoreAllMocks();
+				back();
 				await sub.quit();
 				await b.destroy();
 				await peer.destroy();
@@ -2470,30 +2448,18 @@ describe('redis connection registry', () => {
 				await peer.hooks.open(wsWithSession({ userId: 'p', tenantId: 'other' }, 'sp'), { platform: mockPlatform() });
 				// A keyless PUBLISH may leave from any cluster node. Model a slow
 				// one by holding every such publish until released. Publishes a
-				// script or a transaction makes leave from the row's node with the
-				// row writes; the reply to the open's transaction is held instead.
+				// script makes leave from the row's node with the row writes; the
+				// reply to the open is held instead.
 				const evalScript = client.redis.eval.bind(client.redis);
 				let onRowNode = 0;
-				vi.spyOn(client.redis, 'eval').mockImplementation((script, ...args) => {
-					onRowNode++;
-					try { return evalScript(script, ...args); } finally { onRowNode--; }
-				});
 				/** @type {Array<() => void>} */
 				const held = [];
-				const multi = client.redis.multi.bind(client.redis);
-				vi.spyOn(client.redis, 'multi').mockImplementation(() => {
-					const tx = multi();
-					return new Proxy(tx, {
-						get(target, prop) {
-							if (prop !== 'exec') return target[prop];
-							return () => {
-								onRowNode++;
-								let reply;
-								try { reply = target.exec(); } finally { onRowNode--; }
-								return new Promise((resolve) => { held.push(() => resolve(reply)); });
-							};
-						}
-					});
+				vi.spyOn(client.redis, 'eval').mockImplementation((script, ...args) => {
+					onRowNode++;
+					let reply;
+					try { reply = evalScript(script, ...args); } finally { onRowNode--; }
+					if (!script.includes('REGISTRY_OPEN')) return reply;
+					return new Promise((resolve) => { held.push(() => resolve(reply)); });
 				});
 				const publish = client.redis.publish.bind(client.redis);
 				const stray = [];

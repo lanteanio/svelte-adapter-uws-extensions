@@ -35,7 +35,7 @@ async function load(store, token) {
 
 it.each([
 	['read-only', { refreshOnGet: false }, ['get']],
-	['plain', {}, ['get', 'pexpire']],
+	['plain', {}, ['getex']],
 	['user index', { forgetUserId: value => value.id }, ['get', 'multi', 'pexpire']],
 	['identity index', { forgetIdentity }, ['get', 'multi', 'pexpire']]
 ])('uses the %s command order on both reads', async (_, extra, commands) => {
@@ -61,7 +61,7 @@ it('leaves the marker alone on misses, even when a check or renewal is due', asy
 		meter.reset();
 		expect(await store.get('absent')).toBeNull();
 		expect(await load(store, 'absent')).toBeNull();
-		expect(meter.commands()).toEqual(covered ? ['get', 'pexpire', 'get', 'pexpire'] : ['get', 'get']);
+		expect(meter.commands()).toEqual(covered ? ['getex', 'getex'] : ['get', 'get']);
 	}
 	await miss();
 	expect(await redis.exists(marker)).toBe(0);
@@ -158,17 +158,60 @@ if (!isClusterBackend()) {
 			await reader.ping();
 			await redis.del(marker);
 			await redis.pexpire(key, ttl / 2);
-			// Let the periodic marker check come due. Redis answers GET, then
-			// queues the write until after the client stops waiting for it.
+			// Let the periodic marker check come due. Redis holds the write back
+			// until after the client stops waiting for it.
 			await new Promise(resolve => setTimeout(resolve, 1050));
+			const check = vi.spyOn(reader, 'exists');
 			await redis.client('pause', 3000, 'write');
-			expect(await store.get('raw')).toEqual(data);
+			const read = store.get('raw');
+			await expect.poll(() => check.mock.calls.length).toBe(1);
 			await redis.client('unpause');
+			expect(await read).toEqual(data);
 			await expect.poll(() => redis.pttl(key)).toBeGreaterThan(ttl / 2);
 			await expect.poll(() => redis.pttl(marker)).toBeGreaterThan(ttl);
 		} finally {
 			await redis.client('unpause');
 			await reader.quit();
+		}
+	});
+
+	it('reads on a new connection while Redis holds back writes', async () => {
+		const reader = createRedisClient({ url: process.env.INTEGRATION_REDIS_URL, keyPrefix, autoShutdown: false, options: { commandTimeout: 300 } });
+		const key = client.key('sess:raw');
+		try {
+			const store = createDistributedSession(reader, options);
+			await store.set('raw', data);
+			await redis.pexpire(key, ttl / 2);
+			await redis.client('pause', 20_000, 'write');
+			expect(await store.get('raw')).toEqual(data);
+			expect(await redis.pttl(key)).toBeLessThanOrEqual(ttl / 2);
+		} finally {
+			await redis.client('unpause');
+			await reader.quit();
+		}
+	});
+
+	it('reads for a role that may not run GETEX', async () => {
+		await redis.acl('setuser', 'reader', 'on', '>secret', '~*', '&*', '+@all', '-getex');
+		const url = new URL(process.env.INTEGRATION_REDIS_URL);
+		url.username = 'reader';
+		url.password = 'secret';
+		const reader = createRedisClient({ url: url.href, keyPrefix, autoShutdown: false });
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const key = client.key('sess:raw');
+		try {
+			const store = createDistributedSession(reader, { ...options, breaker });
+			await store.set('raw', data);
+			for (let i = 0; i < 2; i++) {
+				await redis.pexpire(key, ttl / 2);
+				expect(await store.get('raw')).toEqual(data);
+				expect(await redis.pttl(key)).toBeGreaterThan(ttl / 2);
+			}
+			expect(breaker.state).toBe('healthy');
+		} finally {
+			breaker.destroy();
+			await reader.quit();
+			await redis.acl('deluser', 'reader');
 		}
 	});
 
@@ -244,38 +287,27 @@ if (!isClusterBackend()) {
 		}
 	});
 
-	it('does not refresh a replacement on a new socket after losing the PEXPIRE reply', async () => {
+	it('does not refresh a replacement on a new socket after losing the reply', async () => {
 		const admin = createBackendClient({ keyPrefix });
 		const store = createDistributedSession(client, options);
 		const key = client.key('sess:raw');
-		const release = Promise.withResolvers();
 		try {
 			await store.set('raw', data);
 			const id = await redis.client('id');
-			const get = redis.get.bind(redis);
-			const received = Promise.withResolvers();
-			vi.spyOn(redis, 'get').mockImplementationOnce(async key => {
-				const raw = await get(key);
-				received.resolve();
-				await release.promise;
-				return raw;
-			});
 			await admin.redis.client('pause', 5000, 'write');
-			const read = store.get('raw');
-			await received.promise;
+			const read = expect(store.get('raw')).rejects.toMatchObject({ code: 'CONNECTION_FAILED' });
+			await expect.poll(async () => /blocked_clients:1/.test(await admin.redis.info('clients'))).toBe(true);
 			const ready = once(redis, 'ready');
 			expect(await admin.redis.client('kill', 'id', id)).toBe(1);
 			await admin.redis.client('unpause');
 			await ready;
 			expect(await redis.client('id')).not.toBe(id);
 			await admin.redis.set(key, '{"id":"bob"}', 'PX', ttl / 2);
-			release.resolve();
-			expect(await read).toEqual(data);
+			await read;
 			expect(await redis.pttl(key)).toBeLessThanOrEqual(ttl / 2);
 			expect(await store.get('raw')).toEqual({ id: 'bob' });
 			expect(await redis.pttl(key)).toBeGreaterThan(ttl / 2);
 		} finally {
-			release.resolve();
 			await admin.redis.client('unpause');
 			await admin.quit();
 		}

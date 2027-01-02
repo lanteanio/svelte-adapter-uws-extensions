@@ -70,11 +70,17 @@ export class ScriptWrite {
 		if (!this.#withdrawn) this.#open = false;
 	}
 
-	/** Follow an ioredis command this package created. */
+	/**
+	 * Follow an ioredis command this package created.
+	 *
+	 * The functions have names of their own. V8 puts one that is written on the
+	 * right side of an assignment to a property among the old objects at once,
+	 * where it keeps the command and its payload until a full collection.
+	 */
 	follow(command) {
 		const write = this;
 		const toWritable = command.toWritable;
-		command.toWritable = function () {
+		function writable() {
 			// ioredis leaves a command that timed out offline in its queue and
 			// sends it after the reconnect. The caller was already told that
 			// nothing was stored, so only keep the reply order intact.
@@ -90,8 +96,10 @@ export class ScriptWrite {
 			const encoded = toWritable.apply(this, arguments);
 			write.sent();
 			return encoded;
-		};
-		command[ANSWERED_WITH_ERROR] = () => write.refused();
+		}
+		const refused = () => write.refused();
+		command.toWritable = writable;
+		command[ANSWERED_WITH_ERROR] = refused;
 	}
 
 	/**

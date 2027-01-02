@@ -9,6 +9,7 @@ import { endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
 import { clearSocketTimeout, shareSocketDeadline } from './redis-socket-deadline.js';
 import { noteConnectionError } from './redis-start.js';
 import { isSocketDeadline, resetOnSocketDeadline, resetSocket } from './redis-reset.js';
+import { turnWriter } from './redis-writes.js';
 
 const DEADLINE = Symbol('deadline');
 const PREVIOUS = Symbol('previous');
@@ -458,6 +459,7 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 		command.setTimeout(redis.options.commandTimeout); // determinism-allow: ioredis Command.prototype.setTimeout deadline hook
 	}
 	const classified = new WeakSet();
+	const inTurn = turnWriter();
 	function sendTimed(command, stream) {
 		// Direct send refusals and native fallback deadlines bypass flushQueue.
 		// Leave ordinary ready commands on the allocation-free path.
@@ -466,6 +468,7 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 			const reject = command.reject;
 			command.reject = error => reject.call(command, redisFailure(redis, error));
 		}
+		if (this.status === 'ready') inTurn(this, stream);
 		if (prepareDeadline(command) && !sharedDeadlines) command.promise.catch(error => {
 			if (error?.code === 'OPERATION_TIMEOUT' && wasSent(command)) retireConnection(error);
 		});

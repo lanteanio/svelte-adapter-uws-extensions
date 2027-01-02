@@ -197,17 +197,17 @@ it.each(['presence', 'registry'])('coalesces slow %s ticks and stops queued work
 	if (kind === 'presence') await tracker.join(ws, 'room', platform);
 	else await tracker.hooks.open(ws, { platform });
 	await flush();
-	const pipeline = client.redis.pipeline.bind(client.redis);
+	// Presence refreshes with a pipeline, the registry with one script.
+	const pipeline = client.redis.pipeline.bind(client.redis), run = client.redis.eval.bind(client.redis);
 	const pending = [];
 	let calls = 0;
+	const hold = send => { calls++; return new Promise(resolve => pending.push(async () => resolve(await send()))); };
 	client.redis.pipeline = () => {
 		const pipe = pipeline();
 		const exec = pipe.exec.bind(pipe);
-		return new Proxy(pipe, { get(target, key) {
-			if (key === 'exec') return () => { calls++; return new Promise(resolve => pending.push(async () => resolve(await exec()))); };
-			return target[key];
-		} });
+		return new Proxy(pipe, { get(target, key) { return key === 'exec' ? () => hold(exec) : target[key]; } });
 	};
+	client.redis.eval = (script, ...args) => script.includes('REGISTRY_RENEW') ? hold(() => run(script, ...args)) : run(script, ...args);
 	const tick = [...intervals].find(timer => timer.delay === 17).fn;
 	try {
 		tick(); await flush();

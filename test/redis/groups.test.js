@@ -8,7 +8,7 @@ import { createGroup as createLocalGroup } from 'svelte-adapter-uws/plugins/grou
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { installSteppedClock } from '../helpers/stepped-clock.js';
-import { CLEANUP_SCRIPT, READ_REDIS_NOW } from '../../src/shared/scripts.js';
+import { CLEANUP_SCRIPT } from '../../src/shared/scripts.js';
 import { evalCached, evalCachedName } from '../../src/shared/eval-cached.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
 
@@ -111,13 +111,46 @@ describe('redis groups', () => {
 			// before the first heartbeat used to leak the roster forever. Join now
 			// sets a PEXPIRE with a margin over memberTtl (heartbeat refreshes it
 			// while the group stays open, so it only fires once every instance dies).
-			const spy = vi.spyOn(client.redis, 'pexpire');
+			const titled = createGroup(client, 'titled', { meta: { title: 'x' } });
+			try {
+				await titled.join(mockWs(), platform);
+				for (const part of ['members', 'exp', 'meta']) {
+					// 2 * memberTtl(120s) in ms.
+					const left = await client.redis.pttl(client.key('group:{titled}:' + part));
+					expect(left, part).toBeGreaterThan(230000);
+					expect(left, part).toBeLessThanOrEqual(240000);
+				}
+			} finally { titled.destroy(); }
+		});
+
+		it('takes two round trips, the one of the event included', async () => {
 			await group.join(mockWs(), platform);
-			const membersCall = spy.mock.calls.find(([key]) => String(key).endsWith(':members'));
-			expect(membersCall, 'join should PEXPIRE the members key').toBeTruthy();
-			// 2 * memberTtl(120s) in ms.
-			expect(membersCall[1]).toBe(240000);
-			spy.mockRestore();
+			const { redis } = client, seen = [];
+			let open = 0;
+			const answered = () => { open--; };
+			const scripts = Object.keys(redis).filter((name) => name.startsWith('ecmd_'));
+			for (const name of ['hgetall', 'time', 'publish', 'pipeline', ...scripts]) {
+				const run = redis[name];
+				redis[name] = (...args) => {
+					seen.push([scripts.includes(name) ? 'script' : name, open++ === 0]);
+					const reply = new Promise((resolve) => setImmediate(resolve)).then(() => run(...args));
+					reply.then(answered, answered);
+					return reply;
+				};
+			}
+			expect(await group.join(mockWs(), platform)).toBe(true);
+			expect(seen).toEqual([['script', true], ['hgetall', false], ['time', false], ['publish', true]]);
+		});
+
+		it('does not read the roster for a join that is likely to be refused', async () => {
+			const small = createGroup(client, 'small', { maxMembers: 1 });
+			try {
+				expect(await small.join(mockWs(), platform)).toBe(true);
+				const reads = vi.spyOn(client.redis, 'hgetall');
+				expect(await small.join(mockWs(), platform)).toBe(false);
+				expect(await small.join(mockWs(), platform)).toBe(false);
+				expect(reads).not.toHaveBeenCalled();
+			} finally { small.destroy(); }
 		});
 
 		it('sends members list to joining ws', async () => {
@@ -979,19 +1012,18 @@ describe('redis groups', () => {
 			});
 
 			it('is taken out of a list if Redis removed it between reading the roster and the clock', async () => {
-				const clock = evalCachedName(client.redis, READ_REDIS_NOW);
-				const { hgetall, publish, [clock]: now } = client.redis;
+				const { hgetall, publish, time } = client.redis;
 				const socket = mockWs(), reading = Promise.withResolvers(), removed = Promise.withResolvers(), listed = Promise.withResolvers();
 				late = mockWs();
 				client.redis.hgetall = async (...args) => {
 					client.redis.hgetall = hgetall;
 					await null;
-					client.redis[clock] = async (...clockArgs) => {
-						client.redis[clock] = now;
+					client.redis.time = async () => {
+						client.redis.time = time;
 						reading.resolve();
 						await removed.promise;
 						await wait(5);
-						return now(...clockArgs);
+						return time();
 					};
 					void far.join(late, farPlatform, 'viewer').then(listed.resolve);
 					await reading.promise;

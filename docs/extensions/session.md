@@ -57,11 +57,13 @@ What a read costs:
 
 | Store | Round trips of a hit |
 |---|---|
-| Neither `forgetUserId` nor `forgetIdentity` | One: `GET` and `PEXPIRE` go out together. |
+| Neither `forgetUserId` nor `forgetIdentity` | One, for one command: `GETEX` reads and extends. |
 | `forgetUserId` or `forgetIdentity` | Three: `GET`, the owner's index entry, then `PEXPIRE`, so that the index never expires before the session. |
 | `refreshOnGet: false` | One: `GET` alone. |
 
-Three cases of the first row wait for the `GET` before they send the `PEXPIRE`. The load of `withHooks` does with `maxAgeMs`, because an over-age session must not be extended. Any read does when the store has to renew the [marker of its activity](../tenant-erasure-identity.md) in Redis, because a miss must not renew it. With `keyPrefix: ''` every read does, because a token could then name a key that is not a session. When both commands go out together, a stored value that reads as a miss (invalid JSON, or not a session for `withHooks`) has its TTL extended as well.
+Three cases of the first row send a `GET`, wait, and then send a `PEXPIRE`. The load of `withHooks` does with `maxAgeMs`, because an over-age session must not be extended. Any read does when the store has to renew the [marker of its activity](../tenant-erasure-identity.md) in Redis, because a miss must not renew it. With `keyPrefix: ''` every read does, because a token could then name a key that is not a session. When the read extends at once, a stored value that reads as a miss (invalid JSON, or not a session for `withHooks`) has its TTL extended as well.
+
+Redis refuses `GETEX` where it would still answer a `GET`: on a replica, when it cannot save to its disk, or for a role without the command. The read then uses `GET` and `PEXPIRE`, which go out together, and the store stays with them for a minute.
 
 `touch(token)` and `delete(token)` return `true` if the entry was present and the operation succeeded, `false` if the entry was missing or already expired. `get(token)` returns `null` for missing, expired, or corrupt (non-JSON) entries; the corrupt-entry path is treated as a miss so the next `set` cleanly overwrites. Raw `get`, `set`, `touch` and `delete` reject a token that is not a non-empty string, is longer than 4096 UTF-16 code units (`String.length`, not UTF-8 bytes) or starts with the reserved `byuser:` or `identity:` prefix, before any Redis command. `withHooks` treats an oversized token from `identify` as anonymous without touching Redis, under either `onLoadError` policy.
 

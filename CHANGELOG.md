@@ -25,7 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every command on a client from `createRedisClient` costs the driver less. The client had replaced a counter on the ioredis connection by an accessor, which makes V8 look up every property of that connection in a hash table.
 - `attach()`, `snapshot()` and `list()` of the Redis cursor read a room in one round trip and two commands, before in three and four. The first read of a room on a server that has no mover there takes two.
 - A Redis presence join takes two round trips instead of three: the list is read while the reservation is on its way. Members whose ids are small numbers also cost less to read.
+- Reading a Redis session takes one command instead of two. `GETEX` reads and extends it. Where a role or a read-only server refuses that, the store falls back to `GET` and `PEXPIRE`.
+- A join to a Redis group takes two round trips instead of four, and four commands instead of six.
+- A connection that opens costs the Redis registry one short command instead of four, one of which carried the text of a whole script. The same goes for an app session.
+- The heartbeat of the Redis registry renews up to 64 rows with one command instead of one command for each connection. On a Redis Cluster it stays at one for each.
 - A connection that closes costs the Redis registry with `attributes` one command instead of two. 1,000 connections that end at once need a third less CPU for it.
+- Redis commands that are sent at the same moment leave in one write. Each of 100 commands at once costs the server 2.3 microseconds of CPU, before 9.5. The first one is written at once as before, so a command alone is not later. The commands of a presence join, a group join and a read of cursors that belong together share a write too.
+- Checking a connection out of the PostgreSQL pool, a Redis replay publish and a bus publish with `onCommit` leave less behind for the garbage collection. 10,000 checkouts stopped the server for 13 ms in total, now 3 ms.
 - The package loads faster. Node parsed its whole `exports` table again for every file, 132 times in an app that uses most of the Redis modules.
 - [Presence](docs/extensions/presence.md) shows a changed name on every server again when Redis had lost only its private presence key, for example to eviction. The server where the user already had a tab kept the old name until the next change.
 - [Presence](docs/extensions/presence.md) no longer loses a second change of a user that arrives while a server still asks Redis about the first, and repeats the question if the answer is lost. That server could show an old name or field until the user changed it again.
