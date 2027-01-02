@@ -156,11 +156,12 @@ function isValidPresencePayload(event, payload) {
  *   transientFields?: Set<string>,
  *   acceptsField: (k: string) => boolean,
  *   onRemoteMember?: (topic: string, event: string, payload: any) => boolean,
+ *   onOtherMembership?: (topic: string, key: string) => void,
  *   onFields?: (topic: string, payload: any) => void,
  *   heldEntry?: (topic: string, key: string) => any
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, cancelReconcile, onSubscribed, heardAll = () => true, onEmpty, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember, onFields, heldEntry }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, cancelReconcile, onSubscribed, heardAll = () => true, onEmpty, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember, onOtherMembership, onFields, heldEntry }) {
 	const topicHashKey = providedTopicHashKey || makeKeys(client).topicHashKey;
 	const eventPrefix = client.key('presence:events:');
 	const publicData = makePublicData(transientFields);
@@ -331,7 +332,10 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 			if (onEmpty) onEmpty(topic, activePlatform);
 			else emit('__presence:' + topic, 'state', {}, activePlatform, { relay: false });
 			mKeyspaceCleanups?.inc();
-		}).catch(() => {}).finally(() => {
+		}).catch(() => {
+			// Nobody says again that the room is empty.
+			if (emptyChecks.get(topic) === check && !interrupted) unread.add(topic);
+		}).finally(() => {
 			if (emptyChecks.get(topic) === check) emptyChecks.delete(topic);
 		});
 	}
@@ -340,7 +344,8 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	let restoreReconcileAgain = false;
 	let interrupted = false;
 	// Topics whose roster could not be read after a reconnect. The subscriber
-	// can be back a moment before the connection for commands.
+	// can be back a moment before the connection for commands, or the members
+	// changed too fast.
 	/** @type {Set<string>} */
 	const unread = new Set();
 
@@ -390,7 +395,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 							const topic = topics[index];
 							if (!hasRecipients(topic) || !subscribedChannels.has(eventChannel(topic))) continue;
 							try {
-								await reconcileTopic(topic, activePlatform);
+								if (await reconcileTopic(topic, activePlatform) === false) unread.add(topic);
 							} catch { unread.add(topic); }
 						}
 					}));
@@ -756,10 +761,12 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 			if (clock && typeof payload.incarnation === 'string') {
 				if (identity && !Number.isSafeInteger(payload.revision)) return;
 				// Reject another incarnation before its stamp can advance the
-				// fence. After Redis lost its data it can be the current one,
-				// which the next heartbeat finds out.
+				// fence. After Redis lost its data it can be the current one, so
+				// the next heartbeat asks for the row, also when none is missing.
+				// Redis does not hold a transient change, which has no revision.
 				if (payload.incarnation !== clock.incarnation) {
 					if (identity && payload.joined > local.joined) local.heard = { event: ev, payload };
+					if (payload.revision) onOtherMembership?.(topic, payload.key);
 					return;
 				}
 			}

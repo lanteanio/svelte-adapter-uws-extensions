@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Redis presence join takes two round trips instead of three: the list is read while the reservation is on its way. Members whose ids are small numbers also cost less to read.
 - A connection that closes costs the Redis registry with `attributes` one command instead of two. 1,000 connections that end at once need a third less CPU for it.
 - The package loads faster. Node parsed its whole `exports` table again for every file, 132 times in an app that uses most of the Redis modules.
+- [Presence](docs/extensions/presence.md) shows a changed name on every server again when Redis had lost only its private presence key, for example to eviction. The server where the user already had a tab kept the old name until the next change.
+- [Presence](docs/extensions/presence.md) no longer loses a second change of a user that arrives while a server still asks Redis about the first, and repeats the question if the answer is lost. That server could show an old name or field until the user changed it again.
+- A presence `update()` is no longer dropped when another server began a new membership of the user that this server had not taken over yet.
+- After a lost connection to Redis, presence reads the list of a very busy room again with the next heartbeat instead of giving up after two attempts. With `keyspaceNotifications`, a room that became empty is also cleared when the first check of that fails.
 
 ## [0.6.0] - 2026-12-31
 

@@ -531,6 +531,23 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 		expect(viewer.frames('diff', topic)).toHaveLength(0);
 	});
 
+	it('shows an empty room when the first check of its deletion fails', async () => {
+		await setBackendConfig(admin, 'notify-keyspace-events', 'Eg');
+		const viewer = worker({ keyspaceNotifications: true, heartbeat: 40 }), peer = worker();
+		await viewer.watch();
+		await peer.join('gone');
+		await expect.poll(() => { viewer.tracker.flushDiffs(); return viewer.frames('diff').at(-1)?.data.joins.gone?.id; }).toBe('gone');
+		const { redis } = viewer, { exists } = redis;
+		let checks = 0;
+		redis.exists = async function (...args) {
+			if (args[0] === roomKey && ++checks === 1) throw new Error('redis: connection closed');
+			return exists.apply(this, args);
+		};
+		await admin.redis.del(roomKey);
+		await expect.poll(() => viewer.frames('state').map(f => f.data), { timeout: 5000 }).toEqual([{}]);
+		expect(checks).toBe(1);
+	});
+
 	it('keeps a fresh join when the confirmation of an empty key arrives late', async () => {
 		await setBackendConfig(admin, 'notify-keyspace-events', 'Eg');
 		const viewer = worker({ keyspaceNotifications: true }), peer = worker();

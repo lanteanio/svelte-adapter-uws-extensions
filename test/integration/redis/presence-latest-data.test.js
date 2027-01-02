@@ -64,6 +64,19 @@ function holdPipeline({ redis }, script, ready) {
 	return { arrived: arrived.promise, release: resume.resolve };
 }
 
+/** Join after Redis evicted only the private key, which starts a new membership. */
+async function joinAnew(server, name) {
+	const { redis, client } = server, script = evalCachedName(redis, JOIN_SCRIPT), join = redis[script];
+	redis[script] = function (...args) {
+		redis[script] = join;
+		redis.unlink(client.key('presence:pending:{room}')).catch(() => {});
+		return join.apply(this, args);
+	};
+	const tab = await server.join(name);
+	expect(await server.stored()).toBe(name);
+	return tab;
+}
+
 describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 	afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
@@ -202,6 +215,148 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		await joining;
 		expect(await b.stored()).toBe('New');
 		await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
+	});
+
+	it('reaches a server whose own rows are all there when Redis lost only the private one', async () => {
+		const { servers: [a, b, c] } = start(3, { heartbeat: 40 });
+		await c.watch();
+		const old = await a.join('Old');
+		await poll(() => c.name()).toBe('Old');
+		const tab = await joinAnew(b, 'New');
+		await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
+		// Both tabs belong to it now.
+		await a.leave(old);
+		expect(await c.tracker.list('room')).toEqual([{ id: 'alice', name: 'New' }]);
+		await b.leave(tab);
+		await poll(() => c.name()).toBeUndefined();
+	});
+
+	describe('reaches a server that asks Redis about a new membership', () => {
+		/** Server A, a tab of it in the old membership, and the events it has heard. */
+		async function outdated(count) {
+			const heard = [];
+			const { servers } = start(count, { heartbeat: 40, holds: frame => { if (frame.event !== 'heartbeat') heard.push(frame.payload); } });
+			const a = servers.pop();
+			await servers.at(-1).watch();
+			const tab = await a.join('Old');
+			await poll(() => servers.at(-1).name()).toBe('Old');
+			return { a, servers, tab, hears: test => poll(() => heard.some(test)).toBe(true) };
+		}
+		/** Let three heartbeats of a server end. */
+		async function beats(server) { for (let i = 0; i < 3; i++) await server.beat(); }
+
+		it.each(['before', 'after'])('when the next one begins %s the answer', async when => {
+			const { a, servers: [b, c, d], hears } = await outdated(4);
+			const reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT);
+			await joinAnew(b, 'Middle');
+			await reply.arrived;
+			if (when === 'after') reply.release();
+			await joinAnew(c, 'New');
+			await hears(payload => payload.data?.name === 'New');
+			await beats(a);
+			reply.release();
+			await poll(() => [a, b, c, d].map(server => server.name())).toEqual(['New', 'New', 'New', 'New']);
+			expect((await a.beat()).name).toBe('New');
+		});
+
+		it('when a field of it changes before the answer', async () => {
+			const { a, servers: [b, c], hears } = await outdated(3);
+			const reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT);
+			const tab = await joinAnew(b, 'New');
+			await reply.arrived;
+			await b.update(tab, { color: 'red' });
+			await hears(payload => payload.durable?.color === 'red');
+			await beats(a);
+			reply.release();
+			await poll(() => [a, c].map(server => clientRoster(server.platform.published).alice)).toEqual(Array(2).fill({ id: 'alice', name: 'New', color: 'red' }));
+			expect((await a.beat()).color).toBe('red');
+		});
+
+		it('when the answer is lost', async () => {
+			const { a, servers: [b, c], hears } = await outdated(3);
+			const { redis } = a, script = evalCachedName(redis, CONFIRM_MEMBER_SCRIPT), { pipeline } = redis;
+			let asked = 0;
+			redis.pipeline = function (...args) {
+				const pipe = pipeline.apply(this, args), confirm = pipe[script], { exec } = pipe;
+				let lost = false;
+				pipe[script] = function (...values) { lost = ++asked === 1; return confirm.apply(this, values); };
+				pipe.exec = async function (...values) {
+					const replies = await exec.apply(this, values);
+					return lost ? replies.map(() => [new Error('Connection is closed.'), null]) : replies;
+				};
+				return pipe;
+			};
+			await joinAnew(b, 'New');
+			await hears(payload => payload.data?.name === 'New');
+			await poll(() => asked).toBeGreaterThan(0);
+			await poll(() => [a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
+			// One answer is enough.
+			await beats(a);
+			expect(asked).toBe(2);
+		});
+	});
+
+	it.each(['before', 'after'])('reaches a server whose own second tab gets its answer %s the one about the new membership', async when => {
+		const { servers: [b, c, a] } = start(3, { heartbeat: 40 });
+		await c.watch();
+		await a.join('Old');
+		await poll(() => c.name()).toBe('Old');
+		// Redis runs the second join first.
+		const joined = hold(a, FINALIZE_JOIN_SCRIPT, 'reply'), joining = a.join('Second');
+		await joined.arrived;
+		const reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT);
+		await joinAnew(b, 'New');
+		await reply.arrived;
+		if (when === 'after') {
+			reply.release();
+			await poll(() => a.name()).toBe('New');
+		}
+		joined.release();
+		await joining;
+		reply.release();
+		await poll(async () => (await a.beat()).name).toBe('New');
+		expect(await a.stored()).toBe('New');
+		expect(c.name()).toBe('New');
+	});
+
+	it('takes a field change that finds the row lost again while the server asks about the first loss', async () => {
+		const { servers: [a, b] } = start(2, { heartbeat: 40 });
+		await b.join('Alice');
+		const tab = await a.join('Alice'), lose = () => a.redis.unlink(a.client.key('presence:pending:{room}'));
+		const reply = holdPipeline(a, CONFIRM_MEMBER_SCRIPT), written = Promise.withResolvers();
+		// The other server would write the row back as well.
+		holdPipeline(b, CONFIRM_MEMBER_SCRIPT, written.promise).release();
+		await lose();
+		await reply.arrived;
+		await lose();
+		const writes = [], script = evalCachedName(a.redis, UPDATE_SCRIPT), write = a.redis[script];
+		a.redis[script] = async function (...args) {
+			const result = await write.apply(this, args);
+			writes.push(result);
+			return result;
+		};
+		const updating = a.update(tab, { color: 'red' });
+		await poll(() => writes.length).toBe(1);
+		reply.release();
+		await updating;
+		written.resolve();
+		expect(writes.at(-1)).toBeGreaterThan(0);
+		await poll(async () => (await b.beat()).color).toBe('red');
+	});
+
+	it('stays when the event of an earlier membership arrives at a server with a tab', async () => {
+		const { servers: [b, a], held } = start(2, { heartbeat: 40, holds: frame => frame.payload?.data?.name === 'First' });
+		await a.watch();
+		await b.leave(await b.join('First'));
+		await a.join('Second');
+		await poll(() => held.frames.length).toBe(2); // the join and the leave
+		const row = () => a.redis.hget(a.client.key('presence:pending:{room}'), 'alice'), before = await row();
+		held.releaseAll();
+		await a.beat();
+		await a.beat();
+		expect(await a.stored()).toBe('Second');
+		expect((await a.tracker.list('room')).map(member => member.name)).toEqual(['Second']);
+		expect(await row()).toBe(before);
 	});
 
 	it('wins over the row a server takes back after Redis lost its data', async () => {
@@ -409,6 +564,43 @@ describe.skipIf(!hashFieldTtl)('latest data of a presence member', () => {
 		// Its own heartbeats name the member as well.
 		await delay(150);
 		expect([a, b, c].map(server => server.name())).toEqual(['New', 'New', 'New']);
+	});
+
+	it.each(['the other server', 'this server'])('takes a field change of %s when the new membership began in a gap', async side => {
+		const { servers: [a, b, c], gaps } = start(3, { gap: true, heartbeat: 40 });
+		await c.watch();
+		const old = await a.join('Old');
+		await poll(() => c.name()).toBe('Old');
+		let tab;
+		await gaps[0].reconnect(async () => { tab = await joinAnew(b, 'New'); });
+		await poll(() => a.name()).toBe('New');
+		if (side === 'this server') await a.update(old, { color: 'red' });
+		else await b.update(tab, { color: 'red' });
+		for (const server of [a, b]) await poll(async () => (await server.beat()).color).toBe('red');
+		await poll(() => clientRoster(c.platform.published).alice.color).toBe('red');
+	});
+
+	it('follows Redis after a gap when other changes kept the first reads from ending', async () => {
+		const { servers: [a, b], gaps } = start(2, { gap: true, heartbeat: 40 });
+		await a.join('Alice');
+		const tab = await b.join('Alice'), { redis } = a;
+		let changes = 0, reads = 0;
+		const heard = n => poll(() => clientRoster(a.platform.published).alice?.n).toBe(n);
+		for (const name of ['hgetall', 'hmget']) {
+			const read = redis[name];
+			redis[name] = async function (...args) {
+				const rows = await read.apply(this, args);
+				// Two attempts, each with one read of the roster and three of the changed rows.
+				if (++reads > 8) return rows;
+				await b.update(tab, { n: ++changes });
+				await a.tracker.flushDiffs();
+				await heard(changes);
+				return rows;
+			};
+		}
+		await gaps[0].reconnect(async () => { await b.update(tab, { color: 'red' }); });
+		await poll(async () => (await a.beat()).color).toBe('red');
+		expect(changes).toBe(8);
 	});
 
 	it.each(['another server keeps the member', 'its hold outlives them'])('goes back to the name of an earlier tab when both tabs close at once and %s', async keeper => {

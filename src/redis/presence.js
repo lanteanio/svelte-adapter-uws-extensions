@@ -787,6 +787,11 @@ export function createPresence(client, options = {}) {
 	/** @type {WeakMap<any, Promise<void>>} */
 	const confirming = new WeakMap();
 
+	/** Have the next heartbeat ask Redis for the rows of a member, whether or not one is missing. */
+	function confirmLater(topic, key) {
+		(pendingMissing ??= new Set()).add(userHashKey(topic, key));
+	}
+
 	/**
 	 * A refresh answered for rows Redis no longer has. Find the members behind
 	 * the rare misses here, so a healthy heartbeat only scans its replies.
@@ -802,15 +807,18 @@ export function createPresence(client, options = {}) {
 			const pending = pendingHashKey(topic) + '\0';
 			for (const [key, entry] of data) {
 				const owner = ownerFor(counts, key);
-				if (!owner || !counts.has(key) || confirming.has(entry)) continue;
+				if (!owner || !counts.has(key)) continue;
 				if (!missing.has(userHashKey(topic, key)) && !missing.has(roster + key) && !missing.has(pending + key)) continue;
-				members.push({ topic, key, entry, owner });
+				// Redis can have read the rows for the answer on its way before
+				// the change that asks for them now.
+				if (confirming.has(entry)) confirmLater(topic, key);
+				else members.push({ topic, key, entry, owner });
 			}
 		}
 		if (members.length > 0) await settleMissing(members);
 	}
 
-	/** Never rejects. The next heartbeat finds rows missing that stayed so. */
+	/** Never rejects. The next heartbeat asks again for what got no answer. */
 	function settleMissing(members) {
 		const settled = readMissing(members).finally(() => { for (const { entry } of members) confirming.delete(entry); });
 		for (const { entry } of members) confirming.set(entry, settled);
@@ -830,7 +838,20 @@ export function createPresence(client, options = {}) {
 		return lasts();
 	}
 
+	/**
+	 * Repeat a write that answered -1, for which Redis had no row of the
+	 * membership. It can have lost the row once more behind an answer that was
+	 * on its way, so a second -1 asks again.
+	 */
+	async function writeAgain(topic, key, membership, write) {
+		let result = -1;
+		for (let tries = 2; result === -1 && tries > 0 && await confirmMember(topic, key, membership); tries--) result = await write();
+		return result;
+	}
+
 	async function readMissing(members) {
+		const unanswered = new Set(members);
+		const settle = (member, reply) => { unanswered.delete(member); settleMember(member, reply); };
 		try {
 			const script = evalCachedName(redis, CONFIRM_MEMBER_SCRIPT);
 			const replies = await withBreaker(b, async () => {
@@ -850,7 +871,7 @@ export function createPresence(client, options = {}) {
 				if (error) {
 					if (!destroyed) {
 						for (let i = 0; i < members.length; i++) {
-							if (results[i] && !results[i][0] && results[i][1]) settleMember(members[i], results[i][1]);
+							if (results[i] && !results[i][0] && results[i][1]) settle(members[i], results[i][1]);
 						}
 					}
 					throw error;
@@ -858,8 +879,10 @@ export function createPresence(client, options = {}) {
 				return results;
 			});
 			if (destroyed) return;
-			for (let i = 0; i < members.length; i++) settleMember(members[i], replies[i][1]);
-		} catch { /* The next heartbeat finds the rows missing again. */ }
+			for (let i = 0; i < members.length; i++) settle(members[i], replies[i][1]);
+		} catch {
+			for (const { topic, key } of unanswered) confirmLater(topic, key);
+		}
 	}
 
 	function settleMember({ topic, key, entry, owner }, reply) {
@@ -872,7 +895,8 @@ export function createPresence(client, options = {}) {
 			// The last local tab left while the rows were being restored. A
 			// replacement or a hold owning the same field removes it itself.
 			const counts = localCounts.get(topic);
-			if ((counts?.has(key) && ownerFor(counts, key) === owner) || heldMembers.get(topic)?.get(key)?.owner === owner) return;
+			if (counts?.has(key) && ownerFor(counts, key) === owner) return confirmLater(topic, key);
+			if (heldMembers.get(topic)?.get(key)?.owner === owner) return;
 			void evalCached(redis, ...leaveCommand(topic, key, entry.data, owner, entry.joined, entry.relayClock?.incarnation)).catch(error => {
 				repeatLater({ topic, key, data: entry.data, owner, joined: entry.joined, incarnation: entry.relayClock?.incarnation, platform: subscriberCtx.activePlatform }, error);
 			});
@@ -898,10 +922,33 @@ export function createPresence(client, options = {}) {
 			}
 			snapshotClock(entry, incarnation, Number(revision));
 		}
-		// The announcement of a higher number is on its way here and must still
-		// count as news. A lower one means that a later change arrived while the
-		// older row was being written back.
-		if (knownRevision(entry) > revision) (pendingMissing ??= new Set()).add(userHashKey(topic, key));
+		// A lower number means that a later change arrived while the older row
+		// was being written back.
+		const known = knownRevision(entry);
+		if (known > revision) confirmLater(topic, key);
+		else if (known < revision) catchUp(topic, key, topicData, entry, raw, Number(revision));
+	}
+
+	/**
+	 * Redis knows later changes of this membership. They were announced while
+	 * this server still had an earlier one and ignored them, or they are on
+	 * their way here and then change nothing.
+	 */
+	function catchUp(topic, key, topicData, entry, raw, revision) {
+		const stored = parseEntries({ [key]: raw }, fieldNames.fromServer).get(key);
+		if (!stored) return;
+		const shown = publicData(entry);
+		if (!deepEqual(entry.data, stored.data)) {
+			setLocalData(topicData, key, stored.data);
+			entry = topicData.get(key);
+			entry.remoteIdentity = true;
+		}
+		// An edit of this server that Redis does not hold yet settles by itself.
+		if (stored.fields) for (const name of entry.relayClock.writes?.keys() ?? []) delete stored.fields[name];
+		snapshotClock(entry, entry.relayClock.incarnation, revision);
+		mergeSnapshotFields(entry, stored.fields, revision);
+		const current = publicData(entry);
+		if (!deepEqual(shown, current)) bufferDiff(topic, 'join', key, current, subscriberCtx.activePlatform);
 	}
 
 	// A topic's keys share its `{topic}` hash tag (the join and leave scripts
@@ -1216,6 +1263,7 @@ export function createPresence(client, options = {}) {
 	 * pub/sub was interrupted.
 	 * @param {string} topic
 	 * @param {any} platform
+	 * @returns {Promise<false | void>} false when changes kept the read from ending
 	 */
 	async function reconcileTopic(topic, platform) {
 		if (destroyed || !platform || !hasRecipients(topic)) return;
@@ -1244,7 +1292,8 @@ export function createPresence(client, options = {}) {
 					for (const [key, entry] of parseEntries(raw, fieldNames.fromServer)) entries.set(key, entry);
 				}
 				// Overflow or continuing churn: retry once, then leave live diffs
-				// alone instead of replacing them with a known-stale snapshot.
+				// alone instead of replacing them with a known-stale snapshot. A
+				// heartbeat tries again.
 				if (!reader.changes || reader.changes.size) continue;
 				restoring.delete(topic);
 				replaceRows(topic, entries);
@@ -1252,6 +1301,7 @@ export function createPresence(client, options = {}) {
 				adoptRows(topic, entries);
 				return;
 			}
+			return false;
 		} finally {
 			if (restoring.get(topic) === reader) restoring.delete(topic);
 		}
@@ -1301,6 +1351,7 @@ export function createPresence(client, options = {}) {
 		acceptsField: fieldNames.fromServer,
 		transientFields,
 		onRemoteMember,
+		onOtherMembership: confirmLater,
 		onFields,
 		heldEntry: (topic, key) => heldMembers.get(topic)?.get(key)?.entry,
 		heardAll: entry => entry.gaps === gaps
@@ -1713,7 +1764,7 @@ export function createPresence(client, options = {}) {
 			if (!incarnation || event === INTERNAL_EVENTS.LEAVE || (event === INTERNAL_EVENTS.FIELDS && !payload.revision)) return void await publishOnTopicSlot(topic, msg);
 			const send = () => evalCached(redis, PUBLISH_MEMBER_SCRIPT, 1, pendingHashKey(topic), key,
 				'"epoch":' + JSON.stringify(incarnation), eventChannel(topic), msg);
-			if (await send() === -1 && await confirmMember(topic, key, payload)) await send();
+			if (await send() === -1) await writeAgain(topic, key, payload, send);
 		} catch { /* best effort: the next heartbeat carries the data and durable fields */ }
 	}
 
@@ -3032,6 +3083,8 @@ export function createPresence(client, options = {}) {
 				isNewUser = false;
 				identityChanged = false;
 			} else if (authorityToken !== undefined) committed.authorityToken = authorityToken;
+			// Either of the two memberships can be the later one.
+			if (joinWrite?.epoch && committed.relayClock && committed.relayClock.incarnation !== joinWrite.epoch) confirmLater(topic, key);
 			snapshotClock(committed, joinWrite?.epoch, joinWrite?.revision);
 			if (matchesSelection) {
 				// join already encoded this selection for its eager JSON check.
@@ -3339,7 +3392,7 @@ export function createPresence(client, options = {}) {
 							let result = await write();
 							admittedBreaker(b, release)?.success();
 							if (result === -1) {
-								if (await confirmMember(topic, key, { incarnation: clock.incarnation, joined: entry.joined })) result = await write();
+								result = await writeAgain(topic, key, { incarnation: clock.incarnation, joined: entry.joined }, write);
 								ended = result === -1;
 							}
 							durableConfirmed = result > 0;
@@ -3377,7 +3430,12 @@ export function createPresence(client, options = {}) {
 						}
 					}
 				}
-				if (ended) return;
+				if (ended) {
+					// The tab goes on in the membership that took the place of this one.
+					const current = localData.get(topic)?.get(key)?.relayClock;
+					if (current && current.incarnation !== clock.incarnation && wsTopics.get(ws)?.get(topic) === connEntry) await tracker.update(ws, topic, changed, platform);
+					return;
+				}
 			}
 
 			// Relay to other instances (durable + transient) so their local
