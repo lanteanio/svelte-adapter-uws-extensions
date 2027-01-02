@@ -233,6 +233,15 @@ redis.call('publish', ARGV[1], ARGV[2])
 return 1
 `;
 
+// A close does both in one command: the row goes, then everybody hears of it,
+// also when the row was not ours or could not be read.
+const CLOSE_REGISTRATION = `
+-- REGISTRY_CLOSE
+local ok, removed = pcall(function() ${COMPARE_AND_DELETE} end)
+redis.call('publish', ARGV[2], ARGV[3])
+return ok and removed or 0
+`;
+
 /**
  * @typedef {Object} RegistryOptions
  * @property {(ws: any) => string | number | bigint | null | undefined} [identify] - Extract the user identity from a WebSocket. A finite number or bigint is registered as its text. Return `null` / `undefined` for anonymous connections; the registry will skip them. Required unless `identifyIdentity` is given.
@@ -838,8 +847,7 @@ export function createConnectionRegistry(client, options) {
 	 */
 	function dropOwnRow(userId) {
 		if (destroyed) return;
-		deleteIfOurs(userId);
-		if (attributes) publishEvent(userEvent('close', userId), userId);
+		withdrawRow(userId);
 	}
 
 	// Both the local socket and the indexed route can belong to a login
@@ -1050,11 +1058,18 @@ export function createConnectionRegistry(client, options) {
 		}
 	}
 
-	async function deleteIfOurs(userId) {
+	/** Delete this instance's row and, where others index the user, announce the close. */
+	async function withdrawRow(userId) {
 		const key = userKey(userId);
+		let event = null;
+		if (attributes) {
+			try { event = encodeEnvelope(userEvent('close', userId)); } catch { /* too large for every peer as well */ }
+		}
 		let deleted = 0;
 		try {
-			deleted = await evalCached(redis, COMPARE_AND_DELETE, 1, key, instanceId);
+			deleted = event === null
+				? await evalCached(redis, COMPARE_AND_DELETE, 1, key, instanceId)
+				: await evalCached(redis, CLOSE_REGISTRATION, 1, key, instanceId, eventsChannel, event);
 		} catch {
 			// Best-effort; sliding TTL backstops a missed delete.
 		}
@@ -1246,14 +1261,11 @@ export function createConnectionRegistry(client, options) {
 			);
 		}
 		const previous = userTabs.take(userId);
-		writes.push(deleteIfOurs(userId));
 		// Send the close before the restore on the same connection. Never
 		// replace a newer remote entry in the attribute index with ours.
+		writes.push(withdrawRow(userId));
 		const claim = attributes && userToInstance.get(userId) === instanceId;
-		if (attributes) {
-			applyCloseEvent(userId, instanceId);
-			writes.push(publishEvent(userEvent('close', userId), userId));
-		}
+		if (attributes) applyCloseEvent(userId, instanceId);
 		if (previous) {
 			if (!pendingChecks.get(previous.refresh)?.stamp) {
 				localUsers.set(userId, previous.sessionId);

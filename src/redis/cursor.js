@@ -55,8 +55,6 @@ import {
 	setTimer,
 	clearTimer,
 } from '../shared/runtime.js';
-import { evalCached } from '../shared/eval-cached.js';
-import { READ_REDIS_NOW } from '../shared/scripts.js';
 import { escapeScanLiteral, scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
 import { isTenantId, userIdText } from '../shared/forget-identity.js';
@@ -982,7 +980,7 @@ export function createCursor(client, options = {}) {
 		watchedTopics: () => topicMembers.keys(),
 		recoverTopic(topic, cursors, platform) {
 			// A close or a collected watcher may have released the room during the Redis read.
-			if (!hasLocalInterest(topic, platform)) { roster.release(topic); return; }
+			if (!hasLocalInterest(topic, platform)) { redisIo.forgetGeneration(topic); roster.release(topic); return; }
 			const catalog = cursors.map(catalogEntry);
 			const positions = cursors.filter(c => c.data !== undefined).map(({ key, data }) => ({ key, data }));
 			const members = topicMembers.get(topic);
@@ -1023,7 +1021,6 @@ export function createCursor(client, options = {}) {
 		stopCleanupTimer,
 		relay,
 		queueSnapshot,
-		hashKey,
 		broadcastRemove,
 		getTopicPending,
 		dropTopicPending,
@@ -1391,10 +1388,9 @@ export function createCursor(client, options = {}) {
 		let release;
 		try { release = guardBreaker(b); } catch (err) { inputDropped('breaker_open', 'snapshot_read'); throw err; }
 		try {
-			const key = hashKey(topic);
-			const [all, now] = await Promise.all([redis.hgetall(key).then(rows => readSnapshot(redis, key, rows)), evalCached(redis, READ_REDIS_NOW, 1, key)]);
+			const room = await redisIo.readTopic(topic);
 			admittedBreaker(b, release)?.success();
-			return { all, now };
+			return room;
 		} catch (err) {
 			inputDropped('redis_failure', 'snapshot_read');
 			admittedBreaker(b, release)?.failure(err);

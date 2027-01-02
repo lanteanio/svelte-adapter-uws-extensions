@@ -25,7 +25,7 @@ import { isCluster } from '../../shared/cluster.js';
 import { createBusValidator } from '../../shared/bus-validate.js';
 import { mergeFields, newFieldMap } from './field-policy.js';
 import { INTERNAL_EVENTS } from './lua.js';
-import { makePublicData, parseEntries, deepEqual, acceptsDurable, settleDurable } from './data.js';
+import { makePublicData, parseEntry, deepEqual, acceptsDurable, settleDurable } from './data.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
 import { keepCommandDataOutOfErrors } from '../../shared/command-errors.js';
@@ -179,7 +179,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 			try {
 				const raw = await client.redis.hget(topicHashKey(topic), key);
 				if (disposed || !activePlatform || localData.get(topic)?.get(key) !== entry || entry.relayClock !== clock || !raw) return;
-				const stored = parseEntries({ [key]: raw }, acceptsField).get(key);
+				const stored = parseEntry(raw, acceptsField);
 				if (!stored?.fields) return;
 				let changed = false;
 				for (const name of Object.keys(stored.fields)) {

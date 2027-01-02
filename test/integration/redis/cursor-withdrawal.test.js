@@ -105,7 +105,7 @@ async function fixture() {
 						const read = client.redis.hgetall.bind(client.redis);
 						let armed = true;
 						client.redis.hgetall = async (key) => {
-							if (armed && key === client.key('cursor:{' + topic + '}')) { armed = false; readGate.entered.resolve(); await readGate.release.promise; }
+							if (armed && key.startsWith(client.key('cursor:{' + topic + '}'))) { armed = false; readGate.entered.resolve(); await readGate.release.promise; }
 							return read(key);
 						};
 						parkedRead = cursor.snapshot(ws, topic, platform);

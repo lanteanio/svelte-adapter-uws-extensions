@@ -49,7 +49,7 @@
  * @module svelte-adapter-uws-extensions/redis/presence
  */
 
-import { createHash, hash } from 'node:crypto';
+import { hash } from 'node:crypto';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import {
@@ -86,7 +86,7 @@ const {
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, ERASE_MEMBER_SCRIPT, CONFIRM_MEMBER_SCRIPT, CHECK_ERASED_HOLD_SCRIPT, PUBLISH_MEMBER_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
-import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, settleDurable, knownRevision } from './presence/data.js';
+import { deepEqual, parseEntries, parseEntry, setLocalData, makePublicData, snapshotClock, settleDurable, knownRevision } from './presence/data.js';
 import { createLocalIndex } from './presence/local-index.js';
 import { mergeFields, newFieldMap, withoutReservedNames } from './presence/field-policy.js';
 import { createDiffBuffer } from './presence/diff-buffer.js';
@@ -397,7 +397,7 @@ export function createPresence(client, options = {}) {
 	// Selected keys starting with __conn: are escaped and a generated one has a
 	// hexadecimal scope, so neither can collide with it.
 	function receiptField(key) {
-		return '__conn:erase:' + createHash('sha256').update(key).digest('hex');
+		return '__conn:erase:' + hash('sha256', key, 'hex');
 	}
 
 	// A frame published before an erasure can still arrive after it. Each join
@@ -742,7 +742,7 @@ export function createPresence(client, options = {}) {
 				: redis.hget(hash, key));
 			const entry = localData.get(topic)?.get(key);
 			if (destroyed || entry?.relayClock !== clock || !raw) return;
-			const stored = parseEntries({ [key]: raw }, fieldNames.fromServer).get(key);
+			const stored = parseEntry(raw, fieldNames.fromServer);
 			if (!stored) return;
 			const patch = newFieldMap(), writing = new Map();
 			let reconcile = false;
@@ -883,7 +883,7 @@ export function createPresence(client, options = {}) {
 		if (entry.relayClock?.incarnation !== incarnation) {
 			// Another worker wrote this member again first. Its row is the
 			// authority, as it is for a join that finds an existing member.
-			const stored = parseEntries({ [key]: raw }, fieldNames.fromServer).get(key);
+			const stored = parseEntry(raw, fieldNames.fromServer);
 			if (stored) {
 				setLocalData(topicData, key, stored.data);
 				const current = topicData.get(key), { heard } = entry;
@@ -1668,11 +1668,7 @@ export function createPresence(client, options = {}) {
 		return head.length + patch.length + 40 > safeEnvelopeChars ? [] : [eventChannel(topic), head];
 	}
 
-	// Reuse the eager identity encoding when building the Redis entry.
 	let joinSequence = 0;
-	function storedValue(serializedData, ts) {
-		return '{"data":' + serializedData + ',"ts":' + JSON.stringify(ts) + '}';
-	}
 
 	/**
 	 * The event envelope peers receive on the topic's event channel, or ''
@@ -1877,7 +1873,7 @@ export function createPresence(client, options = {}) {
 				return null;
 			});
 			if (result?.[0]) {
-				const restored = parseEntries({ [key]: result[0] }, fieldNames.fromServer).get(key);
+				const restored = parseEntry(result[0], fieldNames.fromServer);
 				const current = localData.get(topic)?.get(key);
 				// A later relay or local join owns any cache it changed while the
 				// compensation was in flight. Never replace that newer identity.
@@ -1961,7 +1957,7 @@ export function createPresence(client, options = {}) {
 				...(relayClock && joined !== undefined ? [...announcement(topic, key), announcementTail(token, relayClock.incarnation, joined)] : [])
 			);
 			if (destroyed || !result?.[0]) return;
-			const restored = parseEntries({ [key]: result[0] }, fieldNames.fromServer).get(key);
+			const restored = parseEntry(result[0], fieldNames.fromServer);
 			if (!restored) return;
 			// Only the atomic Redis result belongs to this outgoing revision.
 			// A local field may still be reconciling or belong to a newer write.
@@ -2382,15 +2378,20 @@ export function createPresence(client, options = {}) {
 	 * @param {Map<string, any>} entries - the rows of a read
 	 * @param {boolean} shared - whether another reader has the same rows
 	 * @param {OpenRoster} [roster] - what was heard since that read started
+	 * @param {string} [key] - a member whose row was written after that read
+	 * @param {any} [written] - that row, or null for none
 	 */
-	function rosterState(topic, entries, shared, roster) {
+	function rosterState(topic, entries, shared, roster, key, written) {
 		const state = Object.create(null);
 		const changes = roster?.changes;
-		if (roster?.rows) { entries = roster.rows; shared = true; }
+		if (roster?.rows) { entries = roster.rows; shared = true; written = undefined; }
 		for (const [userKey, entry] of entries) {
-			const data = publicData(entry);
+			const row = written !== undefined && userKey === key ? written : entry;
+			if (row === null) continue;
+			const data = publicData(row);
 			state[userKey] = shared ? copyRosterData(data) : data;
 		}
+		if (written && !entries.has(key)) state[key] = copyRosterData(publicData(written));
 		if (!changes?.size) return state;
 		const members = localData.get(topic);
 		for (const [userKey, { op, data, fields }] of changes) {
@@ -2788,7 +2789,7 @@ export function createPresence(client, options = {}) {
 				const reply = await evalCached(redis,
 					JOIN_SCRIPT, 3,
 					userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
-					owner, key, storedValue(serializedData, ts), ts, presenceTtlMs, joinWrite.token, preserveLease, receiptField(key)
+					owner, key, '', ts, presenceTtlMs, joinWrite.token, preserveLease, receiptField(key)
 				);
 				joinWrite.version = reply[3];
 				joinWrite.epoch = reply[4];
@@ -2837,8 +2838,17 @@ export function createPresence(client, options = {}) {
 			let entries, shared;
 			try {
 				let roster;
+				// The roster holds committed members only, so it does not wait for
+				// the reservation: the read goes out right behind it. What happens
+				// from here on is noted, as with every open roster.
+				const reserveAndRead = () => {
+					const reserved = reserveMembership();
+					roster = beginRoster(topic, reservation);
+					roster.catch(() => { /* awaited below */ });
+					return reserved;
+				};
 				if (prevCount === 0) {
-					await reserveMembership();
+					await reserveAndRead();
 					if (wsTopics.get(ws)?.get(topic) !== reservation) {
 						// ws closed during the eval. Roll back our Redis write so
 						// the per-user hash entry does not linger past TTL, then
@@ -2849,7 +2859,7 @@ export function createPresence(client, options = {}) {
 				} else if (!currentEntry || currentEntry.legacyData || (currentEntry.serializedIdentity !== serializedData && !deepEqual(currentEntry.data, data))) {
 					// Defer cache changes and notifications until the authoritative
 					// read-back commits, just as on a first local join.
-					await reserveMembership();
+					await reserveAndRead();
 				} else {
 					// Another tab of the same identity writes nothing. Its row can
 					// be gone after an erasure whose leave has not arrived yet, so
@@ -2864,15 +2874,14 @@ export function createPresence(client, options = {}) {
 					if (!present) {
 						endRoster(reservation);
 						hgetallInflight.delete(topicHashKey(topic));
-						roster = undefined;
 						if (wsTopics.get(ws)?.get(topic) !== reservation) {
 							await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 							throwWsClosed(topic, cancelAdmission);
 						}
-						await reserveMembership();
+						await reserveAndRead();
 					}
 				}
-				({ entries, shared } = await (roster ?? beginRoster(topic, reservation)));
+				({ entries, shared } = await roster);
 			} catch (err) {
 				if (err instanceof WsClosedError) throw err;
 				admittedBreaker(b, cancelAdmission)?.failure(err);
@@ -2910,6 +2919,8 @@ export function createPresence(client, options = {}) {
 			}
 
 			let expired = false, announced = false;
+			// The row of this member once it is committed, null when it is unreadable.
+			let written;
 			if (reservedIdentity || joinWrite?.fallback) {
 				try {
 					const event = [...announcement(topic, key), announcementTail(joinWrite.token, joinWrite.epoch, reservation.joined, reservation.after)];
@@ -2931,10 +2942,7 @@ export function createPresence(client, options = {}) {
 						authorityToken = current[2];
 						joinWrite.epoch = current[3];
 						joinWrite.revision = current[4];
-						const updated = parseEntries({ [key]: current[0] }, fieldNames.fromServer).get(key);
-						entries = new Map(entries);
-						if (updated) entries.set(key, updated);
-						else entries.delete(key);
+						written = parseEntry(current[0], fieldNames.fromServer) ?? null;
 					}
 				} catch (err) {
 					admittedBreaker(b, cancelAdmission)?.failure(err);
@@ -3003,8 +3011,8 @@ export function createPresence(client, options = {}) {
 			// the member since the read began is newer than the row.
 			const { roster: opened } = reservation;
 			const stored = joinWrite?.found
-				? parseEntries({ [key]: joinWrite.found }, fieldNames.fromServer).get(key)
-				: (joinWrite ? entries : opened.rows ?? entries).get(key);
+				? parseEntry(joinWrite.found, fieldNames.fromServer)
+				: written !== undefined ? written : (joinWrite ? entries : opened.rows ?? entries).get(key);
 			let committed = topicData.get(key);
 			if (reservation.after === undefined) reservation.fenceId ??= fingerprint(topic, key);
 			const localErasure = reservation.after === undefined ? erasures.get(reservation.fenceId) : undefined;
@@ -3093,7 +3101,7 @@ export function createPresence(client, options = {}) {
 			if (wsTopics.get(ws)?.get(topic) !== reservation) return;
 			if (reservation.repeated && !holdsMemberTap(ws, topic)) return reopenMemberTap(ws, topic, reservation, platform);
 			if (!hasWsSubscription(ws, presenceTopic)) return;
-			const state = rosterState(topic, entries, shared, roster);
+			const state = rosterState(topic, entries, shared, roster, key, written);
 			const own = localData.get(topic)?.get(key);
 			if (own) state[key] = copyRosterData(publicData(own));
 			try {

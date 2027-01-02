@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Claiming, completing or requeuing a PostgreSQL alarm no longer fails when the database runs at `repeatable read` and another server changes the same counter. With `pg` before 8.23.1 the second attempt ended in `Cannot read properties of undefined (reading 'rows')`.
 - The package requires `pg` 8.13.0 and `ioredis` 5.11.1 or later. Earlier versions of `pg` ignore the deadline of a single statement, so a call waited 30 seconds for a lost answer where the package allows less. Earlier versions of `ioredis` ignore `clusterNodeRetryStrategy`, and on a Cluster with `enableAutoPipelining` they lost the last changes of a session at shutdown. npm installs the matching versions next to older ones of your app. Raise an `overrides` or `resolutions` pin that holds them lower.
+- Many Redis commands at once no longer stop the server for garbage collection. The command deadline kept answered commands in memory: with 100 in flight a collection took up to 27 ms, now below 1 ms. The deadline itself is unchanged.
+- A Redis command that is alone in flight needs no timers and no listener of its own anymore. `commandTimeout` and `socketTimeout` each use one timer for the whole connection and pass at the same moment as before.
+- Every command on a client from `createRedisClient` costs the driver less. The client had replaced a counter on the ioredis connection by an accessor, which makes V8 look up every property of that connection in a hash table.
+- `attach()`, `snapshot()` and `list()` of the Redis cursor read a room in one round trip and two commands, before in three and four. The first read of a room on a server that has no mover there takes two.
+- A Redis presence join takes two round trips instead of three: the list is read while the reservation is on its way. Members whose ids are small numbers also cost less to read.
+- A connection that closes costs the Redis registry with `attributes` one command instead of two. 1,000 connections that end at once need a third less CPU for it.
+- The package loads faster. Node parsed its whole `exports` table again for every file, 132 times in an app that uses most of the Redis modules.
 
 ## [0.6.0] - 2026-12-31
 

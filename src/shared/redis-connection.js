@@ -1,13 +1,18 @@
 import Redis from 'ioredis';
 import { ConnectionError, TimeoutError, isNetworkFailure } from './errors.js';
 import { MAX_REDIS_QUEUED_COMMANDS } from './caps.js';
-import { monotonicNow, setTimer, clearTimer } from './runtime.js';
+import { clearTimer, microtask, monotonicNow, setTimer } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from './diagnostic.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
-import { clearSocketTimeout, endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
+import { endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
+import { clearSocketTimeout, shareSocketDeadline } from './redis-socket-deadline.js';
 import { noteConnectionError } from './redis-start.js';
 import { isSocketDeadline, resetOnSocketDeadline, resetSocket } from './redis-reset.js';
+
+const DEADLINE = Symbol('deadline');
+const PREVIOUS = Symbol('previous');
+const NEXT = Symbol('next');
 
 // Verify the private completion seam once per connection. If ioredis changes
 // it, keep its native per-command timers instead of risking lost deadlines.
@@ -64,22 +69,13 @@ function trackHandshake(redis, startQueuedDeadline) {
 	let base = null;
 	let auth = null;
 	let passwordlessDefaultReported = false;
-	let attempts = redis.retryAttempts || 0;
-	let suppressRetryReset = false;
-	if (Object.getOwnPropertyDescriptor(redis, 'retryAttempts')?.configurable !== false) {
-		Object.defineProperty(redis, 'retryAttempts', {
-			configurable: true,
-			enumerable: true,
-			get() { return attempts; },
-			set(value) {
-				if (suppressRetryReset && value === 0) {
-					suppressRetryReset = false;
-					return;
-				}
-				suppressRetryReset = false;
-				attempts = value;
-			}
-		});
+
+	// ioredis sets retryAttempts to zero right after it asked for ready, also
+	// when that is refused here. An accessor in its place would make every other
+	// property of the connection slow to read.
+	function keepRetryAttempts(conn) {
+		const attempts = conn.retryAttempts;
+		microtask(() => { conn.retryAttempts = attempts; });
 	}
 
 	function releaseWaiter(attempt, command) {
@@ -130,7 +126,6 @@ function trackHandshake(redis, startQueuedDeadline) {
 		}
 		auth = null;
 		passwordlessDefaultReported = false;
-		suppressRetryReset = false;
 		if (attempt.ready) {
 			redis.retryAttempts = 0;
 			setStatus.call(redis, 'ready');
@@ -194,16 +189,15 @@ function trackHandshake(redis, startQueuedDeadline) {
 		if (status === 'ready') {
 			// A delayed metadata callback can finish after the socket has closed.
 			if (this.status !== 'connect' || !this.stream || this.stream.destroyed) {
-				suppressRetryReset = true;
+				keepRetryAttempts(this);
 				return;
 			}
 			if (auth) {
 				if (!auth.error && this.stream === auth.socket) auth.ready = true;
-				suppressRetryReset = true;
+				keepRetryAttempts(this);
 				return;
 			}
 		}
-		suppressRetryReset = false;
 		if (auth && (status === 'close' || status === 'end')) {
 			const failed = auth;
 			auth = null;
@@ -309,13 +303,25 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 	// One timer per connection, including pipelines. Native per-command timers
 	// materially slow large pipelines; their completion hook removes entries
 	// from this scheduler without changing command promises or reply ordering.
-	const pending = new Map();
+	// The timer outlives the commands it was set for: it is never later than
+	// the next deadline, and expire() moves it to the one that is then the
+	// earliest. Without commands it does not hold the process open.
+	// The commands themselves form the list. A Map left copies of its table
+	// behind, and every answered command in them was copied by the collections
+	// of the young generation until a full one came.
+	let first = null;
+	let last = null;
 	const sharedDeadlines = supportsSharedDeadlines();
 	const nativeClear = Redis.Command?.prototype?._clearTimers;
 	const nativeTimeout = Redis.Command?.prototype?.setTimeout;
 	let timer = null;
 	let due = Infinity;
+	let idle = false;
 	function arm(at) {
+		if (idle) {
+			idle = false;
+			timer?.ref?.();
+		}
 		if (at >= due) return;
 		if (timer !== null) clearTimer(timer);
 		due = at;
@@ -359,6 +365,12 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 	// resend is enabled; otherwise they never settle.
 	const Command = Redis.Command;
 	let connectionReady = false;
+	redis.on('end', () => {
+		if (first !== null || timer === null) return;
+		clearTimer(timer);
+		timer = null;
+		due = Infinity;
+	});
 	redis.on('ready', () => { connectionReady = redis.status === 'ready' && !redis.stream?.destroyed; });
 	redis.on('close', () => {
 		clearSocketTimeout(redis);
@@ -388,30 +400,45 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 		timer = null;
 		due = Infinity;
 		const now = monotonicNow();
-		for (const [command, deadline] of pending) {
-			if (deadline > now) continue;
+		const expired = [];
+		for (let command = first; command !== null; command = command[NEXT]) if (command[DEADLINE] <= now) expired.push(command);
+		for (const command of expired) {
+			// Retiring the connection settles the others with the first one.
+			if (command[DEADLINE] === undefined) continue;
 			const error = new TimeoutError('redis', 'command', redis.options.commandTimeout);
 			if (wasSent(command)) retireConnection(error);
 			else command.reject(error);
 		}
 		let next = Infinity;
-		for (const deadline of pending.values()) next = Math.min(next, deadline);
+		for (let command = first; command !== null; command = command[NEXT]) next = Math.min(next, command[DEADLINE]);
 		if (next !== Infinity) arm(next);
 	}
 
 	function setDeadline(ms) {
 		if (!Number.isFinite(ms)) return nativeTimeout.call(this, ms);
-		if (pending.has(this)) return;
+		if (this[DEADLINE] !== undefined) return;
 		const deadline = monotonicNow() + ms;
-		pending.set(this, deadline);
+		this[DEADLINE] = deadline;
+		this[PREVIOUS] = last;
+		this[NEXT] = null;
+		if (last === null) first = this;
+		else last[NEXT] = this;
+		last = this;
 		arm(deadline);
 	}
 	function clearDeadline() {
-		pending.delete(this);
-		if (pending.size === 0 && timer !== null) {
-			clearTimer(timer);
-			timer = null;
-			due = Infinity;
+		if (this[DEADLINE] !== undefined) {
+			const previous = this[PREVIOUS], next = this[NEXT];
+			this[DEADLINE] = undefined;
+			this[PREVIOUS] = this[NEXT] = null;
+			if (previous === null) first = next;
+			else previous[NEXT] = next;
+			if (next === null) last = previous;
+			else next[PREVIOUS] = previous;
+			if (first === null) {
+				idle = true;
+				timer?.unref?.();
+			}
 		}
 		nativeClear.call(this);
 	}
@@ -492,6 +519,7 @@ export function guardRedisConnection(redis, keepOfflineQueue) {
 	if (typeof redis.sendCommand === 'function') {
 		classifyConnectionFailures(redis);
 		resetOnSocketDeadline(redis);
+		shareSocketDeadline(redis);
 		endOnDisconnectBetweenAttempts(redis);
 	}
 	guarded.add(redis);

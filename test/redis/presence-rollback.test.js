@@ -186,7 +186,7 @@ for (const newerFirst of [false, true]) it('skips failed identity ancestors when
 			}
 			const result = await evaluate(script, ...args);
 			if (script.includes('PRESENCE_JOIN')) {
-				const name = JSON.parse(args[6]).data.name;
+				const name = tokens.size ? 'FailedB' : 'FailedA';
 				tokens.set(args[9], name);
 				if (name === 'FailedB') newerWritten();
 			}

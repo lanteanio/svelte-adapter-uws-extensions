@@ -45,6 +45,7 @@ import { operationError } from './errors.js';
 import Redis from 'ioredis';
 import { microtask, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, setImmediateTimer, randomFloat, monotonicNow } from './runtime.js';
 import { isCluster, keySlot } from './cluster.js';
+import { clearSocketTimeout } from './redis-socket-deadline.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from './diagnostic.js';
 import { keepCommandDataOutOfErrors } from './command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -379,14 +380,6 @@ function dropSocket(conn) {
 	if (!stream || typeof stream.destroy !== 'function' || stream.destroyed) return false;
 	stream.destroy();
 	return true;
-}
-
-// ioredis clears this timer on the next data event. A socket destroyed
-// with an unanswered command can never deliver that event.
-export function clearSocketTimeout(conn) {
-	if (conn.socketTimeoutTimer === undefined) return;
-	clearTimer(conn.socketTimeoutTimer);
-	conn.socketTimeoutTimer = undefined;
 }
 
 /**

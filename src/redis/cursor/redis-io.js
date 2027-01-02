@@ -15,14 +15,14 @@
  */
 
 import { ROSTER_FRAME_BYTES } from './renewals.js';
-import { MAX_CURSOR_RELAY_SLOT_CACHE_TOPICS, MAX_REDIS_QUEUED_COMMANDS } from '../../shared/caps.js';
+import { MAX_CURSOR_RELAY_SLOT_CACHE_TOPICS, MAX_CURSOR_UNUSED_ROOMS, MAX_REDIS_QUEUED_COMMANDS } from '../../shared/caps.js';
 import { monotonicNow, randomBytes, randomUuid, microtask, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
 import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT, READ_REDIS_NOW } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
 import { TopicPublish } from '../../shared/topic-publish.js';
 import { admittedBreaker, guardBreaker } from '../../shared/breaker-admission.js';
-import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, REFRESH_RETIREMENT, PREPARE_SNAPSHOT, SNAPSHOT_SCRIPT, erasureStateKey, generationKey, readSnapshot, encodeSnapshot, parseSnapshot } from './erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, REFRESH_RETIREMENT, PREPARE_SNAPSHOT, SNAPSHOT_SCRIPT, erasureStateKey, generationKey, readRoom, readSnapshot, encodeSnapshot, parseSnapshot } from './erase.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
@@ -150,6 +150,22 @@ export function createRedisIo({
 		localRefreshNeeded = true;
 		recoveryNeeded = true;
 		retryRecoveryLater();
+	}
+
+	async function readTopic(topic) {
+		const hash = hashKey(topic), written = generations.get(topic)?.key;
+		const { all, now, token } = await readRoom(redis, hash, written?.slice(hash.length + 1) ?? seen.get(topic));
+		seen.delete(topic);
+		if (token && !written && !disposed) {
+			seen.set(topic, token);
+			if (seen.size > MAX_CURSOR_UNUSED_ROOMS) seen.delete(seen.keys().next().value);
+		}
+		return { all, now };
+	}
+
+	function forgetGeneration(topic) {
+		generations.delete(topic);
+		seen.delete(topic);
 	}
 
 	async function readRosters(topics) {
@@ -282,6 +298,7 @@ export function createRedisIo({
 		});
 		sub.on(SUBSCRIBER_RESTORED, () => {
 			generations.clear();
+			seen.clear();
 			relayOnline = true;
 			localRefreshNeeded = true;
 			catchUp();
@@ -415,6 +432,9 @@ export function createRedisIo({
 	}
 
 	const generations = new Map();
+	// The generation a room without movers here had when it was last read,
+	// oldest first. An outdated one costs the next read another round trip.
+	const seen = new Map();
 	const admissions = new Map();
 	let clearEpoch = 0;
 
@@ -1072,6 +1092,7 @@ export function createRedisIo({
 		admissions.clear();
 		writing.clear();
 		generations.clear();
+		seen.clear();
 		redisPending = new Map();
 		for (const parked of parkedByTopic.values()) {
 			for (const entry of parked) {
@@ -1108,6 +1129,7 @@ export function createRedisIo({
 		}
 		disposed = true;
 		generations.clear();
+		seen.clear();
 		sweepTopics.stop();
 		writeSnapshots.stop();
 		if (recoveryTimer !== null) clearTimer(recoveryTimer);
@@ -1127,7 +1149,8 @@ export function createRedisIo({
 	}
 
 	return {
-		forgetGeneration: topic => generations.delete(topic),
+		forgetGeneration,
+		readTopic,
 		validateRoster,
 		ensureSubscriber,
 		startCleanupTimer,

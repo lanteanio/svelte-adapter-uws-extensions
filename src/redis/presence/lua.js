@@ -171,7 +171,7 @@ end
  * Reserve membership and an identity generation. The public roster contains
  * committed identities only. Ordered field writes share the private revision.
  * KEYS: membership hash, topic hash, private pending hash, all on {topic}.
- * ARGV: instance, user, selected entry JSON, timestamp, field TTL, optional token,
+ * ARGV: instance, user, selected entry JSON (read without a token only), timestamp, field TTL, optional token,
  * optional preserveLease ('1' to preserve longer held roster/pending TTLs),
  * the member's erasure receipt field in the pending hash.
  * Tokenless callers retain the legacy immediate-write behavior.
@@ -189,7 +189,9 @@ local first = #redis.call('HKEYS', userKey) == 0
 redis.call('HSET', userKey, instance, token or ts)
 redis.call('HPEXPIRE', userKey, ttl, 'FIELDS', 1, instance)
 local raw = redis.call('HGET', topicKey, user)
-local metadata = token and privateRow(redis.call('HGET', pendingKey, user))
+local stored = token and (ARGV[8] and redis.call('HMGET', pendingKey, user, '__conn:left', ARGV[8])
+  or redis.call('HMGET', pendingKey, user, '__conn:left'))
+local metadata = stored and privateRow(stored[1])
 local value = publicRow(raw, metadata and metadata.identity)
 if not token then
   local wrote = not value or ts >= (tonumber(value.ts) or 0)
@@ -201,9 +203,6 @@ if not token then
   redis.call('HPEXPIRE', topicKey, ttl, 'FIELDS', 1, user)
   return {first and 1 or 0, raw or false, wrote and 1 or 0, 0, '', 0}
 end
-local stored = ARGV[8] and redis.call('HMGET', pendingKey, user, '__conn:left', ARGV[8])
-  or redis.call('HMGET', pendingKey, user, '__conn:left')
-local metadata = privateRow(stored[1])
 local left = stored[2]
 local erased = ARGV[8] and stored[3] or nil
 local after = (erased and erased ~= '') and erased or (not first and metadata and metadata.after) or nil

@@ -161,17 +161,13 @@ it('does not share a pre-erasure read after a peer withdrawal', async () => {
 	await waitFor(async () => (await peer.list('room')).length === 1, 'persisted peer cursor');
 	const redis = peerClient.redis, hash = peerClient.key('cursor:{room}');
 	const get = redis.hgetall.bind(redis);
-	// Generation reads recheck the anchor after reading the stored positions.
-	const last = await storageKey(redis, hash) === hash ? 1 : 2;
 	const previous = Promise.withResolvers(), replacement = Promise.withResolvers();
-	let reads = 0, held = false;
+	let held = false, rooms = 0;
 	redis.hgetall = async key => {
 		const rows = await get(key);
-		if (key === hash) {
-			reads++;
-			if (reads === last) { held = true; await previous.promise; }
-			else if (reads === last + 1) await replacement.promise;
-		}
+		if (!held) { held = true; await previous.promise; }
+		// The erasure moved the remaining positions there.
+		else if (key === hash) { rooms++; await replacement.promise; }
 		return rows;
 	};
 	try {
@@ -186,7 +182,7 @@ it('does not share a pre-erasure read after a peer withdrawal', async () => {
 		replacement.resolve();
 		expect(await fresh).toEqual([]);
 		expect(await concurrent).toEqual([]);
-		expect(reads).toBe(last + 1);
+		expect(rooms).toBe(1);
 	} finally {
 		previous.resolve();
 		replacement.resolve();
