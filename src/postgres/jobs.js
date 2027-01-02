@@ -32,6 +32,7 @@ import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { decodeJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker } from './_breaker.js';
+import { pastLimit } from './_pool-operations.js';
 import {
 	POSTGRES_TRACE_ATTRIBUTES,
 	carriedTraceContext,
@@ -296,7 +297,9 @@ export function createJobQueue(client, options = {}) {
 		const statement = acknowledgements[method][shape];
 		return withBreaker(b, async () => {
 			await ensureTable();
-			return client.query({ name: statement.name, text: statement.text, values });
+			// A refused one would have the finished job run again. The claims
+			// that went out bound how many there are.
+			return client.query({ name: statement.name, text: statement.text, values }, undefined, pastLimit);
 		});
 	}
 

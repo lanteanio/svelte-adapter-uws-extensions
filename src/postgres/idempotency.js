@@ -33,7 +33,7 @@ import { sendRegardless } from '../shared/breaker-admission.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { decodeJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
-import { refusedBeforeAdmission, rejectedStatement } from './_pool-operations.js';
+import { pastLimit, refusedBeforeAdmission, rejectedStatement } from './_pool-operations.js';
 import { retryRelease } from '../shared/retry-release.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { userIdText } from '../shared/forget-identity.js';
@@ -223,6 +223,8 @@ export function createIdempotencyStore(client, options = {}) {
 		) AS held)`;
 	}
 
+	// What ends a slot passes the limit of the client: a refused result would let
+	// a retry do the finished work again. acquire() bounds how many there are.
 	function commitFor(idempotencyKey, owner, resultTtl, inFlightEntry) {
 		const { ownerToken } = owner;
 		return async function commit(result) {
@@ -238,7 +240,7 @@ export function createIdempotencyStore(client, options = {}) {
 						name: 'idem_discard_' + table,
 						text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
 						values: [idempotencyKey, ownerToken]
-					}));
+					}, undefined, pastLimit));
 				} catch (error) {
 					settleZeroTtl(inFlightEntry, { committed: false });
 					throw error;
@@ -275,7 +277,7 @@ export function createIdempotencyStore(client, options = {}) {
 				        WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending' AND ${pendingOwner('$4', retry)}`,
 				values: [idempotencyKey, encodeJsonb(payload), resultTtl, ownerToken]
 			};
-			const res = await withBreaker(b, () => owner.lease?.commitResult ? owner.lease.commitResult(statement) : client.query(statement));
+			const res = await withBreaker(b, () => owner.lease?.commitResult ? owner.lease.commitResult(statement) : client.query(statement, undefined, pastLimit));
 			if (!res || res.rowCount === 0) {
 				throw new IdempotencyLeaseLostError(idempotencyKey);
 			}
@@ -288,7 +290,7 @@ export function createIdempotencyStore(client, options = {}) {
 			name: 'idem_abort_' + table,
 			text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
 			values: [idempotencyKey, ownerToken]
-		});
+		}, undefined, pastLimit);
 	}
 
 	// One at a time. Many slots can wait for the end of one outage, and their
