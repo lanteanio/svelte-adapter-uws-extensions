@@ -2,6 +2,7 @@ import { READ_REDIS_NOW, REDIS_NOW, STAMP_JSON } from '../../shared/scripts.js';
 import { JSON_PARTS } from '../../shared/json-parts.js';
 import { usesReplicaReads } from '../../shared/cluster.js';
 import { evalCached } from '../../shared/eval-cached.js';
+import { inOneWrite } from '../../shared/redis-writes.js';
 
 // Connection keys start with an instance id. The reserved field stays on the
 // cursor slot, including when a prefix or topic contains an empty hash tag.
@@ -92,11 +93,11 @@ export async function readRoom(redis, hash, known) {
 	}
 	for (let attempt = 0; attempt < 4; attempt++) {
 		if (!known) {
-			const [all, now] = await Promise.all([redis.hgetall(hash), evalCached(redis, READ_REDIS_NOW, 1, hash)]);
+			const [all, now] = await inOneWrite(redis, () => Promise.all([redis.hgetall(hash), evalCached(redis, READ_REDIS_NOW, 1, hash)]));
 			known = all[ACTIVE_FIELD];
 			if (!known) return { all, now };
 		}
-		const [all, [now, token, exists]] = await Promise.all([readGeneration(redis, hash, known), evalCached(redis, ROOM_STATE, 1, hash)]);
+		const [all, [now, token, exists]] = await inOneWrite(redis, () => Promise.all([readGeneration(redis, hash, known), evalCached(redis, ROOM_STATE, 1, hash)]));
 		if (all && token === known) return { all, now, token };
 		if (!exists) return { all: {}, now };
 		known = token;

@@ -3,6 +3,7 @@
 import { createServer } from 'node:net';
 import { afterEach, expect, it } from 'vitest';
 import { createRedisClient } from '../../src/redis/index.js';
+import { inOneWrite } from '../../src/shared/redis-writes.js';
 
 const cleanup = [];
 afterEach(async () => { while (cleanup.length) await cleanup.pop()(); });
@@ -95,6 +96,22 @@ it('writes a pipeline that is alone before its caller goes on', async () => {
 	const replies = pipeline.exec();
 	expect(writes).toEqual([1]);
 	expect((await replies).map(([, value]) => value)).toEqual(numbers(20));
+});
+
+it('writes commands that belong together at once, before their caller goes on', async () => {
+	const { redis, state, writes } = await connected();
+	const replies = inOneWrite(redis, () => ['a', 'b', 'c'].map((key) => redis.get(key)));
+	expect(writes).toEqual([3]);
+	const later = inOneWrite(redis, () => ['d', 'e'].map((key) => redis.get(key)));
+	expect(writes).toEqual([3, 2]);
+	// In a turn that holds its commands back they wait behind the others.
+	const held = ['f', 'g'].map((key) => redis.get(key)), last = inOneWrite(redis, () => ['h', 'i'].map((key) => redis.get(key)));
+	expect(writes).toEqual([3, 2, 1]);
+	expect(await Promise.all([...replies, ...later, ...held, ...last])).toEqual([...'abcdefghi']);
+	expect(state.commands).toEqual([...'abcdefghi'].map((key) => 'get ' + key));
+	expect(writes).toEqual([3, 2, 1, 3]);
+	expect(() => inOneWrite(redis, () => { throw new Error('refused'); })).toThrow('refused');
+	expect(await redis.get('j')).toBe('j');
 });
 
 it('sends what was queued while offline together as well', async () => {

@@ -50,8 +50,11 @@ async function timersSetBy(work) {
 /** What `work` sends to Redis, and how often it waits for an answer before it goes on. */
 async function traffic({ redis }, work) {
 	const send = redis.sendCommand;
-	const seen = { commands: 0, trips: 0 };
+	const seen = { commands: 0, trips: 0, writes: 0 };
 	let open = 0;
+	const { _write, _writev } = redis.stream;
+	redis.stream._write = function (...args) { seen.writes++; return _write.apply(this, args); };
+	redis.stream._writev = function (...args) { seen.writes++; return _writev.apply(this, args); };
 	redis.sendCommand = function (command, stream) {
 		// The EXPIRE inside a pipeline is a command too, and no trip of its own.
 		seen.commands++;
@@ -60,7 +63,10 @@ async function traffic({ redis }, work) {
 		command.promise.then(done, done);
 		return send.call(this, command, stream);
 	};
-	try { await work(); } finally { redis.sendCommand = send; }
+	try { await work(); } finally {
+		redis.sendCommand = send;
+		Object.assign(redis.stream, { _write, _writev });
+	}
 	return seen;
 }
 
@@ -122,6 +128,7 @@ const cursorRoom = (of) => () => withClient(async (writer) => withClient(async (
 }));
 row('cursor: commands for the positions of a room', 2, cursorRoom('commands'));
 row('cursor: round trips for the positions of a room', 1, cursorRoom('trips'));
+row('cursor: writes for the positions of a room', 1, cursorRoom('writes'));
 
 const joinRoom = (of) => () => withClient(async (client) => {
 	const presence = createPresence(client, { key: 'id', select: ({ id }) => ({ id }) }), platform = mockPlatform();
@@ -132,6 +139,7 @@ const joinRoom = (of) => () => withClient(async (client) => {
 });
 row('presence: commands for a join', 3, joinRoom('commands'));
 row('presence: round trips for a join', 2, joinRoom('trips'));
+row('presence: writes for a join', 2, joinRoom('writes'));
 
 const readSession = (token) => () => withClient(async (client) => {
 	const store = createDistributedSession(client, { ttl: 600_000 });
@@ -151,6 +159,7 @@ const joinGroup = (of) => () => withClient(async (client) => {
 });
 row('group: commands for a join', 4, joinGroup('commands'));
 row('group: round trips for a join', 2, joinGroup('trips'));
+row('group: writes for a join', 2, joinGroup('writes'));
 
 const connection = (of, hook) => () => withClient(async (client) => {
 	const registry = createConnectionRegistry(client, { identify: (ws) => ws.getUserData().id, attributes: () => ({ team: 'a' }) }), platform = mockPlatform();
