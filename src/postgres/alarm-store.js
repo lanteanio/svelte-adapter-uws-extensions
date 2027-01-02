@@ -38,6 +38,7 @@ import { decodeJsonb, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { withTimeoutSignal } from './_timeout-signal.js';
 import { withBreaker } from './_breaker.js';
+import { pastLimit, pastLimitClient } from './_pool-operations.js';
 import { alarmBucketSql, compactAlarmHistory, COMPACT_ALARM_BELOW } from './_alarm-capacity.js';
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 import { wallEpoch } from '../shared/runtime.js';
@@ -142,14 +143,14 @@ export function createAlarmStore(client, options = {}) {
 	// Under REPEATABLE READ two independent topics can race on a shared
 	// accounting shard. Only 40001 proves the statement rolled back. Retry
 	// once at READ COMMITTED without adding round trips to ordinary claims.
-	async function accountingQuery(statement, transactionScope) {
+	async function accountingQuery(statement, slot, transactionScope) {
 		try {
 			// A copy, because pg before 8.23.1 leaves its callback on the object,
 			// and the same statement with a callback returns no promise.
-			return await client.query({ ...statement });
+			return await client.query({ ...statement }, undefined, slot);
 		} catch (error) {
 			if (error?.code !== '40001') throw error;
-			return withTransaction(client, tx => tx.query(statement), { isolation: 'read committed' }, transactionScope);
+			return withTransaction(slot ? pastLimitClient(client) : client, tx => tx.query(statement), { isolation: 'read committed' }, transactionScope);
 		}
 	}
 
@@ -250,7 +251,7 @@ export function createAlarmStore(client, options = {}) {
 				       SELECT (SELECT attempt::text FROM moved) AS attempt, (SELECT available FROM capacity) AS available,
 				         EXISTS (SELECT 1 FROM ${table} WHERE topic = $1 AND generation = $2::bigint) AS present`,
 				values: [topic, generation, MAX_ALARM_EXECUTIONS, Math.trunc(wallEpoch())]
-			}));
+			}, undefined));
 			const outcome = result.rows[0];
 			if (outcome?.attempt != null) {
 				mClaimed?.inc();
@@ -261,6 +262,8 @@ export function createAlarmStore(client, options = {}) {
 			return null;
 		},
 
+		// The handler has run. The limit of the client refuses neither outcome,
+		// and the claims that went out bound how many there are.
 		async complete(topic, generation, attempt) {
 			assertExecution(topic, generation, attempt);
 			const result = await run(accountingQuery.bind(null, {
@@ -272,7 +275,7 @@ export function createAlarmStore(client, options = {}) {
 				       removed AS (DELETE FROM ${executions} e USING floor LEFT JOIN authority ON true
 				       WHERE e.topic = $1 AND e.generation = $2::bigint AND e.attempt = $3::bigint RETURNING e.topic), ${retire}`,
 				values: [topic, generation, attempt]
-			}));
+			}, pastLimit));
 			return result.rowCount === 1;
 		},
 
@@ -285,7 +288,7 @@ export function createAlarmStore(client, options = {}) {
 				text: `UPDATE ${executions} SET status = 'failed', failed_at = COALESCE(failed_at, $4::bigint), error_class = 'handler'
 				       WHERE topic = $1 AND generation = $2::bigint AND attempt = $3::bigint`,
 				values: [topic, generation, attempt, failedAt]
-			}));
+			}, undefined, pastLimit));
 			return result.rowCount === 1;
 		},
 
@@ -335,7 +338,7 @@ export function createAlarmStore(client, options = {}) {
 				       INSERT INTO ${table} (topic, fire_at, meta, tenant, generation, attempt)
 				       SELECT topic, $4, meta, tenant, generation, $5::bigint FROM moved RETURNING topic`,
 				values: [topic, generation, attempt, Math.trunc(at), next, allowAbandoned]
-			}));
+			}, undefined));
 			return result.rowCount === 1;
 		},
 

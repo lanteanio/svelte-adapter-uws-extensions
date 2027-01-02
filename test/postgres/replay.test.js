@@ -575,21 +575,19 @@ describe('postgres replay', () => {
 	});
 
 	describe('per-topic epoch', () => {
-		it('chunks resume epoch lookups instead of sending one oversized ANY array', async () => {
-			const topics = Array.from({ length: 1001 }, (_, i) => 'room:' + i);
-			const lastSeenSeqs = Object.fromEntries(topics.map((topic) => [topic, 0]));
-			// Present a deliberately stale generation so the hook stops after
-			// currentEpochs and does not issue 1001 per-topic replay reads.
-			const lastSeenEpochs = Object.fromEntries(topics.map((topic) => [topic, 1]));
+		it('resumes with one statement per topic, whether its epoch matches or not', async () => {
+			await replay.publish(platform, 'chat', 'msg', { id: 1 });
+			await replay.publish(platform, 'todos', 'msg', { id: 1 });
+			const epoch = await replay.currentEpoch('chat');
 			const spy = vi.spyOn(client, 'query');
 			try {
-				await replay.resumeHook()({}, { lastSeenSeqs, lastSeenEpochs, platform });
-				const epochReads = spy.mock.calls
-					.map(([arg]) => arg)
-					.filter((arg) => arg?.name === 'replay_epochs_svti_replay');
-				expect(epochReads).toHaveLength(2);
-				expect(epochReads.map((arg) => arg.values[0].length)).toEqual([1000, 1]);
-				expect(epochReads.flatMap((arg) => arg.values[0])).toEqual(topics);
+				const covered = await replay.resumeHook()({}, {
+					lastSeenSeqs: { chat: 0, todos: 1, unknown: 1 },
+					lastSeenEpochs: { chat: epoch, todos: 7, unknown: 7 },
+					platform
+				});
+				expect({ ...covered }).toEqual({ chat: 1 });
+				expect(spy.mock.calls.map(([statement]) => statement.values[0])).toEqual(['chat', 'todos', 'unknown']);
 			} finally {
 				spy.mockRestore();
 			}

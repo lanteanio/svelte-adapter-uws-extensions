@@ -19,12 +19,12 @@ function failingPipeline(redis, mode, error) {
 		return pipe;
 	};
 }
-for (const storage of ['sortedset', 'stream']) it.each(['reject', 'tuple'])(`${storage} resume epoch failure reaches its breaker (%s)`, async mode => {
-	const client = mockRedisClient(), b = breaker(), error = new Error('epoch unavailable');
+for (const storage of ['sortedset', 'stream']) it.each(['reject', 'tuple'])(`${storage} resume read failure reaches its breaker once (%s)`, async mode => {
+	const client = mockRedisClient(), b = breaker(), error = new Error('read unavailable');
 	const replay = createReplay(client, { storage, breaker: b });
 	try {
 		failingPipeline(client.redis, mode, error);
-		await expect(replay.resumeHook()({}, { lastSeenSeqs: { room: 1 }, lastSeenEpochs: { room: 0 }, platform: mockPlatform() })).rejects.toBe(error);
+		await expect(replay.resumeHook()({}, { lastSeenSeqs: { room: 1 }, lastSeenEpochs: { room: 0 }, platform: mockPlatform() })).resolves.toEqual({});
 		expect(b.failure).toHaveBeenCalledExactlyOnceWith(error, undefined);
 		expect(b.success).not.toHaveBeenCalled();
 	} finally { replay.destroy?.(); }

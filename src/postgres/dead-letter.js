@@ -80,6 +80,7 @@ import { participantKey, sharedCapture } from '../shared/dead-letter-identity.js
 import { boundedDeadLetterWrite } from '../shared/dead-letter-writes.js';
 import { pageRequest, decodeBoundary, encodeBoundary, selectPage } from '../shared/dead-letter-page.js';
 import { withBreaker, pgFailure } from './_breaker.js';
+import { pastLimitClient } from './_pool-operations.js';
 import { decodeJsonb, displayText, encodeJsonb } from './_jsonb.js';
 import { createStoreSchema } from './migrations.js';
 import { scheduleCleanup } from './_cleanup.js';
@@ -471,7 +472,9 @@ export function createDeadLetter(client, options = {}) {
 		const error = typeof snap.error === 'string' ? displayText(snap.error) : snap.error;
 		const values = [snap.webhookId, snap.topic, snap.event, encodeJsonb(data), snap.attempts | 0, error, failedAt, shared ? shared.key : userId, tenantScope ?? '', traceparent, tracestate];
 		const dataBytes = serializationError ? 0 : Buffer.byteLength(data);
-		const res = await withBreaker(b, transactionScope => withTransaction(client, async (tx) => {
+		// The delivery has failed for good and this is what remains of it, so the
+		// limit of the client does not refuse it.
+		const res = await withBreaker(b, transactionScope => withTransaction(pastLimitClient(client), async (tx) => {
 			// Pool checkout and BEGIN can both wait past the caller's deadline.
 			assertOpen();
 			if (snap.key !== null) return keyedInsert(tx, snap, scope, userId, values, dataBytes, serializationError, assertOpen);

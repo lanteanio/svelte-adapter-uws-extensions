@@ -243,13 +243,14 @@ describe.each(HELD_READS)('direct replay on $name', ({ client: makeClient, store
 it('retains accepted slots through storage and bounds the request id on terminal frames', async () => {
 	const client = mockPgClient(), platform = mockPlatform(), ws = subscribedWs('room');
 	const store = createPgReplay(client, { cleanupInterval: 0 });
-	const gate = Promise.withResolvers(), allReading = Promise.withResolvers();
+	const gate = Promise.withResolvers(), reading = Promise.withResolvers();
 	const original = client.query.bind(client);
 	let reads = 0;
 	await store.publish(platform, 'room', 'msg', 1);
 	client.query = async (statement, ...args) => {
 		if (statement?.text?.includes('SELECT c.current_seq')) {
-			if (++reads === 64) allReading.resolve();
+			reads++;
+			reading.resolve();
 			await gate.promise;
 		}
 		return original(statement, ...args);
@@ -258,9 +259,10 @@ it('retains accepted slots through storage and bounds the request id on terminal
 	const ids = [boundary, boundary + 'x', ...Array.from({ length: 62 }, (_, i) => i)];
 	const pending = ids.map(id => store.replay(ws, 'room', 0, platform, id));
 	try {
-		await allReading.promise;
+		// All 64 asked before the read was sent, so they share it.
+		await reading.promise;
 		await store.replay(ws, 'room', 0, platform, 'extra');
-		expect(reads).toBe(64);
+		expect(reads).toBe(1);
 		expect(platform.sent.map(frame => frame.data)).toEqual([{ code: 'RATE_LIMITED', reqId: 'extra' }]);
 	} finally {
 		gate.resolve();

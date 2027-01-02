@@ -2066,7 +2066,8 @@ for cancellation, capacity accounting, metrics and direct-pool bypasses.
 Replay publishes are not refused at this limit. They [wait](./docs/replay-topics.md#waits)
 as in 0.5, up to 100,000 of them or 256 MiB for each store (`maxPending`,
 `maxPendingBytes`). A `publish()` past that resolves with `storage-rejected`
-and stores nothing, where 0.5 had no limit.
+and stores nothing, where 0.5 had no limit. Replay reads wait as well, which
+matters when many clients come back at once.
 
 PgBouncer rejects the default `statement_timeout` startup parameter unless its
 configuration accounts for it, in both session and transaction modes. Configure

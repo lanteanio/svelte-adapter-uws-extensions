@@ -51,8 +51,8 @@ function drawEpoch() {
 import { createLruMap } from '../shared/lru-map.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { tryBehind } from '../shared/breaker-admission.js';
-import { poolAtCapacity, replayAdmission } from './_pool-operations.js';
-import { createReplayQueue } from './_replay-queue.js';
+import { capacityRefusal, poolAtCapacity, replayAdmission } from './_pool-operations.js';
+import { createReplayQueue, statementBudget } from './_replay-queue.js';
 import { assertPgOpen } from './_client-lifecycle.js';
 import { createReplayLosses } from '../shared/replay-loss.js';
 import { scheduleCleanup } from './_cleanup.js';
@@ -61,7 +61,8 @@ import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayO
 import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
 import { ReplayStorageError, ReplaySerializationError, createResumeHook, ownsEvent, sharedReplayOwner, unscopedReplayErasure } from '../shared/replay-helpers.js';
-import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
+import { isResumePreauthorized, outdatedCursor, serveReplay } from '../shared/replay-gate.js';
+import { createSharedReads } from '../shared/shared-reads.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
 import { SHARED_TOPIC_NS, tenantTopicSql, topicInTenant } from '../shared/tenant-topic.js';
 import { OWNER_TOPIC_SUFFIX, isRoomOwnerEvent, roomOwnerKey } from '../shared/room-owner-event.js';
@@ -104,13 +105,6 @@ function encodeReplayPayload(data, op, maxDataBytes) {
 	return encodeJsonb(payload);
 }
 
-/**
- * Maximum topic names placed in one Postgres `ANY($1)` epoch lookup.
- * MAX_RESUME_TOPICS bounds a whole frame; this smaller transport chunk keeps
- * one accepted frame from becoming a single oversized query payload.
- */
-const EPOCH_QUERY_CHUNK_TOPICS = 1_000;
-
 /** Topics one creating publish evicts at most; cleanup drains any rest. */
 const CREATE_EVICTION_TOPICS = 4;
 
@@ -134,7 +128,7 @@ const TOPIC_RETENTION_STATEMENTS = 64;
  * @property {boolean} [autoMigrate=true] - Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready().
  * @property {number} [cleanupInterval=60000] - Maximum jitter delay between bounded maintenance passes (ms). 0 disables.
  * @property {number} [maxDataBytes=262144] - Positive-integer byte cap on one JSON-encoded payload, including each publishBatch entry.
- * @property {number} [maxPending=100000] - Publishes and batches this store holds at once, waiting or being written. Further ones are refused.
+ * @property {number} [maxPending=100000] - Publishes and batches this store holds at once, waiting or being written. Further ones are refused. As many reads can wait.
  * @property {number} [maxPendingBytes=268435456] - UTF-8 bytes these may add up to. One that finds no other is always taken.
  * @property {number} [maxTopics=100] - Max topics holding replay state in this table, across every instance sharing it. Creating a topic past the cap evicts the least recently used topic (publishes, clearTopic and reads count as use)'s events and sequence row.
  */
@@ -573,7 +567,7 @@ export function createReplay(client, options = {}) {
 	// returns only a vacant generation: if a concurrent publish activated the
 	// row, read a new snapshot so the returned entries and epoch stay paired.
 	const vacantSeconds = ttl || 86_400;
-	async function vacantEpoch(topic) {
+	async function vacantEpoch(topic, slot) {
 		const res = await client.query({
 			name: 'replay_vacant_' + table,
 			text: `INSERT INTO ${seqTable} AS s (topic, epoch, vacant_until)
@@ -587,61 +581,60 @@ export function createReplay(client, options = {}) {
 					vacant_until = EXCLUDED.vacant_until
 				WHERE s.vacant_until IS NOT NULL RETURNING epoch`,
 			values: [topic, drawEpoch(), vacantSeconds]
-		});
+		}, undefined, slot && { slot });
 		return res.rows.length ? Number(res.rows[0].epoch) : null;
 	}
 
+	// Clients that come back together all read at once. Past the limit of the
+	// client they stand in the line of the publishes instead of being refused,
+	// each for as long as one statement may take. `maxPending` bounds them, so a
+	// database that hangs cannot collect them without end. As many as the client
+	// runs at once are always taken.
+	const readWait = places && statementBudget(client);
+	const maxReaders = places && Math.max(maxPending, places.limit);
+	let readers = 0;
+	async function counted(read) {
+		if (readers >= maxReaders) throw capacityRefusal('too many replay reads are waiting');
+		readers++;
+		try { return await read(); }
+		finally { readers--; }
+	}
+	const admitted = places ? counted : read => read();
+
+	async function reading(run) {
+		let slot;
+		// An open circuit refuses at once, without a wait for the slots that
+		// the statements before it still hold.
+		if (places && b?.state !== 'broken') {
+			if (schema.starting()) await withBreaker(b, () => schema.ensure());
+			slot = places.place() ?? await places.wait(monotonicNow() + readWait);
+		}
+		try {
+			return await withBreaker(b, async () => {
+				await ensureTable(slot);
+				return run(slot);
+			});
+		} finally { slot?.release(); }
+	}
+
 	async function currentEpoch(topic) {
-		return withBreaker(b, async () => {
-			await ensureTable();
+		return admitted(() => reading(async slot => {
 			for (;;) {
 				const res = await client.query({
 					name: 'replay_epoch_' + table,
 					text: `SELECT COALESCE(epoch, 0)::bigint AS epoch FROM ${seqTable} s
 					        WHERE topic = $1 AND (vacant_until IS NULL OR seq > 0) AND ${held('s')}`,
 					values: [topic]
-				});
-				const epoch = res.rows.length ? Number(res.rows[0].epoch) : await vacantEpoch(topic);
+				}, undefined, slot && { slot });
+				const epoch = res.rows.length ? Number(res.rows[0].epoch) : await vacantEpoch(topic, slot);
 				if (epoch === null) continue;
 				epochCacheSet(topic, epoch);
 				return epoch;
 			}
-		});
+		}));
 	}
 
-	// Batched epoch read for the resume hook: one query for every topic the
-	// client presented an epoch for, chunked so one accepted resume frame does
-	// not become one oversized ANY($1) payload. A topic with no live or active
-	// vacant row reads as -1, which no presented epoch matches.
-	async function currentEpochs(topics) {
-		const out = new Map();
-		for (let offset = 0; offset < topics.length; offset += EPOCH_QUERY_CHUNK_TOPICS) {
-			const chunk = topics.slice(offset, offset + EPOCH_QUERY_CHUNK_TOPICS);
-			const res = await withBreaker(b, async () => {
-				await ensureTable();
-				return client.query({
-					name: 'replay_epochs_' + table,
-					text: `SELECT topic, COALESCE(epoch, 0)::bigint AS epoch
-					         FROM ${seqTable} s
-					        WHERE topic = ANY($1) AND ${held('s')}`,
-					values: [chunk]
-				});
-			});
-			for (const row of res.rows) {
-				const epoch = parseInt(row.epoch, 10);
-				epochCacheSet(row.topic, epoch);
-				out.set(row.topic, epoch);
-			}
-			for (const topic of chunk) {
-				if (!out.has(topic)) {
-					out.set(topic, -1);
-				}
-			}
-		}
-		return out;
-	}
-
-	async function readGeneration(topic, sinceSeq, epoch, create, callerCursor = false, firstOnly = false) {
+	async function readGeneration(topic, sinceSeq, epoch, create, callerCursor, firstOnly, slot) {
 		const before = losses.outdated(topic);
 		// An invalid presented type never compares equal to a real generation.
 		const presented = epoch == null ? null : Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : -1;
@@ -657,31 +650,34 @@ export function createReplay(client, options = {}) {
 						   AND ($3::bigint IS NULL OR c.epoch = $3 OR ($4::boolean AND c.caller_floor IS NOT NULL)) ORDER BY seq LIMIT $5
 					) r ON true`),
 				values: [topic, Number.isSafeInteger(sinceSeq) ? sinceSeq : Number.MAX_SAFE_INTEGER, presented, callerCursor, firstOnly ? 1 : null, maxSize]
-			});
+			}, undefined, slot && { slot });
 			const head = res.rows[0];
 			let current = head ? Number(head.epoch) : null;
 			// A dropped topic has its number and its epoch.
 			if (create && (!head || (head.vacant_until != null && Number(head.current_seq) === 0))) {
-				current = await vacantEpoch(topic);
+				current = await vacantEpoch(topic, slot);
 				if (current === null) continue;
 			}
 			if (current !== null) epochCacheSet(topic, current);
-			const events = [];
+			const entries = [];
 			let ordered = true;
 			for (const row of res.rows) {
 				if (row.seq == null) continue;
 				const seq = Number(row.seq);
-				if (events.length && seq < events[events.length - 1].seq) ordered = false;
-				events.push({ seq, topic: row.topic, event: row.event, data: decodeJsonb(row.data) });
+				if (entries.length && seq < entries[entries.length - 1].seq) ordered = false;
+				entries.push({ seq, topic: row.topic, event: row.event, data: decodeJsonb(row.data) });
 			}
-			if (!ordered) events.sort((a, b) => a.seq - b.seq);
+			if (!ordered) entries.sort((a, b) => a.seq - b.seq);
 			const floor = head?.caller_floor == null ? null : Number(head.caller_floor);
 			// An event is missing in it that no number tells.
 			const lost = before || losses.outdated(topic);
-			return { lost, events, seq: Number(head?.current_seq ?? 0), epoch: current, floor,
+			return { lost, entries, seq: Number(head?.current_seq ?? 0), epoch: current, floor,
 				stale: !(callerCursor && floor !== null) && presented !== null && presented !== current };
 		}
 	}
+	const readShared = createSharedReads((begin, topic, epoch, create, callerCursor) =>
+		reading(slot => readGeneration(topic, begin(), epoch, create, callerCursor, false, slot)));
+
 	// Latch so the storage-fallback degradation warns ONCE per tracker, not per
 	// event (the per-publish volume under a sustained outage is the
 	// replay_storage_fallbacks_total metric). The one warn carries the first
@@ -825,14 +821,9 @@ export function createReplay(client, options = {}) {
 			send('end', { reqId: reqId ?? undefined });
 			return;
 		}
-		const read = await withBreaker(b, async () => {
-			await ensureTable();
-			return readGeneration(topic, replayFrom(sinceSeq, event), epoch, false);
-		});
-		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
-		if (read.stale || read.lost) {
-			mTruncations?.inc({ topic: mt(topic) });
-			send('rehydrate', reqId == null ? { epoch: read.epoch } : { reqId, epoch: read.epoch });
+		const read = await admitted(() => readShared(topic, replayFrom(sinceSeq, event), epoch, false, false));
+		if (outdatedCursor(read, send, topic, platform, reqId, preAuthorized)) {
+			if (!isResumePreauthorized(preAuthorized)) mTruncations?.inc({ topic: mt(topic) });
 			return undefined;
 		}
 		const { events: missed, seq: currentSeq } = read;
@@ -1279,15 +1270,12 @@ export function createReplay(client, options = {}) {
 		},
 
 		async seq(topic) {
-			const res = await withBreaker(b, async () => {
-				await ensureTable();
-				return client.query({
-					...readStatement(topic, 'replay_seq_' + table, `SELECT (CASE WHEN ${expired('s')} THEN 0 ELSE seq END)::bigint AS current_seq
-					         FROM ${seqTable} s
-					        WHERE topic = $1`),
-					values: [topic]
-				});
-			});
+			const res = await admitted(() => reading(slot => client.query({
+				...readStatement(topic, 'replay_seq_' + table, `SELECT (CASE WHEN ${expired('s')} THEN 0 ELSE seq END)::bigint AS current_seq
+				         FROM ${seqTable} s
+				        WHERE topic = $1`),
+				values: [topic]
+			}, undefined, slot && { slot })));
 			return res.rows.length > 0 ? parseInt(res.rows[0].current_seq, 10) : 0;
 		},
 
@@ -1297,12 +1285,9 @@ export function createReplay(client, options = {}) {
 			}
 			if (lastSeenSeq === 0) return { truncated: false, missingFrom: null };
 
-			const read = await withBreaker(b, async () => {
-				await ensureTable();
-				return readGeneration(topic, lastSeenSeq, null, false, false, true);
-			});
+			const read = await admitted(() => reading(slot => readGeneration(topic, lastSeenSeq, null, false, false, true, slot)));
 			if (read.lost) return { truncated: true, missingFrom: lastSeenSeq + 1 };
-			return replayGap(lastSeenSeq, read.seq, read.floor, read.events[0]?.seq);
+			return replayGap(lastSeenSeq, read.seq, read.floor, read.entries[0]?.seq);
 		},
 
 		async since(topic, since, epoch) {
@@ -1313,28 +1298,22 @@ export function createReplay(client, options = {}) {
 			const safe = Number.isSafeInteger(since) && since >= 0;
 			if (!safe && (epoch == null || !Number.isInteger(since) || since < 0)) return [];
 			if (epoch != null) {
-				return withBreaker(b, async () => {
-					await ensureTable();
-					const read = await readGeneration(topic, since, epoch, true);
-					if (read.stale || read.lost) return null;
-					if (!safe) return [];
-					return replayLost(read, read.events, read.events.length, since) ? null : read.events;
-				});
+				const read = await admitted(() => readShared(topic, since, epoch, true, false));
+				if (read.stale || read.lost) return null;
+				if (!safe) return [];
+				return replayLost(read, read.events, read.stored, since) ? null : read.events;
 			}
-			const res = await withBreaker(b, async () => {
-				await ensureTable();
-				// Rows below the window can still wait for a grouped trim.
-				return client.query({
-					...readStatement(topic, 'replay_since_' + table, `SELECT seq, topic, event, data
-					   FROM ${table}
-					  WHERE topic = $1
-					    AND seq > GREATEST($2, (SELECT seq - $3::bigint FROM ${seqTable}
-					                             WHERE topic = $1 AND caller_floor IS NULL))
-					    AND seq <= COALESCE((SELECT seq FROM ${seqTable} WHERE topic = $1), 9223372036854775807)
-					  ORDER BY seq ASC`),
-					values: [topic, since, maxSize]
-				});
-			});
+			// Rows below the window can still wait for a grouped trim.
+			const res = await admitted(() => reading(slot => client.query({
+				...readStatement(topic, 'replay_since_' + table, `SELECT seq, topic, event, data
+				   FROM ${table}
+				  WHERE topic = $1
+				    AND seq > GREATEST($2, (SELECT seq - $3::bigint FROM ${seqTable}
+				                             WHERE topic = $1 AND caller_floor IS NULL))
+				    AND seq <= COALESCE((SELECT seq FROM ${seqTable} WHERE topic = $1), 9223372036854775807)
+				  ORDER BY seq ASC`),
+				values: [topic, since, maxSize]
+			}, undefined, slot && { slot })));
 			return res.rows.map((row) => ({
 				seq: parseInt(row.seq, 10),
 				topic: row.topic,
@@ -1345,14 +1324,11 @@ export function createReplay(client, options = {}) {
 
 		async read(topic, sinceSeq, epoch) {
 			const valid = Number.isSafeInteger(sinceSeq) && sinceSeq >= 0;
-			const result = await withBreaker(b, async () => {
-				await ensureTable();
-				return readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true, true);
-			});
+			const result = await admitted(() => readShared(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true, true));
 			const { seq, epoch: current } = result;
 			const events = valid && sinceSeq <= seq && !result.stale && (!result.lost || epoch == null) ? result.events : [];
 			const complete = valid && sinceSeq <= seq && !result.stale && !result.lost
-				&& (epoch != null || result.floor !== null) && !replayLost(result, events, events.length, sinceSeq);
+				&& (epoch != null || result.floor !== null) && !replayLost(result, events, result.stored, sinceSeq);
 			return { events, seq, epoch: current, complete };
 		},
 
@@ -1520,12 +1496,11 @@ export function createReplay(client, options = {}) {
 			return epochCache.get(topic) ?? 0;
 		},
 
-		// Returns a hook function for `hooks.ws.resume`. Shared body (epoch
-		// match/rehydrate semantics + batched epoch reads + concurrent
-		// per-topic gap-fills): `createResumeHook` in shared/replay-helpers.js.
+		// Returns a hook function for `hooks.ws.resume`. Shared body
+		// (authorization + concurrent per-topic gap-fills): `createResumeHook`
+		// in shared/replay-helpers.js.
 		resumeHook() {
 			return createResumeHook({
-				currentEpochs: losses.epochs(currentEpochs),
 				// Forwards `reqId`, `epoch` and `preAuthorized` too. A 4-arity forwarder
 				// drops the flag, and `replay()` then re-runs the app's subscribe
 				// hook for every topic the hook just authorized - once more per

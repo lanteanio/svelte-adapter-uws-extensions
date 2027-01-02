@@ -41,7 +41,7 @@ import { replayPublisher, reportedFanout, storageOutcome } from '../shared/repla
 export { features };
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
-import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
+import { isResumePreauthorized, outdatedCursor, serveReplay } from '../shared/replay-gate.js';
 import { markReplayPlatform } from '../shared/topic-generation.js';
 import { decodeSortedSetMember, replayHasHole, replayLost, replayGap, replayFrom, replayForeign } from '../shared/replay-envelope.js';
 import { sendReplay } from '../shared/send-burst.js';
@@ -316,19 +316,16 @@ export function createReplay(client, options = {}) {
 	});
 
 	const losses = topics.losses(epochCache);
-	const { currentEpoch, currentEpochs, currentSeq, readGeneration, readStamped } = createReplayReads({
-		redis, topics, epochCache, ttl, b, bufKey, outdated: losses.outdated
+	const { currentEpoch, currentSeq, readGeneration, readShared, readStamped } = createReplayReads({
+		redis, topics, epochCache, ttl, b, bufKey, outdated: losses.outdated, decode
 	});
 
-	function decodeMembers(topic, raw) {
-		const result = [];
-		for (let i = 0; i < raw.length; i++) {
-			const decoded = decodeSortedSetMember(raw[i], topic);
-			if (decoded === null) { mCorruptions?.inc({ topic: mt(topic) }); inputDropped('corrupt_entry', 'decode'); continue; }
-			result.push(decoded);
-		}
-		return result;
+	function decode(topic, member) {
+		const decoded = decodeSortedSetMember(member, topic);
+		if (decoded === null) { mCorruptions?.inc({ topic: mt(topic) }); inputDropped('corrupt_entry', 'decode'); }
+		return decoded;
 	}
+	const decodeMembers = (topic, raw) => raw.map(entry => decode(topic, entry)).filter(Boolean);
 
 	// Latch so the storage-fallback degradation warns ONCE per tracker, not per
 	// event: under a sustained outage the per-publish volume would spam the log,
@@ -347,20 +344,18 @@ export function createReplay(client, options = {}) {
 			return;
 		}
 		clusterTag(topic, tagRequired);
-		const read = await withBreaker(b, () => readGeneration(topic, replayFrom(sinceSeq, event), epoch, false));
-		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
-		if (read.stale || read.lost) {
+		const read = await readShared(topic, replayFrom(sinceSeq, event), epoch, false, false);
+		if (outdatedCursor(read, send, topic, platform, reqId, preAuthorized)) {
 			// The cursor belongs to a sequence that restarted since it was
 			// read: replaying the new one from its offset would splice a
 			// foreign history onto the client's view, so report the gap.
-			mTruncations?.inc({ topic: mt(topic) });
-			send('rehydrate', reqId == null ? { epoch: read.epoch } : { reqId, epoch: read.epoch });
+			if (!isResumePreauthorized(preAuthorized)) mTruncations?.inc({ topic: mt(topic) });
 			return undefined;
 		}
 
-		const missed = decodeMembers(topic, read.raw);
+		const missed = read.events;
 		const currentSeq = read.seq;
-		const corrupt = missed.length !== read.raw.length;
+		const corrupt = missed.length !== read.stored;
 		const foreign = replayForeign(missed, sinceSeq, currentSeq, event);
 		const truncated = foreign || (read.floor !== null
 			? sinceSeq < read.floor || sinceSeq > currentSeq || corrupt
@@ -518,11 +513,10 @@ export function createReplay(client, options = {}) {
 			// longer exists: null is the gap answer, checked in the same read.
 			if (epoch !== undefined && epoch !== null) {
 				clusterTag(topic, tagRequired);
-				const read = await withBreaker(b, () => readGeneration(topic, since, epoch, true));
+				const read = await readShared(topic, since, epoch, true, false);
 				if (read.stale || read.lost) return null;
 				if (!safe) return [];
-				const events = decodeMembers(topic, read.raw);
-				return replayLost(read, events, read.raw.length, since) ? null : events;
+				return replayLost(read, read.events, read.stored, since) ? null : read.events;
 			}
 			const bk = bufKey(topic);
 			const raw = await withBreaker(b, () => readStamped(topic, 'zrangebyscore', bk, since + 1, '+inf'));
@@ -535,11 +529,11 @@ export function createReplay(client, options = {}) {
 			// complete when the buffer holds every seq after the cursor.
 			const valid = Number.isSafeInteger(sinceSeq) && sinceSeq >= 0;
 			clusterTag(topic, tagRequired);
-			const read = await withBreaker(b, () => readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true, true));
+			const read = await readShared(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true, true);
 			const answer = { events: [], seq: read.seq, epoch: read.epoch ?? 0, complete: false };
 			if (!valid || sinceSeq > read.seq || read.stale || (read.lost && epoch != null)) return answer;
-			answer.events = decodeMembers(topic, read.raw);
-			answer.complete = !read.lost && (epoch != null || read.floor !== null) && !replayLost(read, answer.events, read.raw.length, sinceSeq);
+			answer.events = read.events;
+			answer.complete = !read.lost && (epoch != null || read.floor !== null) && !replayLost(read, read.events, read.stored, sinceSeq);
 			return answer;
 		},
 
@@ -609,12 +603,11 @@ export function createReplay(client, options = {}) {
 			return epochCache.get(topic) ?? 0;
 		},
 
-		// Returns a hook function for `hooks.ws.resume`. Shared body (epoch
-		// match/rehydrate semantics + batched epoch reads + concurrent
-		// per-topic gap-fills): `createResumeHook` in shared/replay-helpers.js.
+		// Returns a hook function for `hooks.ws.resume`. Shared body
+		// (authorization + concurrent per-topic gap-fills): `createResumeHook`
+		// in shared/replay-helpers.js.
 		resumeHook() {
 			return createResumeHook({
-				currentEpochs: losses.epochs(currentEpochs),
 				// Forwards `reqId`, `epoch` and `preAuthorized` too. A 4-arity forwarder
 				// drops the flag, and `replay()` then re-runs the app's subscribe
 				// hook for every topic the hook just authorized - once more per

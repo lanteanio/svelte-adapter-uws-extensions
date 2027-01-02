@@ -13,17 +13,12 @@ import { mockRedisClient } from '../../src/testing/mock-redis.js';
 
 describe('resume topic bound', () => {
 	function hookWithSpies(options = {}) {
-		const epochQueries = [];
 		const replayed = [];
 		const hook = createResumeHook({
-			currentEpochs: async (topics) => {
-				epochQueries.push(topics);
-				return new Map(topics.map((t) => [t, 0]));
-			},
 			replay: async (_ws, topic) => { replayed.push(topic); return 0; },
 			...options
 		});
-		return { hook, epochQueries, replayed };
+		return { hook, replayed };
 	}
 
 	it('caps how many client-presented topics reach the store', async () => {
@@ -74,7 +69,6 @@ describe('resume topic bound', () => {
 		let inFlight = 0;
 		let peak = 0;
 		const hook = createResumeHook({
-			currentEpochs: async (topics) => new Map(topics.map((t) => [t, 1])),
 			replay: async (_ws, topic) => {
 				inFlight++;
 				if (inFlight > peak) peak = inFlight;
@@ -106,7 +100,6 @@ describe('resume topic bound', () => {
 		/** @param {(topic: string) => boolean} fails */
 		function failingHook(fails, error = Object.assign(new Error('READONLY replica for replay:buf:{room:secret}'), { code: 'READONLY' })) {
 			return createResumeHook({
-				currentEpochs: async (topics) => new Map(topics.map((t) => [t, 1])),
 				replay: async (_ws, topic, seq) => {
 					if (fails(topic)) throw error;
 					return seq + 3;

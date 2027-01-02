@@ -1387,7 +1387,8 @@ describe('redis replay (stream backend)', () => {
 					lastSeenSeqs: { '}bad': 1 },
 					lastSeenEpochs: { '}bad': 1 },
 					platform
-				})).rejects.toThrow(TypeError);
+				})).resolves.toEqual({});
+				expect(platform.sent.at(-1)).toMatchObject({ topic: '__replay:}bad', event: 'end', data: { truncated: true } });
 				await expect(hook(subscribedWs(''), {
 					lastSeenSeqs: { '': 1 },
 					lastSeenEpochs: { '': 1 },

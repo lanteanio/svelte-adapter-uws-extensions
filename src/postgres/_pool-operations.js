@@ -15,6 +15,11 @@ const refusedAdmission = Symbol.for('svti.pg.capacityRefusal');
 // its symbol, because a bundler can keep a second copy of this module.
 export const pastLimit = Object.freeze({ slot: Symbol.for('svti.pg.pastLimit') });
 
+/** What withTransaction() needs of `client` for such a write. @param {any} client */
+export function pastLimitClient(client) {
+	return typeof client.connect === 'function' ? { connect: () => client.connect(pastLimit) } : client;
+}
+
 // Replay takes the same slots as query() and connect(), but waits in line for
 // one instead of being refused. Kept on the client under a shared symbol, so
 // that a store from a second copy of this module finds it too.
@@ -206,6 +211,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 	const maxReserved = Math.ceil(maxInFlight / 2);
 	let reserved = 0, first = null, last = null;
 	const replay = {
+		limit: maxInFlight,
 		// Refused at the limit, for a start that nobody has queued.
 		reserve(operation) {
 			if (inFlight >= maxInFlight) throw capacityError(operation);
