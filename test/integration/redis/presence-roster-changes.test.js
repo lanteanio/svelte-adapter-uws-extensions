@@ -217,14 +217,15 @@ describe.skipIf(!hashFieldTtl)('presence changes during a roster read', () => {
 		await peer.join('bob');
 		const read = holdReply(host.client.redis, 'hgetall');
 		const given = host.open('carol');
-		const joining = host.tracker.join(given.ws, 'room', host.platform);
+		// The join gives up as soon as its reservation is answered, before the read.
+		const refused = expect(host.tracker.join(given.ws, 'room', host.platform)).rejects.toMatchObject({ code: 'WS_CLOSED' });
 		await read.arrived;
 		await host.leave(given);
 		await peer.leave(alice);
 		const viewing = host.watch();
 		await delay(50);
 		read.release();
-		await expect(joining).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		await refused;
 		expect((await viewing).roster).toEqual({ bob: { id: 'bob', name: 'bob' } });
 	});
 
