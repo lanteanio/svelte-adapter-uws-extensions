@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every command on a client from `createRedisClient` costs the driver less. The client had replaced a counter on the ioredis connection by an accessor, which makes V8 look up every property of that connection in a hash table.
 - `attach()`, `snapshot()` and `list()` of the Redis cursor read a room in one round trip and two commands, before in three and four. The first read of a room on a server that has no mover there takes two.
 - A Redis presence join takes two round trips instead of three: the list is read while the reservation is on its way. Members whose ids are small numbers also cost less to read.
+- A join to a Redis group takes two round trips instead of four, and four commands instead of six.
 - A connection that closes costs the Redis registry with `attributes` one command instead of two. 1,000 connections that end at once need a third less CPU for it.
 - Redis commands that are sent at the same moment leave in one write. Each of 100 commands at once costs the server 2.3 microseconds of CPU, before 9.5. The first one is written at once as before, so a command alone is not later.
 - Checking a connection out of the PostgreSQL pool, a Redis replay publish and a bus publish with `onCommit` leave less behind for the garbage collection. 10,000 checkouts stopped the server for 13 ms in total, now 3 ms.

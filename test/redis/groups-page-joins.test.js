@@ -75,6 +75,8 @@ describe.runIf(knowsPageJoins)('a membership of the page and one of server code'
 		const ws = mockWs(), held = hold(command);
 		const joining = group.join(ws, platform, 'admin');
 		await held.reached;
+		// The roster is read before the socket is subscribed.
+		if (command === 'hgetall') await expect.poll(() => ws.isSubscribed(TOPIC)).toBe(true);
 		const page = subscribe(ws), gone = leavePage(ws);
 		held.release();
 		expect([await joining, await page]).toEqual([true, answer]);

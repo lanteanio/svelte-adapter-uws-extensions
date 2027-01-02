@@ -12,6 +12,7 @@ import { constants, performance, PerformanceObserver } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createCursor } from '../src/redis/cursor.js';
+import { createGroup } from '../src/redis/groups.js';
 import { createRedisClient } from '../src/redis/index.js';
 import { createPresence } from '../src/redis/presence.js';
 import { createConnectionRegistry } from '../src/redis/registry.js';
@@ -130,6 +131,16 @@ const joinRoom = (of) => () => withClient(async (client) => {
 });
 row('presence: commands for a join', 3, joinRoom('commands'));
 row('presence: round trips for a join', 2, joinRoom('trips'));
+
+const joinGroup = (of) => () => withClient(async (client) => {
+	const group = createGroup(client, 'room'), platform = mockPlatform();
+	try {
+		await group.join(mockWs({ id: 'first' }), platform);
+		return (await traffic(client, () => group.join(mockWs({ id: 'second' }), platform)))[of];
+	} finally { group.destroy(); }
+});
+row('group: commands for a join', 4, joinGroup('commands'));
+row('group: round trips for a join', 2, joinGroup('trips'));
 
 const connection = (of, hook) => () => withClient(async (client) => {
 	const registry = createConnectionRegistry(client, { identify: (ws) => ws.getUserData().id, attributes: () => ({ team: 'a' }) }), platform = mockPlatform();
