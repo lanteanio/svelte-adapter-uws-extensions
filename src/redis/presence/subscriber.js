@@ -759,11 +759,10 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 				// Reject another incarnation before its stamp can advance the
 				// fence. After Redis lost its data it can be the current one, so
 				// the next heartbeat asks for the row, also when none is missing.
+				// Redis does not hold a transient change, which has no revision.
 				if (payload.incarnation !== clock.incarnation) {
-					if (identity) {
-						if (payload.joined > local.joined) local.heard = { event: ev, payload };
-						onOtherMembership?.(topic, payload.key);
-					}
+					if (identity && payload.joined > local.joined) local.heard = { event: ev, payload };
+					if (payload.revision) onOtherMembership?.(topic, payload.key);
 					return;
 				}
 			}
