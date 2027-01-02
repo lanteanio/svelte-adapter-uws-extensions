@@ -9,6 +9,32 @@ const {
 
 export { PLATFORM_ACTIVATION_FAILED };
 
+const METRICS = Object.freeze({});
+
+// True when reading the metrics would run code of the platform.
+function hasMetricsGetter(platform) {
+	for (let object = platform; object !== null; object = Object.getPrototypeOf(object)) {
+		const descriptor = Object.getOwnPropertyDescriptor(object, 'metrics');
+		if (descriptor) return descriptor.get !== undefined;
+	}
+	return true;
+}
+
+/**
+ * The platform as the contract check may read it. svelte-adapter-uws 0.6.0
+ * reads every member, and the first read of `platform.metrics` turns the
+ * metrics of the adapter on for the whole process. All other members come from
+ * the platform itself.
+ */
+function withoutMetricsRead(platform) {
+	if (platform === null || (typeof platform !== 'object' && typeof platform !== 'function')) return platform;
+	return new Proxy(platform, {
+		get(target, name) {
+			return name === 'metrics' && hasMetricsGetter(target) ? METRICS : Reflect.get(target, name);
+		}
+	});
+}
+
 /**
  * Resolve an adapter platform contract once at factory creation time.
  *
@@ -55,7 +81,7 @@ export function resolvePlatformContract(input, label, required = []) {
 		sendTo: hasWorkerFunction('sendTo'),
 		/** Validate `platform` against the contract in worker context. */
 		assertWorker(platform) {
-			assertPlatformContract(platform, contract, { context: 'worker' });
+			assertPlatformContract(withoutMetricsRead(platform), contract, { context: 'worker' });
 		}
 	};
 }
