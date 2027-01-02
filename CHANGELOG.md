@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2027-01-02
+
 ### Changed
 
 - Clients that come back together share the reads of a [replay store](docs/extensions/redis-replay.md#session-resumption-resumehook). 1,000 clients that resume one topic cost two reads instead of 2,000, on Redis and PostgreSQL. A client that comes back alone causes one round trip for each topic, and no longer one before that for the epochs.
