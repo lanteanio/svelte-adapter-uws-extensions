@@ -33,13 +33,14 @@
 import { admittedBreaker, guardBreaker, observeBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
-import { allMasters, clusterTopology, execMultiSlot, firstCommandError } from '../shared/cluster.js';
+import { allMasters, clusterTopology, execMultiSlot, firstCommandError, isCluster } from '../shared/cluster.js';
 import { MAX_REDIS_PIPELINE_COMMANDS } from '../shared/caps.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { renewCoverageWithoutGT } from '../shared/redis-coverage.js';
 import { defineOptions, option, wholeExpiry } from '../shared/options.js';
 import { beforeQuit } from '../shared/redis-lifecycle.js';
-import { randomBytes, wallEpoch, monotonicNow } from '../shared/runtime.js';
+import { randomBytes, wallEpoch, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
+import { isReplyError } from '../shared/redis-subscriber.js';
 import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -201,6 +202,14 @@ const isPlainObject = (value) => value !== null && typeof value === 'object' && 
 
 // The server knows no scripts, or this user may not run them.
 const scriptRefused = (error) => /\bNOPERM\b|unknown command/i.test(String(error?.message));
+
+// A read that extends a session is one command. A server can refuse it where it
+// would answer a GET: a replica, one that cannot save to its disk, a role
+// without the command. Reads send a GET and a PEXPIRE then, for this long.
+const TWO_COMMANDS_MS = 60_000;
+// A client that meets a replica connects again. A read waits this long for it.
+const RECONNECT_MS = 1_000;
+const REFUSED = Symbol('refused');
 
 // Apply to `stored` the top-level keys that `current` sets, changes or no
 // longer has compared with `loaded`. All three come from JSON.parse. Data
@@ -1005,12 +1014,54 @@ export function createDistributedSession(client, options = {}) {
 		return refreshOnGet && keyPrefix !== '' && !forgetUserId && !qualified && coverageLeft() >= RENEW_BELOW;
 	}
 
-	// Read a record, with the PEXPIRE in the same round trip when `early`. GET
-	// goes first, so it takes the one call a half-open breaker admits.
+	// Read a record, and extend it on the way when `early`. In the pair GET goes
+	// first, so it takes the one call a half-open breaker admits.
 	async function readRaw(key, early) {
+		if (early && monotonicNow() >= pairUntil && typeof redis.getex === 'function') {
+			const raw = await readAndSlide(key);
+			if (raw !== REFUSED) return raw;
+		}
 		const read = sendRegardless(breaker, () => redis.get(key));
 		if (!early) return read;
 		return (await Promise.all([read, slideEarly(key, read)]))[0];
+	}
+
+	let pairUntil = -Infinity;
+	async function readAndSlide(key) {
+		let release;
+		try { release = guardBreaker(breaker); } catch { /* sent all the same, decides nothing */ }
+		try {
+			const raw = await redis.getex(key, 'PX', ttlMs);
+			if (release) admittedBreaker(breaker, release)?.success();
+			return raw;
+		} catch (err) {
+			const refused = isReplyError(err) && !err.message.startsWith('WRONGTYPE');
+			// The commands that follow tell the breaker what became of the read.
+			if (refused) release?.();
+			else {
+				if (release) admittedBreaker(breaker, release)?.failure(err);
+				// The session can have been extended although the answer is lost.
+				checkCoverage();
+			}
+			// Redis answers reads while a failover holds back all writes.
+			const late = err?.code === 'OPERATION_TIMEOUT' || err?.message === 'Command timed out';
+			if (!refused && !late) throw err;
+			pairUntil = monotonicNow() + TWO_COMMANDS_MS;
+			await reconnected();
+			return refused ? REFUSED : sendRegardless(breaker, () => redis.get(key));
+		}
+	}
+
+	async function reconnected() {
+		if (redis.status === undefined || isCluster(redis) || (redis.status === 'ready' && redis.stream?.writable !== false)) return;
+		const { promise, resolve } = Promise.withResolvers();
+		const timer = setTimer(resolve, RECONNECT_MS);
+		redis.once('ready', resolve);
+		try { await promise; }
+		finally {
+			clearTimer(timer);
+			redis.removeListener('ready', resolve);
+		}
 	}
 
 	// Never rejects. The breaker hears of a failure only when the read worked:

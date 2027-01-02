@@ -16,6 +16,7 @@ import { createGroup } from '../src/redis/groups.js';
 import { createRedisClient } from '../src/redis/index.js';
 import { createPresence } from '../src/redis/presence.js';
 import { createConnectionRegistry } from '../src/redis/registry.js';
+import { createDistributedSession } from '../src/redis/session.js';
 import { mockPlatform } from '../test/helpers/mock-platform.js';
 import { mockWs } from '../test/helpers/mock-ws.js';
 
@@ -131,6 +132,15 @@ const joinRoom = (of) => () => withClient(async (client) => {
 });
 row('presence: commands for a join', 3, joinRoom('commands'));
 row('presence: round trips for a join', 2, joinRoom('trips'));
+
+const readSession = (token) => () => withClient(async (client) => {
+	const store = createDistributedSession(client, { ttl: 600_000 });
+	await store.set('known', { id: 1 });
+	await store.get('known');
+	return (await traffic(client, () => store.get(token))).commands;
+});
+row('session: commands for a read', 1, readSession('known'));
+row('session: commands for an unknown token', 1, readSession('unknown'));
 
 const joinGroup = (of) => () => withClient(async (client) => {
 	const group = createGroup(client, 'room'), platform = mockPlatform();

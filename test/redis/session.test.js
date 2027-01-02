@@ -9,6 +9,7 @@ import { createMetrics } from '../../src/prometheus/index.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { setOperationalEventSink } from '../../src/shared/diagnostic.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
+import { installFakeRuntimeClock, releaseRuntimeClock } from '../helpers/runtime-clock.js';
 
 describe('redis distributed session', () => {
 	let client;
@@ -102,15 +103,12 @@ describe('redis distributed session', () => {
 		});
 
 		it('refreshes the TTL on get when refreshOnGet is true (default)', async () => {
-			let pexpireCalls = 0;
-			const realPex = client.redis.pexpire.bind(client.redis);
-			client.redis.pexpire = async (...args) => { pexpireCalls++; return realPex(...args); };
-
 			const s = createDistributedSession(client, { ttlMs: 60000 });
+			const key = client.key('sess:token');
 			await s.set('token', { x: 1 });
-			pexpireCalls = 0; // reset after the set's own work
-			await s.get('token');
-			expect(pexpireCalls).toBe(1);
+			await client.redis.pexpire(key, 1000);
+			expect(await s.get('token')).toEqual({ x: 1 });
+			expect(await client.redis.pttl(key)).toBeGreaterThan(50000);
 		});
 
 		it('does not refresh on get when refreshOnGet is false', async () => {
@@ -153,8 +151,61 @@ describe('redis distributed session', () => {
 			};
 		}
 
+		const refusal = text => Object.assign(new Error(text), { name: 'ReplyError' });
+		const refusingGetex = text => vi.spyOn(client.redis, 'getex').mockRejectedValue(refusal(text));
+
+		it('reads and extends with one command', async () => {
+			const read = await setup();
+			const sent = [];
+			for (const name of ['get', 'getex', 'pexpire', 'set', 'multi']) {
+				const run = client.redis[name].bind(client.redis);
+				client.redis[name] = (...args) => { sent.push([name, ...args.slice(1)]); return run(...args); };
+			}
+			expect(await read()).toEqual(data);
+			// The mock reads through its own get.
+			expect(sent).toEqual([['getex', 'PX', 86400000], ['get']]);
+		});
+
+		it.each([
+			'READONLY You can\'t write against a read only replica.',
+			'MISCONF Redis is configured to save RDB snapshots, but it\'s currently unable to persist to disk.',
+			'NOREPLICAS Not enough good replicas to write.',
+			'NOPERM User reader has no permissions to run the \'getex\' command',
+			'ERR unknown command \'getex\', with args beginning with: '
+		])('reads with GET where GETEX is refused, and asks again after a minute: %s', async text => {
+			vi.useFakeTimers();
+			installFakeRuntimeClock();
+			try {
+				const read = await setup({ ttl: 3_600_000 });
+				const getex = refusingGetex(text);
+				for (let i = 0; i < 3; i++) expect(await read()).toEqual(data);
+				expect(getex).toHaveBeenCalledTimes(1);
+				vi.advanceTimersByTime(60_000);
+				getex.mockRestore();
+				const get = vi.spyOn(client.redis, 'get'), back = vi.spyOn(client.redis, 'getex');
+				expect(await read()).toEqual(data);
+				expect([get.mock.calls.length, back.mock.calls.length]).toEqual([1, 1]);
+			} finally {
+				releaseRuntimeClock();
+				vi.useRealTimers();
+			}
+		});
+
+		it('reads without extending while Redis holds back writes', async () => {
+			const breaker = { guard: () => () => {}, success: vi.fn(), failure: vi.fn() };
+			const read = await setup({ breaker });
+			breaker.success.mockClear();
+			const pexpire = vi.spyOn(client.redis, 'pexpire');
+			vi.spyOn(client.redis, 'getex').mockRejectedValueOnce(Object.assign(new Error('redis: command timed out'), { code: 'OPERATION_TIMEOUT' }));
+			expect(await read()).toEqual(data);
+			expect(pexpire).not.toHaveBeenCalled();
+			expect([breaker.failure.mock.calls.length, breaker.success.mock.calls.length]).toEqual([1, 1]);
+		});
+
 		it('sends GET first, sends PEXPIRE before the reply and waits for both', async () => {
 			const read = await setup();
+			refusingGetex('NOPERM');
+			await read();
 			const reply = Promise.withResolvers();
 			const expiry = Promise.withResolvers();
 			const get = client.redis.get.bind(client.redis);
@@ -180,6 +231,7 @@ describe('redis distributed session', () => {
 
 		it.each(['READONLY', 'MISCONF'])('handles an early %s while GET is pending', async code => {
 			const read = await setup();
+			refusingGetex(code);
 			const get = client.redis.get.bind(client.redis);
 			client.redis.get = async key => {
 				await new Promise(resolve => setImmediate(resolve));
@@ -199,6 +251,7 @@ describe('redis distributed session', () => {
 				breaker.failure();
 				vi.advanceTimersByTime(100);
 				expect(breaker.state).toBe('probing');
+				refusingGetex('READONLY');
 				client.redis.pexpire = () => Promise.reject(new Error('READONLY'));
 				expect(await read()).toEqual(data);
 				expect(breaker.state).toBe('healthy');
@@ -212,6 +265,7 @@ describe('redis distributed session', () => {
 			const breaker = { guard: () => () => {}, success: vi.fn(), failure: vi.fn() };
 			const read = await setup({ breaker });
 			breaker.success.mockClear();
+			refusingGetex('READONLY');
 			client.redis.pexpire = () => Promise.reject(new Error('READONLY'));
 			expect(await read()).toEqual(data);
 			expect(breaker.success).toHaveBeenCalledTimes(1);
